@@ -629,13 +629,26 @@ mod tests {
     }
 
     #[test]
+    fn retries_rate_limited_errors() {
+        // 多账号中转站场景：429 多为当前上游账号额度用完，重试会路由到其他账号
+        assert!(should_retry_llm_error(
+            "API error 429 Too Many Requests: quota exceeded",
+            false,
+        ));
+        assert!(!should_retry_llm_error(
+            "API error 429 Too Many Requests: quota exceeded",
+            true,
+        ));
+    }
+
+    #[test]
     fn does_not_retry_client_errors() {
         assert!(!should_retry_llm_error(
             "API error 400 Bad Request: boom",
             false,
         ));
         assert!(!should_retry_llm_error(
-            "API error 429 Too Many Requests: boom",
+            "API error 401 Unauthorized: boom",
             false,
         ));
     }

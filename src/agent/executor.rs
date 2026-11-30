@@ -30,7 +30,7 @@ const MIN_COMPACT_RESERVE_TOKENS: u32 = 8_192;
 const MAX_COMPACT_RESERVE_TOKENS: u32 = 32_768;
 const COMPLETION_RESERVE_MULTIPLIER: u32 = 3;
 
-pub(crate) const LLM_MAX_RETRIES: usize = 3;
+pub(crate) const LLM_MAX_RETRIES: usize = 5;
 const LLM_RETRY_BASE_DELAY_MS: u64 = 500;
 
 #[derive(Debug, Clone, Copy)]
@@ -1740,8 +1740,9 @@ pub(crate) fn should_retry_llm_error(message: &str, streamed_any: bool) -> bool 
         return false;
     }
     if let Some(status) = parse_retryable_http_status(message) {
-        // 5xx 通常是服务端瞬时故障；403 常见于网关/鉴权服务短暂抖动（如限流误判），也纳入重试
-        return (500..600).contains(&status) || status == 403;
+        // 5xx 通常是服务端瞬时故障；403 常见于网关/鉴权服务短暂抖动（如限流误判）；
+        // 429 在多账号中转站场景下往往只是当前上游账号额度用完，重试会路由到其他账号
+        return (500..600).contains(&status) || status == 403 || status == 429;
     }
     [
         "HTTP request failed",

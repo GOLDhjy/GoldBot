@@ -11,10 +11,12 @@ use crate::ui::ge::is_ge_mode;
 use crate::ui::screen::Screen;
 
 mod modes;
+mod paste;
 mod pickers;
 mod submit;
 
 use self::modes::{handle_confirm_mode, handle_idle_mode, handle_note_mode, handle_running_mode};
+use self::paste::{coalesce_pasted_keys, log_raw_events};
 use self::pickers::{enter_at_file_mode, enter_command_mode};
 use self::submit::{interrupt_llm_chat_loop, should_interrupt_llm_chat_loop};
 
@@ -163,7 +165,10 @@ pub(crate) async fn handle_terminal_events(
         events.push(event::read()?);
     }
 
-    for ev in events {
+    log_raw_events(&events);
+    // 终端不支持 bracketed paste 时（如 Windows 原生控制台路径），粘贴会以一连串按键到达，
+    // 先拼回 Paste 事件再分发，避免换行被当成 Enter 逐行提交。
+    for ev in coalesce_pasted_keys(events) {
         match ev {
             CEvent::Key(k) if k.kind == KeyEventKind::Press => {
                 if handle_key(app, screen, k.code, k.modifiers) {

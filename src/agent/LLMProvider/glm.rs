@@ -211,7 +211,7 @@ fn build_request(
         messages: api_messages,
         max_tokens: None,
         stream: if stream { Some(true) } else { None },
-        // GLM-5.3 禁止关闭思考，show_thinking 仅控制本地显示，API 侧恒为 enabled。
+        // GLM-5.4 禁止关闭思考，show_thinking 仅控制本地显示，API 侧恒为 enabled。
         thinking: Some(ThinkingParam { kind: "enabled" }),
         reasoning_effort: crate::agent::provider::glm_effort_from_env(),
     };
@@ -222,8 +222,7 @@ fn build_request(
 fn normalize_glm_model(model: &str) -> String {
     match model {
         "glm-5.4" | "GLM-5.4" => "glm-5.4".to_string(),
-        "glm-5.3" | "GLM-5.3" => "glm-5.3".to_string(),
-        // 仅支持 GLM-5.4 / GLM-5.3，其他值统一回落到默认模型。
+        // 仅支持 GLM-5.4，其他值统一回落到默认模型。
         _ => "glm-5.4".to_string(),
     }
 }
@@ -375,9 +374,9 @@ mod tests {
     fn glm_model_aliases_normalize_to_official_names() {
         assert_eq!(normalize_glm_model("glm-5.4"), "glm-5.4");
         assert_eq!(normalize_glm_model("GLM-5.4"), "glm-5.4");
-        assert_eq!(normalize_glm_model("glm-5.3"), "glm-5.3");
-        assert_eq!(normalize_glm_model("GLM-5.3"), "glm-5.3");
         // 旧别名统一回落到最新默认模型。
+        assert_eq!(normalize_glm_model("glm-5.3"), "glm-5.4");
+        assert_eq!(normalize_glm_model("GLM-5.3"), "glm-5.4");
         assert_eq!(normalize_glm_model("glm-5.1"), "glm-5.4");
         assert_eq!(normalize_glm_model("glm-5"), "glm-5.4");
         assert_eq!(normalize_glm_model("glm-5v-turbo"), "glm-5.4");
@@ -433,7 +432,7 @@ mod tests {
         }
 
         let messages = vec![crate::agent::provider::Message::user("hi")];
-        let (_, _, body) = build_request(&messages, "glm-5.3", true).unwrap();
+        let (_, _, body) = build_request(&messages, "glm-5.4", true).unwrap();
         assert_eq!(body.reasoning_effort.as_deref(), Some("max"));
         assert_eq!(body.thinking.as_ref().unwrap().kind, "enabled");
 

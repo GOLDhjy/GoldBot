@@ -188,7 +188,7 @@ pub fn build_http_client() -> Result<reqwest::Client> {
 
 /// 所有可用后端及其模型列表，用于 /model 选择器。
 /// 格式：(backend_label, &[model_name, ...])
-const GLM_MODEL_PRESETS: &[&str] = &["glm-5.4", "glm-5.3"];
+const GLM_MODEL_PRESETS: &[&str] = &["glm-5.4"];
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 const DEFAULT_MIMO_MODEL: &str = "mimo-v2.5-pro";
 const MIMO_MODEL_PRESETS: &[&str] = &[
@@ -214,7 +214,7 @@ pub const BACKEND_PRESETS: &[(&str, &[&str])] = &[
     ),
 ];
 
-// GLM-5.3 官方上下文窗口为 1M（实测 coding 端点可接受 ~990K prompt tokens，无需 [1m] 后缀）。
+// GLM-5.4 官方上下文窗口为 1M（实测 coding 端点可接受 ~990K prompt tokens，无需 [1m] 后缀）。
 const DEFAULT_GLM_CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 const DEFAULT_KIMI_CONTEXT_WINDOW_TOKENS: u32 = 256_000;
 const DEFAULT_MIMO_CONTEXT_WINDOW_TOKENS: u32 = 256_000;
@@ -244,9 +244,8 @@ fn default_glm_model() -> String {
 
 fn normalize_glm_model_name(model: &str) -> Option<String> {
     match model.trim().to_ascii_lowercase().as_str() {
-        // 当前仅接受 GLM-5.4 / GLM-5.3 两个官方模型名。
+        // 当前仅接受 GLM-5.4 官方模型名。
         "glm-5.4" => Some("glm-5.4".to_string()),
-        "glm-5.3" => Some("glm-5.3".to_string()),
         _ => None,
     }
 }
@@ -498,7 +497,7 @@ impl LlmBackend {
     pub(crate) fn display_info(&self) -> (String, String) {
         match self {
             Self::Glm(model) => {
-                // 标题栏展示当前思考等级，例如 `glm-5.3 · max`。
+                // 标题栏展示当前思考等级，例如 `glm-5.4 · max`。
                 let effort = glm_effort_from_env();
                 let label = match effort {
                     Some(e) => format!("{model} · {e}"),
@@ -595,9 +594,9 @@ mod tests {
         unsafe {
             std::env::set_var("BIGMODEL_EFFORT", "high");
         }
-        let backend = LlmBackend::Glm("glm-5.3".to_string());
+        let backend = LlmBackend::Glm("glm-5.4".to_string());
         let (label, _) = backend.display_info();
-        assert_eq!(label, "glm-5.3 · high");
+        assert_eq!(label, "glm-5.4 · high");
 
         unsafe {
             std::env::remove_var("BIGMODEL_EFFORT");
@@ -611,9 +610,9 @@ mod tests {
         unsafe {
             std::env::remove_var("BIGMODEL_EFFORT");
         }
-        let backend = LlmBackend::Glm("glm-5.3".to_string());
+        let backend = LlmBackend::Glm("glm-5.4".to_string());
         let (label, _) = backend.display_info();
-        assert_eq!(label, "glm-5.3");
+        assert_eq!(label, "glm-5.4");
     }
 
     #[test]
@@ -630,9 +629,8 @@ mod tests {
             .map(|(_, models)| *models)
             .expect("GLM backend preset should exist");
 
-        assert_eq!(glm_models.len(), 2);
+        assert_eq!(glm_models.len(), 1);
         assert_eq!(glm_models[0], "glm-5.4");
-        assert!(glm_models.contains(&"glm-5.3"));
         assert_eq!(default_glm_model(), "glm-5.4");
     }
 
@@ -645,7 +643,7 @@ mod tests {
             std::env::remove_var("BIGMODEL_CONTEXT_WINDOW_TOKENS");
             std::env::remove_var("BIGMODEL_CODING_CONTEXT_WINDOW_TOKENS");
         }
-        let backend = LlmBackend::Glm("glm-5.3".to_string());
+        let backend = LlmBackend::Glm("glm-5.4".to_string());
         assert_eq!(backend.context_window_tokens(), 1_000_000);
     }
 
