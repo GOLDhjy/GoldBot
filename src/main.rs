@@ -616,6 +616,19 @@ mod tests {
     }
 
     #[test]
+    fn retries_forbidden_errors() {
+        assert!(should_retry_llm_error(
+            "API error 403 Forbidden: boom",
+            false,
+        ));
+        // 已经开始流式输出后不重试，403 也不例外
+        assert!(!should_retry_llm_error(
+            "API error 403 Forbidden: boom",
+            true,
+        ));
+    }
+
+    #[test]
     fn does_not_retry_client_errors() {
         assert!(!should_retry_llm_error(
             "API error 400 Bad Request: boom",

@@ -1739,9 +1739,9 @@ pub(crate) fn should_retry_llm_error(message: &str, streamed_any: bool) -> bool 
     if streamed_any {
         return false;
     }
-    if matches!(parse_retryable_http_status(message), Some(status) if (500..600).contains(&status))
-    {
-        return true;
+    if let Some(status) = parse_retryable_http_status(message) {
+        // 5xx 通常是服务端瞬时故障；403 常见于网关/鉴权服务短暂抖动（如限流误判），也纳入重试
+        return (500..600).contains(&status) || status == 403;
     }
     [
         "HTTP request failed",
