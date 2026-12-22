@@ -245,7 +245,7 @@ fn append_workspace_agents_md(out: &mut String, workspace: &std::path::Path) {
     out.push_str("\n----- END AGENTS.md -----");
 }
 
-fn find_nearest_agents_md(workspace: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn find_nearest_agents_md(workspace: &std::path::Path) -> Option<std::path::PathBuf> {
     let git_root = nearest_git_root(workspace);
     let mut dir = workspace;
     loop {

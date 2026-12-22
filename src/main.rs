@@ -23,7 +23,7 @@ use agent::{
         sync_context_budget,
     },
     provider::{LlmBackend, Message, build_http_client},
-    react::{build_system_prompt, build_workspace_context},
+    react::{build_system_prompt, build_workspace_context, find_nearest_agents_md},
 };
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
@@ -413,6 +413,15 @@ async fn main() -> anyhow::Result<()> {
     screen.workspace = app.workspace.to_string_lossy().replace('\\', "/");
     screen.assist_mode = app.assist_mode;
     sync_context_budget(&app, &mut screen);
+
+    // 显示已读入上下文的 AGENTS.md
+    if find_nearest_agents_md(&app.workspace).is_some() {
+        screen.emit(&[format!(
+            "  {}{}",
+            crossterm::style::Stylize::grey("Context  "),
+            crossterm::style::Stylize::green("AGENTS.md")
+        )]);
+    }
 
     // Display discovered skills below the banner.
     let skill_names: Vec<String> = app.skills.iter().map(|s| s.name.clone()).collect();
