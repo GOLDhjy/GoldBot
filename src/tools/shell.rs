@@ -1,16 +1,21 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use crate::memory::Session;
 use anyhow::Result;
 use similar::{ChangeTag, TextDiff};
+
+use crate::memory::Session;
 
 const MAX_OUTPUT_CHARS: usize = 10_000;
 /// Maximum time (in seconds) a shell command is allowed to run before being
@@ -59,6 +64,8 @@ impl CommandIntent {
 pub struct CommandResult {
     pub exit_code: i32,
     pub output: String,
+    /// 相对于命令工作目录的变更路径，不受预览条数和文本截断限制。
+    pub changed_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,138 +114,213 @@ fn terminate_child_process(child: &mut Child) {
 
 pub fn run_command(cmd: &str) -> Result<CommandResult> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let before_compare = capture_before_compare(&cwd, cmd);
-    let before = snapshot_files(&cwd);
+    run_in(&cwd, cmd, Capture::Head)
+}
 
+pub(crate) fn run_verification(root: &Path, cmd: &str) -> Result<CommandResult> {
+    run_in(root, cmd, Capture::Tail)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Head,
+    Tail,
+}
+
+fn run_in(root: &Path, cmd: &str, capture: Capture) -> Result<CommandResult> {
+    let before_compare = (capture == Capture::Head).then(|| capture_before_compare(root, cmd));
+    let before = WorkspaceSnapshot::capture(root);
     let timeout_secs: u64 = std::env::var("GOLDBOT_CMD_TIMEOUT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS);
     let timeout = Duration::from_secs(timeout_secs);
 
-    let mut child = if cfg!(target_os = "windows") {
-        Command::new("powershell")
-            .args(["-NoProfile", "-Command", cmd])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?
-    } else {
-        Command::new("bash")
-            .args(["-lc", cmd])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?
-    };
-
-    let start = Instant::now();
-    let poll_interval = Duration::from_millis(200);
-    let mut timed_out = false;
-    let mut canceled_by_user = false;
-    let mut observed_exit_code: Option<i32> = None;
-
-    // Poll until child exits or timeout.
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                observed_exit_code = status.code();
-                break;
+    let (status, mut text) = execute_shell(root, cmd, timeout, capture)?;
+    let changes = before.changes(root);
+    // 验证时只记录变更路径，避免生成的文件预览挤掉诊断信息。
+    if let Some(before_compare) = before_compare {
+        let (fs_summary, diffs) = build_fs_summary(root, &changes, &before_compare);
+        if !diffs.is_empty() {
+            let _ = Session::current().append_diff_to_session(cmd, &diffs);
+        }
+        if !fs_summary.is_empty() {
+            if !text.trim_end().is_empty() {
+                text.push('\n');
             }
-            Ok(None) => {
-                if SHELL_CANCEL_REQUESTED.load(Ordering::SeqCst) {
-                    canceled_by_user = true;
-                    terminate_child_process(&mut child);
-                    break;
-                }
-                if start.elapsed() >= timeout {
-                    timed_out = true;
-                    terminate_child_process(&mut child);
-                    break;
-                }
-                std::thread::sleep(poll_interval);
-            }
-            Err(e) => return Err(e.into()),
+            text.push_str(&fs_summary);
         }
     }
 
-    if canceled_by_user {
-        SHELL_CANCEL_REQUESTED.store(false, Ordering::SeqCst);
-    }
-
-    // Read whatever output is available.
-    // IMPORTANT: when timeout/cancel happened, descendants may still hold stdout/stderr
-    // handles briefly; read_to_end can block for a long time. Skip blocking reads in that path.
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
-    if !timed_out && !canceled_by_user {
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_end(&mut stdout_buf);
-        }
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_end(&mut stderr_buf);
-        }
-    }
-
-    let exit_code = if timed_out || canceled_by_user {
-        -1
-    } else {
-        observed_exit_code
-            .or_else(|| child.wait().ok().and_then(|s| s.code()))
-            .unwrap_or(-1)
-    };
-
-    let after = snapshot_files(&cwd);
-    let (fs_summary, diffs) = build_fs_summary(&cwd, &before, &after, &before_compare);
-
-    // 将文件差异写入当前 session 记忆，方便后续查阅或恢复
-    if !diffs.is_empty() {
-        let _ = Session::current().append_diff_to_session(cmd, &diffs);
-    }
-
-    let mut text = String::new();
-    text.push_str(&String::from_utf8_lossy(&stdout_buf));
-    text.push_str(&String::from_utf8_lossy(&stderr_buf));
-
-    if canceled_by_user {
-        if !text.trim_end().is_empty() {
-            text.push('\n');
-        }
-        text.push_str("[command canceled by user]");
-    } else if timed_out {
-        if !text.trim_end().is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&format!(
-            "[command timed out after {timeout_secs}s and was killed]"
-        ));
-    }
-
-    if !fs_summary.is_empty() {
-        if !text.trim_end().is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&fs_summary);
-    }
-
-    if text.trim().is_empty() {
+    if matches!(status, ShellExit::Exited(_)) && text.trim().is_empty() {
         text = "(no output)".to_string();
     }
 
-    if text.len() > MAX_OUTPUT_CHARS {
-        // Find a valid UTF-8 char boundary at or before MAX_OUTPUT_CHARS.
-        let mut cut = MAX_OUTPUT_CHARS;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
+    if capture == Capture::Head && text.len() > MAX_OUTPUT_CHARS {
+        text.truncate(text.floor_char_boundary(MAX_OUTPUT_CHARS));
         text.push_str("\n...[truncated]");
     }
+
+    let exit_code = match status {
+        ShellExit::Exited(code) => code,
+        ShellExit::Canceled | ShellExit::TimedOut => {
+            if !text.trim_end().is_empty() {
+                text.push('\n');
+            }
+            if matches!(status, ShellExit::Canceled) {
+                text.push_str("[command canceled by user]");
+            } else {
+                text.push_str(&format!(
+                    "[command timed out after {timeout_secs}s and was killed]"
+                ));
+            }
+            -1
+        }
+    };
 
     Ok(CommandResult {
         exit_code,
         output: text,
+        changed_paths: changes.into_paths(),
     })
+}
+
+struct PipeOutput {
+    bytes: Arc<Mutex<VecDeque<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl PipeOutput {
+    fn read_until(self, deadline: Instant) -> String {
+        let _ = self
+            .done
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let mut bytes = self.bytes.lock().unwrap();
+        String::from_utf8_lossy(bytes.make_contiguous()).into_owned()
+    }
+}
+
+// 每个管道独立排空，保留上限外的一个字节以判断是否截断。
+fn drain_pipe(mut pipe: impl Read + Send + 'static, capture: Capture) -> PipeOutput {
+    const LIMIT: usize = MAX_OUTPUT_CHARS + 1;
+    let (tx, done) = mpsc::channel();
+    let bytes = Arc::new(Mutex::new(VecDeque::with_capacity(LIMIT)));
+    let shared = Arc::downgrade(&bytes);
+    std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        loop {
+            let n = match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let Some(output) = shared.upgrade() else {
+                break;
+            };
+            let mut bytes = output.lock().unwrap();
+            if capture == Capture::Head {
+                let keep = n.min(LIMIT - bytes.len());
+                bytes.extend(&buf[..keep]);
+                if bytes.len() == LIMIT {
+                    drop(bytes);
+                    drop(output);
+                    drop(tx);
+                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                    return;
+                }
+            } else {
+                let discard = (bytes.len() + n).saturating_sub(LIMIT);
+                bytes.drain(..discard);
+                bytes.extend(&buf[..n]);
+            }
+        }
+        drop(tx);
+    });
+    PipeOutput { bytes, done }
+}
+
+// 测试失败详情常在 stdout 末尾，编译诊断常在 stderr 末尾。各保留一半，余量可复用。
+fn verification_log(stdout: &str, stderr: &str) -> String {
+    if stdout.len() + stderr.len() <= MAX_OUTPUT_CHARS {
+        return format!("{stdout}{stderr}");
+    }
+    let err_limit = stderr
+        .len()
+        .min(MAX_OUTPUT_CHARS - stdout.len().min(MAX_OUTPUT_CHARS / 2));
+    let out_limit = MAX_OUTPUT_CHARS - err_limit;
+    let tail = |s: &str, limit| s.ceil_char_boundary(s.len().saturating_sub(limit));
+    let out = &stdout[tail(stdout, out_limit)..];
+    let err = &stderr[tail(stderr, err_limit)..];
+    format!("...[truncated]\n{out}{err}")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShellExit {
+    Exited(i32),
+    Canceled,
+    TimedOut,
+}
+
+fn execute_shell(
+    root: &Path,
+    cmd: &str,
+    timeout: Duration,
+    capture: Capture,
+) -> Result<(ShellExit, String)> {
+    let mut command = if cfg!(target_os = "windows") {
+        let mut shell = Command::new("powershell");
+        shell.args(["-NoProfile", "-Command"]);
+        if capture == Capture::Tail {
+            // Windows PowerShell 默认把原生命令的所有非零退出码统一为 1。
+            shell.arg(format!(
+                "{cmd}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
+            ));
+        } else {
+            shell.arg(cmd);
+        }
+        shell
+    } else {
+        let mut shell = Command::new("bash");
+        shell.args(["-lc", cmd]);
+        shell
+    };
+    let mut child = command
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout = drain_pipe(child.stdout.take().unwrap(), capture);
+    let stderr = drain_pipe(child.stderr.take().unwrap(), capture);
+    let start = Instant::now();
+    let poll_interval = Duration::from_millis(200);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break ShellExit::Exited(status.code().unwrap_or(-1));
+        }
+        if SHELL_CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            terminate_child_process(&mut child);
+            clear_running_shell_cancel_request();
+            break ShellExit::Canceled;
+        }
+        if start.elapsed() >= timeout {
+            terminate_child_process(&mut child);
+            break ShellExit::TimedOut;
+        }
+        std::thread::sleep(poll_interval);
+    };
+
+    // 后台进程可能继承管道，主进程退出后只短暂等待剩余输出。
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let stdout = stdout.read_until(deadline);
+    let stderr = stderr.read_until(deadline);
+    let text = match capture {
+        Capture::Head => stdout + &stderr,
+        Capture::Tail => verification_log(&stdout, &stderr),
+    };
+    Ok((status, text))
 }
 
 fn looks_update(trimmed: &str, lower: &str) -> bool {
@@ -498,13 +580,50 @@ fn normalize_target(s: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
-fn snapshot_files(root: &Path) -> HashMap<PathBuf, FileSignature> {
-    let mut out = HashMap::new();
-    walk_dir(root, root, &mut out);
-    out
+/// 保存相对路径和文件签名，用于比较工具执行前后的工作区。
+pub(crate) struct WorkspaceSnapshot(BTreeMap<PathBuf, FileSignature>);
+
+#[derive(Default)]
+struct FileChanges {
+    created: Vec<PathBuf>,
+    deleted: Vec<PathBuf>,
+    updated: Vec<PathBuf>,
 }
 
-fn walk_dir(root: &Path, dir: &Path, out: &mut HashMap<PathBuf, FileSignature>) {
+impl FileChanges {
+    fn into_paths(mut self) -> Vec<PathBuf> {
+        self.created.extend(self.updated);
+        self.created.extend(self.deleted);
+        self.created
+    }
+}
+
+impl WorkspaceSnapshot {
+    pub(crate) fn capture(root: &Path) -> Self {
+        let mut files = BTreeMap::new();
+        walk_dir(root, root, &mut files);
+        Self(files)
+    }
+
+    pub(crate) fn changed_paths(self, root: &Path) -> Vec<PathBuf> {
+        self.changes(root).into_paths()
+    }
+
+    fn changes(mut self, root: &Path) -> FileChanges {
+        let mut changes = FileChanges::default();
+        for (path, signature) in Self::capture(root).0 {
+            match self.0.remove(&path) {
+                None => changes.created.push(path),
+                Some(old) if old != signature => changes.updated.push(path),
+                Some(_) => {}
+            }
+        }
+        changes.deleted = self.0.into_keys().collect();
+        changes
+    }
+}
+
+fn walk_dir(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, FileSignature>) {
     if out.len() >= MAX_SNAPSHOT_FILES {
         return;
     }
@@ -571,21 +690,14 @@ fn should_skip(rel: &Path) -> bool {
 /// 返回 (显示文本, [(文件路径标签, diff文本)])
 fn build_fs_summary(
     root: &Path,
-    before: &HashMap<PathBuf, FileSignature>,
-    after: &HashMap<PathBuf, FileSignature>,
+    changes: &FileChanges,
     before_compare: &HashMap<PathBuf, String>,
 ) -> (String, Vec<(String, String)>) {
-    let before_keys: BTreeSet<&PathBuf> = before.keys().collect();
-    let after_keys: BTreeSet<&PathBuf> = after.keys().collect();
-
-    let created: Vec<&PathBuf> = after_keys.difference(&before_keys).copied().collect();
-    let deleted: Vec<&PathBuf> = before_keys.difference(&after_keys).copied().collect();
-    let updated: Vec<&PathBuf> = before_keys
-        .intersection(&after_keys)
-        .filter(|p| before.get((*p).as_path()) != after.get((*p).as_path()))
-        .copied()
-        .collect();
-
+    let FileChanges {
+        created,
+        deleted,
+        updated,
+    } = changes;
     if created.is_empty() && deleted.is_empty() && updated.is_empty() {
         return (String::new(), Vec::new());
     }
@@ -595,15 +707,13 @@ fn build_fs_summary(
     let mut collected_diffs: Vec<(String, String)> = Vec::new();
 
     lines.push("Filesystem changes:".to_string());
-    push_change_lines(&mut lines, "created", &created, '+');
-    push_change_lines(&mut lines, "updated", &updated, '~');
-    push_change_lines(&mut lines, "deleted", &deleted, '-');
+    push_change_lines(&mut lines, "created", created, '+');
+    push_change_lines(&mut lines, "updated", updated, '~');
+    push_change_lines(&mut lines, "deleted", deleted, '-');
 
-    let mut preview_paths: Vec<&PathBuf> = created.iter().chain(updated.iter()).copied().collect();
-    preview_paths.truncate(MAX_PREVIEW_FILES);
-    for p in preview_paths {
+    for p in created.iter().chain(updated).take(MAX_PREVIEW_FILES) {
         let path_label = display_path(p);
-        if updated.contains(&p) {
+        if updated.contains(p) {
             let before_text = before_compare.get(p.as_path());
             let after_text = read_text_limited(&root.join(p), MAX_COMPARE_CAPTURE_BYTES);
             if let (Some(before_text), Some(after_text)) = (before_text, after_text) {
@@ -624,7 +734,7 @@ fn build_fs_summary(
     (lines.join("\n"), collected_diffs)
 }
 
-fn push_change_lines(lines: &mut Vec<String>, label: &str, paths: &[&PathBuf], marker: char) {
+fn push_change_lines(lines: &mut Vec<String>, label: &str, paths: &[PathBuf], marker: char) {
     if paths.is_empty() {
         return;
     }
@@ -790,7 +900,93 @@ pub(crate) fn render_unified_diff(before: &str, after: &str, line_offset: usize)
 
 #[cfg(test)]
 mod tests {
-    use super::{OperationKind, classify_command};
+    use std::{
+        fs,
+        path::Path,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    use super::{
+        Capture, MAX_OUTPUT_CHARS, OperationKind, WorkspaceSnapshot, classify_command,
+        run_verification,
+    };
+
+    fn temp_workspace(name: &str) -> std::path::PathBuf {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("goldbot-{name}-{}-{id}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn snapshot_includes_deleted_and_non_previewed_files() {
+        let root = temp_workspace("snapshot");
+        fs::write(root.join("removed"), "old").unwrap();
+        fs::write(root.join("updated"), "old").unwrap();
+        let before = WorkspaceSnapshot::capture(&root);
+        fs::remove_file(root.join("removed")).unwrap();
+        fs::write(root.join("updated"), "different").unwrap();
+        for i in 0..10 {
+            fs::write(root.join(format!("created{i}")), "").unwrap();
+        }
+        fs::create_dir(root.join("target")).unwrap();
+        fs::write(root.join("target").join("artifact"), "ignored").unwrap();
+        let paths = before.changed_paths(&root);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(paths.len(), 12);
+        for path in ["removed", "updated", "created9"] {
+            assert!(paths.iter().any(|p| p == Path::new(path)));
+        }
+    }
+
+    #[test]
+    fn verification_preserves_native_status_and_both_log_tails() {
+        let root = temp_workspace("verify");
+        let cmd = if cfg!(windows) {
+            "Set-Content new.rs 'new'; [Console]::Out.Write(('o' * 1048576) + 'FAILED'); [Console]::Error.Write(('e' * 1048576) + 'DIAGNOSTIC'); cmd.exe /c exit 37"
+        } else {
+            "printf new > new.rs; head -c 1048576 /dev/zero; printf FAILED; head -c 1048576 /dev/zero >&2; printf DIAGNOSTIC >&2; exit 37"
+        };
+        let result = run_verification(&root, cmd).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(result.exit_code, 37);
+        assert_eq!(result.changed_paths, [Path::new("new.rs")]);
+        assert!(result.output.contains("FAILED"));
+        assert!(result.output.contains("DIAGNOSTIC"));
+        assert!(result.output.starts_with("...[truncated]"));
+        assert!(result.output.len() <= MAX_OUTPUT_CHARS + 32);
+    }
+
+    #[test]
+    fn shell_drains_both_pipes_beyond_capture_limit() {
+        let cmd = if cfg!(windows) {
+            "[Console]::Error.Write(('e' * 1048576)); [Console]::Out.Write(('o' * 1048576))"
+        } else {
+            "head -c 1048576 /dev/zero >&2; head -c 1048576 /dev/zero"
+        };
+        let (code, output) =
+            super::execute_shell(Path::new("."), cmd, Duration::from_secs(10), Capture::Head)
+                .unwrap();
+        assert_eq!(code, super::ShellExit::Exited(0));
+        assert_eq!(output.len(), 2 * (super::MAX_OUTPUT_CHARS + 1));
+    }
+
+    #[test]
+    fn shell_timeout_preserves_partial_output() {
+        let cmd = if cfg!(windows) {
+            "[Console]::Out.Write('ready'); Start-Sleep -Seconds 20"
+        } else {
+            "printf ready; exec sleep 20"
+        };
+        let (status, output) =
+            super::execute_shell(Path::new("."), cmd, Duration::from_secs(2), Capture::Head)
+                .unwrap();
+        assert_eq!(status, super::ShellExit::TimedOut);
+        assert!(output.contains("ready"));
+    }
 
     #[test]
     fn classify_any_command_is_bash() {
