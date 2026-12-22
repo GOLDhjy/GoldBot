@@ -35,9 +35,21 @@ struct Settings {
 
 /// 项目配置文件优先于 AGENTS.md，两处配置不合并，避免意外执行另一处的命令。
 pub(super) fn load(root: &Path) -> Result<Config> {
-    let settings = if let Some(text) = read_optional(&root.join(CONFIG_PATH))? {
+    load_with(root, |name| read_optional(&root.join(name)))
+}
+
+pub(super) fn load_for_client(root: &Path) -> Result<Config> {
+    load_with(root, |name| {
+        let path =
+            crate::tools::workspace_path(root, name).context("验证配置超出工作区或无法访问")?;
+        read_optional(&path)
+    })
+}
+
+fn load_with(root: &Path, read: impl Fn(&str) -> Result<Option<String>>) -> Result<Config> {
+    let settings = if let Some(text) = read(CONFIG_PATH)? {
         parse(&text, CONFIG_PATH)?
-    } else if let Some(text) = read_optional(&root.join("AGENTS.md"))? {
+    } else if let Some(text) = read("AGENTS.md")? {
         match verify_block(&text)? {
             Some(block) => parse(&block, "AGENTS.md 的 goldbot-verify 配置块")?,
             None => Settings::default(),

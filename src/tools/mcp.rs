@@ -12,6 +12,7 @@ mod util;
 pub use self::config::{
     create_mcp_assist_prompt_appendix, create_mcp_server, goldbot_home_dir, mcp_servers_file_path,
 };
+pub(crate) use self::types::LocalServerSpec;
 #[allow(unused_imports)]
 pub use self::types::{McpCallResult, McpRegistry, McpStartupStatus, McpToolSpec};
 

@@ -1,3 +1,8 @@
+/// ACP 入口独占标准输入输出，不消费单次任务参数。
+pub(crate) fn is_acp_subcommand() -> bool {
+    std::env::args().nth(1).is_some_and(|arg| arg == "acp")
+}
+
 /// 解析 CLI 参数，返回 (prompt, yolo_mode, use_memory)。
 /// 支持的标志：
 ///   -p / --prompt <text>   启动时发送的初始任务消息。

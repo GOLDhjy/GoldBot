@@ -96,9 +96,27 @@ pub fn clear_running_shell_cancel_request() {
     SHELL_CANCEL_REQUESTED.store(false, Ordering::SeqCst);
 }
 
-fn terminate_child_process(child: &mut Child) {
+/// 在启动时为子进程创建独立进程组，取消时可以一并停止它派生的工作进程。
+pub(super) fn spawn_process_group(cmd: &mut Command) -> std::io::Result<Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+}
+
+pub(super) fn terminate_child_process(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
     #[cfg(target_os = "windows")]
     {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         let pid = child.id().to_string();
         let _ = Command::new("taskkill")
             .args(["/PID", &pid, "/T", "/F"])
@@ -114,11 +132,21 @@ fn terminate_child_process(child: &mut Child) {
 
 pub fn run_command(cmd: &str) -> Result<CommandResult> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    run_in(&cwd, cmd, Capture::Head)
+    run_in(&cwd, cmd, Capture::Head, None)
 }
 
 pub(crate) fn run_verification(root: &Path, cmd: &str) -> Result<CommandResult> {
-    run_in(root, cmd, Capture::Tail)
+    run_in(root, cmd, Capture::Tail, None)
+}
+
+pub(crate) fn run_for_client(
+    root: &Path,
+    cmd: &str,
+    verify: bool,
+    cancel: &AtomicBool,
+) -> Result<CommandResult> {
+    let capture = if verify { Capture::Tail } else { Capture::Head };
+    run_in(root, cmd, capture, Some(cancel))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,7 +155,12 @@ enum Capture {
     Tail,
 }
 
-fn run_in(root: &Path, cmd: &str, capture: Capture) -> Result<CommandResult> {
+fn run_in(
+    root: &Path,
+    cmd: &str,
+    capture: Capture,
+    cancel: Option<&AtomicBool>,
+) -> Result<CommandResult> {
     let before_compare = (capture == Capture::Head).then(|| capture_before_compare(root, cmd));
     let before = WorkspaceSnapshot::capture(root);
     let timeout_secs: u64 = std::env::var("GOLDBOT_CMD_TIMEOUT")
@@ -136,12 +169,12 @@ fn run_in(root: &Path, cmd: &str, capture: Capture) -> Result<CommandResult> {
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS);
     let timeout = Duration::from_secs(timeout_secs);
 
-    let (status, mut text) = execute_shell(root, cmd, timeout, capture)?;
+    let (status, mut text) = execute_shell(root, cmd, timeout, capture, cancel)?;
     let changes = before.changes(root);
     // 验证时只记录变更路径，避免生成的文件预览挤掉诊断信息。
     if let Some(before_compare) = before_compare {
         let (fs_summary, diffs) = build_fs_summary(root, &changes, &before_compare);
-        if !diffs.is_empty() {
+        if cancel.is_none() && !diffs.is_empty() {
             let _ = Session::current().append_diff_to_session(cmd, &diffs);
         }
         if !fs_summary.is_empty() {
@@ -267,7 +300,11 @@ fn execute_shell(
     cmd: &str,
     timeout: Duration,
     capture: Capture,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(ShellExit, String)> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Ok((ShellExit::Canceled, String::new()));
+    }
     let mut command = if cfg!(target_os = "windows") {
         let mut shell = Command::new("powershell");
         shell.args(["-NoProfile", "-Command"]);
@@ -285,12 +322,12 @@ fn execute_shell(
         shell.args(["-lc", cmd]);
         shell
     };
-    let mut child = command
+    command
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_process_group(&mut command)?;
 
     let stdout = drain_pipe(child.stdout.take().unwrap(), capture);
     let stderr = drain_pipe(child.stderr.take().unwrap(), capture);
@@ -300,9 +337,14 @@ fn execute_shell(
         if let Some(status) = child.try_wait()? {
             break ShellExit::Exited(status.code().unwrap_or(-1));
         }
-        if SHELL_CANCEL_REQUESTED.load(Ordering::SeqCst) {
+        if cancel
+            .unwrap_or(&SHELL_CANCEL_REQUESTED)
+            .load(Ordering::SeqCst)
+        {
             terminate_child_process(&mut child);
-            clear_running_shell_cancel_request();
+            if cancel.is_none() {
+                clear_running_shell_cancel_request();
+            }
             break ShellExit::Canceled;
         }
         if start.elapsed() >= timeout {
@@ -967,9 +1009,14 @@ mod tests {
         } else {
             "head -c 1048576 /dev/zero >&2; head -c 1048576 /dev/zero"
         };
-        let (code, output) =
-            super::execute_shell(Path::new("."), cmd, Duration::from_secs(10), Capture::Head)
-                .unwrap();
+        let (code, output) = super::execute_shell(
+            Path::new("."),
+            cmd,
+            Duration::from_secs(10),
+            Capture::Head,
+            None,
+        )
+        .unwrap();
         assert_eq!(code, super::ShellExit::Exited(0));
         assert_eq!(output.len(), 2 * (super::MAX_OUTPUT_CHARS + 1));
     }
@@ -981,9 +1028,14 @@ mod tests {
         } else {
             "printf ready; exec sleep 20"
         };
-        let (status, output) =
-            super::execute_shell(Path::new("."), cmd, Duration::from_secs(2), Capture::Head)
-                .unwrap();
+        let (status, output) = super::execute_shell(
+            Path::new("."),
+            cmd,
+            Duration::from_secs(2),
+            Capture::Head,
+            None,
+        )
+        .unwrap();
         assert_eq!(status, super::ShellExit::TimedOut);
         assert!(output.contains("ready"));
     }

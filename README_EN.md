@@ -62,6 +62,7 @@ goldbot
 
 | Flag | Description |
 |---|---|
+| `acp` | Run as an [ACP Agent](#acp) over standard input and output |
 | `-p <message>` / `--prompt <message>` | Send an initial chat message on startup without manual input |
 | `-y` / `--yes` | Start in Yolo mode and auto-run all Confirm-level commands (Block-level commands are still rejected) |
 
@@ -75,6 +76,53 @@ goldbot -y
 # Fully automated: auto-send message + Yolo mode command execution
 goldbot -p "clean up large files in the current directory" -y
 ```
+
+### ACP
+
+GoldBot implements [Agent Client Protocol v1](https://agentclientprotocol.com/protocol/v1/overview) for clients that launch a local agent over stdio. The client starts `goldbot acp` and manages the process. Standard output carries only JSON-RPC messages. Running the command directly in a terminal waits for protocol input.
+
+1. Run `cargo build --release --locked` in this repository. Replace `command` below with the absolute path to `target/release/GoldBot.exe` on Windows or `target/release/GoldBot` on macOS and Linux.
+2. Configure your model and credentials in `~/.goldbot/.env` or the GoldBot process environment. If `GOLDBOT_MEMORY_DIR` is set, GoldBot reads `.env` from that directory. Keep credentials out of the repository. The editor's model settings do not automatically apply to GoldBot.
+3. Merge GoldBot into your client's existing `agent_servers` and select it in the chat panel. Try “Read the README and summarize this project” in Plan mode.
+
+#### [Zed](https://zed.dev/docs/ai/external-agents#custom-agents)
+
+Open Agent Settings → External Agents → Add Custom Agent and add the following entry.
+
+```json
+{
+  "agent_servers": {
+    "GoldBot": {
+      "type": "custom",
+      "command": "/path/to/GoldBot/target/release/GoldBot",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+#### [JetBrains AI Assistant](https://www.jetbrains.com/help/ai-assistant/acp.html)
+
+Choose Add Custom Agent in AI Chat to edit `~/.jetbrains/acp.json`.
+
+```json
+{
+  "default_mcp_settings": {},
+  "agent_servers": {
+    "GoldBot": {
+      "command": "/path/to/GoldBot/target/release/GoldBot",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+#### Sessions and permissions
+
+- GoldBot supports text, resource links, streamed replies, plans, tool status, file diffs and cancellation. Links are references and are never downloaded automatically. File tools use on-disk content, so save editor buffers before asking GoldBot to read them.
+- Plan mode allows read-only analysis. In Agent mode, file edits, shell commands, project checks, web searches, memory writes and MCP tool calls each require approval. Blocked commands remain unavailable. Subagents can only perform read-only analysis.
+- The client supplies an absolute workspace path as `cwd`. Native file tools stay within that workspace. Review commands and MCP servers carefully because they run with your local user permissions. GoldBot starts only client-supplied stdio MCP servers for tool discovery when opening a session. Use absolute executable paths.
+- Sessions run independently with one active turn per session. Clients can list, load and close sessions. Closing keeps history and loading never reruns tools. History is stored as plain JSON under `~/.goldbot/acp/sessions/` or `$GOLDBOT_MEMORY_DIR/acp/sessions/`. Protect these files as they may contain prompts, tool inputs and outputs, and file diffs.
 
 ### Keyboard Shortcuts
 

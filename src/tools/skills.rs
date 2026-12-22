@@ -57,25 +57,32 @@ pub fn create_skill_assist_prompt_appendix() -> String {
 /// Discover all skills. Priority: project-local → GoldBot own → other global.
 /// First occurrence of each name wins.
 pub fn discover_skills() -> Vec<Skill> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    discover_skills_under(&walk_to_git_root(&cwd), None)
+}
+
+/// 客户端指定的工作区是项目技能的边界，用户自己安装的全局技能仍可使用。
+pub(crate) fn discover_skills_in(cwd: &Path) -> Vec<Skill> {
+    discover_skills_under(&[cwd.to_owned()], Some(cwd))
+}
+
+fn discover_skills_under(roots: &[PathBuf], boundary: Option<&Path>) -> Vec<Skill> {
     let mut skills = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // Project-local: walk from cwd up to git root.
-    if let Ok(cwd) = std::env::current_dir() {
-        for dir in walk_to_git_root(&cwd) {
-            for sub in LOCAL_SUBDIRS {
-                scan_dir(&dir.join(sub), &mut skills, &mut seen);
-            }
+    for dir in roots {
+        for sub in LOCAL_SUBDIRS {
+            scan_dir(&dir.join(sub), &mut skills, &mut seen, boundary);
         }
     }
 
     // GoldBot's own skills directory.
-    scan_dir(&goldbot_skills_dir(), &mut skills, &mut seen);
+    scan_dir(&goldbot_skills_dir(), &mut skills, &mut seen, None);
 
     // Other global dirs under home directory.
     if let Some(home) = crate::tools::home_dir() {
         for sub in GLOBAL_SUBDIRS {
-            scan_dir(&home.join(sub), &mut skills, &mut seen);
+            scan_dir(&home.join(sub), &mut skills, &mut seen, None);
         }
     }
 
@@ -138,7 +145,18 @@ fn walk_to_git_root(start: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn scan_dir(dir: &Path, skills: &mut Vec<Skill>, seen: &mut HashSet<String>) {
+fn scan_dir(
+    dir: &Path,
+    skills: &mut Vec<Skill>,
+    seen: &mut HashSet<String>,
+    boundary: Option<&Path>,
+) {
+    let allowed = |path: &Path| {
+        boundary.is_none_or(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+    };
+    if !allowed(dir) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -148,7 +166,7 @@ fn scan_dir(dir: &Path, skills: &mut Vec<Skill>, seen: &mut HashSet<String>) {
             continue;
         }
         let skill_file = path.join("SKILL.md");
-        if !skill_file.exists() {
+        if !allowed(&skill_file) || !skill_file.is_file() {
             continue;
         }
         if let Some(skill) = parse_skill(&skill_file, &path) {

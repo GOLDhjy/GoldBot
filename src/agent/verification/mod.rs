@@ -43,7 +43,15 @@ pub(crate) struct Verification {
 
 impl Verification {
     pub(crate) fn new(root: &Path) -> Self {
-        match config::load(root) {
+        Self::from_config(config::load(root))
+    }
+
+    pub(super) fn for_client(root: &Path) -> Self {
+        Self::from_config(config::load_for_client(root))
+    }
+
+    fn from_config(result: anyhow::Result<Config>) -> Self {
+        match result {
             Ok(config) => Self {
                 config: Some(config),
                 ..Self::default()
@@ -100,6 +108,10 @@ impl Verification {
 
     pub(crate) fn is_running(&self) -> bool {
         self.run.is_some()
+    }
+
+    pub(super) fn can_stream_answer(&self) -> bool {
+        self.files.is_empty() && self.run.is_none() && self.last_failure.is_none()
     }
 
     pub(crate) fn interrupt(&mut self) {
@@ -208,7 +220,9 @@ fn schedule(app: &mut App, screen: &mut Screen) {
     }
     // 默认模式和模型的 set_mode 都可能是 Yolo，只有显式 -y 代表用户授权。
     let auto_approve = app.explicit_yes && app.assist_mode == AssistMode::Yolo;
-    if (config.custom_commands || risk == RiskLevel::Confirm) && !auto_approve {
+    if app.client_run.is_some()
+        || ((config.custom_commands || risk == RiskLevel::Confirm) && !auto_approve)
+    {
         if app.headless {
             return skip(
                 app,

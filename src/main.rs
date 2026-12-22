@@ -1,3 +1,4 @@
+mod acp;
 mod agent;
 mod cli;
 mod consensus;
@@ -16,14 +17,12 @@ use std::{
 use agent::{
     dag::DagResult,
     executor::{
-        LlmWorkerEvent, ShellExecResult, handle_llm_stream_delta, handle_llm_thinking_delta,
-        interrupt_active_llm_loop, maybe_spawn_llm_worker, perform_manual_compact, poll_dag_result,
-        poll_shell_exec_result, process_llm_result, refresh_llm_status,
-        should_run_pending_manual_compact, shutdown_background_work, start_task,
-        sync_context_budget,
+        ShellExecResult, perform_manual_compact, refresh_llm_status,
+        should_run_pending_manual_compact, start_task, sync_context_budget,
     },
     provider::{LlmBackend, Message, build_http_client},
     react::{build_system_prompt, build_workspace_context, find_nearest_agents_md},
+    runtime::{AgentRuntime, ClientRun},
 };
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
@@ -33,7 +32,6 @@ use crossterm::{
 };
 use memory::Session;
 use memory::project::init_workspace;
-use tokio::sync::mpsc;
 use tools::command::{Command as UserCommand, discover_commands};
 use tools::skills::{Skill, discover_skills, skills_system_prompt};
 use types::{AssistMode, Event, InputQueue, Mode};
@@ -46,6 +44,8 @@ pub(crate) const MAX_COMPACTION_SUMMARY_ITEMS: usize = 8;
 
 // ── App ───────────────────────────────────────────────────────────────────────
 pub(crate) struct App {
+    /// 外部客户端使用独立事件流和取消信号，不读写终端。
+    pub client_run: Option<ClientRun>,
     /// 发给 LLM 的协议级对话轨迹。
     /// 这里保存用户/assistant 原始消息，以及 synthetic 的 tool result 回灌消息。
     pub messages: Vec<Message>,
@@ -237,11 +237,6 @@ impl App {
             eprintln!("[mcp] {warning}");
         }
         let skills = discover_skills();
-        // base_prompt = SYSTEM_PROMPT + skills section.
-        // MCP tools are appended later after background discovery.
-        let skills_section = skills_system_prompt(&skills);
-        let base_prompt = format!("{}{skills_section}", build_system_prompt());
-
         // Determine workspace: GOLDBOT_WORKSPACE env var, or current directory.
         let workspace = std::env::var("GOLDBOT_WORKSPACE")
             .ok()
@@ -258,14 +253,30 @@ impl App {
         // Initialise process-level workspace state before any stores are used.
         init_workspace(workspace.clone());
         Session::current().cleanup_old_sessions();
+        let mut app = Self::for_workspace(workspace, backend, skills, mcp_registry, None);
+        app.rebuild_system_message();
+        app
+    }
 
-        // messages[0] = system prompt + workspace context（含 AGENTS.md、assist mode 等）。
-        // 记忆在每次 start_task 时按任务过滤后拼入 user 消息。
-        let assist_mode = AssistMode::default();
-        let context = build_workspace_context(&workspace, assist_mode);
-        let messages = vec![Message::system(format!("{base_prompt}\n\n{context}"))];
+    fn for_workspace(
+        workspace: std::path::PathBuf,
+        backend: LlmBackend,
+        skills: Vec<Skill>,
+        mcp_registry: tools::mcp::McpRegistry,
+        client_mode: Option<AssistMode>,
+    ) -> Self {
+        let skills_section = skills_system_prompt(&skills);
+        let mut base_prompt = if client_mode.is_some() {
+            agent::react::build_client_system_prompt()
+        } else {
+            build_system_prompt()
+        };
+        base_prompt.push_str(&skills_section);
+
         Self {
-            messages,
+            client_run: None,
+            // 先预留系统消息，入口确定工作区的读取范围后再加载项目指令。
+            messages: vec![Message::system(String::new())],
 
             task: String::new(),
             steps_taken: 0,
@@ -315,7 +326,7 @@ impl App {
             skills,
             base_prompt,
             mode: Mode::Normal,
-            assist_mode,
+            assist_mode: client_mode.unwrap_or_default(),
             workspace,
             ge_agent: None,
             todo_items: Vec::new(),
@@ -342,7 +353,11 @@ impl App {
     /// Rebuild messages[0] (system prompt) with the latest base_prompt + MCP tools + workspace context.
     pub(crate) fn rebuild_system_message(&mut self) {
         let system = self.mcp_registry.augment_system_prompt(&self.base_prompt);
-        let context = build_workspace_context(&self.workspace, self.assist_mode);
+        let context = if self.client_run.is_some() {
+            agent::react::build_client_context(&self.workspace, self.assist_mode)
+        } else {
+            build_workspace_context(&self.workspace, self.assist_mode)
+        };
         if let Some(msg) = self.messages.first_mut() {
             msg.content = format!("{system}\n\n{context}");
         }
@@ -372,8 +387,20 @@ impl App {
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+fn configured_http_client() -> anyhow::Result<reqwest::Client> {
+    // 在初始化模型及 HTTP 客户端之前读取用户配置。
+    cli::ensure_dot_env();
+    let _ = dotenvy::from_path(crate::tools::mcp::goldbot_home_dir().join(".env"));
+    build_http_client()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // ACP 独占协议管道，不修改控制台、工作目录或解析终端任务参数。
+    if cli::is_acp_subcommand() {
+        return acp::run(configured_http_client()?).await;
+    }
+
     // 在 Windows 老终端（CMD/PowerShell conhost）里强制 UTF-8 代码页，
     // 否则 ❯ 等 Unicode 字符会显示乱码。
     #[cfg(windows)]
@@ -399,11 +426,7 @@ async fn main() -> anyhow::Result<()> {
     let (cli_prompt, cli_yes, cli_use_memory) = cli::parse_cli_args();
     let headless = cli_prompt.is_some();
 
-    // 先确保 ~/.goldbot/.env 存在，再在启动早期加载，
-    // 避免 App::new() 和 HTTP client 初始化读到的是未加载配置的默认环境。
-    cli::ensure_dot_env();
-    let _ = dotenvy::from_path(crate::tools::mcp::goldbot_home_dir().join(".env"));
-    let http_client = build_http_client()?;
+    let http_client = configured_http_client()?;
     let mut app = App::new();
     app.http_client = Some(http_client.clone());
 
@@ -491,9 +514,8 @@ async fn run_loop(
         start_task(app, screen, task);
     }
 
-    let (tx, mut rx) = mpsc::channel::<LlmWorkerEvent>(64);
+    let mut runtime = AgentRuntime::new();
     let mut last_spinner_refresh = std::time::Instant::now();
-    let mut llm_task_handle: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
         // 动态检查能用的mcp加入系统提示，并显示当前可用的mcp工具状态
@@ -531,31 +553,7 @@ async fn run_loop(
             }
         }
 
-        if app.interrupt_llm_loop_requested {
-            interrupt_active_llm_loop(app, screen, &mut llm_task_handle);
-        }
-
-        //接收llm worker的消息，更新界面状态或处理结果
-        while let Ok(msg) = rx.try_recv() {
-            match msg {
-                LlmWorkerEvent::Delta(delta) => handle_llm_stream_delta(app, screen, &delta),
-                LlmWorkerEvent::ThinkingDelta(chunk) => {
-                    handle_llm_thinking_delta(app, screen, &chunk)
-                }
-                LlmWorkerEvent::Done(result) => {
-                    llm_task_handle = None;
-                    app.llm_calling = false;
-                    app.llm_call_started_at = None;
-                    app.llm_stream_preview.clear();
-                    app.llm_preview_shown.clear();
-                    screen.status.clear();
-                    process_llm_result(app, screen, result);
-                }
-            }
-        }
-
-        poll_shell_exec_result(app, screen);
-        poll_dag_result(app, screen);
+        runtime.poll(app, screen);
 
         drain_ge_events(app, screen);
 
@@ -585,9 +583,7 @@ async fn run_loop(
             screen.refresh();
         }
 
-        if let Some(handle) = maybe_spawn_llm_worker(app, screen, &tx, &http_client).await {
-            llm_task_handle = Some(handle);
-        }
+        runtime.advance(app, screen, &http_client).await;
 
         // 同步运行状态，每 400ms 推进一次 spinner 帧，避免频繁刷屏闪烁
         screen.is_running = app.running;
@@ -606,7 +602,7 @@ async fn run_loop(
         }
 
         if app.quit {
-            shutdown_background_work(app, screen, &mut llm_task_handle).await;
+            runtime.shutdown(app, screen).await;
             // 退出时删除 debug 日志（仅在开启了 GOLDBOT_DEBUG_LOG 时才有该文件）。
             if !std::env::var("GOLDBOT_DEBUG_LOG")
                 .unwrap_or_default()

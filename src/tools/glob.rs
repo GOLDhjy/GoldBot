@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::Result;
 
@@ -11,7 +14,7 @@ pub struct GlobResult {
     pub match_count: usize,
 }
 
-pub fn glob_files(pattern: &str, path: &str) -> Result<GlobResult> {
+pub fn glob_files(pattern: &str, path: &str, cancel: Option<&AtomicBool>) -> Result<GlobResult> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -34,6 +37,9 @@ pub fn glob_files(pattern: &str, path: &str) -> Result<GlobResult> {
     let mut matched: Vec<(String, std::time::SystemTime)> = Vec::new();
 
     for entry in walker {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            anyhow::bail!("文件查找已取消");
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -73,7 +79,7 @@ pub fn glob_files(pattern: &str, path: &str) -> Result<GlobResult> {
         output.push_str(&format!("... ({} more files)\n", total - MAX_GLOB_RESULTS));
     }
     if output.len() > MAX_OUTPUT_CHARS {
-        output.truncate(MAX_OUTPUT_CHARS);
+        output.truncate(output.floor_char_boundary(MAX_OUTPUT_CHARS));
         output.push_str("\n... (output truncated)\n");
     }
 

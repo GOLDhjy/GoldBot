@@ -76,6 +76,7 @@ goldbot
 | 参数 | 说明 |
 |---|---|
 | `update` | 自更新子命令：检查最新版本并按平台执行官方安装脚本，完成后退出 |
+| `acp` | 作为 [ACP Agent](#acp) 通过标准输入输出与编辑器通信 |
 | `-p <消息>` / `--prompt <消息>` | 启动时直接发送一条聊天消息，无需手动输入 |
 | `-y` / `--yes` | 启动时进入 Yolo 模式，自动执行所有 Confirm 级命令（Block 级命令仍会被拦截） |
 | `-M` / `--memory` | 启用记忆注入（默认不注入历史记忆） |
@@ -90,6 +91,53 @@ goldbot -y
 # 完全自动化：自动发消息 + Yolo 模式执行命令
 goldbot -p "整理当前目录的大文件" -y
 ```
+
+### ACP
+
+GoldBot 支持 [Agent Client Protocol v1](https://agentclientprotocol.com/protocol/v1/overview)。任何能启动本地 stdio Agent 的 ACP 客户端都可以尝试接入。客户端启动 `goldbot acp` 并管理进程，标准输出仅传输 JSON-RPC 消息。直接在终端运行会等待协议输入。
+
+1. 在仓库中运行 `cargo build --release --locked`。将下方的 `command` 改为生成的可执行文件的绝对路径，Windows 使用 `target/release/GoldBot.exe`，macOS 和 Linux 使用 `target/release/GoldBot`。
+2. 在 `~/.goldbot/.env` 或 GoldBot 进程的环境变量中配置模型和密钥。设置过 `GOLDBOT_MEMORY_DIR` 时从该目录读取 `.env`。不要将密钥写入仓库。编辑器自己的模型配置不会自动传给 GoldBot。
+3. 将 GoldBot 合并到客户端已有的 `agent_servers` 中，然后在对话面板选择 GoldBot。第一次可在 Plan 模式下试发“阅读 README，概括这个项目”。
+
+#### [Zed](https://zed.dev/docs/ai/external-agents#custom-agents)
+
+在 Agent Settings → External Agents → Add Custom Agent 打开的设置中添加以下配置。
+
+```json
+{
+  "agent_servers": {
+    "GoldBot": {
+      "type": "custom",
+      "command": "E:/GoldBot/target/release/GoldBot.exe",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+#### [JetBrains AI Assistant](https://www.jetbrains.com/help/ai-assistant/acp.html)
+
+在 AI Chat 中选择 Add Custom Agent，编辑 `~/.jetbrains/acp.json`。
+
+```json
+{
+  "default_mcp_settings": {},
+  "agent_servers": {
+    "GoldBot": {
+      "command": "E:/GoldBot/target/release/GoldBot.exe",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+#### 会话与权限
+
+- 支持文本、资源链接、流式回复、待办计划、工具状态、文件差异和取消。资源链接作为引用传给模型，不会自动下载。文件工具直接访问磁盘，编辑器中未保存的内容不会自动同步。
+- Plan 模式仅允许只读分析。Agent 模式下，写文件、Shell、项目验证、联网搜索、写记忆和调用 MCP 工具都需逐次授权。被安全策略禁止的命令仍会拦截。子任务仅可执行只读分析。
+- 工作区由客户端提供的绝对路径 `cwd` 指定。原生文件工具受工作区限制。授权的命令及 MCP 进程拥有本机用户的权限，请检查操作内容。只启动客户端明确传入的 stdio MCP 服务，服务命令需要绝对路径，建立会话时会启动服务发现工具。
+- 不同会话可并行，同一会话一次执行一个请求。客户端可列出、加载和关闭会话。关闭后保留历史，恢复时不会重跑工具。历史以明文 JSON 保存到 `~/.goldbot/acp/sessions/`（或 `$GOLDBOT_MEMORY_DIR/acp/sessions/`），可能包含提示词、工具输入输出及文件差异，请妥善保管。
 
 ### 按键
 

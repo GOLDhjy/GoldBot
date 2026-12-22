@@ -10,14 +10,23 @@ use anyhow::{Context, Result, bail, ensure};
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// 先在同一目录写完并同步数据，再替换原文件。没有预期原文时只允许新建。
-pub(super) fn replace(path: &Path, expected: Option<&str>, content: &str) -> Result<()> {
+pub(crate) fn replace(path: &Path, expected: Option<&str>, content: &str) -> Result<()> {
+    write_atomic(path, expected, content, false)
+}
+
+/// 新会话历史可能包含聊天原文和文件差异，在 Unix 上只允许本人读取。
+pub(crate) fn create_private(path: &Path, content: &str) -> Result<()> {
+    write_atomic(path, None, content, true)
+}
+
+fn write_atomic(path: &Path, expected: Option<&str>, content: &str, private: bool) -> Result<()> {
     let parent = path.parent().context("无法确定目标文件的父目录")?;
     let permissions = expected.map(|_| writable_permissions(path)).transpose()?;
     if expected.is_none() {
         fs::create_dir_all(parent).context("无法创建目标文件的父目录")?;
     }
 
-    let (mut temp, mut file) = create_temp(path, permissions.is_some())?;
+    let (mut temp, mut file) = create_temp(path, private || permissions.is_some())?;
     file.write_all(content.as_bytes())
         .context("写入临时文件失败")?;
     if let Some(original) = &permissions {
@@ -74,11 +83,11 @@ impl Drop for TempPath {
     }
 }
 
-fn create_temp(target: &Path, replacing: bool) -> Result<(TempPath, File)> {
+fn create_temp(target: &Path, private: bool) -> Result<(TempPath, File)> {
     let mut options = File::options();
     options.write(true).create_new(true);
-    if replacing {
-        // 覆盖私有文件时，在恢复原权限前限制临时文件的可见范围。
+    if private {
+        // 创建私有文件或覆盖原文件时，限制临时文件的可见范围。
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }

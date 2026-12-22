@@ -20,7 +20,7 @@ use crate::tools::shell::{
     clear_running_shell_cancel_request, request_cancel_running_shell_commands,
 };
 use crate::tools::skills::skill_tool_result;
-use crate::types::{AssistMode, Event, LlmAction, Mode};
+use crate::types::{AgentEvent, AssistMode, Event, LlmAction, Mode};
 use crate::ui::format::{
     collapsed_lines, emit_live_event, sanitize_final_summary_for_tui, shorten_text,
 };
@@ -54,7 +54,7 @@ pub(crate) enum ShellExecResult {
     Search {
         result: Result<crate::tools::search::SearchResult, String>,
     },
-    WebSearch {
+    Text {
         result: Result<String, String>,
     },
 }
@@ -69,7 +69,11 @@ pub(crate) fn start_task(app: &mut App, screen: &mut Screen, task: String) {
     app.file_edits = Default::default();
     app.invalid_responses = 0;
     app.verification_failed = false;
-    app.verification = Verification::new(&app.workspace);
+    app.verification = if app.client_run.is_some() {
+        Verification::for_client(&app.workspace)
+    } else {
+        Verification::new(&app.workspace)
+    };
 
     // 每次新任务重建 system prompt（使 AGENTS.md 变更立即生效）。
     app.rebuild_system_message();
@@ -104,7 +108,7 @@ pub(crate) fn start_task(app: &mut App, screen: &mut Screen, task: String) {
     // 按当前任务关键词过滤记忆，拼到 user 消息头部；assistant context 保持干净。
     // 默认不注入记忆，仅当 -M/--memory 启动或 /memory 命令切换开启后才注入。
     let user_content = if app.use_memory {
-        let store = ProjectStore::current();
+        let store = ProjectStore::new(&app.workspace);
         match store.build_memory_message(Some(&task)) {
             Some(mem) => format!("{mem}\n\n---\n\n{task}"),
             None => task.clone(),
@@ -121,6 +125,17 @@ pub(crate) fn start_task(app: &mut App, screen: &mut Screen, task: String) {
 }
 
 fn retry_invalid_response(app: &mut App, screen: &mut Screen) {
+    if app
+        .client_run
+        .as_ref()
+        .is_some_and(|run| !run.stream.sent().is_empty())
+    {
+        app.running = false;
+        app.publish(AgentEvent::Failed(
+            "流式答复不完整，已停止本轮，未执行后续操作",
+        ));
+        return;
+    }
     app.invalid_responses += 1;
     if app.invalid_responses <= MAX_INVALID_RESPONSE_RETRIES {
         app.messages.push(Message::user(RETRY_INSTRUCTION));
@@ -140,6 +155,7 @@ fn retry_invalid_response(app: &mut App, screen: &mut Screen) {
         return;
     }
     let reason = "连续收到不完整或无效的模型回复，已停止重试，未执行这些回复中的操作。";
+    app.publish(AgentEvent::Failed(reason));
     app.running = false;
     screen.status.clear();
     if app.headless {
@@ -167,6 +183,13 @@ pub(crate) fn process_llm_result(
             if verification::repair_failed(app, screen) {
                 return;
             }
+            if app.client_run.is_some() {
+                app.running = false;
+                app.publish(AgentEvent::Failed(
+                    "模型请求失败，请检查 GoldBot 的模型、密钥及网络配置",
+                ));
+                return;
+            }
             if app.headless {
                 app.headless_error = Some(format!("模型请求失败：{e}"));
                 app.quit = true;
@@ -189,6 +212,12 @@ pub(crate) fn process_llm_result(
     let Ok((_, actions)) = parse_llm_response(&response) else {
         return retry_invalid_response(app, screen);
     };
+    if let Some(run) = &app.client_run
+        && !run.stream.sent().is_empty()
+        && !run.stream.matches_final(&actions)
+    {
+        return retry_invalid_response(app, screen);
+    }
     app.invalid_responses = 0;
 
     // 结构化 <thought> 不再写入持久事件，避免在工具调用前刷屏；
@@ -196,6 +225,15 @@ pub(crate) fn process_llm_result(
     app.messages.push(Message::assistant(response));
     sync_context_budget(app, screen);
 
+    if app.client_run.is_some() {
+        // 外部客户端在执行前要异步审批，不能阻塞协议读取。
+        app.publish(AgentEvent::Actions(actions));
+    } else {
+        execute_actions(app, screen, actions);
+    }
+}
+
+pub(crate) fn execute_actions(app: &mut App, screen: &mut Screen, actions: Vec<LlmAction>) {
     // Execute actions in document order.
     // - Plan: render immediately (unless it's an echo after confirmation), push [plan shown].
     // - All other actions: execute and break (they either need LLM feedback or user input).
@@ -232,7 +270,7 @@ pub(crate) fn process_llm_result(
                 had_non_blocking_only = true;
             }
             LlmAction::Memory { note } => {
-                let _ = ProjectStore::current().append_memory(&note);
+                let _ = ProjectStore::new(&app.workspace).append_memory(&note);
                 had_non_blocking_only = true;
             }
             LlmAction::Shell { command } => {
@@ -453,29 +491,7 @@ pub(crate) fn process_llm_result(
                     break 'actions;
                 };
 
-                // 构建 DagConfig，注入取消标志和进度 channel
-                app.verification.before_external(&app.workspace);
-                let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
-                let mut dag_config = DagConfig::new(
-                    http_client,
-                    app.backend.clone(),
-                    app.base_prompt.clone(),
-                    Arc::new(app.skills.clone()),
-                    app.file_edits.fork(),
-                );
-                dag_config.preloaded_skill_contexts = app.active_skill_contents.clone();
-                dag_config.cancel_flag = Some(Arc::clone(&app.dag_cancel_flag));
-                dag_config.progress_tx = Some(progress_tx);
-                app.dag_progress_rx = Some(progress_rx);
-
-                // 异步执行 DAG，结果通过 oneshot channel 回传
-                let (dag_tx, dag_rx) = tokio::sync::oneshot::channel();
-                tokio::spawn(async move {
-                    let result = execute_dag(graph, dag_config).await;
-                    let _ = dag_tx.send(result);
-                });
-                app.dag_result_rx = Some(dag_rx);
-                app.dag_task_running = true;
+                start_dag(app, http_client, graph);
                 // 不设置 needs_agent_executor，等 poll_dag_result 收到结果后再触发
                 break 'actions;
             }
@@ -627,10 +643,12 @@ pub(super) fn emit_tool_result_event(
     exit_code: i32,
     display_output: impl Into<String>,
 ) {
-    let ev = Event::ToolResult {
-        exit_code,
-        output: display_output.into(),
-    };
+    let output = display_output.into();
+    if app.client_run.is_some() {
+        app.publish(AgentEvent::ToolResult { exit_code, output });
+        return;
+    }
+    let ev = Event::ToolResult { exit_code, output };
     emit_live_event(screen, &ev);
     app.task_events.push(ev);
 }
@@ -689,7 +707,10 @@ pub(crate) fn execute_command(app: &mut App, screen: &mut Screen, cmd: &str) {
         format!("Running: {short_cmd}")
     };
     screen.refresh();
-    crate::tools::shell::clear_running_shell_cancel_request();
+    let cancel = app.client_run.as_ref().map(|run| run.cancel.clone());
+    if cancel.is_none() {
+        clear_running_shell_cancel_request();
+    }
 
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     app.shell_exec_rx = Some(rx);
@@ -698,7 +719,9 @@ pub(crate) fn execute_command(app: &mut App, screen: &mut Screen, cmd: &str) {
     let cmd_owned = cmd.to_string();
     let root = app.workspace.clone();
     tokio::task::spawn_blocking(move || {
-        let result = if verifying {
+        let result = if let Some(cancel) = cancel {
+            crate::tools::shell::run_for_client(&root, &cmd_owned, verifying, &cancel)
+        } else if verifying {
             crate::tools::shell::run_verification(&root, &cmd_owned)
         } else {
             crate::tools::shell::run_command(&cmd_owned)
@@ -769,7 +792,7 @@ pub(crate) fn handle_shell_exec_result(
                 record_tool_result(app, screen, "Tool result (exit=-1):", -1, err);
             }
         },
-        ShellExecResult::WebSearch { result } => match result {
+        ShellExecResult::Text { result } => match result {
             Ok(output) => record_tool_result(app, screen, "Tool result (exit=0):", 0, output),
             Err(err) => record_tool_result(app, screen, "Tool result (exit=-1):", -1, err),
         },
@@ -812,8 +835,10 @@ fn execute_edit(app: &mut App, screen: &mut Screen, path: &str, edit: Edit<'_>) 
                 .replace("\r\n", "\n");
             let after = change.after.replace("\r\n", "\n");
             let diff = crate::tools::shell::render_unified_diff(&before, &after, 0);
-            let _ =
-                Session::current().append_diff_to_session(path, &[(path.to_owned(), diff.clone())]);
+            if app.client_run.is_none() {
+                let _ = Session::current()
+                    .append_diff_to_session(path, &[(path.to_owned(), diff.clone())]);
+            }
             let mut display = format!("{summary}\nDiff {path}:\n");
             for line in diff.lines() {
                 display.push_str(&format!("  {line}\n"));
@@ -898,9 +923,11 @@ pub(crate) fn execute_search_files(app: &mut App, screen: &mut Screen, pattern: 
 
     let pattern_owned = pattern.to_string();
     let path_owned = path.to_string();
+    let cancel = app.client_run.as_ref().map(|run| run.cancel.clone());
     tokio::task::spawn_blocking(move || {
-        let result = crate::tools::search::search_files(&pattern_owned, &path_owned)
-            .map_err(|e| format!("search failed: {e}"));
+        let result =
+            crate::tools::search::search_files(&pattern_owned, &path_owned, cancel.as_deref())
+                .map_err(|e| format!("search failed: {e}"));
         let _ = tx.send(ShellExecResult::Search { result });
     });
 }
@@ -939,7 +966,7 @@ pub(crate) fn execute_web_search(app: &mut App, screen: &mut Screen, query: &str
         tokio::select! {
             result = crate::tools::web_search::search(&client, &query) => {
                 let result = result.map_err(|e| format!("web search failed: {e}"));
-                let _ = tx.send(ShellExecResult::WebSearch { result });
+                let _ = tx.send(ShellExecResult::Text { result });
             }
             _ = tx.closed() => {}
         }
@@ -956,20 +983,32 @@ pub(crate) fn execute_glob_files(app: &mut App, screen: &mut Screen, pattern: &s
     emit_live_event(screen, &call_ev);
     app.task_events.push(call_ev);
 
-    match run_blocking_compat(|| crate::tools::glob::glob_files(pattern, path)) {
-        Ok(result) => {
-            let summary = format!(
-                "{} file{} matched",
-                result.match_count,
-                if result.match_count == 1 { "" } else { "s" }
-            );
-            let llm_msg = format!("{}\n{}", summary, result.output);
-            record_tool_result(app, screen, "Tool result (exit=0):", 0, llm_msg);
-        }
-        Err(e) => {
-            let err = format!("glob failed: {e}");
-            record_tool_result(app, screen, "Tool result (exit=-1):", -1, err);
-        }
+    let glob = |pattern: &str, path: &str, cancel: Option<&AtomicBool>| {
+        crate::tools::glob::glob_files(pattern, path, cancel)
+            .map(|result| {
+                let summary = format!(
+                    "{} file{} matched",
+                    result.match_count,
+                    if result.match_count == 1 { "" } else { "s" }
+                );
+                format!("{}\n{}", summary, result.output)
+            })
+            .map_err(|e| format!("glob failed: {e}"))
+    };
+    if let Some(run) = &app.client_run {
+        // 大目录遍历时仍需响应取消和其他会话的消息。
+        let cancel = run.cancel.clone();
+        let (pattern, path) = (pattern.to_owned(), path.to_owned());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.shell_exec_rx = Some(rx);
+        app.shell_task_running = true;
+        tokio::task::spawn_blocking(move || {
+            let result = glob(&pattern, &path, Some(&cancel));
+            let _ = tx.send(ShellExecResult::Text { result });
+        });
+    } else {
+        let result = run_blocking_compat(|| glob(pattern, path, None));
+        handle_shell_exec_result(app, screen, ShellExecResult::Text { result });
     }
 }
 
@@ -1032,6 +1071,14 @@ pub(crate) fn execute_task(
         return;
     };
 
+    start_dag(app, http_client, graph);
+}
+
+fn start_dag(
+    app: &mut App,
+    http_client: reqwest::Client,
+    graph: crate::agent::sub_agent::TaskGraph,
+) {
     app.verification.before_external(&app.workspace);
     let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut dag_config = DagConfig::new(
@@ -1041,15 +1088,20 @@ pub(crate) fn execute_task(
         Arc::new(app.skills.clone()),
         app.file_edits.fork(),
     );
+    if app.client_run.is_some() {
+        dag_config.read_only_root = Some(app.workspace.clone());
+    }
     dag_config.preloaded_skill_contexts = app.active_skill_contents.clone();
     dag_config.cancel_flag = Some(Arc::clone(&app.dag_cancel_flag));
     dag_config.progress_tx = Some(progress_tx);
     app.dag_progress_rx = Some(progress_rx);
 
-    let (dag_tx, dag_rx) = tokio::sync::oneshot::channel();
+    let (mut dag_tx, dag_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let result = execute_dag(graph, dag_config).await;
-        let _ = dag_tx.send(result);
+        tokio::select! {
+            result = execute_dag(graph, dag_config) => { let _ = dag_tx.send(result); }
+            _ = dag_tx.closed() => {}
+        }
     });
     app.dag_result_rx = Some(dag_rx);
     app.dag_task_running = true;
@@ -1121,6 +1173,13 @@ pub(crate) fn finish(app: &mut App, screen: &mut Screen, summary: String) {
     app.todo_items.clear();
     screen.todo_items.clear();
     app.verification = Verification::default();
+    if let Some(run) = &app.client_run {
+        app.running = false;
+        app.task_started_at = None;
+        let tail = summary.strip_prefix(run.stream.sent()).unwrap_or(&summary);
+        app.publish(AgentEvent::Finished(tail.to_owned()));
+        return;
+    }
     let mut summary = sanitize_final_summary_for_tui(&summary);
     if app.total_usage.total_tokens > 0 {
         summary.push_str(&format!(
@@ -1543,7 +1602,9 @@ async fn do_compact(app: &mut App, screen: &mut Screen) -> Option<(String, usize
     emit_live_event(screen, &ev);
     app.task_events.push(ev);
 
-    if let Err(e) = Session::current().rewrite_session_after_compaction(&summary, messages_dropped)
+    if app.client_run.is_none()
+        && let Err(e) =
+            Session::current().rewrite_session_after_compaction(&summary, messages_dropped)
     {
         eprintln!("[compaction] 会话文件覆写失败: {e}");
     }
@@ -1705,6 +1766,11 @@ pub(crate) async fn maybe_spawn_llm_worker(
     let client = http_client.clone();
     let messages = app.messages.clone();
     let show_thinking = app.show_thinking;
+    let preview = app.client_run.is_none();
+    let mut forward_text = preview || app.verification.can_stream_answer();
+    if let Some(run) = &mut app.client_run {
+        run.stream = Default::default();
+    }
     let backend = app.backend.clone();
 
     Some(tokio::spawn(async move {
@@ -1720,11 +1786,22 @@ pub(crate) async fn maybe_spawn_llm_worker(
                     show_thinking,
                     |piece| {
                         delta_streamed_any.store(true, Ordering::Relaxed);
-                        let _ = tx_delta.try_send(LlmWorkerEvent::Delta(piece.to_string()));
+                        // 队列满时客户端停止预览，结束后从完整答案补齐剩余正文，避免中间丢字。
+                        if forward_text
+                            && tx_delta
+                                .try_send(LlmWorkerEvent::Delta(piece.to_string()))
+                                .is_err()
+                            && !preview
+                        {
+                            forward_text = false;
+                        }
                     },
                     |chunk| {
                         thinking_streamed_any.store(true, Ordering::Relaxed);
-                        let _ = tx_delta.try_send(LlmWorkerEvent::ThinkingDelta(chunk.to_string()));
+                        if preview {
+                            let _ =
+                                tx_delta.try_send(LlmWorkerEvent::ThinkingDelta(chunk.to_string()));
+                        }
                     },
                 )
                 .await;
@@ -1817,6 +1894,13 @@ pub(crate) fn poll_dag_result(app: &mut App, screen: &mut Screen) {
     let mut tree_needs_refresh = false;
     if let Some(rx) = app.dag_progress_rx.as_mut() {
         while let Ok(progress) = rx.try_recv() {
+            if let Some(run) = &mut app.client_run {
+                let status = if progress.success { "完成" } else { "失败" };
+                run.events.push_back(AgentEvent::Progress(format!(
+                    "子任务 {} {status}",
+                    progress.node_id
+                )));
+            }
             app.dag_node_done.insert(
                 progress.node_id.clone(),
                 (progress.success, progress.elapsed.as_secs_f64()),
@@ -1877,6 +1961,10 @@ pub(crate) fn poll_dag_result(app: &mut App, screen: &mut Screen) {
                     // DAG 结果完整写回 messages，供主代理消费；
                     // 展示层继续用树形 ToolCall 事件，避免重复输出大段 result。
                     push_tool_result_to_llm(app, header, &dag_result.output);
+                    app.publish(AgentEvent::ToolResult {
+                        exit_code: if dag_result.has_failures { -1 } else { 0 },
+                        output: dag_result.output,
+                    });
                 }
                 Err(e) => {
                     push_tool_result_to_llm(
@@ -1884,6 +1972,10 @@ pub(crate) fn poll_dag_result(app: &mut App, screen: &mut Screen) {
                         "Tool result (exit=-1):",
                         &format!("[SubAgent DAG failed: {e}]"),
                     );
+                    app.publish(AgentEvent::ToolResult {
+                        exit_code: -1,
+                        output: "子任务执行失败".into(),
+                    });
                 }
             }
             app.needs_agent_executor = true;
@@ -1898,6 +1990,10 @@ pub(crate) fn poll_dag_result(app: &mut App, screen: &mut Screen) {
                 "Tool result (exit=-1):",
                 "[SubAgent DAG: worker disconnected]",
             );
+            app.publish(AgentEvent::ToolResult {
+                exit_code: -1,
+                output: "子任务连接已关闭".into(),
+            });
             app.needs_agent_executor = true;
         }
     }
@@ -1926,7 +2022,9 @@ pub(crate) fn poll_shell_exec_result(app: &mut App, screen: &mut Screen) {
     app.shell_exec_rx = None;
     app.shell_task_running = false;
     app.web_search_pending = false;
-    clear_running_shell_cancel_request();
+    if app.client_run.is_none() {
+        clear_running_shell_cancel_request();
+    }
     handle_shell_exec_result(app, screen, result);
 }
 
@@ -1945,7 +2043,11 @@ pub(crate) fn interrupt_active_llm_loop(
     cancel_web_search(app);
     if app.shell_task_running {
         app.verification.interrupt();
-        request_cancel_running_shell_commands();
+        if let Some(run) = &app.client_run {
+            run.cancel.store(true, Ordering::SeqCst);
+        } else {
+            request_cancel_running_shell_commands();
+        }
     }
     if app.dag_task_running {
         app.verification.after_external(&app.workspace);

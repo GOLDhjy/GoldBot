@@ -32,6 +32,8 @@ pub struct NodeProgress {
 #[derive(Clone)]
 pub struct DagConfig {
     file_edits: FileEdits,
+    /// 外部客户端只授权子代理在此目录中进行只读分析。
+    pub read_only_root: Option<std::path::PathBuf>,
     pub http_client: reqwest::Client,
     pub backend: LlmBackend,
     pub base_system_prompt: String,
@@ -56,6 +58,7 @@ impl DagConfig {
     ) -> Self {
         Self {
             file_edits,
+            read_only_root: None,
             http_client,
             backend,
             base_system_prompt,
@@ -230,11 +233,14 @@ async fn run_subagent_worker(
     }
 
     let role = node.role.as_ref().and_then(|r| BuiltinRole::from_str(r));
-    let system_prompt = build_sub_agent_prompt(
+    let mut system_prompt = build_sub_agent_prompt(
         node.system_prompt.as_deref(),
         role.as_ref(),
         &config.base_system_prompt,
     );
+    if let Some(root) = &config.read_only_root {
+        system_prompt.push_str(&format!("\nRead-only subagent in {}. Use only read, search, glob, skill and final. Do not run commands or write files.",root.display()));
+    }
     let mut messages: Vec<Message> = vec![Message::system(&system_prompt)];
     // 将父 Agent 已加载的 skill 内容注入到子代理的初始上下文。
     // 每个 skill 以独立的 assistant/user 对展现，模拟「主动加载完成」的历史轨迹。
@@ -305,6 +311,19 @@ async fn run_subagent_worker(
         invalid_responses = 0;
         messages.push(Message::assistant(response));
         for action in actions {
+            if let Some(root) = &config.read_only_root
+                && !matches!(action, crate::types::LlmAction::Final { .. })
+            {
+                let root = root.clone();
+                let skills = config.skills.clone();
+                let cancel = cancel_flag.clone();
+                let result = file_tool(&files, move |files| {
+                    read_only_tool(action, &root, files, &skills, cancel.as_deref())
+                })
+                .await;
+                messages.push(Message::user(result));
+                break;
+            }
             // 模型必须先看到 read 的返回值，下一次回复才可基于该版本改写。
             let reading = matches!(action, crate::types::LlmAction::ReadFile { .. });
             let tool_result = match action {
@@ -396,6 +415,35 @@ async fn run_subagent_worker(
         output,
         messages,
         elapsed,
+    }
+}
+
+fn read_only_tool(
+    action: crate::types::LlmAction,
+    root: &std::path::Path,
+    files: &mut FileEdits,
+    skills: &[Skill],
+    cancel: Option<&AtomicBool>,
+) -> Result<String> {
+    use crate::{
+        tools::{glob::glob_files, search::search_files, workspace_path},
+        types::LlmAction,
+    };
+    let resolve = |input: &str| workspace_path(root, input).context("工作区外的路径不可用");
+    match action {
+        LlmAction::ReadFile {
+            path,
+            offset,
+            limit,
+        } => files.read(&resolve(&path)?, offset, limit),
+        LlmAction::SearchFiles { pattern, path } => {
+            Ok(search_files(&pattern, &resolve(&path)?.to_string_lossy(), cancel)?.output)
+        }
+        LlmAction::GlobFiles { pattern, path } => {
+            Ok(glob_files(&pattern, &resolve(&path)?.to_string_lossy(), cancel)?.output)
+        }
+        LlmAction::Skill { name } => Ok(skill_tool_result(skills, &name)),
+        _ => Err(anyhow!("子代理只可读取、搜索工作区文件和加载技能")),
     }
 }
 
@@ -510,7 +558,7 @@ fn execute_search(pattern: &str, path: &str) -> String {
 }
 
 fn execute_glob(pattern: &str, path: &str) -> String {
-    match crate::tools::glob::glob_files(pattern, path) {
+    match crate::tools::glob::glob_files(pattern, path, None) {
         Ok(result) => result.output,
         Err(e) => format!("[Glob error: {e}]"),
     }

@@ -13,8 +13,16 @@ use super::{
     types::{LocalServerSpec, RemoteServerSpec},
 };
 
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        crate::tools::shell::terminate_child_process(&mut self.0);
+    }
+}
+
 pub(super) struct StdioMcpSession {
-    child: Child,
+    child: Option<ChildGuard>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
@@ -43,23 +51,40 @@ impl StdioMcpSession {
             command.env(k, v);
         }
 
-        let mut child = command.spawn().with_context(|| {
-            format!(
-                "failed to spawn MCP server command `{}`",
-                command_line_for_log(&spec.command, &spec.args)
-            )
-        })?;
+        let mut child =
+            crate::tools::shell::spawn_process_group(&mut command).with_context(|| {
+                format!(
+                    "failed to spawn MCP server command `{}`",
+                    command_line_for_log(&spec.command, &spec.args)
+                )
+            })?;
 
         let stdin = child.stdin.take().context("MCP server has no stdin")?;
         let stdout = child.stdout.take().context("MCP server has no stdout")?;
 
         Ok(Self {
-            child,
+            child: Some(ChildGuard(child)),
             stdin,
             stdout: BufReader::new(stdout),
             next_id: 1,
             wire_format,
         })
+    }
+
+    /// 由等待方持有进程。超时、会话取消或断开连接时，先终止进程再释放管道。
+    pub(super) async fn client_request(
+        spec: &LocalServerSpec,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let mut session = Self::spawn(spec)?;
+        let _child = session.child.take();
+        let worker = tokio::task::spawn_blocking(move || {
+            session.initialize()?;
+            session.request(method, params)
+        });
+        tokio::time::timeout(timeout, worker).await??
     }
 
     pub(super) fn initialize(&mut self) -> Result<()> {
@@ -181,13 +206,6 @@ impl StdioMcpSession {
                 return Ok(v);
             }
         }
-    }
-}
-
-impl Drop for StdioMcpSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

@@ -15,7 +15,7 @@ You are GoldBot, a terminal automation agent. Complete tasks step by step using 
 
 ## Rules
 - 复杂或者消耗大量token任务优先使用Sub Agent DAG来拆分任务,避免一次性执行过多操作。
-- When asked to plan implementation, use <tool>set_mode</tool> with <mode>plan</mode>, then follow the 'plan mode' flow.
+{MODE_RULE}
 - One blocking tool call per response. &lt;tool&gt;phase&lt;/tool&gt; is non-blocking and optional.
 - Keep <thought> concise. It is for structured execution, not repetitive user-facing progress narration.
 - Do not use <thought> just to restate every upcoming tool call. Prefer tool labels and results to show progress.
@@ -52,10 +52,7 @@ Memory guidelines:
 
 ### Process Tools
 
-<thought>reasoning</thought>
-<tool>set_mode</tool>
-<mode>agent</mode>
-`<mode>` 可选值：`agent` / `yolo` / `plan`
+{MODE_TOOL}
 
 Phase update (non-blocking; optional, only for explicit stage changes):
 <thought>reasoning</thought>
@@ -165,6 +162,17 @@ Node fields:
 
 /// Build the base system prompt with the actual MCP config file path substituted in.
 pub fn build_system_prompt() -> String {
+    system_prompt(
+        "- When asked to plan implementation, use <tool>set_mode</tool> with <mode>plan</mode>, then follow the 'plan mode' flow.",
+        "<thought>reasoning</thought>\n<tool>set_mode</tool>\n<mode>agent</mode>\n`<mode>` 可选值：`agent` / `yolo` / `plan`",
+    )
+}
+
+pub(crate) fn build_client_system_prompt() -> String {
+    system_prompt("- The editor controls the current session mode.", "")
+}
+
+fn system_prompt(mode_rule: &str, mode_tool: &str) -> String {
     let mcp_path = crate::tools::mcp::mcp_servers_file_path();
     let skills_dir = crate::tools::skills::goldbot_skills_dir();
     let shell_hint = if cfg!(target_os = "windows") {
@@ -174,6 +182,8 @@ pub fn build_system_prompt() -> String {
         "bash (macOS/Linux)"
     };
     SYSTEM_PROMPT_TEMPLATE
+        .replace("{MODE_RULE}", mode_rule)
+        .replace("{MODE_TOOL}", mode_tool)
         .replace("{MCP_CONFIG_PATH}", &mcp_path.to_string_lossy())
         .replace("{SKILLS_DIR}", &skills_dir.to_string_lossy())
         .replace("{SHELL_HINT}", shell_hint)
@@ -217,7 +227,9 @@ pub fn build_workspace_context(workspace: &std::path::Path, assist_mode: AssistM
          - When asked about past events, preferences, or prior agreements, check memory first \
          using case-insensitive search (prefer `rg -n -i`)."
     );
-    append_workspace_agents_md(&mut out, workspace);
+    if let Some(path) = find_nearest_agents_md(workspace) {
+        append_workspace_agents_md(&mut out, &path);
+    }
     if assist_mode == AssistMode::Plan {
         out.push_str("\n\n");
         out.push_str(plan::PLAN_MODE_ASSIST_CONTEXT_APPENDIX);
@@ -225,11 +237,33 @@ pub fn build_workspace_context(workspace: &std::path::Path, assist_mode: AssistM
     out
 }
 
-fn append_workspace_agents_md(out: &mut String, workspace: &std::path::Path) {
-    let Some(path) = find_nearest_agents_md(workspace) else {
-        return;
-    };
-    let Ok(content) = std::fs::read_to_string(&path) else {
+/// 编辑器可能只打开了仓库的一个子目录。不要向上查找其他项目指令，
+/// 也不能沿用终端中由模型主动切换模式的提示。
+pub(crate) fn build_client_context(workspace: &std::path::Path, mode: AssistMode) -> String {
+    let mut out = format!("Current workspace: `{}`\n", workspace.display());
+    if let Some(path) = crate::tools::workspace_path(workspace, "AGENTS.md")
+        && path.is_file()
+    {
+        append_workspace_agents_md(&mut out, &path);
+    }
+    out.push_str(
+        "\n## ACP session
+Respond in the user's language. Only the editor can change modes. Never use set_mode.
+Use read, search and glob inside the current workspace. Use relative paths.
+Use only the MCP tools listed for this session. Do not create MCP servers.
+Subagents may only read, search, glob and load skills. Make changes through the main agent.
+Use phase for short user-facing progress and final for the complete answer.\n",
+    );
+    if mode == AssistMode::Plan {
+        out.push_str("Plan mode is enabled. Only perform read-only analysis. Use question to clarify and plan to describe the steps. Ask the user to switch to Agent mode in their editor before execution.");
+    } else {
+        out.push_str("Agent mode is enabled. Shell, file edits, web, memory and MCP calls each need user approval. Never bypass a refusal.");
+    }
+    out
+}
+
+fn append_workspace_agents_md(out: &mut String, path: &std::path::Path) {
+    let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
     let content = content.trim();

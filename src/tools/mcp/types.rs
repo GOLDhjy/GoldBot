@@ -34,12 +34,12 @@ pub struct McpCallResult {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct LocalServerSpec {
-    pub(super) command: String,
-    pub(super) args: Vec<String>,
-    pub(super) env: HashMap<String, String>,
-    pub(super) cwd: Option<PathBuf>,
-    pub(super) transport: Option<String>,
+pub(crate) struct LocalServerSpec {
+    pub(crate) command: String,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: HashMap<String, String>,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) transport: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -24,7 +24,11 @@ pub struct SearchResult {
 /// 在文件树中搜索匹配 `pattern` 的行，`path` 为相对或绝对路径（默认 "."）。
 /// 使用 ignore crate 实现并行遍历，自动尊重 .gitignore。
 /// 超时时间由环境变量 `GOLDBOT_SEARCH_TIMEOUT` 控制（秒），默认 30s。
-pub fn search_files(pattern: &str, path: &str) -> anyhow::Result<SearchResult> {
+pub fn search_files(
+    pattern: &str,
+    path: &str,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<SearchResult> {
     let re = Regex::new(pattern)?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -71,7 +75,9 @@ pub fn search_files(pattern: &str, path: &str) -> anyhow::Result<SearchResult> {
                 use ignore::WalkState;
 
                 if truncated.load(Ordering::Relaxed)
-                    || crate::tools::shell::is_cancel_requested()
+                    || cancel.map_or_else(crate::tools::shell::is_cancel_requested, |flag| {
+                        flag.load(Ordering::Relaxed)
+                    })
                     || Instant::now() >= deadline
                 {
                     return WalkState::Quit;

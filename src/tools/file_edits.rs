@@ -21,6 +21,18 @@ pub(crate) enum Edit<'a> {
     },
 }
 
+impl Edit<'_> {
+    fn render(&self, before: Option<&str>) -> Result<Arc<str>> {
+        Ok(match self {
+            Self::Write(text) => (*text).into(),
+            Self::Update { first, last, text } => {
+                let raw = before.context("文件不存在，无法更新")?;
+                replace_lines(raw, *first, *last, text)?.into()
+            }
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Change {
     pub(crate) before: Option<Arc<str>>,
@@ -84,6 +96,22 @@ impl FileEdits {
         Ok(result)
     }
 
+    /// 审批预览使用与实际写入相同的读版本和行替换规则，不消费读取记录。
+    pub(crate) fn preview(&self, path: &Path, edit: Edit<'_>) -> Result<Change> {
+        let path = std::path::absolute(path)?;
+        let before = self.reads.get(&path).cloned();
+        if let Some(original) = &before {
+            check_current(&path, original)?;
+        } else {
+            ensure!(
+                !path.try_exists()?,
+                "覆盖已有文件前请先用 read 读取当前版本"
+            );
+        }
+        let after = edit.render(before.as_deref())?;
+        Ok(Change { before, after })
+    }
+
     pub(crate) fn apply(&mut self, path: &Path, edit: Edit<'_>) -> Result<Option<Change>> {
         let path = std::path::absolute(path)?;
         let before = self.reads.remove(&path);
@@ -99,13 +127,7 @@ impl FileEdits {
             }
             Err(e) => return Err(e.into()),
         }
-        let after: Arc<str> = match edit {
-            Edit::Write(text) => text.into(),
-            Edit::Update { first, last, text } => {
-                let raw = before.as_deref().context("文件不存在，无法更新")?;
-                replace_lines(raw, first, last, text)?.into()
-            }
-        };
+        let after = edit.render(before.as_deref())?;
         if before.as_ref() == Some(&after) {
             check_current(&path, &after)?;
             return Ok(None);

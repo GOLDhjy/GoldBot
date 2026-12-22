@@ -231,6 +231,16 @@ pub enum Event {
     },
 }
 
+/// 面向外部交互端的执行事件，保留原始动作和结果，不混入终端展示内容。
+pub(crate) enum AgentEvent {
+    TextDelta(String),
+    Actions(Vec<LlmAction>),
+    ToolResult { exit_code: i32, output: String },
+    Progress(String),
+    Finished(String),
+    Failed(&'static str),
+}
+
 #[derive(Debug, Clone)]
 pub enum LlmAction {
     Shell {

@@ -30,6 +30,74 @@ use super::{
 };
 
 impl McpRegistry {
+    /// 编辑器只授权了本会话传入的进程，不在这里扫描项目内可执行的 MCP 配置。
+    pub(crate) async fn for_client(servers: BTreeMap<String, LocalServerSpec>) -> Self {
+        use super::{discovery::parse_discovered_tools_response, protocol::StdioMcpSession};
+        let mut registry = Self::default();
+        let mut workers = tokio::task::JoinSet::new();
+        for (name, spec) in servers {
+            workers.spawn(async move {
+                let result = StdioMcpSession::client_request(
+                    &spec,
+                    "tools/list",
+                    serde_json::json!({}),
+                    mcp_discovery_timeout(),
+                )
+                .await
+                .and_then(|value| parse_discovered_tools_response(&value));
+                (name, spec, result)
+            });
+        }
+        let mut found = BTreeMap::new();
+        while let Some(result) = workers.join_next().await {
+            if let Ok((name, spec, Ok(tools))) = result {
+                registry
+                    .servers
+                    .insert(name.clone(), ServerSpec::Local(spec));
+                found.insert(name, tools);
+            } else {
+                eprintln!("[mcp] 客户端提供的服务发现失败，已跳过");
+            }
+        }
+        let mut names = BTreeSet::new();
+        for (server, tools) in found {
+            registry.register_discovered_tools(&server, tools, &mut names);
+        }
+        registry
+    }
+
+    pub(crate) fn client_tool(&self, name: &str) -> Option<(&LocalServerSpec, &McpToolSpec)> {
+        let tool = self.resolve_tool_spec(name)?;
+        let ServerSpec::Local(spec) = self.servers.get(&tool.server_name)? else {
+            return None;
+        };
+        Some((spec, tool))
+    }
+
+    pub(crate) async fn call_client_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpCallResult> {
+        use super::{executor::parse_tool_call_response, protocol::StdioMcpSession};
+        let (spec, tool) = self
+            .client_tool(name)
+            .ok_or_else(|| anyhow::anyhow!("未知的 MCP 工具"))?;
+        let params = serde_json::json!({"name":tool.tool_name, "arguments":arguments});
+        let timeout = std::env::var("API_TIMEOUT_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(30_000);
+        let value = StdioMcpSession::client_request(
+            spec,
+            "tools/call",
+            params,
+            Duration::from_millis(timeout),
+        )
+        .await?;
+        parse_tool_call_response(&value)
+    }
+
     pub fn from_env() -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
 
