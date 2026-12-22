@@ -104,6 +104,23 @@ Shown when a Confirm-level command is about to run:
 
 Shown when the LLM uses the `question` tool. Options are decided by the LLM. The last option is typically `✏ Custom input` — select it or just start typing to enter free-text mode.
 
+### Automatic verification and repair
+
+Before delivering a result, GoldBot runs `cargo fmt --check`, `cargo check`, then `cargo test` if the workspace root contains `Cargo.toml` and the task changed any `*.rs`, `Cargo.toml`, `Cargo.lock`, `.cargo/config`, `.cargo/config.toml`, `rust-toolchain`, or `rust-toolchain.toml` file. Checks stop at the first failure. The agent uses the log to fix the problem, then restarts the checks from the beginning. After two unsuccessful repair attempts by default, the final answer opens with the failure details. Plan mode skips verification.
+
+For other languages, define commands in `.goldbot/verify.toml` at the workspace root. Custom commands replace the built-in checks and run whenever GoldBot detects file changes in the workspace during the task.
+
+```toml
+commands = ["npm run lint", "npm test"]
+max_repairs = 2
+```
+
+- You can also put the same TOML in a fenced code block labeled `goldbot-verify` in the root `AGENTS.md`. GoldBot loads settings at task start. If `.goldbot/verify.toml` exists, it takes precedence and the two sources are never merged.
+- Set `max_repairs` from 0 to 5. Use 0 for a single check run or `enabled = false` to disable verification. Each command times out after 120 seconds by default. Set `GOLDBOT_CMD_TIMEOUT` to change this limit.
+- **Use verification only in trusted projects.** Builds and tests can execute project code. Interactive sessions ask for approval before each custom command. Automatic approval requires an explicit `-y` flag and active Yolo mode. Blocked commands are always rejected. Headless sessions skip checks that require confirmation and report why.
+- With `-p`, a failed or incomplete check returns a nonzero exit code. Disabled or inapplicable checks leave the exit code unchanged.
+- Shell, MCP and subagent changes are detected by file size and modification time. Each snapshot covers up to 20,000 files and excludes the root `.git` and `target` directories.
+
 ## @ File Attachment
 
 Type `@` in an empty input box to open the file picker:

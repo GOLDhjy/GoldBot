@@ -11,6 +11,7 @@ use crate::agent::dag::{DagConfig, build_dag_tree, execute as execute_dag};
 use crate::agent::plan::is_plan_echo;
 use crate::agent::provider::Message;
 use crate::agent::react::parse_llm_response;
+use crate::agent::verification::{self, Verification};
 use crate::memory::Session;
 use crate::memory::project::ProjectStore;
 use crate::tools::safety::{RiskLevel, assess_command};
@@ -62,6 +63,8 @@ pub(crate) fn start_task(app: &mut App, screen: &mut Screen, task: String) {
     screen.reset_task_lines();
 
     app.task = task.clone();
+    app.verification_failed = false;
+    app.verification = Verification::new(&app.workspace);
 
     // 每次新任务重建 system prompt（使 AGENTS.md 变更立即生效）。
     app.rebuild_system_message();
@@ -123,6 +126,9 @@ pub(crate) fn process_llm_result(
         Ok((r, u)) => (r, u),
         Err(e) => {
             let msg = e.to_string();
+            if verification::repair_failed(app, screen) {
+                return;
+            }
             // Empty-content errors are often transient; retry once automatically.
             if msg.contains("empty content") {
                 let sym = crate::ui::symbols::Symbols::current();
@@ -427,6 +433,7 @@ pub(crate) fn process_llm_result(
                 };
 
                 // 构建 DagConfig，注入取消标志和进度 channel
+                app.verification.before_external(&app.workspace);
                 let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
                 let mut dag_config = DagConfig::new(
                     http_client,
@@ -451,10 +458,7 @@ pub(crate) fn process_llm_result(
                 break 'actions;
             }
             LlmAction::Final { summary } => {
-                // Clear the todo panel when task finishes.
-                app.todo_items.clear();
-                screen.todo_items.clear();
-                finish(app, screen, summary);
+                verification::before_finish(app, screen, summary);
                 return;
             }
         }
@@ -595,7 +599,7 @@ pub(crate) fn push_tool_result_to_llm(app: &mut App, header: &str, body: &str) {
     app.messages.push(Message::user(context_message));
 }
 
-fn emit_tool_result_event(
+pub(super) fn emit_tool_result_event(
     app: &mut App,
     screen: &mut Screen,
     exit_code: i32,
@@ -642,9 +646,13 @@ pub(crate) fn execute_command(app: &mut App, screen: &mut Screen, cmd: &str) {
         return;
     }
 
-    let intent = crate::tools::shell::classify_command(cmd);
+    let verifying = app.verification.is_running();
+    let label = app
+        .verification
+        .label()
+        .unwrap_or_else(|| crate::tools::shell::classify_command(cmd).label());
     let call_ev = Event::ToolCall {
-        label: intent.label(),
+        label: label.clone(),
         command: cmd.to_string(),
         multiline: false,
     };
@@ -653,7 +661,11 @@ pub(crate) fn execute_command(app: &mut App, screen: &mut Screen, cmd: &str) {
 
     // 命令执行期间 loop 被阻塞，先写入状态供 spinner 显示
     let short_cmd = truncate_utf8_prefix(cmd, 60);
-    screen.status = format!("Running: {short_cmd}");
+    screen.status = if verifying {
+        format!("{label} · {short_cmd}")
+    } else {
+        format!("Running: {short_cmd}")
+    };
     screen.refresh();
     crate::tools::shell::clear_running_shell_cancel_request();
 
@@ -662,9 +674,14 @@ pub(crate) fn execute_command(app: &mut App, screen: &mut Screen, cmd: &str) {
     app.shell_task_running = true;
 
     let cmd_owned = cmd.to_string();
+    let root = app.workspace.clone();
     tokio::task::spawn_blocking(move || {
-        let result = crate::tools::shell::run_command(&cmd_owned)
-            .map_err(|e| format!("execution failed: {e}"));
+        let result = if verifying {
+            crate::tools::shell::run_verification(&root, &cmd_owned)
+        } else {
+            crate::tools::shell::run_command(&cmd_owned)
+        }
+        .map_err(|e| format!("execution failed: {e}"));
         let _ = tx.send(ShellExecResult::Command { result });
     });
 }
@@ -679,7 +696,10 @@ pub(crate) fn execute_mcp_tool(app: &mut App, screen: &mut Screen, tool: &str, a
     emit_live_event(screen, &call_ev);
     app.task_events.push(call_ev);
 
-    match run_blocking_compat(|| app.mcp_registry.execute_tool(tool, arguments)) {
+    app.verification.before_external(&app.workspace);
+    let result = run_blocking_compat(|| app.mcp_registry.execute_tool(tool, arguments));
+    app.verification.after_external(&app.workspace);
+    match result {
         Ok(out) => {
             let header = format!("Tool result (exit={}):", out.exit_code);
             record_tool_result(app, screen, &header, out.exit_code, out.output);
@@ -697,8 +717,13 @@ pub(crate) fn handle_shell_exec_result(
     result: ShellExecResult,
 ) {
     match result {
+        ShellExecResult::Command { result } if app.verification.is_running() => {
+            verification::on_result(app, screen, result);
+            return;
+        }
         ShellExecResult::Command { result } => match result {
             Ok(out) => {
+                app.verification.record_paths(out.changed_paths);
                 let header = format!("Tool result (exit={}):", out.exit_code);
                 record_tool_result(app, screen, &header, out.exit_code, out.output);
             }
@@ -811,7 +836,10 @@ pub(crate) fn execute_update_file(
         } else {
             new_normalized.clone()
         };
-        std::fs::write(&abs_path, new_file_content)?;
+        if new_file_content != raw {
+            std::fs::write(&abs_path, new_file_content)?;
+            app.verification.record_file(&app.workspace, &abs_path);
+        }
         Ok((old_content, new_content_for_diff, ctx_start, norm_new))
     })();
 
@@ -864,13 +892,15 @@ pub(crate) fn execute_write_file(app: &mut App, screen: &mut Screen, path: &str,
 
     let result: Result<(String, String), std::io::Error> = (|| {
         // 读取旧内容（文件不存在则视为空）
-        let old_content = std::fs::read_to_string(&abs_path)
-            .unwrap_or_default()
-            .replace("\r\n", "\n");
+        let old = std::fs::read_to_string(&abs_path).ok();
         if let Some(parent) = abs_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&abs_path, content)?;
+        if old.as_deref() != Some(content) {
+            std::fs::write(&abs_path, content)?;
+            app.verification.record_file(&app.workspace, &abs_path);
+        }
+        let old_content = old.unwrap_or_default().replace("\r\n", "\n");
         let new_content = content.replace("\r\n", "\n");
         Ok((old_content, new_content))
     })();
@@ -1130,6 +1160,7 @@ pub(crate) fn execute_task(
         return;
     };
 
+    app.verification.before_external(&app.workspace);
     let (progress_tx, progress_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut dag_config = DagConfig::new(
         http_client,
@@ -1214,6 +1245,9 @@ pub(crate) fn create_mcp(app: &mut App, screen: &mut Screen, config: &serde_json
 }
 
 pub(crate) fn finish(app: &mut App, screen: &mut Screen, summary: String) {
+    app.todo_items.clear();
+    screen.todo_items.clear();
+    app.verification = Verification::default();
     let mut summary = sanitize_final_summary_for_tui(&summary);
     if app.total_usage.total_tokens > 0 {
         summary.push_str(&format!(
@@ -1227,6 +1261,8 @@ pub(crate) fn finish(app: &mut App, screen: &mut Screen, summary: String) {
     let session_task = session_task_for_round(&app.task, &app.task_events).to_string();
 
     if !app.message_queue.is_empty() {
+        app.verification_failed = false;
+        app.verification = Verification::new(&app.workspace);
         let _ = Session::current().append_to_session(&session_task, &summary);
         let ev = Event::Final {
             summary: summary.clone(),
@@ -1436,7 +1472,7 @@ fn strip_xml_tags(s: &str) -> String {
     out
 }
 
-fn tail_chars(s: &str, max_chars: usize) -> String {
+pub(super) fn tail_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -1929,6 +1965,7 @@ pub(crate) fn poll_dag_result(app: &mut App, screen: &mut Screen) {
     };
     match rx.try_recv() {
         Ok(result) => {
+            app.verification.after_external(&app.workspace);
             app.dag_result_rx = None;
             app.dag_task_running = false;
             app.dag_cancel_flag.store(false, Ordering::SeqCst);
@@ -1979,6 +2016,7 @@ pub(crate) fn poll_dag_result(app: &mut App, screen: &mut Screen) {
         }
         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
         Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            app.verification.after_external(&app.workspace);
             app.dag_result_rx = None;
             app.dag_task_running = false;
             push_tool_result_to_llm(
@@ -2032,9 +2070,11 @@ pub(crate) fn interrupt_active_llm_loop(
 ) {
     cancel_web_search(app);
     if app.shell_task_running {
+        app.verification.interrupt();
         request_cancel_running_shell_commands();
     }
     if app.dag_task_running {
+        app.verification.after_external(&app.workspace);
         app.dag_cancel_flag.store(true, Ordering::SeqCst);
         app.dag_task_running = false;
         app.dag_result_rx = None;

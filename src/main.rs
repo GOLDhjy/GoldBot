@@ -8,7 +8,7 @@ mod ui;
 mod update;
 
 use std::{
-    io,
+    io::{self, IsTerminal},
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
@@ -51,6 +51,10 @@ pub(crate) struct App {
     pub messages: Vec<Message>,
     pub task: String,
     pub steps_taken: usize,
+    pub verification: agent::verification::Verification,
+    /// 只有用户显式传入 -y 才允许无交互执行项目自定义验证命令。
+    pub explicit_yes: bool,
+    pub verification_failed: bool,
     pub llm_calling: bool,
     /// Start time of the current in-flight LLM request (for status elapsed display).
     pub llm_call_started_at: Option<std::time::Instant>,
@@ -262,6 +266,9 @@ impl App {
 
             task: String::new(),
             steps_taken: 0,
+            verification: Default::default(),
+            explicit_yes: false,
+            verification_failed: false,
             llm_calling: false,
             llm_call_started_at: None,
             task_started_at: None,
@@ -439,6 +446,9 @@ async fn main() -> anyhow::Result<()> {
         if let Some(summary) = &app.final_summary {
             println!("{summary}");
         }
+        if app.verification_failed {
+            anyhow::bail!("自动验证未通过");
+        }
     }
     run_result
 }
@@ -451,6 +461,7 @@ async fn run_loop(
     yolo_mode: bool,
 ) -> anyhow::Result<()> {
     let startup_task = initial_task.or_else(|| std::env::var("GOLDBOT_TASK").ok());
+    app.explicit_yes = yolo_mode;
     // -y / --yes 直接进入 Yolo 模式，自动执行非 Block 命令。
     if yolo_mode {
         app.assist_mode = AssistMode::Yolo;
@@ -572,7 +583,9 @@ async fn run_loop(
             last_spinner_refresh = std::time::Instant::now();
         }
 
-        handle_terminal_events(app, screen).await?;
+        if !app.headless || io::stdin().is_terminal() {
+            handle_terminal_events(app, screen).await?;
+        }
 
         if app.quit {
             shutdown_background_work(app, screen, &mut llm_task_handle).await;

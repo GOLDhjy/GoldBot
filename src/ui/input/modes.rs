@@ -5,6 +5,7 @@ use crate::agent::executor::{
     execute_command, finish, push_tool_result_to_llm, sync_context_budget,
 };
 use crate::agent::provider::Message;
+use crate::agent::verification;
 use crate::memory::Session;
 use crate::types::Event;
 use crate::ui::format::emit_live_event;
@@ -134,6 +135,10 @@ pub(super) fn handle_confirm_mode(
                         screen.refresh();
                         return;
                     };
+                    if app.verification.is_running() {
+                        verification::skip(app, screen, "用户跳过了验证命令");
+                        return;
+                    }
                     let msg = format!("User chose to skip this command: {cmd}");
                     push_tool_result_to_llm(app, "Tool result:", &msg);
                     let ev = Event::ToolResult {
@@ -175,6 +180,7 @@ pub(super) fn handle_note_mode(
             }
 
             let pending_cmd = app.pending_confirm.clone().unwrap_or_default();
+            verification::decline_with_note(app);
             app.messages.push(Message::user(format!(
                 "User rejected the pending risky command and added instruction:\n{note}\nPending command was:\n{pending_cmd}"
             )));

@@ -6,3 +6,4 @@ pub mod provider;
 pub mod react;
 pub mod roles;
 pub mod sub_agent;
+pub(crate) mod verification;

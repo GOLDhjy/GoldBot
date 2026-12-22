@@ -119,6 +119,23 @@ goldbot -p "整理当前目录的大文件" -y
 
 LLM 使用 `question` 工具时弹出，选项由 LLM 决定。最后一项通常为 `✏ 我来说...`，选中或直接输入字符可进入自由文本模式。
 
+### 自动验证与修复
+
+主任务交付前，若工作区根目录有 `Cargo.toml`，且本轮改动涉及 `*.rs`、`Cargo.toml`、`Cargo.lock`、`.cargo/config`、`.cargo/config.toml`、`rust-toolchain` 或 `rust-toolchain.toml`，GoldBot 会依次运行 `cargo fmt --check`、`cargo check` 和 `cargo test`。任一检查失败时，GoldBot 会暂停后续检查，让 Agent 根据日志修复，再从第一项重新检查。默认最多修复 2 次，仍未通过时会在答复开头说明失败原因。Plan 模式不运行检查。
+
+其他语言也可以在工作区根目录的 `.goldbot/verify.toml` 中指定命令。自定义命令替换内置检查，本轮检测到工作区文件变更就会触发。
+
+```toml
+commands = ["npm run lint", "npm test"]
+max_repairs = 2
+```
+
+- 也可以把相同的 TOML 写入根目录 `AGENTS.md` 中标记为 `goldbot-verify` 的代码块。任务开始时读取配置，优先使用 `.goldbot/verify.toml`，两处配置不合并。
+- `max_repairs` 可设为 0 到 5，设为 0 时只检查一次。用 `enabled = false` 关闭验证。每条命令默认超时 120 秒，可用 `GOLDBOT_CMD_TIMEOUT` 调整。
+- **仅在可信项目中启用验证**，构建和测试都可能执行项目代码。交互模式逐条确认自定义命令。只有显式传入 `-y` 并处于 Yolo 模式时才会自动批准，安全策略拦截的命令始终禁止执行。无交互模式下，GoldBot 会跳过需要确认的检查并说明原因。
+- 使用 `-p` 时，触发的检查失败或未完成会返回非零退出码。关闭验证或未触发检查不影响退出码。
+- Shell、MCP 和子代理通过文件大小和修改时间识别变更。每次快照最多覆盖 20,000 个文件，跳过根目录下的 `.git` 和 `target`。
+
 ## @ 文件附加
 
 在输入框为空时键入 `@`，弹出文件搜索面板：

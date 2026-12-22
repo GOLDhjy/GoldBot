@@ -325,6 +325,7 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
             ]);
         }
         BuiltinCommand::Clear => {
+            app.verification = Default::default();
             let clear_session_error = Session::current().clear_current_session().err();
             app.messages.truncate(1);
             app.task_events.clear();

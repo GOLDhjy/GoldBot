@@ -268,6 +268,7 @@ impl Session {
     }
 
     fn reset_app_for_restore(&self, app: &mut App, screen: &mut Screen) {
+        app.verification = Default::default();
         app.task.clear();
         app.steps_taken = 0;
         app.running = false;
