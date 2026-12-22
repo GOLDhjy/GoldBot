@@ -305,12 +305,11 @@ pub fn parse_llm_response(text: &str) -> Result<(String, Vec<LlmAction>)> {
         return Ok((thought, memory_actions));
     }
 
-    // Collect all <tool> tags in document order and parse each one.
-    let tools = extract_all_tags(text, "tool");
-    if !tools.is_empty() {
+    let mut calls = tool_calls(text).peekable();
+    if calls.peek().is_some() {
         let mut actions = memory_actions;
-        for tool in tools {
-            actions.push(parse_tool_action(text, &tool)?);
+        for (tool, args) in calls {
+            actions.push(parse_tool_action(args, tool)?);
         }
         return Ok((thought, actions));
     }
@@ -339,6 +338,30 @@ fn collect_memory_actions(text: &str) -> Vec<LlmAction> {
         .filter(|note| !note.is_empty())
         .map(|note| LlmAction::Memory { note })
         .collect()
+}
+
+// 跳过正文和代码块中的工具示例，只用相邻调用之间的文本解析参数。
+fn tool_calls(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    static TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?s)<thought>.*?</thought>|<content>.*?</content>|<new_string>.*?</new_string>|",
+            r"<command>.*?</command>|<arguments>.*?</arguments>|<args>.*?</args>|",
+            r"<plan>.*?</plan>|<prompt>.*?</prompt>|<tool>([^<]*)</tool>"
+        ))
+        .unwrap()
+    });
+    let mut tags = TAGS
+        .captures_iter(text)
+        .filter_map(|caps| {
+            let name = caps.get(1)?.as_str().trim();
+            Some((name, caps.get(0)?))
+        })
+        .peekable();
+    std::iter::from_fn(move || {
+        let (name, tag) = tags.next()?;
+        let end = tags.peek().map_or(text.len(), |(_, next)| next.start());
+        Some((name, &text[tag.end()..end]))
+    })
 }
 
 fn parse_tool_action(text: &str, tool: &str) -> Result<LlmAction> {
@@ -662,6 +685,40 @@ mod tests {
             }
             _ => panic!("expected MCP action"),
         }
+    }
+
+    #[test]
+    fn repeated_reads_keep_their_own_parameters() {
+        let raw = "<tool>read</tool><path>a</path><offset>5</offset>\
+                   <tool>read</tool><path>b</path><limit>8</limit>";
+        let (_, actions) = parse_llm_response(raw).unwrap();
+        assert!(matches!(actions.as_slice(), [
+            LlmAction::ReadFile { path: a, offset: Some(5), limit: None },
+            LlmAction::ReadFile { path: b, offset: None, limit: Some(8) }
+        ] if a == "a" && b == "b"));
+    }
+
+    #[test]
+    fn shell_commands_are_scoped_to_each_call() {
+        let raw = "<tool>shell</tool><command>echo first</command>\
+                   <tool>shell</tool><command>echo second</command>";
+        let (_, actions) = parse_llm_response(raw).unwrap();
+        assert!(matches!(actions.as_slice(), [
+            LlmAction::Shell { command: a }, LlmAction::Shell { command: b }
+        ] if a == "echo first" && b == "echo second"));
+        assert!(
+            parse_llm_response("<tool>shell</tool><tool>shell</tool><command>echo x</command>")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn write_keeps_literal_tool_tags() {
+        let raw = "<tool>write</tool><path>a</path><content><tool>read</tool></content>";
+        let (_, actions) = parse_llm_response(raw).unwrap();
+        assert!(
+            matches!(actions.as_slice(), [LlmAction::WriteFile { content, .. }] if content == "<tool>read</tool>")
+        );
     }
 
     #[test]
