@@ -1,7 +1,7 @@
-use anyhow::{Context, Result, anyhow};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result};
+use serde::Serialize;
 
-use crate::agent::provider::{LlmProvider, Message, Role, Usage, Utf8StreamDecoder};
+use crate::agent::provider::{LlmProvider, Message, Role, Usage, response::read_response};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GlmProvider;
@@ -37,58 +37,6 @@ struct ApiRequest {
     reasoning_effort: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ApiResponse {
-    choices: Vec<ApiChoice>,
-    usage: Option<UsageParam>,
-}
-
-#[derive(Deserialize)]
-struct ApiChoice {
-    message: ApiChoiceMessage,
-}
-
-#[derive(Deserialize)]
-struct ApiChoiceMessage {
-    content: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct StreamEvent {
-    #[serde(default)]
-    choices: Vec<StreamChoice>,
-    usage: Option<UsageParam>,
-}
-
-#[derive(Deserialize, Clone)]
-struct UsageParam {
-    pub prompt_tokens: Option<u32>,
-    pub completion_tokens: Option<u32>,
-    pub total_tokens: Option<u32>,
-}
-
-impl UsageParam {
-    fn to_usage(&self) -> Usage {
-        Usage {
-            prompt_tokens: self.prompt_tokens.unwrap_or(0),
-            completion_tokens: self.completion_tokens.unwrap_or(0),
-            total_tokens: self.total_tokens.unwrap_or(0),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct StreamChoice {
-    delta: StreamDelta,
-}
-
-#[derive(Deserialize)]
-struct StreamDelta {
-    content: Option<String>,
-    /// GLM native thinking delta（增量字符串）
-    reasoning_content: Option<String>,
-}
-
 // ── Implementation ────────────────────────────────────────────────────────────
 
 impl LlmProvider for GlmProvider {
@@ -122,8 +70,8 @@ async fn chat_stream_with_impl<F, G>(
     client: &reqwest::Client,
     messages: &[Message],
     model: &str,
-    mut on_delta: F,
-    mut on_thinking_delta: G,
+    on_delta: F,
+    on_thinking_delta: G,
 ) -> Result<(String, Usage)>
 where
     F: FnMut(&str),
@@ -131,7 +79,7 @@ where
 {
     let (base_url, api_key, body) = build_request(messages, model, true)?;
 
-    let mut resp = client
+    let resp = client
         .post(format!("{base_url}/chat/completions"))
         .header("Authorization", format!("Bearer {api_key}"))
         .json(&body)
@@ -139,51 +87,7 @@ where
         .await
         .context("HTTP request failed")?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("API error {status}: {text}"));
-    }
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if !content_type.contains("text/event-stream") {
-        return parse_non_stream_response(resp).await;
-    }
-
-    let mut merged = String::new();
-    let mut pending = String::new();
-    let mut final_usage = Usage::default();
-    let mut decoder = Utf8StreamDecoder::new();
-
-    while let Some(chunk) = resp.chunk().await.context("failed reading stream chunk")? {
-        decoder.decode_chunk(&chunk, &mut pending);
-        drain_sse_frames(
-            &mut pending,
-            &mut merged,
-            &mut final_usage,
-            &mut on_delta,
-            &mut on_thinking_delta,
-        );
-    }
-    decoder.finish(&mut pending);
-    drain_sse_frames(
-        &mut pending,
-        &mut merged,
-        &mut final_usage,
-        &mut on_delta,
-        &mut on_thinking_delta,
-    );
-
-    if merged.is_empty() {
-        return Err(anyhow!("API returned empty content"));
-    }
-    Ok((merged, final_usage))
+    read_response(resp, on_delta, on_thinking_delta).await
 }
 
 fn build_request(
@@ -224,90 +128,6 @@ fn normalize_glm_model(model: &str) -> String {
         "glm-5.4" | "GLM-5.4" => "glm-5.4".to_string(),
         // 仅支持 GLM-5.4，其他值统一回落到默认模型。
         _ => "glm-5.4".to_string(),
-    }
-}
-
-async fn parse_non_stream_response(resp: reqwest::Response) -> Result<(String, Usage)> {
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("API error {status}: {text}"));
-    }
-    let parsed: ApiResponse = resp.json().await.context("failed to parse API response")?;
-    let text = parsed
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.message.content)
-        .unwrap_or_default();
-    if text.is_empty() {
-        return Err(anyhow!("API returned empty content"));
-    }
-    let usage = parsed.usage.map(|u| u.to_usage()).unwrap_or_default();
-    Ok((text, usage))
-}
-
-fn drain_sse_frames<F, G>(
-    pending: &mut String,
-    merged: &mut String,
-    final_usage: &mut Usage,
-    on_delta: &mut F,
-    on_thinking_delta: &mut G,
-) where
-    F: FnMut(&str),
-    G: FnMut(&str),
-{
-    loop {
-        if let Some(pos) = pending.find("\n\n") {
-            let frame = pending[..pos].to_string();
-            pending.drain(..pos + 2);
-            handle_sse_frame(&frame, merged, final_usage, on_delta, on_thinking_delta);
-            continue;
-        }
-        if let Some(pos) = pending.find("\r\n\r\n") {
-            let frame = pending[..pos].to_string();
-            pending.drain(..pos + 4);
-            handle_sse_frame(&frame, merged, final_usage, on_delta, on_thinking_delta);
-            continue;
-        }
-        break;
-    }
-}
-
-fn handle_sse_frame<F, G>(
-    frame: &str,
-    merged: &mut String,
-    final_usage: &mut Usage,
-    on_delta: &mut F,
-    on_thinking_delta: &mut G,
-) where
-    F: FnMut(&str),
-    G: FnMut(&str),
-{
-    for raw_line in frame.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let Some(data) = line.strip_prefix("data: ") else {
-            continue;
-        };
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<StreamEvent>(data) else {
-            continue;
-        };
-        if let Some(usage) = event.usage {
-            *final_usage = usage.to_usage();
-        }
-        let Some(choice) = event.choices.into_iter().next() else {
-            continue;
-        };
-        if let Some(text) = choice.delta.content.filter(|t| !t.is_empty()) {
-            merged.push_str(&text);
-            on_delta(&text);
-        }
-        if let Some(thinking) = choice.delta.reasoning_content.filter(|t| !t.is_empty()) {
-            on_thinking_delta(&thinking);
-        }
     }
 }
 

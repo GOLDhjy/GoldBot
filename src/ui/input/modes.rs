@@ -31,6 +31,35 @@ pub(super) fn handle_confirm_mode(
 ) {
     let sel = screen.confirm_selected.unwrap();
 
+    if screen.pending_undo {
+        match key {
+            KeyCode::Up => screen.confirm_selected = Some(0),
+            KeyCode::Down => screen.confirm_selected = Some(1),
+            KeyCode::Enter | KeyCode::Esc => {
+                screen.pending_undo = false;
+                screen.confirm_selected = None;
+                screen.question_labels.clear();
+                screen.input_focused = true;
+                if key == KeyCode::Enter && sel == 1 {
+                    let notice = match app.file_edits.undo() {
+                        Ok(count) => format!("已撤销本轮原生文件工具对 {count} 个文件的修改。"),
+                        Err(e) => format!("撤销未完成，{e:#}"),
+                    };
+                    screen.emit(&[format!("  /undo  {notice}")]);
+                    app.messages.push(Message::user(format!(
+                        "[GoldBot /undo] {notice} 后续编辑前请重新读取磁盘上的文件。"
+                    )));
+                    sync_context_budget(app, screen);
+                } else {
+                    screen.emit(&["  已取消撤销。".to_string()]);
+                }
+            }
+            _ => return,
+        }
+        screen.refresh();
+        return;
+    }
+
     if app.pending_session_list.is_some() {
         let count = screen.question_labels.len();
         match key {

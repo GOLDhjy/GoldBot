@@ -17,7 +17,7 @@ A cross-platform TUI Agent built with Rust that automatically plans and executes
 - **Web Search** with DeepSeek returns live web sources and snippets
 - **Skills System**: Auto-discovers skills from `~/.goldbot/skills/` and injects them into the system prompt
 - **@ File Attachment**: Type `@` in the input box to search and attach files — they are sent with the message to the LLM
-- **Slash Commands**: Type `/` to open a command picker with 8 built-in commands and user-defined extensions
+- **Slash Commands**: Type `/` to open the picker for built-in and user-defined commands
 - **GE Golden Experience**: Multi-model collaboration (Claude executes → Codex optimizes → GoldBot validates), auto git commit
 - **Cross-Platform**: macOS/Linux (bash) / Windows (PowerShell)
 
@@ -133,6 +133,14 @@ Type `@` in an empty input box to open the file picker:
 
 Search covers the current workspace, automatically skipping `.git`, `target`, `node_modules`, etc.
 
+## File edits and undo
+
+Each agent must use `read` before replacing an existing file with `write` or editing lines with `update`. If the content changes, the agent must read it again. GoldBot writes a temporary file in the same directory before replacing the original. Creating a file requires hard-link support to prevent overwriting a concurrent creation.
+
+GoldBot rejects truncated replies and incomplete edit arguments and retries up to twice in a row. Only a complete, explicitly empty body can clear a file or delete lines.
+
+After the task finishes, use `/undo` before starting another task. Review the files to restore or remove, press Down and Enter to confirm, or Esc to cancel. Undo stops if the files have changed. It covers the current task's native `write` and `update` edits by the main agent and subagents. Shell, MCP and external changes are outside its scope. Starting a task, clearing or switching sessions, or exiting clears the in-memory history.
+
 ## Slash Commands
 
 Type `/` in an empty input box to open the command picker. Type to filter, `↑/↓` to navigate, `Enter` to run.
@@ -144,6 +152,7 @@ Type `/` in an empty input box to open the command picker. Type to filter, `↑/
 | `/help` | Show keyboard shortcuts and available commands |
 | `/clear` | Clear conversation history and start fresh |
 | `/compact` | Immediately truncate context, keeping the last 18 messages |
+| `/undo` | Preview and undo the current task's native file edits |
 | `/memory` | View current long-term and short-term memory |
 | `/thinking` | Toggle native Thinking mode (same as Tab) |
 | `/model` | Select the LLM backend, model, and supported thinking effort |

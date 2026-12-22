@@ -70,12 +70,16 @@ Update file (replace lines by line number; immediately before every <tool>update
 <line_start>first line to replace (use the line number shown by read)</line_start>
 <line_end>last line to replace, inclusive (use the line number shown by read)</line_end>
 <new_string>replacement content (empty = delete those lines)</new_string>
+Always include one complete <new_string> block. Use <new_string></new_string> only to delete the specified lines.
 
-Write file (create a new file; also overwrites existing):
+Write file (create a new file or replace the whole file):
+Before overwriting an existing file, use <tool>read</tool> on that file to get its current version.
+If a write or update reports a version conflict, re-read the file and adapt the edit to the latest contents before retrying.
 <thought>reasoning</thought>
 <tool>write</tool>
 <path>relative/or/absolute/path</path>
 <content>full file content here</content>
+Always include one complete <content> block. Use <content></content> only for an intentionally empty file.
 
 Read file (each line prefixed with its line number `N: content`; always re-read the same file immediately before <tool>update</tool>, then use only those fresh line numbers):
 <thought>reasoning</thought>
@@ -281,21 +285,45 @@ fn nearest_git_root(start: &std::path::Path) -> Option<std::path::PathBuf> {
 /// one is parsed into an [`LlmAction`].  The caller is responsible for executing them in
 /// sequence, stopping at the first "blocking" action (shell, question, final, …).
 pub fn parse_llm_response(text: &str) -> Result<(String, Vec<LlmAction>)> {
-    let thought = extract_last_tag(text, "thought").unwrap_or_default();
+    let (controls, calls) = split_response(text);
+    let last_control = |tag: &str| {
+        let prefix = format!("<{tag}>");
+        controls
+            .iter()
+            .rev()
+            .find(|s| s.starts_with(&prefix))
+            .and_then(|s| extract_last_tag(s, tag))
+    };
+    let thought = last_control("thought").unwrap_or_default();
+    let mut memory_actions: Vec<_> = controls
+        .iter()
+        .filter(|s| s.starts_with("<memory>"))
+        .filter_map(|s| extract_last_tag(s, "memory"))
+        .filter(|note| !note.is_empty())
+        .map(|note| LlmAction::Memory { note })
+        .collect();
 
-    // Collect memory actions first — they are non-blocking and may appear alongside any other tag.
-    let mut memory_actions = collect_memory_actions(text);
-
-    // These special tags are never wrapped in <tool>; handle them first.
-    if let Some(summary) = extract_last_tag(text, "final") {
+    // 写入操作和结束任务等互斥的控制标签混用时，不能静默跳过写入并报告成功。
+    if calls
+        .iter()
+        .any(|(tool, _)| matches!(*tool, "write" | "update"))
+        && controls.iter().any(|s| {
+            s.starts_with("<final>") || s.starts_with("<skill>") || s.starts_with("<create_mcp>")
+        })
+    {
+        return Err(anyhow!(
+            "send write or update separately from final, skill and create_mcp"
+        ));
+    }
+    if let Some(summary) = last_control("final") {
         memory_actions.push(LlmAction::Final { summary });
         return Ok((thought, memory_actions));
     }
-    if let Some(name) = extract_last_tag(text, "skill") {
+    if let Some(name) = last_control("skill") {
         memory_actions.push(LlmAction::Skill { name });
         return Ok((thought, memory_actions));
     }
-    if let Some(raw) = extract_last_tag(text, "create_mcp") {
+    if let Some(raw) = last_control("create_mcp") {
         let config: Value =
             serde_json::from_str(&raw).map_err(|e| anyhow!("invalid <create_mcp> JSON: {e}"))?;
         if !config.is_object() {
@@ -305,8 +333,7 @@ pub fn parse_llm_response(text: &str) -> Result<(String, Vec<LlmAction>)> {
         return Ok((thought, memory_actions));
     }
 
-    let mut calls = tool_calls(text).peekable();
-    if calls.peek().is_some() {
+    if !calls.is_empty() {
         let mut actions = memory_actions;
         for (tool, args) in calls {
             actions.push(parse_tool_action(args, tool)?);
@@ -315,7 +342,7 @@ pub fn parse_llm_response(text: &str) -> Result<(String, Vec<LlmAction>)> {
     }
 
     // Backward compatibility: bare <command> without a wrapping <tool>.
-    if let Some(command) = extract_last_tag(text, "command") {
+    if let Some(command) = last_control("command") {
         memory_actions.push(LlmAction::Shell { command });
         return Ok((thought, memory_actions));
     }
@@ -330,38 +357,38 @@ pub fn parse_llm_response(text: &str) -> Result<(String, Vec<LlmAction>)> {
     ))
 }
 
-/// Extract all `<memory>` tags from the response as non-blocking Memory actions.
-fn collect_memory_actions(text: &str) -> Vec<LlmAction> {
-    extract_all_tags(text, "memory")
-        .into_iter()
-        .map(|note| note.trim().to_string())
-        .filter(|note| !note.is_empty())
-        .map(|note| LlmAction::Memory { note })
-        .collect()
-}
-
-// 跳过正文和代码块中的工具示例，只用相邻调用之间的文本解析参数。
-fn tool_calls(text: &str) -> impl Iterator<Item = (&str, &str)> {
+// 只提取顶层控制标签和相邻工具之间的参数。写入正文中的协议示例不能变成新的动作。
+fn split_response(text: &str) -> (Vec<&str>, Vec<(&str, &str)>) {
     static TAGS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?s)<thought>.*?</thought>|<content>.*?</content>|<new_string>.*?</new_string>|",
-            r"<command>.*?</command>|<arguments>.*?</arguments>|<args>.*?</args>|",
+            r"(?s)(<thought>.*?</thought>|<memory>.*?</memory>|<final>.*?</final>|",
+            r"<skill>.*?</skill>|<create_mcp>.*?</create_mcp>|<command>.*?</command>)|",
+            r"<content>.*?(?:</content>|\z)|<new_string>.*?(?:</new_string>|\z)|",
+            r"<graph>.*?</graph>|<arguments>.*?</arguments>|<args>.*?</args>|",
+            r"<phase>.*?</phase>|<todo>.*?</todo>|<question>.*?</question>|<option>.*?</option>|",
+            r"<pattern>.*?</pattern>|<query>.*?</query>|<description>.*?</description>|",
             r"<plan>.*?</plan>|<prompt>.*?</prompt>|<tool>([^<]*)</tool>"
         ))
         .unwrap()
     });
-    let mut tags = TAGS
-        .captures_iter(text)
-        .filter_map(|caps| {
-            let name = caps.get(1)?.as_str().trim();
-            Some((name, caps.get(0)?))
-        })
-        .peekable();
-    std::iter::from_fn(move || {
-        let (name, tag) = tags.next()?;
-        let end = tags.peek().map_or(text.len(), |(_, next)| next.start());
-        Some((name, &text[tag.end()..end]))
-    })
+    let mut controls = Vec::new();
+    let mut calls = Vec::new();
+    let mut pending = None;
+    for caps in TAGS.captures_iter(text) {
+        if let Some(control) = caps.get(1) {
+            controls.push(control.as_str());
+        } else if let Some(name) = caps.get(2) {
+            let tag = caps.get(0).unwrap();
+            if let Some((tool, start)) = pending {
+                calls.push((tool, &text[start..tag.start()]));
+            }
+            pending = Some((name.as_str().trim(), tag.end()));
+        }
+    }
+    if let Some((tool, start)) = pending {
+        calls.push((tool, &text[start..]));
+    }
+    (controls, calls)
 }
 
 fn parse_tool_action(text: &str, tool: &str) -> Result<LlmAction> {
@@ -380,30 +407,7 @@ fn parse_tool_action(text: &str, tool: &str) -> Result<LlmAction> {
                 .ok_or_else(|| anyhow!("missing <phase> for phase tool call"))?;
             Ok(LlmAction::Phase { text })
         }
-        "update" => {
-            let path = extract_last_tag(text, "path")
-                .ok_or_else(|| anyhow!("missing <path> for update tool call"))?;
-            let line_start = extract_last_tag(text, "line_start")
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .ok_or_else(|| anyhow!("missing or invalid <line_start> for update tool call"))?;
-            let line_end = extract_last_tag(text, "line_end")
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .ok_or_else(|| anyhow!("missing or invalid <line_end> for update tool call"))?;
-            let new_string =
-                extract_last_tag_preserve_block(text, "new_string").unwrap_or_default();
-            Ok(LlmAction::UpdateFile {
-                path,
-                line_start,
-                line_end,
-                new_string,
-            })
-        }
-        "write" => {
-            let path = extract_last_tag(text, "path")
-                .ok_or_else(|| anyhow!("missing <path> for write tool call"))?;
-            let content = extract_last_tag_preserve_block(text, "content").unwrap_or_default();
-            Ok(LlmAction::WriteFile { path, content })
-        }
+        "update" | "write" => parse_file_edit(text, tool),
         "read" => {
             let path = extract_last_tag(text, "path")
                 .ok_or_else(|| anyhow!("missing <path> for read tool call"))?;
@@ -554,68 +558,98 @@ fn parse_tool_action(text: &str, tool: &str) -> Result<LlmAction> {
     }
 }
 
-fn extract_all_tags(text: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut results = Vec::new();
-    let mut pos = 0;
-    while let Some(start) = text[pos..].find(&open) {
-        let abs_start = pos + start + open.len();
-        let next_close = text[abs_start..].find(&close).map(|i| abs_start + i);
-        let next_open = text[abs_start..].find(&open).map(|i| abs_start + i);
-        match (next_close, next_open) {
-            // Malformed current tag (missing close) and a later sibling tag starts first.
-            // Skip this opening tag and resync at the next one instead of swallowing everything
-            // until a later closing tag.
-            (Some(close_pos), Some(open_pos)) if open_pos < close_pos => {
-                pos = open_pos;
-            }
-            (Some(close_pos), _) => {
-                results.push(text[abs_start..close_pos].trim().to_string());
-                pos = close_pos + close.len();
-            }
-            (None, _) => break,
-        }
-    }
-    results
-}
-
 fn extract_last_tag(text: &str, tag: &str) -> Option<String> {
-    extract_last_tag_raw(text, tag).map(|s| s.trim().to_string())
-}
-
-fn extract_last_tag_raw(text: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let end = text.rfind(&close)?;
     let head = &text[..end];
     let start = head.rfind(&open)? + open.len();
-    Some(head[start..].to_string())
+    Some(head[start..].trim().to_string())
 }
 
-/// Preserve leading indentation for code/file content blocks while still stripping
-/// the common wrapper newline introduced by pretty-printed XML tags.
-fn extract_last_tag_preserve_block(text: &str, tag: &str) -> Option<String> {
-    let mut s = extract_last_tag_raw(text, tag)?;
-    let had_leading_wrapper_newline = if s.starts_with("\r\n") {
-        s.drain(..2);
-        true
-    } else if s.starts_with('\n') {
-        s.drain(..1);
-        true
-    } else {
-        false
-    };
-
-    if had_leading_wrapper_newline {
-        if s.ends_with("\r\n") {
-            s.truncate(s.len().saturating_sub(2));
-        } else if s.ends_with('\n') {
-            s.pop();
+// 按完整字段消费参数，正文中的路径、行号等示例不能覆盖外层字段。
+fn parse_file_edit(args: &str, tool: &str) -> Result<LlmAction> {
+    let update = tool == "update";
+    let body_tag = if update { "new_string" } else { "content" };
+    let mut path = None;
+    let mut body = None;
+    let mut start = None;
+    let mut end = None;
+    let mut args = args.trim_start();
+    while !args.is_empty() {
+        let (tag, rest) = args
+            .strip_prefix('<')
+            .and_then(|s| s.split_once('>'))
+            .ok_or_else(|| anyhow!("malformed fields for {tool}"))?;
+        let slot = match tag {
+            "path" => Some(&mut path),
+            "line_start" if update => Some(&mut start),
+            "line_end" if update => Some(&mut end),
+            t if t == body_tag => Some(&mut body),
+            "memory" | "thought" => None,
+            _ => return Err(anyhow!("unexpected field for {tool}")),
+        };
+        let (value, tail) = rest
+            .split_once(&format!("</{tag}>"))
+            .ok_or_else(|| anyhow!("unclosed <{tag}> for {tool}"))?;
+        if let Some(slot) = slot {
+            if slot.is_some() || value.contains(&format!("<{tag}>")) {
+                return Err(anyhow!("duplicate <{tag}> for {tool}"));
+            }
+            *slot = Some(value);
         }
+        args = tail.trim_start();
     }
 
-    Some(s)
+    let path = path.unwrap_or_default().trim();
+    if path.contains(['<', '>'])
+        || path.chars().any(char::is_control)
+        || std::path::Path::new(path).file_name().is_none()
+    {
+        return Err(anyhow!("missing or invalid <path> for {tool}"));
+    }
+    let path = path.to_string();
+    let body = body.ok_or_else(|| anyhow!("missing <{body_tag}> for {tool}"))?;
+    let content = strip_wrapper_newline(body).to_string();
+    if !update {
+        return Ok(LlmAction::WriteFile { path, content });
+    }
+    let line_start = parse_line_number(start, "line_start")?;
+    let line_end = parse_line_number(end, "line_end")?;
+    if line_end < line_start {
+        return Err(anyhow!(
+            "<line_end> must be at least <line_start> for update"
+        ));
+    }
+    Ok(LlmAction::UpdateFile {
+        path,
+        line_start,
+        line_end,
+        new_string: content,
+    })
+}
+
+fn parse_line_number(value: Option<&str>, tag: &str) -> Result<usize> {
+    value
+        .map(str::trim)
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| anyhow!("missing or invalid <{tag}> for update"))
+}
+
+// 只去掉独立成行的标签带来的首尾换行，保留代码缩进。
+fn strip_wrapper_newline(body: &str) -> &str {
+    let Some(inner) = body
+        .strip_prefix("\r\n")
+        .or_else(|| body.strip_prefix('\n'))
+    else {
+        return body;
+    };
+    inner
+        .strip_suffix("\r\n")
+        .or_else(|| inner.strip_suffix('\n'))
+        .unwrap_or(inner)
 }
 
 #[cfg(test)]
@@ -718,6 +752,122 @@ mod tests {
         let (_, actions) = parse_llm_response(raw).unwrap();
         assert!(
             matches!(actions.as_slice(), [LlmAction::WriteFile { content, .. }] if content == "<tool>read</tool>")
+        );
+    }
+
+    #[test]
+    fn file_edits_require_one_complete_body() {
+        for (tool, tag, metadata) in [
+            ("write", "content", ""),
+            (
+                "update",
+                "new_string",
+                "<line_start>1</line_start><line_end>1</line_end>",
+            ),
+        ] {
+            let base = format!("<tool>{tool}</tool><path>secret-path</path>{metadata}");
+            for body in [
+                String::new(),
+                format!("<{tag}>secret-text"),
+                format!("</{tag}>"),
+                format!("<{tag}>secret-text<{tag}></{tag}>"),
+                format!("<{tag}>secret-text</{tag}><{tag}></{tag}>"),
+                format!("<{tag}>secret-text</{tag}></{tag}>"),
+                format!("<{tag}>secret-text</{tag}><path>second</path>"),
+                "<new_string></new_string><content></content>".to_string(),
+            ] {
+                let error = parse_llm_response(&format!("{base}{body}")).unwrap_err();
+                assert!(!error.to_string().contains("secret"));
+            }
+            let (_, actions) = parse_llm_response(&format!("{base}<{tag}></{tag}>")).unwrap();
+            assert!(
+                matches!(&actions[..], [LlmAction::WriteFile { content, .. }]
+                | [LlmAction::UpdateFile { new_string: content, .. }] if content.is_empty())
+            );
+        }
+    }
+
+    #[test]
+    fn file_edits_reject_malformed_targets_and_ranges() {
+        for path in ["", "  ", ".", "a\0b", "a\nb", "a<path>b", "a</path><path>b"] {
+            let raw = format!("<tool>write</tool><path>{path}</path><content>x</content>");
+            assert!(parse_llm_response(&raw).is_err());
+        }
+        for (start, end) in [
+            ("", "1"),
+            ("0", "1"),
+            ("1", "0"),
+            ("2", "1"),
+            ("-1", "1"),
+            ("1", "18446744073709551616"),
+            ("1</line_start><line_start>2", "3"),
+            ("1", "2</line_end><line_end>3"),
+        ] {
+            let raw = format!(
+                "<tool>update</tool><path>a</path><line_start>{start}</line_start>\
+                 <line_end>{end}</line_end><new_string>x</new_string>"
+            );
+            assert!(parse_llm_response(&raw).is_err());
+        }
+    }
+
+    #[test]
+    fn file_edits_treat_example_tags_as_literal_text() {
+        let examples = "<tool>read</tool><path>example</path><line_start>9</line_start>\
+                        <memory>sample</memory><final>done</final><skill>abc</skill>";
+        let raw = format!(
+            "<memory>keep</memory><tool>write</tool><path>a</path><content>{examples}</content>\
+             <tool>update</tool><path>b</path><line_start>1</line_start><line_end>2</line_end>\
+             <new_string>\r\n    {examples}\r\n</new_string>"
+        );
+        let (_, actions) = parse_llm_response(&raw).unwrap();
+        assert!(matches!(&actions[..], [
+            LlmAction::Memory { note },
+            LlmAction::WriteFile { path: a, content },
+            LlmAction::UpdateFile { path: b, line_start: 1, line_end: 2, new_string }
+        ] if note == "keep" && a == "a" && content == examples && b == "b"
+            && new_string == &format!("    {examples}")));
+    }
+
+    #[test]
+    fn incomplete_edits_cannot_borrow_the_next_tools_body() {
+        for prefix in [
+            "",
+            "<content>unfinished",
+            "<content>unfinished<final>done</final>",
+        ] {
+            let raw = format!(
+                "<tool>write</tool><path>a</path>{prefix}\
+                 <tool>write</tool><path>b</path><content>second</content>"
+            );
+            assert!(parse_llm_response(&raw).is_err());
+        }
+    }
+
+    #[test]
+    fn example_tags_do_not_break_other_tools() {
+        let command = "echo '<tool>write</tool><path>example</path><content><final>x</final>'";
+        let raw = format!(
+            "<tool>shell</tool><command>{command}</command>\
+             <tool>search</tool><pattern><content></pattern><path>a</path>\
+             <tool>read</tool><path>real</path><limit>2</limit>"
+        );
+        let (_, actions) = parse_llm_response(&raw).unwrap();
+        assert!(matches!(&actions[..], [
+            LlmAction::Shell { command: actual },
+            LlmAction::SearchFiles { pattern, .. },
+            LlmAction::ReadFile { path, limit: Some(2), .. }
+        ] if actual == command && pattern == "<content>" && path == "real"));
+    }
+
+    #[test]
+    fn edits_cannot_be_silently_skipped_by_final() {
+        let raw = "<tool>write</tool><path>a</path><content>x</content><final>done</final>";
+        assert!(parse_llm_response(raw).is_err());
+        let raw = "<final>example: <tool>write</tool><path>a</path><content>x</content></final>";
+        let (_, actions) = parse_llm_response(raw).unwrap();
+        assert!(
+            matches!(actions.as_slice(), [LlmAction::Final { summary }] if summary.contains("<content>x</content>"))
         );
     }
 
@@ -894,6 +1044,8 @@ mod tests {
             prompt.contains("always re-read the same file immediately before <tool>update</tool>")
         );
         assert!(prompt.contains("never reuse line numbers from an earlier read"));
+        assert!(prompt.contains("Before overwriting an existing file, use <tool>read</tool>"));
+        assert!(prompt.contains("version conflict, re-read the file"));
     }
 
     #[test]

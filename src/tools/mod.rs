@@ -1,4 +1,6 @@
+mod atomic_file;
 pub mod command;
+pub(crate) mod file_edits;
 pub mod glob;
 pub mod mcp;
 pub mod safety;

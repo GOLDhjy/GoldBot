@@ -5,6 +5,9 @@ mod glm;
 mod kimi;
 mod mimo;
 mod minimax;
+mod response;
+
+pub(crate) use response::is_incomplete_response;
 
 // ── Debug context logger ──────────────────────────────────────────────────────
 /// 若 `GOLDBOT_DEBUG_LOG` 非空，则将每次 LLM 调用前的完整消息列表追加写入
@@ -113,11 +116,12 @@ pub(crate) trait LlmProvider {
 #[derive(Default, Debug)]
 pub(crate) struct Utf8StreamDecoder {
     buf: Vec<u8>,
+    invalid: bool,
 }
 
 impl Utf8StreamDecoder {
     pub(crate) fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self::default()
     }
 
     /// 将新的网络分包字节追加并增量解码为有效 UTF-8 字符串追加到 target。
@@ -141,6 +145,7 @@ impl Utf8StreamDecoder {
                     }
                     match e.error_len() {
                         Some(err_len) => {
+                            self.invalid = true;
                             // 遇到明确非法的字节序列，替换为 Unicode 替换字符，跳过错误字节继续
                             target.push('\u{FFFD}');
                             self.buf.drain(..err_len);
@@ -158,6 +163,7 @@ impl Utf8StreamDecoder {
     /// 流结束时调用，将缓冲区中剩余的字节（若有不完整残留）以 lossy 方式刷入 target。
     pub(crate) fn finish(&mut self, target: &mut String) {
         if !self.buf.is_empty() {
+            self.invalid = true;
             target.push_str(&String::from_utf8_lossy(&self.buf));
             self.buf.clear();
         }
@@ -787,6 +793,7 @@ mod tests {
 
         decoder.decode_chunk(&chunk2, &mut out);
         decoder.finish(&mut out);
+        assert!(!decoder.invalid);
         // 拼接第二个分块后，汉字应完整重组，不产生任何乱码或替换符
         assert_eq!(out, "文件搜索、或其他终端操作。");
     }
@@ -815,6 +822,7 @@ mod tests {
         // 包含非法字节 0xFF 与有效 ASCII 'A'
         decoder.decode_chunk(&[0xFF, b'A'], &mut out);
         decoder.finish(&mut out);
+        assert!(decoder.invalid);
         assert_eq!(out, "\u{FFFD}A");
     }
 
@@ -827,6 +835,7 @@ mod tests {
         decoder.decode_chunk(&[0xE6, 0x88], &mut out);
         assert_eq!(out, "");
         decoder.finish(&mut out);
+        assert!(decoder.invalid);
         assert_eq!(out, "\u{FFFD}");
     }
 }

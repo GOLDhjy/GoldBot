@@ -25,6 +25,7 @@ pub enum BuiltinCommand {
     Help,
     Clear,
     Compact,
+    Undo,
     Memory,
     NoMemory,
     Session,
@@ -65,6 +66,11 @@ const BUILTIN_COMMANDS: &[(BuiltinCommand, &str, &str)] = &[
         BuiltinCommand::Thinking,
         "thinking",
         "切换原生 Thinking 模式（同 Tab）",
+    ),
+    (
+        BuiltinCommand::Undo,
+        "undo",
+        "预览并撤销本轮原生文件工具的修改",
     ),
 ];
 

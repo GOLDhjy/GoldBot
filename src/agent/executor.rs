@@ -9,11 +9,12 @@ use serde_json::Value;
 
 use crate::agent::dag::{DagConfig, build_dag_tree, execute as execute_dag};
 use crate::agent::plan::is_plan_echo;
-use crate::agent::provider::Message;
+use crate::agent::provider::{Message, is_incomplete_response};
 use crate::agent::react::parse_llm_response;
 use crate::agent::verification::{self, Verification};
 use crate::memory::Session;
 use crate::memory::project::ProjectStore;
+use crate::tools::file_edits::Edit;
 use crate::tools::safety::{RiskLevel, assess_command};
 use crate::tools::shell::{
     clear_running_shell_cancel_request, request_cancel_running_shell_commands,
@@ -33,6 +34,8 @@ const COMPLETION_RESERVE_MULTIPLIER: u32 = 3;
 
 pub(crate) const LLM_MAX_RETRIES: usize = 5;
 const LLM_RETRY_BASE_DELAY_MS: u64 = 500;
+pub(super) const MAX_INVALID_RESPONSE_RETRIES: usize = 2;
+pub(super) const RETRY_INSTRUCTION: &str = "上一条回复不完整或格式无效，未执行其中的操作。请重新生成一条完整的工具调用或 <final>。修改已有文件前先 read，写入必须包含闭合的 <content> 或 <new_string>。长文件请分段 update，不要用 Shell 绕过文件检查。";
 
 #[derive(Debug, Clone, Copy)]
 struct ContextBudget {
@@ -63,6 +66,8 @@ pub(crate) fn start_task(app: &mut App, screen: &mut Screen, task: String) {
     screen.reset_task_lines();
 
     app.task = task.clone();
+    app.file_edits = Default::default();
+    app.invalid_responses = 0;
     app.verification_failed = false;
     app.verification = Verification::new(&app.workspace);
 
@@ -115,6 +120,37 @@ pub(crate) fn start_task(app: &mut App, screen: &mut Screen, task: String) {
     emit_live_event(screen, &Event::UserTask { text: display });
 }
 
+fn retry_invalid_response(app: &mut App, screen: &mut Screen) {
+    app.invalid_responses += 1;
+    if app.invalid_responses <= MAX_INVALID_RESPONSE_RETRIES {
+        app.messages.push(Message::user(RETRY_INSTRUCTION));
+        app.needs_agent_executor = true;
+        screen.status = format!(
+            "回复不完整或格式无效，重新请求 {}/{}",
+            app.invalid_responses, MAX_INVALID_RESPONSE_RETRIES
+        )
+        .dark_yellow()
+        .to_string();
+        sync_context_budget(app, screen);
+        screen.refresh();
+        return;
+    }
+    app.needs_agent_executor = false;
+    if verification::repair_failed(app, screen) {
+        return;
+    }
+    let reason = "连续收到不完整或无效的模型回复，已停止重试，未执行这些回复中的操作。";
+    app.running = false;
+    screen.status.clear();
+    if app.headless {
+        app.headless_error = Some(reason.to_owned());
+        app.quit = true;
+    } else {
+        screen.emit(&[reason.to_owned()]);
+        screen.refresh();
+    }
+}
+
 pub(crate) fn process_llm_result(
     app: &mut App,
     screen: &mut Screen,
@@ -124,20 +160,16 @@ pub(crate) fn process_llm_result(
 
     let (response, usage) = match result {
         Ok((r, u)) => (r, u),
+        Err(e) if is_incomplete_response(&e) => {
+            return retry_invalid_response(app, screen);
+        }
         Err(e) => {
-            let msg = e.to_string();
             if verification::repair_failed(app, screen) {
                 return;
             }
-            // Empty-content errors are often transient; retry once automatically.
-            if msg.contains("empty content") {
-                let sym = crate::ui::symbols::Symbols::current();
-                screen.status = format!("{} API 返回空响应，自动重试{}", sym.warning, sym.ellipsis)
-                    .dark_yellow()
-                    .to_string();
-                screen.refresh();
-                app.needs_agent_executor = true;
-                return;
+            if app.headless {
+                app.headless_error = Some(format!("模型请求失败：{e}"));
+                app.quit = true;
             }
             let ev = Event::Thinking {
                 text: format!("[LLM error] {e}"),
@@ -154,26 +186,10 @@ pub(crate) fn process_llm_result(
     app.total_usage.completion_tokens += usage.completion_tokens;
     app.total_usage.total_tokens += usage.total_tokens;
 
-    let (_thought, actions) = match parse_llm_response(&response) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            app.messages.push(Message::assistant(response));
-            app.messages.push(Message::user(
-                "Your last response could not be parsed. Use one of:\n\
-                 <thought>…</thought><tool>shell</tool><command>…</command>\n\
-                 <thought>…</thought><tool>mcp_…</tool><arguments>{}</arguments>\n\
-                 <thought>…</thought><final>…</final>"
-                    .to_string(),
-            ));
-            screen.status = format!("↻ Retrying invalid response format: {e}")
-                .grey()
-                .to_string();
-            sync_context_budget(app, screen);
-            screen.refresh();
-            app.needs_agent_executor = true;
-            return;
-        }
+    let Ok((_, actions)) = parse_llm_response(&response) else {
+        return retry_invalid_response(app, screen);
     };
+    app.invalid_responses = 0;
 
     // 结构化 <thought> 不再写入持久事件，避免在工具调用前刷屏；
     // 但仍保留在 assistant 原始响应里回灌到下一轮上下文，维持轨迹完整性。
@@ -282,14 +298,19 @@ pub(crate) fn process_llm_result(
             } => {
                 plan_shown_without_followup = false;
                 had_non_blocking_only = false;
-                execute_update_file(app, screen, &path, line_start, line_end, &new_string);
+                let edit = Edit::Update {
+                    first: line_start,
+                    last: line_end,
+                    text: &new_string,
+                };
+                execute_edit(app, screen, &path, edit);
                 app.needs_agent_executor = true;
                 break 'actions;
             }
             LlmAction::WriteFile { path, content } => {
                 plan_shown_without_followup = false;
                 had_non_blocking_only = false;
-                execute_write_file(app, screen, &path, &content);
+                execute_edit(app, screen, &path, Edit::Write(&content));
                 app.needs_agent_executor = true;
                 break 'actions;
             }
@@ -440,6 +461,7 @@ pub(crate) fn process_llm_result(
                     app.backend.clone(),
                     app.base_prompt.clone(),
                     Arc::new(app.skills.clone()),
+                    app.file_edits.fork(),
                 );
                 dag_config.preloaded_skill_contexts = app.active_skill_contents.clone();
                 dag_config.cancel_flag = Some(Arc::clone(&app.dag_cancel_flag));
@@ -759,172 +781,64 @@ pub(crate) fn handle_shell_exec_result(
     screen.refresh();
 }
 
-pub(crate) fn execute_update_file(
-    app: &mut App,
-    screen: &mut Screen,
-    path: &str,
-    line_start: usize, // 1-based
-    line_end: usize,   // 1-based, inclusive
-    new_string: &str,
-) {
-    let call_ev = Event::ToolCall {
-        label: format!("Update({path})"),
-        command: path.to_string(),
+fn execute_edit(app: &mut App, screen: &mut Screen, path: &str, edit: Edit<'_>) {
+    let (label, summary) = match &edit {
+        Edit::Write(_) => ("Write".to_string(), format!("File written: {path}")),
+        Edit::Update { first, last, text } => (
+            format!("Update({path})"),
+            format!(
+                "File updated: lines {first}-{last} replaced (+{} -{})",
+                text.lines().count(),
+                last.saturating_sub(*first).saturating_add(1)
+            ),
+        ),
+    };
+    let call = Event::ToolCall {
+        label,
+        command: path.to_owned(),
         multiline: false,
     };
-    emit_live_event(screen, &call_ev);
-    app.task_events.push(call_ev);
+    emit_live_event(screen, &call);
+    app.task_events.push(call);
 
-    let abs_path = if std::path::Path::new(path).is_absolute() {
-        std::path::PathBuf::from(path)
-    } else {
-        app.workspace.join(path)
-    };
-
-    // 返回 (old_with_ctx, new_with_ctx, ctx_start, norm_new) 用于 diff
-    let result: Result<(String, String, usize, String), std::io::Error> = (|| {
-        let raw = std::fs::read_to_string(&abs_path)?;
-        let crlf = raw.contains("\r\n");
-        let content = if crlf {
-            raw.replace("\r\n", "\n")
-        } else {
-            raw.clone()
-        };
-        let mut lines: Vec<&str> = content.lines().collect();
-        let total = lines.len();
-
-        // 校验行号（1-based，允许 line_end == total+1 表示追加到末尾）
-        if line_start == 0 || line_start > total + 1 {
-            return Err(std::io::Error::other(format!(
-                "line_start={line_start} 超出文件范围（共 {total} 行）",
-            )));
-        }
-        if line_end < line_start || line_end > total {
-            return Err(std::io::Error::other(format!(
-                "line_end={line_end} 无效（line_start={line_start}，共 {total} 行）",
-            )));
-        }
-
-        let s = line_start - 1; // 转 0-based
-        let e = line_end; // lines[s..e]
-
-        // 旧内容（含前后 3 行上下文，用于 diff 显示）
-        let ctx = 3usize;
-        let ctx_start = s.saturating_sub(ctx);
-        let ctx_end = (e + ctx).min(total);
-        let old_content = lines[ctx_start..ctx_end].join("\n");
-
-        // 用新内容替换
-        let norm_new = new_string.replace("\r\n", "\n");
-        let new_lines: Vec<&str> = norm_new.lines().collect();
-
-        // 新内容（含相同上下文，用于 diff 显示）
-        let mut new_with_ctx: Vec<&str> = lines[ctx_start..s].to_vec();
-        new_with_ctx.extend(new_lines.iter().copied());
-        new_with_ctx.extend(lines[e..ctx_end].iter().copied());
-        let new_content_for_diff = new_with_ctx.join("\n");
-
-        lines.splice(s..e, new_lines.iter().copied());
-
-        let mut new_normalized = lines.join("\n");
-        // 保留原文件末尾换行
-        if content.ends_with('\n') {
-            new_normalized.push('\n');
-        }
-        let new_file_content = if crlf {
-            new_normalized.replace("\n", "\r\n")
-        } else {
-            new_normalized.clone()
-        };
-        if new_file_content != raw {
-            std::fs::write(&abs_path, new_file_content)?;
+    let abs_path = app.workspace.join(path);
+    match app.file_edits.apply(&abs_path, edit) {
+        Ok(Some(change)) => {
             app.verification.record_file(&app.workspace, &abs_path);
-        }
-        Ok((old_content, new_content_for_diff, ctx_start, norm_new))
-    })();
-
-    match result {
-        Ok((old_content, new_content_for_diff, ctx_start, norm_new)) => {
-            let diff_text = crate::tools::shell::render_unified_diff(
-                &old_content,
-                &new_content_for_diff,
-                ctx_start,
-            );
-            let _ = Session::current()
-                .append_diff_to_session(path, &[(path.to_string(), diff_text.clone())]);
-            let added = norm_new.lines().count();
-            let deleted = line_end - line_start + 1;
-            let llm_msg = format!(
-                "File updated: lines {line_start}-{line_end} replaced (+{added} -{deleted})\n{diff_text}"
-            );
-            // 格式化为 "Diff path:" 块，复用现有的背景色渲染逻辑
-            let mut tool_output = format!(
-                "Added {added} {}, removed {deleted} {}\nDiff {path}:\n",
-                if added == 1 { "line" } else { "lines" },
-                if deleted == 1 { "line" } else { "lines" }
-            );
-            for line in diff_text.lines() {
-                tool_output.push_str(&format!("  {line}\n"));
+            let before = change
+                .before
+                .as_deref()
+                .unwrap_or_default()
+                .replace("\r\n", "\n");
+            let after = change.after.replace("\r\n", "\n");
+            let diff = crate::tools::shell::render_unified_diff(&before, &after, 0);
+            let _ =
+                Session::current().append_diff_to_session(path, &[(path.to_owned(), diff.clone())]);
+            let mut display = format!("{summary}\nDiff {path}:\n");
+            for line in diff.lines() {
+                display.push_str(&format!("  {line}\n"));
             }
-            record_tool_result_with_display(app, screen, "Tool result:", 0, llm_msg, tool_output);
+            record_tool_result_with_display(
+                app,
+                screen,
+                "Tool result:",
+                0,
+                format!("{summary}\n{diff}"),
+                display,
+            );
         }
-        Err(e) => {
-            let output = format!("更新失败: {e}");
-            record_tool_result(app, screen, "Tool result:", 1, output);
-        }
+        Ok(None) => record_tool_result(app, screen, "Tool result:", 0, "文件内容未变"),
+        Err(e) => record_tool_result(
+            app,
+            screen,
+            "Tool result:",
+            1,
+            format!("文件修改失败：{e:#}"),
+        ),
     }
 }
 
-pub(crate) fn execute_write_file(app: &mut App, screen: &mut Screen, path: &str, content: &str) {
-    let call_ev = Event::ToolCall {
-        label: "Write".to_string(),
-        command: path.to_string(),
-        multiline: false,
-    };
-    emit_live_event(screen, &call_ev);
-    app.task_events.push(call_ev);
-
-    let abs_path = if std::path::Path::new(path).is_absolute() {
-        std::path::PathBuf::from(path)
-    } else {
-        app.workspace.join(path)
-    };
-
-    let result: Result<(String, String), std::io::Error> = (|| {
-        // 读取旧内容（文件不存在则视为空）
-        let old = std::fs::read_to_string(&abs_path).ok();
-        if let Some(parent) = abs_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if old.as_deref() != Some(content) {
-            std::fs::write(&abs_path, content)?;
-            app.verification.record_file(&app.workspace, &abs_path);
-        }
-        let old_content = old.unwrap_or_default().replace("\r\n", "\n");
-        let new_content = content.replace("\r\n", "\n");
-        Ok((old_content, new_content))
-    })();
-
-    match result {
-        Ok((old_content, new_content)) => {
-            let diff_text = crate::tools::shell::render_unified_diff(&old_content, &new_content, 0);
-            let _ = Session::current()
-                .append_diff_to_session(path, &[(path.to_string(), diff_text.clone())]);
-            let llm_msg = format!("File written: {path}\n{diff_text}");
-            let mut tool_output = format!("Write {path}:\n");
-            for line in diff_text.lines() {
-                tool_output.push_str(&format!("  {line}\n"));
-            }
-            record_tool_result_with_display(app, screen, "Tool result:", 0, llm_msg, tool_output);
-        }
-        Err(e) => {
-            let output = format!("写入失败: {e}");
-            record_tool_result(app, screen, "Tool result:", 1, output);
-        }
-    }
-}
-
-pub(crate) fn execute_read_file(
+fn execute_read_file(
     app: &mut App,
     screen: &mut Screen,
     path: &str,
@@ -932,7 +846,7 @@ pub(crate) fn execute_read_file(
     limit: Option<usize>,
 ) {
     let label = match (offset, limit) {
-        (Some(o), Some(l)) => format!("Read({path}:{o}-{})", o + l - 1),
+        (Some(o), Some(l)) => format!("Read({path}:{o}-{})", o.saturating_add(l.saturating_sub(1))),
         (Some(o), None) => format!("Read({path}:{o}-)"),
         _ => format!("Read({path})"),
     };
@@ -944,54 +858,12 @@ pub(crate) fn execute_read_file(
     emit_live_event(screen, &call_ev);
     app.task_events.push(call_ev);
 
-    let abs_path = if std::path::Path::new(path).is_absolute() {
-        std::path::PathBuf::from(path)
-    } else {
-        app.workspace.join(path)
-    };
-
-    let result: Result<String, std::io::Error> = (|| {
-        let raw = std::fs::read_to_string(&abs_path)?;
-        // Strip UTF-8 BOM and normalize to LF.
-        let content_owned = raw.trim_start_matches('\u{FEFF}').replace("\r\n", "\n");
-        let lines: Vec<&str> = content_owned.lines().collect();
-        let total = lines.len();
-
-        let start = offset.map(|o| o.saturating_sub(1)).unwrap_or(0);
-        let end = limit.map(|l| (start + l).min(total)).unwrap_or(total);
-        let start = start.min(total);
-
-        if start >= end && total > 0 {
-            return Ok("(empty range)\n".to_string());
-        }
-
-        // 行号宽度按文件总行数对齐
-        let num_width = total.to_string().len();
-        let mut body = String::new();
-        for (i, line) in lines[start..end].iter().enumerate() {
-            let lineno = start + i + 1;
-            body.push_str(&format!("{lineno:>num_width$}: {line}\n"));
-        }
-        if body.is_empty() {
-            body = "(empty file)\n".to_string();
-        }
-        if end < total {
-            body.push_str(&format!(
-                "... ({} more lines, use <offset>/<limit> to read further)\n",
-                total - end
-            ));
-        }
-        Ok(body)
-    })();
-
-    match result {
-        Ok(output) => {
-            record_tool_result(app, screen, "Tool result:", 0, output);
-        }
-        Err(e) => {
-            let output = format!("读取失败: {e}");
-            record_tool_result(app, screen, "Tool result:", 1, output);
-        }
+    match app
+        .file_edits
+        .read(&app.workspace.join(path), offset, limit)
+    {
+        Ok(output) => record_tool_result(app, screen, "Tool result:", 0, output),
+        Err(e) => record_tool_result(app, screen, "Tool result:", 1, format!("读取失败：{e:#}")),
     }
 }
 
@@ -1167,6 +1039,7 @@ pub(crate) fn execute_task(
         app.backend.clone(),
         app.base_prompt.clone(),
         Arc::new(app.skills.clone()),
+        app.file_edits.fork(),
     );
     dag_config.preloaded_skill_contexts = app.active_skill_contents.clone();
     dag_config.cancel_flag = Some(Arc::clone(&app.dag_cancel_flag));
@@ -1261,6 +1134,7 @@ pub(crate) fn finish(app: &mut App, screen: &mut Screen, summary: String) {
     let session_task = session_task_for_round(&app.task, &app.task_events).to_string();
 
     if !app.message_queue.is_empty() {
+        app.file_edits = Default::default();
         app.verification_failed = false;
         app.verification = Verification::new(&app.workspace);
         let _ = Session::current().append_to_session(&session_task, &summary);
@@ -2128,6 +2002,46 @@ mod tests {
     };
     use crate::agent::provider::Message;
     use crate::types::{Event, TodoItem, TodoStatus};
+
+    #[test]
+    fn truncated_edits_do_not_reach_disk_and_retries_stop() {
+        use std::fs;
+
+        let mut app = crate::App::new();
+        let mut screen = crate::ui::screen::Screen::new_headless().unwrap();
+        let root = std::env::temp_dir().join(format!("goldbot-truncated-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        app.workspace = root.clone();
+        app.running = true;
+        app.headless = true;
+        let path = root.join("sample.txt");
+        let original = "alpha\r\nbravo\r\ncharlie\r\n";
+        fs::write(&path, original).unwrap();
+        let send = |app: &mut crate::App, screen: &mut crate::ui::screen::Screen, text: &str| {
+            app.needs_agent_executor = false;
+            super::process_llm_result(app, screen, Ok((text.to_string(), Default::default())));
+        };
+        let read = "<tool>read</tool><path>sample.txt</path>";
+        let write = "<tool>write</tool><path>sample.txt</path><content>partial";
+        let update = "<tool>update</tool><path>sample.txt</path><line_start>2</line_start>\
+                      <line_end>2</line_end><new_string>partial";
+        for invalid in [write, update] {
+            send(&mut app, &mut screen, read);
+            assert_eq!(app.invalid_responses, 0);
+            send(&mut app, &mut screen, invalid);
+            assert_eq!(app.invalid_responses, 1);
+            assert!(app.needs_agent_executor && app.running);
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+            assert!(app.file_edits.undo_preview().unwrap().is_empty());
+        }
+        for _ in 0..super::MAX_INVALID_RESPONSE_RETRIES {
+            send(&mut app, &mut screen, write);
+        }
+        assert!(!app.needs_agent_executor && !app.running && app.quit);
+        assert!(app.headless_error.is_some());
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn parse_todo_json_roundtrip() {

@@ -145,6 +145,7 @@ pub(crate) struct Screen {
     pub task_rendered: Vec<String>,
     pub managed_lines: usize,
     pub confirm_selected: Option<usize>,
+    pub pending_undo: bool,
     pub input_focused: bool,
     /// When non-empty, the confirm menu renders these labels instead of the hardcoded Execute/Skip/Abort/Add Note.
     pub question_labels: Vec<String>,
@@ -195,6 +196,7 @@ impl Screen {
             task_rendered: Vec::new(),
             managed_lines: 2,
             confirm_selected: None,
+            pending_undo: false,
             input_focused: true,
             question_labels: Vec::new(),
             todo_items: Vec::new(),
@@ -227,6 +229,7 @@ impl Screen {
             task_rendered: Vec::new(),
             managed_lines: 2,
             confirm_selected: None,
+            pending_undo: false,
             input_focused: true,
             question_labels: Vec::new(),
             todo_items: Vec::new(),
@@ -319,7 +322,12 @@ impl Screen {
 
         if let Some(selected) = self.confirm_selected {
             let sym = Symbols::current();
-            let (labels, hint): (&[&str], String) = if self.question_labels.is_empty() {
+            let (labels, hint): (&[&str], String) = if self.pending_undo {
+                (
+                    &[],
+                    format!("{} ↑/↓ 选择，Enter 确认，Esc 取消", sym.prompt),
+                )
+            } else if self.question_labels.is_empty() {
                 (
                     &["Execute", "Skip", "Abort", "Add Note"],
                     format!("{} 直接输入补充说明，或 ↑/↓ 选择后 Enter", sym.prompt),

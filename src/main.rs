@@ -51,6 +51,8 @@ pub(crate) struct App {
     pub messages: Vec<Message>,
     pub task: String,
     pub steps_taken: usize,
+    pub invalid_responses: usize,
+    pub file_edits: tools::file_edits::FileEdits,
     pub verification: agent::verification::Verification,
     /// 只有用户显式传入 -y 才允许无交互执行项目自定义验证命令。
     pub explicit_yes: bool,
@@ -121,6 +123,7 @@ pub(crate) struct App {
     pub todo_items: Vec<crate::types::TodoItem>,
     /// True when launched with -p: auto-quit after task finishes, print final_summary to stdout.
     pub headless: bool,
+    pub headless_error: Option<String>,
     /// True when memory injection is enabled (-M/--memory flag or /memory command toggle).
     pub use_memory: bool,
 
@@ -266,6 +269,8 @@ impl App {
 
             task: String::new(),
             steps_taken: 0,
+            invalid_responses: 0,
+            file_edits: Default::default(),
             verification: Default::default(),
             explicit_yes: false,
             verification_failed: false,
@@ -316,6 +321,7 @@ impl App {
             todo_items: Vec::new(),
             backend,
             headless: false,
+            headless_error: None,
             use_memory: false,
             task_display_override: None,
             at_file: AtFilePickerState::default(),
@@ -452,6 +458,9 @@ async fn main() -> anyhow::Result<()> {
     }
     // headless 模式：直接把最终答案打印到 stdout
     if app.headless {
+        if let Some(error) = app.headless_error {
+            anyhow::bail!(error);
+        }
         if let Some(summary) = &app.final_summary {
             println!("{summary}");
         }

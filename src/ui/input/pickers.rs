@@ -304,6 +304,52 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
     }
 }
 
+fn preview_undo(app: &mut App, screen: &mut Screen) {
+    if app.running
+        || app.llm_calling
+        || app.shell_task_running
+        || app.dag_task_running
+        || app.mode != crate::types::Mode::Normal
+    {
+        screen.emit(&["  请等待当前任务结束后再撤销。".to_string()]);
+        return;
+    }
+    let files = match app.file_edits.undo_preview() {
+        Ok(files) if files.is_empty() => {
+            screen.emit(&["  本轮没有可撤销的原生文件修改。".to_string()]);
+            return;
+        }
+        Ok(files) => files,
+        Err(e) => {
+            screen.emit(&[format!("  无法预览撤销，{e}")]);
+            return;
+        }
+    };
+    let mut lines = vec![format!(
+        "  /undo 将撤销 {} 个文件的修改，仅限本轮 write 和 update。",
+        files.len()
+    )];
+    let root = app
+        .workspace
+        .canonicalize()
+        .unwrap_or_else(|_| app.workspace.clone());
+    for (path, created) in files {
+        let action = if created {
+            "删除新文件"
+        } else {
+            "恢复原文"
+        };
+        let display = path.strip_prefix(&root).unwrap_or(&path);
+        lines.push(format!("    {action}  {}", display.display()));
+    }
+    screen.emit(&lines);
+    screen.pending_undo = true;
+    screen.question_labels = vec!["取消".to_string(), "确认撤销".to_string()];
+    screen.confirm_selected = Some(0);
+    screen.input_focused = false;
+    screen.refresh();
+}
+
 pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: BuiltinCommand) {
     match cmd {
         BuiltinCommand::Help => {
@@ -320,11 +366,12 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 "    /              打开命令选择器".to_string(),
                 "    GE <目标>       进入 Golden Experience 督导模式".to_string(),
                 String::new(),
-                "  内置命令：/help  /clear  /compact  /memory  /nomemory  /thinking  /skills  /mcp  /status"
+                "  内置命令：/help  /clear  /compact  /undo  /memory  /nomemory  /thinking  /skills  /mcp  /status"
                     .to_string(),
             ]);
         }
         BuiltinCommand::Clear => {
+            app.file_edits = Default::default();
             app.verification = Default::default();
             let clear_session_error = Session::current().clear_current_session().err();
             app.messages.truncate(1);
@@ -352,6 +399,7 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 screen.emit(&[format!("  /clear: 清理当前 session 失败：{err}")]);
             }
         }
+        BuiltinCommand::Undo => preview_undo(app, screen),
         BuiltinCommand::Compact => {
             if app.pending_manual_compact {
                 screen.emit(&["  /compact: 已在排队，等待当前步骤结束后执行。".to_string()]);
@@ -795,6 +843,29 @@ mod tests {
     use crate::agent::provider::Message;
     use crate::tools::command::BuiltinCommand;
     use crate::ui::screen::Screen;
+
+    #[test]
+    fn undo_previews_files_and_requires_explicit_confirmation() {
+        use crate::tools::file_edits::Edit;
+        use crate::ui::input::handle_key;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().unwrap();
+        let file = std::env::temp_dir().join(format!("goldbot-undo-{}.txt", std::process::id()));
+        app.file_edits.apply(&file, Edit::Write("example")).unwrap();
+        for cancel in [KeyCode::Enter, KeyCode::Esc] {
+            dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Undo);
+            assert!(screen.pending_undo && file.exists());
+            handle_key(&mut app, &mut screen, cancel, KeyModifiers::NONE);
+            assert!(!screen.pending_undo && file.exists());
+        }
+        dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Undo);
+        handle_key(&mut app, &mut screen, KeyCode::Down, KeyModifiers::NONE);
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!screen.pending_undo && !file.exists());
+        assert!(app.messages.last().unwrap().content.contains("/undo"));
+    }
 
     #[test]
     fn compact_command_queues_manual_compaction() {

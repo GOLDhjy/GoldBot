@@ -269,6 +269,7 @@ impl Session {
 
     fn reset_app_for_restore(&self, app: &mut App, screen: &mut Screen) {
         app.verification = Default::default();
+        app.file_edits = Default::default();
         app.task.clear();
         app.steps_taken = 0;
         app.running = false;
@@ -311,6 +312,7 @@ impl Session {
     }
 
     fn reset_screen_for_restore(screen: &mut Screen) {
+        screen.pending_undo = false;
         screen.question_labels.clear();
         screen.confirm_selected = None;
         screen.todo_items.clear();

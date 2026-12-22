@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::agent::provider::{LlmBackend, Message, Role};
+use crate::agent::executor::{MAX_INVALID_RESPONSE_RETRIES, RETRY_INSTRUCTION};
+use crate::agent::provider::{LlmBackend, Message, is_incomplete_response};
 use crate::agent::react::parse_llm_response;
 use crate::agent::roles::{BuiltinRole, build_sub_agent_prompt};
 use crate::agent::sub_agent::{
     InputMerge, NodeId, OutputMerge, SubAgentIdGen, SubAgentResult, SubAgentStatus, TaskGraph,
     TaskNode,
 };
+use crate::tools::file_edits::{Edit, FileEdits};
 use crate::tools::skills::{Skill, skill_tool_result};
 
 const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
@@ -29,6 +31,7 @@ pub struct NodeProgress {
 
 #[derive(Clone)]
 pub struct DagConfig {
+    file_edits: FileEdits,
     pub http_client: reqwest::Client,
     pub backend: LlmBackend,
     pub base_system_prompt: String,
@@ -49,8 +52,10 @@ impl DagConfig {
         backend: LlmBackend,
         base_system_prompt: String,
         skills: Arc<Vec<Skill>>,
+        file_edits: FileEdits,
     ) -> Self {
         Self {
+            file_edits,
             http_client,
             backend,
             base_system_prompt,
@@ -256,7 +261,9 @@ async fn run_subagent_worker(
         .unwrap_or_else(|| config.backend.clone());
 
     let mut output = String::new();
-    let mut status = SubAgentStatus::Completed;
+    let mut status = SubAgentStatus::Failed("达到步数上限，未收到完整的最终答复".into());
+    let mut invalid_responses = 0;
+    let files = Arc::new(Mutex::new(config.file_edits));
 
     'react_loop: for _step in 0..config.max_steps {
         if cancel_flag
@@ -276,99 +283,101 @@ async fn run_subagent_worker(
             .chat_stream_with(&config.http_client, &messages, false, |_| {}, |_| {})
             .await;
 
-        match llm_result {
-            Ok((response, _usage)) => {
-                messages.push(Message::assistant(&response));
-                match parse_llm_response(&response) {
-                    Ok((_text, actions)) => {
-                        let mut found_final = false;
-                        for action in actions {
-                            let tool_result = match action {
-                                crate::types::LlmAction::Final { summary } => {
-                                    output = summary;
-                                    found_final = true;
-                                    break;
-                                }
-                                crate::types::LlmAction::Shell { command } => {
-                                    tokio::task::spawn_blocking(move || {
-                                        execute_shell_command(command)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|_| "[Shell: task panicked]".to_string())
-                                }
-                                crate::types::LlmAction::ReadFile {
-                                    path,
-                                    offset,
-                                    limit,
-                                } => tokio::task::spawn_blocking(move || {
-                                    execute_read(&path, offset, limit)
-                                })
-                                .await
-                                .unwrap_or_else(|_| "[Read: task panicked]".to_string()),
-                                crate::types::LlmAction::WriteFile { path, content } => {
-                                    tokio::task::spawn_blocking(move || {
-                                        execute_write(&path, &content)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|_| "[Write: task panicked]".to_string())
-                                }
-                                crate::types::LlmAction::UpdateFile {
-                                    path,
-                                    line_start,
-                                    line_end,
-                                    new_string,
-                                } => tokio::task::spawn_blocking(move || {
-                                    execute_update(&path, line_start, line_end, &new_string)
-                                })
-                                .await
-                                .unwrap_or_else(|_| "[Update: task panicked]".to_string()),
-                                crate::types::LlmAction::SearchFiles { pattern, path } => {
-                                    tokio::task::spawn_blocking(move || {
-                                        execute_search(&pattern, &path)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|_| "[Search: task panicked]".to_string())
-                                }
-                                crate::types::LlmAction::GlobFiles { pattern, path } => {
-                                    tokio::task::spawn_blocking(move || {
-                                        execute_glob(&pattern, &path)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|_| "[Glob: task panicked]".to_string())
-                                }
-                                crate::types::LlmAction::WebSearch { query } => {
-                                    crate::tools::web_search::search(&config.http_client, &query)
-                                        .await
-                                        .unwrap_or_else(|e| format!("[Web search error: {e}]"))
-                                }
-                                crate::types::LlmAction::Skill { name } => {
-                                    skill_tool_result(config.skills.as_ref(), &name)
-                                }
-                                _ => "[Action not supported in SubAgent]".to_string(),
-                            };
-                            messages.push(Message::user(&tool_result));
-                        }
-                        if found_final {
-                            break 'react_loop;
-                        }
-                    }
-                    Err(e) => messages.push(Message::user(format!("[Parse error: {e}]"))),
-                }
-            }
+        let parsed = match llm_result {
+            Ok((response, _)) => parse_llm_response(&response)
+                .ok()
+                .map(|(_, actions)| (response, actions)),
+            Err(e) if is_incomplete_response(&e) => None,
             Err(e) => {
                 status = SubAgentStatus::Failed(format!("LLM error: {e}"));
+                break;
+            }
+        };
+        let Some((response, actions)) = parsed else {
+            invalid_responses += 1;
+            if invalid_responses > MAX_INVALID_RESPONSE_RETRIES {
+                status = SubAgentStatus::Failed("连续收到不完整或无效的模型回复".into());
+                break;
+            }
+            messages.push(Message::user(RETRY_INSTRUCTION));
+            continue;
+        };
+        invalid_responses = 0;
+        messages.push(Message::assistant(response));
+        for action in actions {
+            // 模型必须先看到 read 的返回值，下一次回复才可基于该版本改写。
+            let reading = matches!(action, crate::types::LlmAction::ReadFile { .. });
+            let tool_result = match action {
+                crate::types::LlmAction::Final { summary } => {
+                    output = summary;
+                    status = SubAgentStatus::Completed;
+                    break 'react_loop;
+                }
+                crate::types::LlmAction::Shell { command } => {
+                    tokio::task::spawn_blocking(move || execute_shell_command(command))
+                        .await
+                        .unwrap_or_else(|_| "[Shell: task panicked]".to_string())
+                }
+                crate::types::LlmAction::ReadFile {
+                    path,
+                    offset,
+                    limit,
+                } => file_tool(&files, move |f| f.read(path.as_ref(), offset, limit)).await,
+                crate::types::LlmAction::WriteFile { path, content } => {
+                    file_tool(&files, move |f| {
+                        f.apply(path.as_ref(), Edit::Write(&content))?;
+                        Ok(format!("[File written: {path}]"))
+                    })
+                    .await
+                }
+                crate::types::LlmAction::UpdateFile {
+                    path,
+                    line_start,
+                    line_end,
+                    new_string,
+                } => {
+                    file_tool(&files, move |f| {
+                        let edit = Edit::Update {
+                            first: line_start,
+                            last: line_end,
+                            text: &new_string,
+                        };
+                        f.apply(path.as_ref(), edit)?;
+                        Ok(format!(
+                            "[Updated {path}: lines {line_start}-{line_end} replaced]"
+                        ))
+                    })
+                    .await
+                }
+                crate::types::LlmAction::SearchFiles { pattern, path } => {
+                    tokio::task::spawn_blocking(move || execute_search(&pattern, &path))
+                        .await
+                        .unwrap_or_else(|_| "[Search: task panicked]".to_string())
+                }
+                crate::types::LlmAction::GlobFiles { pattern, path } => {
+                    tokio::task::spawn_blocking(move || execute_glob(&pattern, &path))
+                        .await
+                        .unwrap_or_else(|_| "[Glob: task panicked]".to_string())
+                }
+                crate::types::LlmAction::WebSearch { query } => {
+                    crate::tools::web_search::search(&config.http_client, &query)
+                        .await
+                        .unwrap_or_else(|e| format!("[Web search error: {e}]"))
+                }
+                crate::types::LlmAction::Skill { name } => {
+                    skill_tool_result(config.skills.as_ref(), &name)
+                }
+                _ => "[Action not supported in SubAgent]".to_string(),
+            };
+            messages.push(Message::user(&tool_result));
+            if reading {
                 break;
             }
         }
     }
 
-    if matches!(status, SubAgentStatus::Completed) && output.is_empty() {
-        output = messages
-            .iter()
-            .rev()
-            .find(|m| matches!(m.role, Role::Assistant))
-            .map(|m| m.content.clone())
-            .unwrap_or_else(|| "[No output]".to_string());
+    if let SubAgentStatus::Failed(reason) = &status {
+        output = format!("[SubAgent failed: {reason}]");
     }
 
     let elapsed = started_at.elapsed();
@@ -415,38 +424,18 @@ fn execute_shell_command(command: String) -> String {
     }
 }
 
-fn execute_read(path: &str, offset: Option<usize>, limit: Option<usize>) -> String {
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            let lines: Vec<&str> = content.lines().collect();
-            let total = lines.len();
-            let start = offset.map(|o| o.saturating_sub(1)).unwrap_or(0).min(total);
-            let end = limit.map(|l| (start + l).min(total)).unwrap_or(total);
-            let num_width = total.to_string().len().max(1);
-            let body: String = lines[start..end]
-                .iter()
-                .enumerate()
-                .map(|(i, l)| format!("{:>num_width$}: {l}", start + i + 1))
-                .collect::<Vec<_>>()
-                .join("\n");
-            if end < total {
-                format!("{body}\n... ({} more lines)", total - end)
-            } else {
-                body
-            }
-        }
-        Err(e) => format!("[Read error: {e}]"),
-    }
-}
-
-fn execute_write(path: &str, content: &str) -> String {
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::write(path, content) {
-        Ok(()) => format!("[File written: {path}]"),
-        Err(e) => format!("[Write error: {e}]"),
-    }
+async fn file_tool(
+    files: &Arc<Mutex<FileEdits>>,
+    action: impl FnOnce(&mut FileEdits) -> Result<String> + Send + 'static,
+) -> String {
+    let files = Arc::clone(files);
+    tokio::task::spawn_blocking(move || {
+        let mut files = files.lock().map_err(|_| anyhow!("文件读取记录不可用"))?;
+        action(&mut files)
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow!("文件任务异常结束")))
+    .unwrap_or_else(|e| format!("[File error: {e:#}]"))
 }
 
 fn execute_search(pattern: &str, path: &str) -> String {
@@ -524,40 +513,6 @@ fn execute_glob(pattern: &str, path: &str) -> String {
     match crate::tools::glob::glob_files(pattern, path) {
         Ok(result) => result.output,
         Err(e) => format!("[Glob error: {e}]"),
-    }
-}
-
-fn execute_update(path: &str, line_start: usize, line_end: usize, new_string: &str) -> String {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => return format!("[Update error: {}]", e),
-    };
-    let crlf = content.contains("\r\n");
-    let normalized = content.replace("\r\n", "\n");
-    let mut lines: Vec<&str> = normalized.lines().collect();
-    let total = lines.len();
-    if line_start == 0 || line_start > total + 1 || line_end < line_start || line_end > total {
-        return format!(
-            "[Update error: invalid range {line_start}-{line_end}, file has {total} lines]"
-        );
-    }
-    let s = line_start - 1;
-    let e = line_end;
-    let norm_new = new_string.replace("\r\n", "\n");
-    let new_lines: Vec<&str> = norm_new.lines().collect();
-    lines.splice(s..e, new_lines.iter().copied());
-    let mut result = lines.join("\n");
-    if normalized.ends_with('\n') {
-        result.push('\n');
-    }
-    let final_content = if crlf {
-        result.replace("\n", "\r\n")
-    } else {
-        result
-    };
-    match std::fs::write(path, final_content) {
-        Ok(()) => format!("[Updated {path}: lines {line_start}-{line_end} replaced]"),
-        Err(e) => format!("[Update write error: {}]", e),
     }
 }
 
