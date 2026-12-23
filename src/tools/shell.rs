@@ -273,6 +273,48 @@ enum ShellExit {
     TimedOut,
 }
 
+// Windows PowerShell 5.1 会把 2>&1 捕获的原生进度输出也计为错误。
+// 只修正最后一条管道的原生输出。显式错误策略可能让下游错误不进 $Error，保留失败状态。
+#[cfg(windows)]
+const POWERSHELL_EXIT: &str = r#"
+if (-not $?) {
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    if ($PSVersionTable.PSVersion.Major -eq 5 -and $LASTEXITCODE -eq 0 -and $Error.Count -and
+        !($Error.FullyQualifiedErrorId -notmatch '^NativeCommandError(Message)?$')) {
+        $last = $MyInvocation.MyCommand.ScriptBlock.Ast.EndBlock.Statements[-2].Extent
+        $source = $Error[0].InvocationInfo
+        if ($last.Text -match '2>&1' -and $last.Text -notmatch '-(ea|erroraction)\b' -and
+            $ErrorActionPreference -ne 'Ignore' -and
+            $source.ScriptLineNumber -eq $last.StartLineNumber -and
+            $source.OffsetInLine -eq $last.StartColumnNumber) { exit 0 }
+    }
+    exit 1
+}"#;
+
+fn spawn_shell(root: &Path, cmd: &str) -> std::io::Result<Child> {
+    let spawn = |command: &mut Command| {
+        command
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        spawn_process_group(command)
+    };
+    #[cfg(windows)]
+    {
+        // 优先使用能正确处理原生 stderr 的 PowerShell 7，仅在程序不存在时回退，绝不重放命令。
+        let script = format!("{cmd}{POWERSHELL_EXIT}");
+        let run =
+            |shell: &str| spawn(Command::new(shell).args(["-NoProfile", "-Command", &script]));
+        match run("pwsh") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => run("powershell"),
+            result => result,
+        }
+    }
+    #[cfg(not(windows))]
+    spawn(Command::new("bash").args(["-lc", cmd]))
+}
+
 fn execute_shell(
     root: &Path,
     cmd: &str,
@@ -283,29 +325,7 @@ fn execute_shell(
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Ok((ShellExit::Canceled, String::new()));
     }
-    let mut command = if cfg!(target_os = "windows") {
-        let mut shell = Command::new("powershell");
-        shell.args(["-NoProfile", "-Command"]);
-        if capture == Capture::Tail {
-            // Windows PowerShell 默认把原生命令的所有非零退出码统一为 1。
-            shell.arg(format!(
-                "{cmd}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}; exit 1 }}"
-            ));
-        } else {
-            shell.arg(cmd);
-        }
-        shell
-    } else {
-        let mut shell = Command::new("bash");
-        shell.args(["-lc", cmd]);
-        shell
-    };
-    command
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = spawn_process_group(&mut command)?;
+    let mut child = spawn_shell(root, cmd)?;
 
     let stdout = drain_pipe(child.stdout.take().unwrap(), capture);
     let stderr = drain_pipe(child.stderr.take().unwrap(), capture);
@@ -490,21 +510,19 @@ fn extract_git_target<'a>(tokens: &'a [&'a str]) -> Option<&'a str> {
 }
 
 fn absolutize_target_for_display(target: &str) -> String {
-    if target == "." {
-        return std::env::current_dir()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| ".".to_string());
-    }
     let path = expand_tilde(target).unwrap_or_else(|| PathBuf::from(target));
     let abs = if path.is_absolute() {
         path
     } else {
         match std::env::current_dir() {
+            Ok(cwd) if target == "." => cwd,
             Ok(cwd) => cwd.join(&path),
             Err(_) => path,
         }
     };
-    abs.to_string_lossy().replace('\\', "/")
+    crate::paths::display_path(&abs)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn expand_tilde(target: &str) -> Option<PathBuf> {
@@ -972,6 +990,49 @@ mod tests {
         assert!(result.output.len() <= MAX_OUTPUT_CHARS + 32);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn redirected_native_progress_does_not_fail_an_otherwise_successful_pipeline() {
+        let command = r#"Write-Output 'start'; cmd.exe /d /c "echo progress 1>&2 & exit /b 0" 2>&1 | Select-Object -Last 40 | Out-String"#;
+        let (status, output) = super::execute_shell(
+            Path::new("."),
+            command,
+            Duration::from_secs(10),
+            Capture::Head,
+            None,
+        )
+        .unwrap();
+        assert_eq!(status, super::ShellExit::Exited(0));
+        assert!(output.contains("progress"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_powershell_preserves_errors_after_redirected_progress() {
+        let progress = r#"cmd.exe /d /c "echo progress 1>&2 & exit /b 0" 2>&1 | Out-String"#;
+        for (command, expected) in [
+            (progress.to_string(), 0),
+            (progress.replace("/b 0", "/b 23"), 23),
+            (format!("{progress}; Write-Error 'failed'"), 1),
+            (format!("{progress} | Get-Item -ErrorAction Ignore"), 1),
+            (
+                format!("{progress}; Get-Item ./no-such-path -ErrorAction Ignore"),
+                1,
+            ),
+            (format!("{progress}; exit 17"), 17),
+        ] {
+            let result = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("{command}{}", super::POWERSHELL_EXIT),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(expected), "{command}");
+        }
+    }
+
     #[test]
     fn shell_drains_both_pipes_beyond_capture_limit() {
         let cmd = if cfg!(windows) {
@@ -1014,5 +1075,18 @@ mod tests {
     fn classify_any_command_is_bash() {
         let intent = classify_command("git status");
         assert_eq!(intent.kind, OperationKind::Bash);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_target_drops_windows_verbatim_prefix() {
+        assert_eq!(
+            super::absolutize_target_for_display(r"\\?\E:\GoldBot\src"),
+            "E:/GoldBot/src"
+        );
+        assert_eq!(
+            super::absolutize_target_for_display(r"\\?\UNC\server\share"),
+            "//server/share"
+        );
     }
 }

@@ -673,58 +673,75 @@ pub(crate) struct FsChangeSummary {
     pub deleted: Vec<String>,
 }
 
-fn compact_tool_result_lines(exit_code: i32, output: &str) -> Vec<String> {
-    let mut summary = Vec::new();
+/// 只在命令输出中寻找诊断，避免把变更预览里的源码当成报错。
+fn failure_diagnostic(output: &str) -> Option<&str> {
+    let mut fallback = None;
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if line == "Filesystem changes:" {
+            break;
+        }
+        // PowerShell 可能先打印正常进度，再给出错误标识，后面还可能有编译器诊断。
+        if fallback.is_none() || line.starts_with("+ FullyQualifiedErrorId") {
+            fallback = Some(line);
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error:") || lower.contains("error[") || lower.starts_with("fatal:") {
+            return Some(line);
+        }
+    }
+    fallback
+}
+
+fn compact_tool_result_lines(exit_code: i32, mut output: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let corner = Symbols::current().corner;
+    if exit_code != 0 {
+        // 超时和取消信息在文件预览之后，提取后避免再次作为 diff 内容显示。
+        let status = output.lines().next_back().filter(|line| {
+            line.starts_with("[command timed out after ") || *line == "[command canceled by user]"
+        });
+        if let Some(line) = status {
+            output = output.trim_end().strip_suffix(line).unwrap_or(output);
+        }
+        let detail = status
+            .or_else(|| failure_diagnostic(output))
+            .map(|line| format!("  {}", shorten_text(line, 110)))
+            .unwrap_or_default();
+        result.push(
+            format!("    {corner} exit={exit_code}{detail}")
+                .red()
+                .to_string(),
+        );
+    }
+
+    // 即使命令失败，已经发生的文件变更仍按正常颜色显示。
     if let Some(fs) = parse_fs_changes(output) {
-        if !fs.created.is_empty() {
-            summary.push(format!(
-                "    {} created: {}",
-                crate::ui::symbols::Symbols::current().corner,
-                summarize_paths(&fs.created)
-            ));
-        }
-        if !fs.updated.is_empty() {
-            summary.push(format!(
-                "    {} updated: {}",
-                crate::ui::symbols::Symbols::current().corner,
-                summarize_paths(&fs.updated)
-            ));
-        }
-        if !fs.deleted.is_empty() {
-            summary.push(format!(
-                "    {} deleted: {}",
-                crate::ui::symbols::Symbols::current().corner,
-                summarize_paths(&fs.deleted)
-            ));
-        }
-    }
-
-    if summary.is_empty() {
-        if let Some(line) = first_non_empty_line(output) {
-            summary.push(format!(
-                "    {} {}",
-                crate::ui::symbols::Symbols::current().corner,
-                shorten_text(line, 110)
-            ));
-        } else {
-            summary.push(format!(
-                "    {} (no output)",
-                crate::ui::symbols::Symbols::current().corner
-            ));
-        }
-    }
-
-    // Summary lines: colored by exit code.
-    let mut result: Vec<String> = summary
-        .into_iter()
-        .map(|line| {
-            if exit_code == 0 {
-                line.grey().to_string()
-            } else {
-                line.red().to_string()
+        for (label, paths) in [
+            ("created", fs.created),
+            ("updated", fs.updated),
+            ("deleted", fs.deleted),
+        ] {
+            if !paths.is_empty() {
+                result.push(
+                    format!("    {corner} {label}: {}", summarize_paths(&paths))
+                        .grey()
+                        .to_string(),
+                );
             }
-        })
-        .collect();
+        }
+    }
+    if result.is_empty() {
+        let line = first_non_empty_line(output).unwrap_or("(no output)");
+        result.push(
+            format!("    {corner} {}", shorten_text(line, 110))
+                .grey()
+                .to_string(),
+        );
+    }
 
     // Append diff blocks with per-line coloring (red/green).
     // render_unified_diff already caps at MAX_DIFF_LINES, so no second limit needed.
@@ -826,7 +843,9 @@ fn absolutize_path_for_display(path: &str) -> String {
             .map(|cwd| cwd.join(p))
             .unwrap_or_else(|_| p.to_path_buf())
     };
-    abs.to_string_lossy().replace('\\', "/")
+    crate::paths::display_path(&abs)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 pub(crate) fn first_non_empty_line(output: &str) -> Option<&str> {
@@ -1038,6 +1057,75 @@ mod tests {
         );
         assert!(lines.iter().any(|l| l.contains("-old line")));
         assert!(lines.iter().any(|l| l.contains("+new line")));
+    }
+
+    #[test]
+    fn compact_failure_keeps_diagnostic_separate_from_file_changes() {
+        let output = concat!(
+            "fmt exit: 0\n+ FullyQualifiedErrorId : NativeCommandError\n",
+            "error[E0308]: mismatch\nFilesystem changes:\n  updated (1)\n    ~ src/main.rs"
+        );
+        let failed = compact_tool_result_lines(1, output);
+        let succeeded = compact_tool_result_lines(0, output);
+        assert_eq!(failed.len(), 2);
+        assert!(failed[0].contains("exit=1"));
+        assert!(failed[0].contains("error[E0308]: mismatch"));
+        assert!(failed[1].contains("updated:"));
+        assert!(failed[1].contains("src/main.rs"));
+        assert_eq!(&failed[1..], succeeded.as_slice());
+    }
+
+    #[test]
+    fn compact_result_without_changes_stays_on_one_line() {
+        let failed = compact_tool_result_lines(127, "\ncommand not found\nmore details");
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].contains("exit=127"));
+        assert!(failed[0].contains("command not found"));
+        let succeeded = compact_tool_result_lines(0, "");
+        assert_eq!(succeeded.len(), 1);
+        assert!(succeeded[0].contains("(no output)"));
+    }
+
+    #[test]
+    fn compact_failure_ignores_errors_inside_file_preview() {
+        let changes =
+            "Filesystem changes:\n  created (1)\n    + a.txt\nPreview a.txt:\n  error: example";
+        let output =
+            format!("fmt exit: 0\n+ FullyQualifiedErrorId : NativeCommandError\n{changes}");
+        let lines = compact_tool_result_lines(1, &output);
+        assert!(lines[0].contains("NativeCommandError"));
+        let lines = compact_tool_result_lines(2, changes);
+        assert!(lines[0].contains("exit=2"));
+        assert!(!lines[0].contains("example"));
+        assert!(lines[1].contains("created:"));
+    }
+
+    #[test]
+    fn compact_failure_shows_stop_reason_once_after_diff() {
+        for reason in [
+            "[command timed out after 120s and was killed]",
+            "[command canceled by user]",
+        ] {
+            let output = format!(
+                "running\nFilesystem changes:\n  ~ a.txt\nDiff a.txt:\n  1 + line\n{reason}"
+            );
+            let lines = compact_tool_result_lines(-1, &output);
+            assert!(lines[0].contains(reason));
+            assert_eq!(lines.join("\n").matches(reason).count(), 1);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compact_paths_drop_windows_verbatim_prefix() {
+        assert_eq!(
+            absolutize_path_for_display(r"\\?\E:\GoldBot\src\main.rs"),
+            "E:/GoldBot/src/main.rs"
+        );
+        assert_eq!(
+            absolutize_path_for_display(r"\\?\UNC\server\share\a.txt"),
+            "//server/share/a.txt"
+        );
     }
 
     #[test]
