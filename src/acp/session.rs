@@ -190,13 +190,6 @@ impl Conversation {
         let mut delegated = false;
         for mut action in actions {
             match action {
-                LlmAction::Phase { text } => {
-                    if app.current_phase_summary.as_ref() != Some(&text) {
-                        turn.message(format!("{text}\n\n"))?;
-                        app.current_phase_summary = Some(text);
-                    }
-                    reply_to_tool(&mut app.messages, "[phase updated]");
-                }
                 LlmAction::Plan { content } => {
                     turn.message(format!("{content}\n\n"))?;
                     reply_to_tool(&mut app.messages, "[plan shown]");

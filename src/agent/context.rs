@@ -363,7 +363,7 @@ mod tests {
     fn compaction_keeps_tool_batches_intact_and_accounts_for_arguments() {
         let mut request = Message::assistant("");
         request.tool_calls = vec![
-            ToolCall::new("a", "phase", r#"{"text":"开始"}"#),
+            ToolCall::new("a", "todo", r#"{"items":[]}"#),
             ToolCall::new(
                 "b",
                 "write",

@@ -198,11 +198,8 @@ pub(crate) fn process_llm_result(
             let tail = &response.content[run.sent.len()..];
             run.events.push_back(AgentEvent::Progress(tail.to_owned()));
         }
-    } else if !response.tool_calls.is_empty()
-        && !actions
-            .iter()
-            .any(|action| matches!(action, LlmAction::Phase { .. }))
-    {
+    } else if !response.tool_calls.is_empty() {
+        // 调用工具时附带的文字作为中间进度展示，不进入最终回复。
         let progress = response.content.clone();
         emit_phase_summary_event(app, screen, &progress);
     }
@@ -253,10 +250,6 @@ pub(crate) fn execute_actions(app: &mut App, screen: &mut Screen, actions: Vec<L
                 render_plan(screen, &content);
                 app.record_terminal(HistoryEvent::assistant(content));
                 reply_to_tool(&mut app.messages, "[plan shown]");
-            }
-            LlmAction::Phase { text } => {
-                emit_phase_summary_event(app, screen, &text);
-                reply_to_tool(&mut app.messages, "[phase updated]");
             }
             LlmAction::Memory { note } => {
                 let (code, result) = app.save_project_memory(&note);
@@ -437,12 +430,7 @@ pub(crate) fn emit_phase_summary_event(app: &mut App, screen: &mut Screen, text:
 }
 
 pub(crate) fn push_tool_result_to_llm(app: &mut App, header: &str, body: &str) {
-    engine::observe(
-        &mut app.messages,
-        header,
-        body,
-        app.current_phase_summary.as_deref(),
-    );
+    engine::observe(&mut app.messages, header, body);
 }
 
 pub(super) fn emit_tool_result_event(
@@ -1477,7 +1465,7 @@ mod tests {
         let mut response = Message::assistant("");
         response
             .tool_calls
-            .push(ToolCall::new("p", "phase", r#"{"text":"检查六个模块"}"#));
+            .push(ToolCall::new("p", "plan", r#"{"content":"检查六个模块"}"#));
         for n in 1..=6 {
             response.tool_calls.push(ToolCall::new(
                 format!("spawn-{n}"),

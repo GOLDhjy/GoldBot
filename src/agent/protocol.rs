@@ -165,12 +165,6 @@ pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
     );
     tools.extend([
         tool(
-            "phase",
-            "Show a brief progress update when entering a new stage.",
-            json!({"text":string()}),
-            &["text"],
-        ),
-        tool(
             "memory",
             "Save one concise durable preference, rule or fact for future tasks.",
             json!({"note":string()}),
@@ -547,9 +541,6 @@ pub(crate) fn parse_call(name: &str, arguments: &str) -> Result<LlmAction> {
         "plan" => LlmAction::Plan {
             content: args.text("content")?,
         },
-        "phase" => LlmAction::Phase {
-            text: args.text("text")?,
-        },
         "question" => args.question()?,
         "todo" => {
             ensure!(
@@ -633,7 +624,6 @@ mod tests {
             "update":{"path":"file","line_start":1,"line_end":1,"new_string":""},
             "shell":{"command":"pwd"},
             "web_search":{"query":"abc"},
-            "phase":{"text":"测试"},
             "memory":{"note":"记录"},
             "plan":{"content":"第一步"},
             "question":{"text":"要执行吗？","options":["是","否"]},

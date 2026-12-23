@@ -323,9 +323,6 @@ pub enum LlmAction {
     Plan {
         content: String,
     },
-    Phase {
-        text: String,
-    },
     Question {
         text: String,
         options: Vec<String>,

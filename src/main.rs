@@ -88,8 +88,7 @@ pub(crate) struct App {
     /// 等待本地用户批准的 MCP 启动配置，仅保存在内存中。
     pub pending_mcp: Option<serde_json::Value>,
     pub pending_confirm_note: bool,
-    /// 当前阶段摘要。
-    /// 可由 LLM 的 `phase` 工具显式设置，也可由运行时自动生成用于中间进度展示。
+    /// 当前阶段摘要，由运行时根据模型随工具调用附带的文字自动生成，仅用于中间进度展示。
     pub current_phase_summary: Option<String>,
     /// 当前任务的展示事件日志，仅供 TUI 渲染。
     /// 这里允许折叠、美化、压缩，绝不能作为 LLM 上下文来源。

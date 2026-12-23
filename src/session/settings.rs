@@ -126,7 +126,6 @@ impl SessionSettings {
             | LlmAction::Agent(_)
             | LlmAction::SetMode { .. }
             | LlmAction::Plan { .. }
-            | LlmAction::Phase { .. }
             | LlmAction::Question { .. }
             | LlmAction::Todo { .. }
             | LlmAction::Final { .. } => None,

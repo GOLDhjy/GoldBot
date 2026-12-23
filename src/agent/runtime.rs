@@ -163,7 +163,7 @@ mod tests {
         let mut message = Message::assistant("");
         message
             .tool_calls
-            .push(ToolCall::new("old", "phase", r#"{"text":"旧进度"}"#));
+            .push(ToolCall::new("old", "todo", r#"{"items":[]}"#));
         let old = runtime.tx.clone();
         old.try_send(LlmWorkerEvent::Done(Ok((message, Default::default()))))
             .unwrap();

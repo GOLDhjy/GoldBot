@@ -539,7 +539,7 @@ mod tests {
         let first = json!({"choices":[{"delta":{
             "reasoning_content":"想", "content":"检查文件", "tool_calls":[
                 {"index":1, "type":"function","id":"b","function":{"name":"gl","arguments":"{\"pattern\":\"中"}},
-                {"index":0, "type":"function","id":"a","function":{"name":"phase","arguments":"{\"text\":"}}
+                {"index":0, "type":"function", "id":"a","function":{"name":"plan","arguments":"{\"content\":"}}
             ]
         }}]});
         let second = json!({"choices":[{"delta":{
@@ -574,7 +574,7 @@ mod tests {
         assert_eq!(message.tool_calls[0].id, "a");
         assert_eq!(
             message.tool_calls[0].function.arguments,
-            r#"{"text":"准备"}"#
+            r#"{"content":"准备"}"#
         );
         assert_eq!(message.tool_calls[1].id, "b");
         assert_eq!(message.tool_calls[1].function.name, "glob");

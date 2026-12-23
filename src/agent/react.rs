@@ -69,12 +69,11 @@ pub(super) fn parse_llm_response(response: &mut Message) -> Result<Vec<LlmAction
     for (index, call) in response.tool_calls.iter_mut().enumerate() {
         let function = &mut call.function;
         let action = protocol::parse_call(&function.name, &function.arguments)?;
-        // 进度等前缀之后，可连续启动多个子代理。首个启动调用之后不允许夹入其他工具。
+        // 计划、待办等无需等待结果的前缀之后，可连续启动多个子代理。首个启动调用之后不允许夹入其他工具。
         match action {
             LlmAction::Agent(AgentAction::Spawn { .. }) => spawning = true,
             _ if spawning => bail!("同一批中 spawn_agent 之后只能继续调用 spawn_agent"),
-            LlmAction::Phase { .. }
-            | LlmAction::Plan { .. }
+            LlmAction::Plan { .. }
             | LlmAction::Todo { .. }
             | LlmAction::SetMode { .. }
             | LlmAction::Memory { .. } => {}
@@ -166,28 +165,27 @@ mod tests {
             ] if first == "a" && second == "b"
         ));
         response.tool_calls = vec![
-            ToolCall::new("p", "phase", r#"{"text":"并行分析"}"#),
             ToolCall::new("t", "todo", r#"{"items":[]}"#),
             ToolCall::new("plan", "plan", r#"{"content":"检查代码和测试"}"#),
             ToolCall::new("s", "set_mode", r#"{"mode":"plan"}"#),
             ToolCall::new("m", "memory", r#"{"note":"项目规则"}"#),
             spawn("a"),
         ];
-        assert_eq!(parse_llm_response(&mut response).unwrap().len(), 6);
+        assert_eq!(parse_llm_response(&mut response).unwrap().len(), 5);
         response.tool_calls.extend([spawn("b"), spawn("c")]);
-        assert_eq!(parse_llm_response(&mut response).unwrap().len(), 8);
+        assert_eq!(parse_llm_response(&mut response).unwrap().len(), 7);
     }
 
     #[test]
     fn invalid_or_mixed_spawn_batches_are_rejected_as_a_whole() {
         let mut response = Message::assistant("");
-        let phase = ToolCall::new("p", "phase", r#"{"text":"并行分析"}"#);
+        let plan = ToolCall::new("p", "plan", r#"{"content":"并行分析"}"#);
         let read = ToolCall::new("r", "read", r#"{"path":"a"}"#);
         let invalid = ToolCall::new("bad", "spawn_agent", r#"{"description":"缺少任务"}"#);
         for calls in [
-            vec![phase.clone(), spawn("a"), invalid],
-            vec![spawn("a"), phase.clone(), spawn("b")],
-            vec![spawn("a"), spawn("b"), phase],
+            vec![plan.clone(), spawn("a"), invalid],
+            vec![spawn("a"), plan.clone(), spawn("b")],
+            vec![spawn("a"), spawn("b"), plan],
             vec![read.clone(), spawn("a")],
             vec![spawn("a"), read],
             vec![spawn("a"), ToolCall::new("w", "wait_agent", "{}")],
@@ -216,7 +214,7 @@ mod tests {
     fn results_and_interruption_close_each_call_in_order() {
         let mut response = Message::assistant("进度");
         response.tool_calls = vec![
-            ToolCall::new("p", "phase", r#"{"text":"检查文件"}"#),
+            ToolCall::new("t", "todo", r#"{"items":[]}"#),
             ToolCall::new("a", "plan", r#"{"content":"1. Read"}"#),
             ToolCall::new(
                 "q",
@@ -228,7 +226,7 @@ mod tests {
         assert!(matches!(
             &actions[..],
             [
-                LlmAction::Phase { .. },
+                LlmAction::Todo { .. },
                 LlmAction::Plan { .. },
                 LlmAction::Question { .. }
             ]
@@ -243,7 +241,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             replies,
-            [("p", "shown"), ("a", "cancelled"), ("q", "cancelled")]
+            [("t", "shown"), ("a", "cancelled"), ("q", "cancelled")]
         );
     }
 

@@ -39,9 +39,8 @@ Never use shell to bypass file checks.";
 const READ_ONLY_RULES: &str = "Read-only subagent. Use only read, search, glob and skill. Stay inside the current workspace and use relative paths. Do not execute commands, modify files or access the web.";
 
 const MAIN_RULES: &str = "\
-Start with optional phase, todo, plan or memory calls. Then send at most one other call, except that you may end a response with multiple consecutive spawn_agent calls for independent work.
+Start with optional todo, plan or memory calls. Then send at most one other call, except that you may end a response with multiple consecutive spawn_agent calls for independent work.
 After the first spawn_agent, only more spawn_agent calls are allowed in that response. Wait for all tool replies before the next action or final answer.
-Use phase only for meaningful stage changes. Keep it short and update it when the stage changes.
 Use spawn_agent to delegate work. Give a short public description and a self-contained prompt with the goal, scope and expected result. Workers do not see this conversation.
 If you need the result immediately, call wait_agent with the returned agent_id in your next response. Otherwise, continue independent work and collect the result later.
 Choose an optional name for the worker and instructions for how to approach the task. Use a fitting identity in your own words.
@@ -227,7 +226,7 @@ Respond in the user's language. Only the editor can change modes. Never use set_
 Use read, search and glob inside the current workspace. Use relative paths.
 Use only the MCP tools listed for this session. Do not create MCP servers.
 Subagents may only read, search, glob and load skills. Make changes through the main agent.
-Use phase for short user-facing progress and reply directly when finished.\n",
+Text sent alongside tool calls is shown to the user as progress; reply directly when finished.\n",
     );
     if mode == AssistMode::Plan {
         out.push_str("Plan mode is enabled. Only perform read-only analysis. Use question to clarify and plan to describe the steps. Ask the user to switch to Agent mode in their editor before execution.");

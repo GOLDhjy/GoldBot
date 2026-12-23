@@ -328,12 +328,7 @@ async fn run_loop(
             }
         };
         let (code, output) = result.unwrap_or_else(|e| (-1, format!("{e:#}")));
-        engine::observe(
-            messages,
-            &format!("Tool result (exit={code}):"),
-            &output,
-            None,
-        );
+        engine::observe(messages, &format!("Tool result (exit={code}):"), &output);
     }
     Err(SubAgentStatus::Failed(
         "达到步数上限，未收到完整的最终答复".into(),

@@ -170,15 +170,8 @@ impl ReactEngine {
 }
 
 /// 回填模型看到的原始结果，展示用的折叠内容和活动记录不进入上下文。
-pub(super) fn observe(messages: &mut Vec<Message>, header: &str, body: &str, phase: Option<&str>) {
-    let mut reply = format!("{header}\n");
-    if let Some(phase) = phase.map(str::trim).filter(|s| !s.is_empty()) {
-        reply.push_str("Current phase: ");
-        reply.push_str(phase);
-        reply.push_str("\nResult:\n");
-    }
-    reply.push_str(body);
-    reply_to_tool(messages, reply);
+pub(super) fn observe(messages: &mut Vec<Message>, header: &str, body: &str) {
+    reply_to_tool(messages, format!("{header}\n{body}"));
 }
 
 /// 请求由宿主在可取消的任务中驱动。流式响应一旦开始就不能透明重放。
@@ -349,7 +342,7 @@ mod tests {
             call.tool_calls
                 .push(ToolCall::new("tool-1", "read", r#"{"path":"sample.txt"}"#));
             assert!(matches!(step(call, false), Step::Actions(_)));
-            observe(&mut messages, "Tool result (exit=0):", "样本内容", None);
+            observe(&mut messages, "Tool result (exit=0):", "样本内容");
             assert_eq!(engine.steps, 3);
             assert!(engine.retry.is_none());
             assert_eq!(messages.len(), 3);
