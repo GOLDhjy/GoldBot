@@ -32,8 +32,9 @@ On failure, use the result to diagnose the problem and try a different approach.
 
 const FILE_RULES: &str = "\
 Prefer read, search, glob, write and update for file operations. Shell environment: {SHELL_HINT}.
-Before overwriting an existing file, read it first. Immediately before every update, re-read the same
-file and use only those fresh line numbers. On version conflict, re-read the file and adapt the edit.
+Use read before your first edit to an existing file in this task. After a successful write or update,
+you can edit the same file again using the version you just wrote. Use current line numbers.
+For independent changes, edit from bottom to top. Re-read if line numbers are uncertain or there is a version conflict.
 Never use shell to bypass file checks.";
 
 const READ_ONLY_RULES: &str = "Read-only subagent. Use only read, search, glob and skill. Stay inside the current workspace and use relative paths. Do not execute commands, modify files or access the web.";
@@ -291,8 +292,11 @@ mod tests {
         assert!(
             !build_workspace_context(&root, AssistMode::Off, &store).contains("Plan Mode Rules")
         );
-        assert!(!build_client_system_prompt().contains("set_mode"));
-        for prompt in [build_system_prompt(), build_client_system_prompt()] {
+        let main = build_system_prompt();
+        let client = build_client_system_prompt();
+        assert!(main.contains("Call memory"));
+        assert!(!client.contains("set_mode"));
+        for prompt in [&main, &client] {
             assert!(prompt.contains("multiple consecutive spawn_agent calls"));
             for key in [
                 "spawn_agent",
@@ -314,33 +318,23 @@ mod tests {
             &AgentIdentity::default(),
         )
         .unwrap();
-        assert!(worker.contains("Before overwriting") && worker.contains("re-read the same"));
         assert!(worker.contains("Call one function at a time"));
         assert!(
             worker.contains("You may load a matching skill") && worker.contains("skill function")
         );
-        for main_only in [
-            "spawn_agent",
-            "wait_agent",
-            "set_mode",
-            "Call memory",
-            "Use phase",
-        ] {
+        for main_only in ["spawn_agent", "wait_agent", "set_mode", "Call memory"] {
             assert!(!worker.contains(main_only));
         }
-        for prompt in [
-            build_system_prompt(),
-            build_client_system_prompt(),
-            worker,
-            plan,
-        ] {
+        for prompt in [&main, &client, &worker] {
+            assert!(prompt.contains("read before your first edit"));
+            assert!(prompt.contains("version you just wrote"));
+            assert!(prompt.contains("version conflict"));
+        }
+        for prompt in [&main, &client, &worker, &plan] {
             for tag in ["<tool>", "<thought>", "<final>", "<memory>"] {
                 assert!(!prompt.contains(tag));
             }
         }
-        let prompt = build_system_prompt();
-        assert!(prompt.contains("Before overwriting") && prompt.contains("re-read the same"));
-        assert!(prompt.contains("version conflict") && prompt.contains("Call memory"));
         fs::remove_dir_all(root).unwrap();
     }
 

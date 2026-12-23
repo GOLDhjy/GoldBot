@@ -17,7 +17,7 @@ use crate::types::LlmAction;
 const LLM_MAX_RETRIES: usize = 5;
 const LLM_RETRY_BASE_DELAY_MS: u64 = 500;
 pub(super) const MAX_INVALID_RESPONSE_RETRIES: usize = 2;
-pub(super) const RETRY_INSTRUCTION: &str = "上一条回复不完整或格式无效，未执行其中的操作。请使用原生工具调用并提供完整的 JSON 对象参数。每次只发一个需要等待结果的调用，放在最后。完成后直接用正文答复。修改已有文件前先 read，write 需要 content，update 需要 new_string。长文件请分段 update，不要用 Shell 绕过文件检查。";
+pub(super) const RETRY_INSTRUCTION: &str = "上一条回复不完整或格式无效，未执行其中的操作。请使用原生工具调用并提供完整的 JSON 对象参数。每次只发一个需要等待结果的调用，放在最后。完成后直接用正文答复。本轮首次修改已有文件前先 read，版本冲突或行号不确定时重新 read。write 需要 content，update 需要 new_string。长文件请分段 update，不要用 Shell 绕过文件检查。";
 
 #[derive(Default)]
 pub(crate) struct ReactEngine {

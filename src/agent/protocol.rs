@@ -128,13 +128,13 @@ pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
     tools.extend([
         tool(
             "write",
-            "Write a whole file including trailing newlines. Read existing files first.",
+            "Write a whole file including trailing newlines. Use read before your first edit to an existing file.",
             json!({"path":string(),"content":{"type":"string"}}),
             &["path", "content"],
         ),
         tool(
             "update",
-            "Re-read first. Replace lines inclusively. An empty new_string deletes the lines.",
+            "Replace inclusive lines in the version you last read or wrote. An empty new_string deletes the lines.",
             json!({
                 "path":string(),"line_start":positive,"line_end":positive,
                 "new_string":{"type":"string"}

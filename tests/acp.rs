@@ -416,6 +416,35 @@ fn permissions_are_scoped_to_the_exact_file_version() {
 }
 
 #[test]
+fn consecutive_updates_preview_each_new_version_after_one_read() {
+    let mut c = Client::new();
+    let id = c.session("work");
+    let file = c.root.join("work/a.txt");
+    fs::write(&file, "a\nb\n").unwrap();
+    c.prompt(3, &id, "连续修改");
+    c.tool("read", json!({"path":"a.txt"}));
+    let read = c.update("tool_call");
+    c.status(&read, "in_progress");
+    c.status(&read, "completed");
+    for (line, text, expected) in [(2, "B", "a\nB\n"), (1, "A", "A\nB\n")] {
+        c.tool(
+            "update",
+            json!({"path":"a.txt","line_start":line,"line_end":line,"new_string":text}),
+        );
+        let call = c.update("tool_call");
+        let diff = &call["content"][0];
+        assert_eq!(diff["oldText"], fs::read_to_string(&file).unwrap());
+        assert_eq!(diff["newText"], expected);
+        c.permission(&call, "allow");
+        c.status(&call, "in_progress");
+        c.status(&call, "completed");
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    }
+    c.answer("完成");
+    c.finished(3, "完成");
+}
+
+#[test]
 fn cancellation_and_workspaces_are_isolated() {
     let mut c = Client::new();
     let a = c.session("a");

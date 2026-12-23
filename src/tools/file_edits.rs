@@ -1,4 +1,4 @@
-//! 原生文件工具的读取版本和单轮撤销记录。不同代理共享写入记录，各自校验读取版本。
+//! 各代理独立记录自己读取或写入的文件版本，共享单轮撤销记录。
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -43,7 +43,7 @@ type Changes = BTreeMap<PathBuf, Change>;
 
 #[derive(Default, Clone)]
 pub(crate) struct FileEdits {
-    reads: HashMap<PathBuf, Arc<str>>,
+    versions: HashMap<PathBuf, Arc<str>>,
     history: Arc<Mutex<Changes>>,
 }
 
@@ -68,8 +68,13 @@ impl FileEdits {
         limit: Option<usize>,
     ) -> Result<String> {
         let path = std::path::absolute(path)?;
-        self.reads.remove(&path);
         let raw: Arc<str> = fs::read_to_string(&path)
+            .inspect_err(|err| {
+                // 只有显式读取确认文件不存在后，才允许再次新建。
+                if err.kind() == ErrorKind::NotFound {
+                    self.versions.remove(&path);
+                }
+            })
             .context("无法读取 UTF-8 文件")?
             .into();
         let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -92,14 +97,14 @@ impl FileEdits {
                 total - end
             ));
         }
-        self.reads.insert(path, raw);
+        self.versions.insert(path, raw);
         Ok(result)
     }
 
-    /// 审批预览使用与实际写入相同的读版本和行替换规则，不消费读取记录。
+    /// 审批预览使用与实际写入相同的版本和行替换规则，不推进版本。
     pub(crate) fn preview(&self, path: &Path, edit: Edit<'_>) -> Result<Change> {
         let path = std::path::absolute(path)?;
-        let before = self.reads.get(&path).cloned();
+        let before = self.versions.get(&path).cloned();
         if let Some(original) = &before {
             check_current(&path, original)?;
         } else {
@@ -114,7 +119,7 @@ impl FileEdits {
 
     pub(crate) fn apply(&mut self, path: &Path, edit: Edit<'_>) -> Result<Option<Change>> {
         let path = std::path::absolute(path)?;
-        let before = self.reads.remove(&path);
+        let before = self.versions.get(&path).cloned();
         // 同一任务的发布和撤销串行化；最终写入前仍要核对外部进程的修改。
         let mut changes = self.changes()?;
         match fs::symlink_metadata(&path) {
@@ -123,7 +128,7 @@ impl FileEdits {
                 ensure!(before.is_some(), "覆盖已有文件前请先用 read 读取当前版本");
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                ensure!(before.is_none(), "读取后文件已被删除，请重新 read 确认");
+                ensure!(before.is_none(), "文件已被删除，请重新 read 确认");
             }
             Err(e) => return Err(e.into()),
         }
@@ -136,7 +141,7 @@ impl FileEdits {
         atomic_file::replace(&path, before.as_deref(), &after)?;
         let change = Change { before, after };
         // 若用户在两次写入之间自行编辑，撤销只能回到用户最后编辑的版本。
-        let key = path.canonicalize().unwrap_or(path);
+        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
         let mut cumulative = change.clone();
         if let Some(previous) = changes.get(&key)
             && change.before.as_ref() == Some(&previous.after)
@@ -148,6 +153,9 @@ impl FileEdits {
         } else {
             changes.insert(key, cumulative);
         }
+        drop(changes);
+        // 只记住本代理成功写入的内容，避免把并发修改误认成自己的版本。
+        self.versions.insert(path, Arc::clone(&change.after));
         Ok(Some(change))
     }
 
@@ -160,7 +168,7 @@ impl FileEdits {
     }
 
     pub(crate) fn undo(&mut self) -> Result<usize> {
-        self.reads.clear();
+        self.versions.clear();
         let mut changes = self.changes()?;
         // 先检查整批，避免已知冲突造成部分撤销。发布时再次检查。
         for (path, change) in changes.iter() {
@@ -267,6 +275,62 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_updates_use_the_last_written_version_and_undo_together() {
+        let root = workspace();
+        let path = root.join("file.txt");
+        fs::write(&path, "a\nb\n").unwrap();
+        let mut edits = FileEdits::default();
+        edits.read(&path, Some(1), Some(2)).unwrap();
+        for (line, text) in [(2, "B"), (1, "A")] {
+            let edit = Edit::Update {
+                first: line,
+                last: line,
+                text,
+            };
+            edits.apply(&path, edit).unwrap().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A\nB\n");
+        assert_eq!(edits.undo().unwrap(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
+        assert!(edits.apply(&path, Edit::Write("unread")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_files_keep_their_version_across_no_op_edits() {
+        let root = workspace();
+        let path = root.join("new.txt");
+        let mut edits = FileEdits::default();
+        edits.apply(&path, Edit::Write("a")).unwrap();
+        assert!(edits.apply(&path, Edit::Write("a")).unwrap().is_none());
+        let preview = edits.preview(&path, Edit::Write("b")).unwrap();
+        assert_eq!(preview.before.as_deref(), Some("a"));
+        fs::write(&path, "external").unwrap();
+        assert!(edits.apply(&path, Edit::Write("b")).is_err());
+        assert!(edits.preview(&path, Edit::Write("b")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_ranges_neither_grant_nor_discard_a_known_version() {
+        let root = workspace();
+        let path = root.join("file.txt");
+        fs::write(&path, "a").unwrap();
+        let mut edits = FileEdits::default();
+        edits.read(&path, Some(2), None).unwrap();
+        assert!(edits.apply(&path, Edit::Write("unread")).is_err());
+        edits.read(&path, None, None).unwrap();
+        edits.read(&path, Some(2), None).unwrap();
+        edits.apply(&path, Edit::Write("b")).unwrap();
+        fs::write(&path, "external").unwrap();
+        edits.read(&path, Some(2), None).unwrap();
+        assert!(edits.apply(&path, Edit::Write("stale")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn stale_read_never_overwrites_or_recreates_a_user_file() {
         let root = workspace();
         let path = root.join("original.txt");
@@ -285,6 +349,7 @@ mod tests {
         edits.read(&path, None, None).unwrap();
         fs::remove_file(&path).unwrap();
         assert!(edits.apply(&path, Edit::Write("x")).is_err());
+        assert!(edits.apply(&path, Edit::Write("retry")).is_err());
         assert!(!path.exists());
         assert_eq!(edits.undo().unwrap(), 0);
         fs::remove_dir_all(root).unwrap();

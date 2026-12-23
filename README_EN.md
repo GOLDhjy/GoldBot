@@ -234,7 +234,9 @@ Search covers the current workspace, automatically skipping `.git`, `target`, `n
 
 ## File edits and undo
 
-Each agent must use `read` before replacing an existing file with `write` or editing lines with `update`. If the content changes, the agent must read it again. GoldBot writes a temporary file in the same directory before replacing the original. Creating a file requires hard-link support to prevent overwriting a concurrent creation.
+Each agent must use `read` before its first edit to an existing file in a task. After a successful `write` or `update`, the same agent can keep editing the version it just wrote, including files it created. If another agent or an external program changes the file, GoldBot preserves the contents on disk and requires a fresh `read`.
+
+GoldBot writes a temporary file in the same directory before replacing the original. Creating a file requires hard-link support to prevent overwriting a concurrent creation.
 
 GoldBot rejects truncated replies and incomplete edit arguments and retries up to twice in a row. Only a complete, explicitly empty body can clear a file or delete lines.
 
