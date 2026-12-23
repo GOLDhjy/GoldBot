@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::App;
 use crate::agent::context::{ContextBudget, MIN_RECENT_MESSAGES_AFTER_COMPACTION};
 use crate::agent::dispatch::{self, Local, Observation, Scan, Scope, Tool};
-use crate::agent::engine::{self, MAX_INVALID_RESPONSE_RETRIES, ModelRequest, Policy, Step};
+use crate::agent::engine::{self, ModelRequest, Policy, Step};
 use crate::agent::provider::{Message, Usage};
 use crate::agent::react::reply_to_tool;
 use crate::agent::sub_agent::WorkerConfig;
@@ -14,7 +14,7 @@ use crate::agent::verification::{self, Verification};
 use crate::session::{HistoryEvent, TurnStatus};
 use crate::tools::file_edits::Edit;
 use crate::tools::safety::RiskLevel;
-use crate::types::{AgentAction, AgentEvent, AssistMode, Event, LlmAction, Mode};
+use crate::types::{AgentAction, AgentEvent, AssistMode, Event, LlmAction, Mode, TodoStatus};
 use crate::ui::format::{
     collapsed_lines, emit_live_event, sanitize_final_summary_for_tui, shorten_text,
 };
@@ -94,30 +94,43 @@ pub(crate) fn start_task(app: &mut App, screen: &mut Screen, task: String) {
     emit_live_event(screen, &Event::UserTask { text: display });
 }
 
-fn stop_invalid_response(app: &mut App, screen: &mut Screen, reason: &'static str) {
+fn stop_terminal_progress(app: &mut App, screen: &mut Screen) {
+    // emit 会立即重绘底栏，须先停止动画，并将执行中的待办恢复为待处理。
+    app.running = false;
     app.needs_agent_executor = false;
-    if app
+    screen.is_running = false;
+    screen.status.clear();
+    for item in &mut app.todo_items {
+        if item.status == TodoStatus::Running {
+            item.status = TodoStatus::Pending;
+        }
+    }
+    screen.todo_items.clone_from(&app.todo_items);
+    app.last_task_elapsed = app.task_started_at.take().map(|t| t.elapsed());
+}
+
+fn stop_invalid_response(app: &mut App, screen: &mut Screen, reason: String) {
+    app.needs_agent_executor = false;
+    let sent = app
         .client_run
         .as_ref()
-        .is_some_and(|run| !run.sent.is_empty())
-    {
+        .is_some_and(|run| !run.sent.is_empty());
+    if !sent && verification::repair_failed(app, screen, &reason) {
+        return;
+    }
+    if app.client_run.is_some() {
         app.running = false;
         app.publish(AgentEvent::Failed(reason));
         return;
     }
-    if verification::repair_failed(app, screen) {
-        return;
-    }
-    app.publish(AgentEvent::Failed(reason));
+    stop_terminal_progress(app, screen);
+    app.record_terminal(HistoryEvent::assistant(&reason));
     app.finish_terminal_turn(screen, TurnStatus::Failed);
-    app.running = false;
-    screen.status.clear();
     if app.headless {
-        app.headless_error = Some(reason.to_owned());
+        app.headless_error = Some(reason);
         app.quit = true;
     } else {
-        screen.emit(&[reason.to_owned()]);
-        screen.refresh();
+        screen.emit(&[reason.dark_yellow().to_string()]);
     }
 }
 
@@ -140,12 +153,9 @@ pub(crate) fn process_llm_result(
         Ok(Step::Actions(actions)) => actions,
         Ok(Step::Retry) => {
             app.needs_agent_executor = true;
-            screen.status = format!(
-                "回复不完整或格式无效，重新请求 {}/{}",
-                app.engine.invalid, MAX_INVALID_RESPONSE_RETRIES
-            )
-            .dark_yellow()
-            .to_string();
+            if let Some(retry) = &app.engine.retry {
+                screen.status = retry.status().dark_yellow().to_string();
+            }
             sync_context_budget(app, screen);
             screen.refresh();
             return;
@@ -157,16 +167,17 @@ pub(crate) fn process_llm_result(
             return;
         }
         Err(e) => {
-            if verification::repair_failed(app, screen) {
+            if verification::repair_failed(app, screen, "模型请求失败。") {
                 return;
             }
             if app.client_run.is_some() {
                 app.running = false;
                 app.publish(AgentEvent::Failed(
-                    "模型请求失败，请检查 GoldBot 的模型、密钥及网络配置",
+                    "模型请求失败，请检查 GoldBot 的模型、密钥及网络配置".into(),
                 ));
                 return;
             }
+            stop_terminal_progress(app, screen);
             if app.headless {
                 app.headless_error = Some(format!("模型请求失败：{e}"));
                 app.quit = true;
@@ -177,7 +188,6 @@ pub(crate) fn process_llm_result(
             emit_live_event(screen, &ev);
             app.push_task_event(ev);
             app.finish_terminal_turn(screen, TurnStatus::Failed);
-            app.running = false;
             return;
         }
     };
@@ -979,6 +989,7 @@ pub(crate) fn finish(app: &mut App, screen: &mut Screen, summary: String) {
     app.task_started_at = None;
 
     app.running = false;
+    screen.is_running = false;
     app.llm_stream_preview.clear();
     app.llm_preview_shown.clear();
     app.pending_confirm = None;
@@ -1038,10 +1049,14 @@ pub(crate) fn refresh_llm_status(app: &mut App, screen: &mut Screen) {
     if !app.llm_calling {
         return;
     }
-    let base = if app.llm_preview_shown.is_empty() {
-        "Thinking..."
-    } else {
+    let retry_status;
+    let base = if !app.llm_preview_shown.is_empty() {
         &app.llm_preview_shown
+    } else if let Some(retry) = &app.engine.retry {
+        retry_status = retry.status();
+        &retry_status
+    } else {
+        "Thinking..."
     };
     let started_at = app.task_started_at.or(app.llm_call_started_at);
     screen.status = format_llm_status_with_elapsed(base, started_at);
@@ -1260,6 +1275,7 @@ pub(crate) async fn maybe_spawn_llm_worker(
         run.sent.clear();
     }
     let backend = app.backend.clone();
+    let retry = app.engine.retry.clone();
 
     Some(tokio::spawn(async move {
         let request = ModelRequest {
@@ -1267,6 +1283,7 @@ pub(crate) async fn maybe_spawn_llm_worker(
             client: &client,
             messages: &messages,
             tools: &tools,
+            retry: retry.as_ref(),
         };
         let result = request
             .send(
@@ -1563,6 +1580,45 @@ mod tests {
     }
 
     #[test]
+    fn invalid_replies_stop_the_spinner_and_keep_unfinished_todos_pending() {
+        use crate::types::{TodoItem, TodoStatus};
+
+        let mut app = App::new();
+        let mut screen = crate::ui::screen::Screen::new_headless().unwrap();
+        app.running = true;
+        screen.is_running = true;
+        app.task_started_at = Some(std::time::Instant::now());
+        app.todo_items = vec![
+            TodoItem {
+                label: "读取".into(),
+                status: TodoStatus::Done,
+            },
+            TodoItem {
+                label: "验证".into(),
+                status: TodoStatus::Running,
+            },
+        ];
+        for attempt in 1..=super::engine::MAX_INVALID_RESPONSE_RETRIES + 1 {
+            let mut response = Message::assistant("");
+            response.tool_calls.push(ToolCall::new("x", "shell", "{}"));
+            super::process_llm_result(&mut app, &mut screen, Ok((response, Default::default())));
+            if attempt <= super::engine::MAX_INVALID_RESPONSE_RETRIES {
+                app.llm_calling = true;
+                super::refresh_llm_status(&mut app, &mut screen);
+                assert!(screen.status.contains("缺少工具参数 command"));
+                assert!(screen.status.contains(&format!("正在重试 {attempt}/")));
+                app.llm_calling = false;
+            }
+        }
+        assert!(!app.running && !screen.is_running && !app.needs_agent_executor);
+        assert!(screen.status.is_empty() && app.task_started_at.is_none());
+        assert_eq!(screen.todo_items[0].status, TodoStatus::Done);
+        assert_eq!(screen.todo_items[1].status, TodoStatus::Pending);
+        assert_eq!(app.todo_items[1].status, TodoStatus::Pending);
+        assert!(!app.quit);
+    }
+
+    #[test]
     fn truncated_edits_do_not_reach_disk_and_retries_stop() {
         use std::fs;
 
@@ -1592,14 +1648,14 @@ mod tests {
         );
         for invalid in [write, update] {
             send(&mut app, &mut screen, read);
-            assert_eq!(app.engine.invalid, 0);
+            assert!(app.engine.retry.is_none());
             send(&mut app, &mut screen, invalid);
-            assert_eq!(app.engine.invalid, 1);
+            assert_eq!(app.engine.retry.as_ref().unwrap().attempt, 1);
             assert!(app.needs_agent_executor && app.running);
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
             assert!(app.file_edits.undo_preview().unwrap().is_empty());
         }
-        for _ in 0..super::MAX_INVALID_RESPONSE_RETRIES {
+        for _ in 0..super::engine::MAX_INVALID_RESPONSE_RETRIES {
             send(&mut app, &mut screen, write);
         }
         assert!(!app.needs_agent_executor && !app.running && app.quit);

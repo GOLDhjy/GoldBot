@@ -11,7 +11,8 @@ mod request;
 mod response;
 
 use request::ApiRequest;
-pub(crate) use response::is_incomplete_response;
+pub(super) use request::ChatOptions;
+pub(crate) use response::incomplete_reason;
 
 // ── Debug context logger ──────────────────────────────────────────────────────
 /// 若 `GOLDBOT_DEBUG_LOG` 非空，则将每次 LLM 调用前的完整消息列表追加写入
@@ -608,12 +609,12 @@ impl LlmBackend {
     }
 
     /// 工具定义由调用方按本轮权限提供，摘要等纯文本请求传空切片。
-    pub(crate) async fn chat_stream_with<F, G>(
+    pub(super) async fn chat_with<F, G>(
         &self,
         client: &reqwest::Client,
         messages: &[Message],
         tools: &[Value],
-        show_thinking: bool,
+        options: ChatOptions<'_>,
         on_delta: F,
         on_thinking_delta: G,
     ) -> Result<(Message, Usage)>
@@ -631,7 +632,7 @@ impl LlmBackend {
         if self.provider == Provider::Kimi && base_url.contains("api.kimi.com") {
             request = request.header("X-Kimi-Coding-Agent", "GoldBot");
         }
-        let body = ApiRequest::new(self, messages, tools, show_thinking);
+        let body = ApiRequest::new(self, messages, tools, options);
         let resp = request
             .json(&body)
             .send()

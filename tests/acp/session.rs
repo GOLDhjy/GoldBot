@@ -1243,3 +1243,87 @@ fn cancelling_one_background_agent_leaves_its_sibling_running() {
     assert_eq!(agent_result(&second)["output"], "sibling result");
     terminal_done(terminal, "finished");
 }
+
+#[test]
+fn interrupted_streams_fall_back_once_without_replaying_tools_or_saving_retry_hints() {
+    let mut c = Client::new();
+    let id = c.session("retry-stream");
+    fs::write(c.root.join("retry-stream/sample.txt"), "read-once").unwrap();
+    c.prompt(3, &id, "inspect");
+    c.tool("read", json!({"path":"sample.txt"}));
+    let read = c.update("tool_call");
+    c.status(&read, "in_progress");
+    c.status(&read, "completed");
+    let (mut stream, first) = c.accept();
+    assert_eq!(first["stream"], true);
+    let original = first["messages"].as_array().unwrap();
+    assert_eq!(original.last().unwrap()["role"], "tool");
+
+    // 参数看似完整，但没有结束标记，不能执行这两次调用。
+    let mut draft = function_call("read", json!({"path":"discarded.txt"}));
+    draft["index"] = json!(0);
+    let event = json!({"choices":[{"delta":{"tool_calls":[draft]}}]});
+    for streaming in [true, false] {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {event}\n\n"
+        )
+        .unwrap();
+        drop(stream);
+        let (next, retry) = c.accept();
+        assert_eq!(retry["stream"], streaming);
+        let (hint, history) = retry["messages"].as_array().unwrap().split_last().unwrap();
+        assert_eq!(history, original.as_slice());
+        assert_eq!(hint["role"], "user");
+        assert!(hint["content"].as_str().unwrap().contains("结束标记前中断"));
+        assert!(!hint.to_string().contains("discarded.txt"));
+        stream = next;
+    }
+
+    Client::reply_tool(stream, "glob", json!({"pattern":"*.txt"}));
+    let glob = c.update("tool_call");
+    c.status(&glob, "in_progress");
+    c.status(&glob, "completed");
+    let (stream, next) = c.accept();
+    assert_eq!(next["stream"], true);
+    let [history @ .., call, result] = next["messages"].as_array().unwrap().as_slice() else {
+        panic!("缺少工具回执");
+    };
+    assert_eq!(history, original.as_slice());
+    assert_eq!(call["tool_calls"][0]["function"]["name"], "glob");
+    assert_eq!(result["tool_call_id"], call["tool_calls"][0]["id"]);
+    Client::reply(stream, "done");
+    c.finished(3, "done");
+    let snapshot = c.history(&id).to_string();
+    assert!(!snapshot.contains("结束标记前中断") && !snapshot.contains("discarded.txt"));
+}
+
+#[test]
+fn invalid_tool_arguments_report_the_reason_without_leaking_the_rejected_call() {
+    let mut c = Client::new();
+    let id = c.session("retry-invalid");
+    let reason = "缺少工具参数 content";
+    c.prompt(3, &id, "inspect");
+    for attempt in 0..3 {
+        let (stream, request) = c.accept();
+        assert_eq!(request["stream"], true);
+        let messages = &request["messages"];
+        assert!(!messages.to_string().contains("private-value"));
+        if attempt > 0 {
+            let hint = messages.as_array().unwrap().last().unwrap();
+            assert!(hint["content"].as_str().unwrap().contains(reason));
+        }
+        Client::reply_tool(stream, "write", json!({"path":"private-value"}));
+    }
+    let response = c.recv();
+    assert_eq!(response["id"], 3);
+    assert_eq!(response["error"]["code"], -32603);
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains("停止重试") && message.contains(reason));
+    assert!(!response.to_string().contains("private-value"));
+    let saved = c.history(&id);
+    assert_eq!(saved["history"][0]["status"], "failed");
+    assert!(!saved.to_string().contains("private-value"));
+    assert!(!saved["context"].to_string().contains(reason));
+}

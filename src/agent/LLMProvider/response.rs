@@ -21,8 +21,9 @@ impl fmt::Display for IncompleteResponse {
 
 impl std::error::Error for IncompleteResponse {}
 
-pub(crate) fn is_incomplete_response(error: &anyhow::Error) -> bool {
-    error.is::<IncompleteResponse>()
+/// 仅返回解析器标注的固定原因，避免向模型或界面泄露底层网络错误。
+pub(crate) fn incomplete_reason(error: &anyhow::Error) -> Option<&'static str> {
+    error.downcast_ref::<IncompleteResponse>().map(|e| e.0)
 }
 
 #[derive(Deserialize)]
@@ -383,6 +384,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn is_incomplete_response(error: &anyhow::Error) -> bool {
+        incomplete_reason(error).is_some()
+    }
 
     const PARTIAL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
 

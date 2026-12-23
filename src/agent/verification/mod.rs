@@ -269,11 +269,11 @@ pub(crate) fn decline_with_note(app: &mut App) {
 }
 
 /// 修复期间模型请求失败时保留最后一条诊断，避免无交互任务一直等待输入。
-pub(super) fn repair_failed(app: &mut App, screen: &mut Screen) -> bool {
+pub(super) fn repair_failed(app: &mut App, screen: &mut Screen, reason: &str) -> bool {
     let Some(failure) = app.verification.last_failure.take() else {
         return false;
     };
-    let report = format!("{failure}\n自动修复中断，模型请求失败。");
+    let report = format!("{failure}\n自动修复中断，{reason}");
     report_and_finish(app, screen, String::new(), report, false);
     true
 }

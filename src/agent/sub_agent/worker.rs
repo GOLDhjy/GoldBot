@@ -269,7 +269,10 @@ async fn run_loop(
                 if compacted && config.session_settings.has_changed().unwrap_or(false) {
                     return None;
                 }
-                let call = ModelRequest { backend: &backend, client: &config.http_client, messages, tools: &tools };
+                let call = ModelRequest {
+                    backend: &backend, client: &config.http_client, messages, tools: &tools,
+                    retry: engine.retry.as_ref(),
+                };
                 Some(call.send(false, |_| {}, |_| {}).await)
             } => match result {
                 Some(result) => result,
@@ -283,7 +286,7 @@ async fn run_loop(
         let action = match engine.advance(messages, llm_result, policy) {
             Ok(Step::Actions(mut actions)) => actions.pop().expect("子代理每步恰有一个动作"),
             Ok(Step::Retry | Step::Defer) => continue,
-            Ok(Step::Failed(reason)) => return Err(SubAgentStatus::Failed(reason.into())),
+            Ok(Step::Failed(reason)) => return Err(SubAgentStatus::Failed(reason)),
             Err(_) => {
                 return Err(SubAgentStatus::Failed(
                     "子代理模型请求失败，请检查模型配置和网络连接".into(),

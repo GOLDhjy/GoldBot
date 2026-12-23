@@ -9,7 +9,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::context::TokenMeter;
-use super::provider::{LlmBackend, Message, Usage, is_incomplete_response};
+use super::provider::{ChatOptions, LlmBackend, Message, Usage, incomplete_reason};
 use super::react::{parse_llm_response, reply_to_tool};
 use crate::tools::mcp::McpRegistry;
 use crate::types::LlmAction;
@@ -22,8 +22,31 @@ pub(super) const RETRY_INSTRUCTION: &str = "上一条回复不完整或格式无
 #[derive(Default)]
 pub(crate) struct ReactEngine {
     pub steps: usize,
-    pub(super) invalid: usize,
+    pub(super) retry: Option<Retry>,
     pub(super) meter: TokenMeter,
+}
+
+#[derive(Clone)]
+pub(super) struct Retry {
+    pub attempt: usize,
+    reason: String,
+    incomplete: usize,
+}
+
+impl Retry {
+    fn instruction(&self) -> Message {
+        Message::user(format!(
+            "第 {} 次回复校验失败，原因是{}。请只使用本次请求列出的工具。\n{RETRY_INSTRUCTION}",
+            self.attempt, self.reason
+        ))
+    }
+
+    pub fn status(&self) -> String {
+        format!(
+            "{}，正在重试 {}/{MAX_INVALID_RESPONSE_RETRIES}",
+            self.reason, self.attempt
+        )
+    }
 }
 
 pub(super) enum Policy<'a> {
@@ -42,13 +65,13 @@ pub(super) enum Step {
     /// 仍有新的输入需要处理，这一批草稿不写入历史，也不执行任何调用。
     Defer,
     Retry,
-    Failed(&'static str),
+    Failed(String),
 }
 
 impl ReactEngine {
     pub(super) fn begin_turn(&mut self) {
         self.steps = 0;
-        self.invalid = 0;
+        self.retry = None;
     }
 
     pub(crate) fn set_tools(&mut self, tools: &[Value]) {
@@ -65,15 +88,19 @@ impl ReactEngine {
         self.steps += 1;
         let (mut response, usage) = match result {
             Ok(pair) => pair,
-            Err(error) if is_incomplete_response(&error) => return Ok(self.retry(messages, policy)),
-            Err(error) => return Err(error),
+            Err(error) => match incomplete_reason(&error) {
+                Some(reason) => return Ok(self.retry(policy, reason.into(), true)),
+                None => return Err(error),
+            },
         };
         self.meter.observe_prompt(messages, usage.prompt_tokens);
         self.meter.observe_completion(usage.completion_tokens);
-        let Ok(actions) = parse_llm_response(&mut response) else {
-            return Ok(self.retry(messages, policy));
+        let actions = match parse_llm_response(&mut response) {
+            Ok(actions) => actions,
+            // 参数校验只返回预设字段名和原因，不能回传原始调用或底层错误链。
+            Err(error) => return Ok(self.retry(policy, error.to_string(), false)),
         };
-        let valid = match policy {
+        match policy {
             Policy::Main {
                 sent,
                 unclaimed,
@@ -85,44 +112,59 @@ impl ReactEngine {
                         Some(LlmAction::Final { .. } | LlmAction::Question { .. })
                     )
                 {
+                    self.retry = None;
                     return Ok(Step::Defer);
                 }
                 // 流式正文只能补发后缀，MCP 名称必须精确命中注册表。
-                response.content.starts_with(sent)
-                    && actions.iter().all(|action| match action {
-                        LlmAction::Mcp { tool, .. } => {
-                            mcp.model_tools().any(|spec| spec.action_name == *tool)
-                        }
-                        _ => true,
-                    })
+                if !response.content.starts_with(sent) {
+                    return Ok(self.retry(policy, "流式正文与最终回复不一致".into(), false));
+                }
+                for action in &actions {
+                    if let LlmAction::Mcp { tool, .. } = action
+                        && !mcp.model_tools().any(|spec| spec.action_name == *tool)
+                    {
+                        return Ok(self.retry(policy, "MCP 工具未注册".into(), false));
+                    }
+                }
             }
-            Policy::Worker { .. } => actions.len() == 1,
-        };
-        if !valid {
-            return Ok(self.retry(messages, policy));
+            Policy::Worker { .. } if actions.len() != 1 => {
+                return Ok(self.retry(policy, "子代理每次只能调用一个工具".into(), false));
+            }
+            Policy::Worker { .. } => {}
         }
+        self.retry = None;
         if let Policy::Worker { accept_final } = policy
             && matches!(actions.as_slice(), [LlmAction::Final { .. }])
             && !accept_final()
         {
             return Ok(Step::Defer);
         }
-        self.invalid = 0;
         messages.push(response);
         Ok(Step::Actions(actions))
     }
 
-    fn retry(&mut self, messages: &mut Vec<Message>, policy: Policy<'_>) -> Step {
+    fn retry(&mut self, policy: Policy<'_>, reason: String, incomplete: bool) -> Step {
+        let previous = self.retry.take();
         if matches!(policy, Policy::Main { sent, .. } if !sent.is_empty()) {
-            return Step::Failed("流式答复不完整，已停止本轮，未执行后续操作");
+            return Step::Failed(format!(
+                "{reason}。已发送部分正文，停止本轮，未执行后续操作。"
+            ));
         }
-        self.invalid += 1;
-        if self.invalid > MAX_INVALID_RESPONSE_RETRIES {
-            return Step::Failed(
-                "连续收到不完整或无效的模型回复，已停止重试，未执行这些回复中的操作。",
-            );
+        let attempt = previous.as_ref().map_or(1, |r| r.attempt + 1);
+        if attempt > MAX_INVALID_RESPONSE_RETRIES {
+            return Step::Failed(format!(
+                "连续 {attempt} 次模型回复未通过校验，已停止重试。最后一次失败原因是{reason}。未执行这些回复中的操作。"
+            ));
         }
-        messages.push(Message::user(RETRY_INSTRUCTION));
+        self.retry = Some(Retry {
+            attempt,
+            reason,
+            incomplete: if incomplete {
+                previous.map_or(1, |r| r.incomplete + 1)
+            } else {
+                0
+            },
+        });
         Step::Retry
     }
 }
@@ -145,6 +187,7 @@ pub(super) struct ModelRequest<'a> {
     pub client: &'a reqwest::Client,
     pub messages: &'a [Message],
     pub tools: &'a [Value],
+    pub retry: Option<&'a Retry>,
 }
 
 impl ModelRequest<'_> {
@@ -156,14 +199,21 @@ impl ModelRequest<'_> {
     ) -> Result<(Message, Usage)> {
         let mut retries = 0;
         let streamed = AtomicBool::new(false);
+        // 纠错信息只随当前请求发送，避免在会话里累积伪装成用户输入的重试提示。
+        let instruction = self.retry.map(Retry::instruction);
         loop {
             let result = self
                 .backend
-                .chat_stream_with(
+                .chat_with(
                     self.client,
                     self.messages,
                     self.tools,
-                    show_thinking,
+                    ChatOptions {
+                        show_thinking,
+                        retry_instruction: instruction.as_ref(),
+                        // 连续两次未能解析完整回复时尝试一次普通响应，仍须经过整批校验。
+                        non_streaming: self.retry.is_some_and(|r| r.incomplete >= 2),
+                    },
                     |part| {
                         streamed.store(true, Ordering::Relaxed);
                         text(part);
@@ -256,8 +306,14 @@ mod tests {
             .advance(&mut messages, Ok((response, Usage::default())), policy)
             .unwrap();
         assert!(matches!(step, Step::Retry));
-        assert_eq!(messages.len(), 2);
-        assert_eq!(messages[1].content, RETRY_INSTRUCTION);
+        assert_eq!(messages.len(), 1);
+        let retry = engine.retry.as_ref().unwrap();
+        assert!(
+            retry
+                .instruction()
+                .content
+                .contains("子代理每次只能调用一个工具")
+        );
     }
 
     #[test]
@@ -295,13 +351,33 @@ mod tests {
             assert!(matches!(step(call, false), Step::Actions(_)));
             observe(&mut messages, "Tool result (exit=0):", "样本内容", None);
             assert_eq!(engine.steps, 3);
-            assert_eq!(engine.invalid, 0);
-            assert_eq!(messages.len(), 4);
-            assert_eq!(messages[1].content, RETRY_INSTRUCTION);
-            assert_eq!(messages[3].tool_call_id.as_deref(), Some("tool-1"));
+            assert!(engine.retry.is_none());
+            assert_eq!(messages.len(), 3);
+            assert_eq!(messages[2].tool_call_id.as_deref(), Some("tool-1"));
             histories.push(serde_json::to_value(messages).unwrap());
         }
         assert_eq!(histories[0], histories[1]);
+    }
+
+    #[test]
+    fn already_streamed_text_prevents_retrying_a_rejected_call() {
+        let mut engine = ReactEngine::default();
+        let mut messages = vec![Message::user("检查")];
+        let mut response = Message::assistant("已显示");
+        response
+            .tool_calls
+            .push(ToolCall::new("bad", "mcp_unregistered", "{}"));
+        let policy = Policy::Main {
+            sent: "已显示",
+            unclaimed: false,
+            mcp: &McpRegistry::default(),
+        };
+        let step = engine
+            .advance(&mut messages, Ok((response, Usage::default())), policy)
+            .unwrap();
+        assert!(matches!(step, Step::Failed(reason) if reason.contains("MCP 工具未注册")));
+        assert!(engine.retry.is_none());
+        assert_eq!(messages.len(), 1);
     }
 
     #[test]

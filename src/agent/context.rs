@@ -294,7 +294,14 @@ async fn llm_summarize_for_compaction(
     ];
 
     match backend
-        .chat_stream_with(client, &prompt_messages, &[], false, |_| {}, |_| {})
+        .chat_with(
+            client,
+            &prompt_messages,
+            &[],
+            Default::default(),
+            |_| {},
+            |_| {},
+        )
         .await
     {
         Ok((summary, _)) => {

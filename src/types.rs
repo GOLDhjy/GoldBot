@@ -249,7 +249,7 @@ pub(crate) enum AgentEvent {
     ToolResult { exit_code: i32, output: String },
     Progress(String),
     Finished(String),
-    Failed(&'static str),
+    Failed(String),
 }
 
 /// 子代理的名称与工作指引，工具和权限仍由当前会话决定。

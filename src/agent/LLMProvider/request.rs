@@ -60,14 +60,21 @@ pub(super) struct ApiRequest<'a> {
     stream: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct ChatOptions<'a> {
+    pub show_thinking: bool,
+    pub retry_instruction: Option<&'a Message>,
+    pub non_streaming: bool,
+}
+
 impl<'a> ApiRequest<'a> {
     pub fn new(
         backend: &LlmBackend,
         messages: &'a [Message],
         tools: &'a [Value],
-        show_thinking: bool,
+        options: ChatOptions<'a>,
     ) -> Self {
-        let thinking = backend.request_thinking(show_thinking);
+        let thinking = backend.request_thinking(options.show_thinking);
         let provider = backend.provider;
         let model = &backend.model;
         let params = match provider {
@@ -81,6 +88,7 @@ impl<'a> ApiRequest<'a> {
             !tools.is_empty() && params.thinking.as_ref().is_none_or(|p| p.kind == "enabled");
         let messages = messages
             .iter()
+            .chain(options.retry_instruction)
             .map(|message| {
                 let assistant = replay && message.role == Role::Assistant;
                 let reasoning = &message.reasoning;
@@ -105,7 +113,7 @@ impl<'a> ApiRequest<'a> {
             params,
             messages,
             tools: (!tools.is_empty()).then_some(tools),
-            stream: true,
+            stream: !options.non_streaming,
         }
     }
 }
@@ -116,6 +124,13 @@ mod tests {
 
     use super::*;
     use crate::agent::provider::{BACKEND_PRESETS, ENV_LOCK, ToolCall};
+
+    fn options(show_thinking: bool) -> ChatOptions<'static> {
+        ChatOptions {
+            show_thinking,
+            ..Default::default()
+        }
+    }
 
     fn tools() -> [Value; 1] {
         [json!({"type": "function", "function": {
@@ -145,7 +160,8 @@ mod tests {
         for &(label, models) in BACKEND_PRESETS {
             let backend = LlmBackend::from_label(label, models[0]).unwrap();
             let body =
-                serde_json::to_value(ApiRequest::new(&backend, &messages, &tools, false)).unwrap();
+                serde_json::to_value(ApiRequest::new(&backend, &messages, &tools, options(false)))
+                    .unwrap();
             assert_eq!(body["tools"], json!(tools));
             assert_eq!(body["stream"], true);
             assert_eq!(
@@ -167,9 +183,13 @@ mod tests {
                     "role":"tool","tool_call_id":"call_1","content":"main.rs"
                 })
             );
-            let summary =
-                serde_json::to_value(ApiRequest::new(&backend, &messages[..2], &[], false))
-                    .unwrap();
+            let summary = serde_json::to_value(ApiRequest::new(
+                &backend,
+                &messages[..2],
+                &[],
+                options(false),
+            ))
+            .unwrap();
             assert!(summary.get("tools").is_none());
         }
     }
@@ -189,7 +209,8 @@ mod tests {
             messages[i].reasoning.content = "hidden".into();
         }
         let request = |backend: &LlmBackend, tools: &[Value], enabled| {
-            serde_json::to_value(ApiRequest::new(backend, &messages, tools, enabled)).unwrap()
+            serde_json::to_value(ApiRequest::new(backend, &messages, tools, options(enabled)))
+                .unwrap()
         };
         let body = request(&deepseek, &tools(), true);
         assert_eq!(body["messages"][0]["reasoning_content"], "hidden");
@@ -214,7 +235,8 @@ mod tests {
         assert_eq!(loaded[0].tool_calls[0].id, "call_1");
         assert_eq!(loaded[1].tool_call_id.as_deref(), Some("call_1"));
         let body =
-            serde_json::to_value(ApiRequest::new(&deepseek, &loaded, &tools(), true)).unwrap();
+            serde_json::to_value(ApiRequest::new(&deepseek, &loaded, &tools(), options(true)))
+                .unwrap();
         assert_eq!(body["messages"][0]["reasoning_content"], "");
     }
 
