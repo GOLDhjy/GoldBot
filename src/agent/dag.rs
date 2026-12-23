@@ -17,6 +17,7 @@ use crate::agent::sub_agent::{
 };
 use crate::tools::file_edits::{Edit, FileEdits};
 use crate::tools::skills::{Skill, skill_tool_result};
+use crate::types::SessionSettings;
 
 const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_SUBAGENT_MAX_STEPS: usize = 30;
@@ -34,6 +35,7 @@ pub struct DagConfig {
     file_edits: FileEdits,
     /// 外部客户端只授权子代理在此目录中进行只读分析。
     pub read_only_root: Option<std::path::PathBuf>,
+    pub session_settings: Option<tokio::sync::watch::Receiver<SessionSettings>>,
     pub http_client: reqwest::Client,
     pub backend: LlmBackend,
     pub base_system_prompt: String,
@@ -59,6 +61,7 @@ impl DagConfig {
         Self {
             file_edits,
             read_only_root: None,
+            session_settings: None,
             http_client,
             backend,
             base_system_prompt,
@@ -254,18 +257,6 @@ async fn run_subagent_worker(
     };
     messages.push(Message::user(&user_content));
 
-    let backend = node
-        .model
-        .as_ref()
-        .map(|m| match &config.backend {
-            LlmBackend::Glm(_) => LlmBackend::Glm(m.clone()),
-            LlmBackend::Kimi(_) => LlmBackend::Kimi(m.clone()),
-            LlmBackend::Mimo(_) => LlmBackend::Mimo(m.clone()),
-            LlmBackend::DeepSeek(_) => LlmBackend::DeepSeek(m.clone()),
-            LlmBackend::MiniMax(_) => LlmBackend::MiniMax(m.clone()),
-        })
-        .unwrap_or_else(|| config.backend.clone());
-
     let mut output = String::new();
     let mut status = SubAgentStatus::Failed("达到步数上限，未收到完整的最终答复".into());
     let mut invalid_responses = 0;
@@ -285,6 +276,12 @@ async fn run_subagent_worker(
             break;
         }
 
+        // 每一步跟随客户端的选择，只有本机任务允许图节点自行指定模型。
+        let backend = match (&config.session_settings, &node.model) {
+            (Some(settings), _) => settings.borrow().backend.clone(),
+            (None, Some(model)) => config.backend.with_model(model),
+            (None, None) => config.backend.clone(),
+        };
         let llm_result = backend
             .chat_stream_with(&config.http_client, &messages, false, |_| {}, |_| {})
             .await;

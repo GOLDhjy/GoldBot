@@ -152,7 +152,7 @@ Node fields:
   - writer: general prose, copy, non-code long-form writing
   - reviewer: code or document quality review and verdict
   - docs: README / API docs / CHANGELOG — reads source code and writes documentation files; use this instead of coding when the output is documentation, not code
-- model (optional): override LLM model for this node
+{NODE_MODEL_RULE}
 - system_prompt (optional): fully custom system prompt (overrides role)
 - depends_on (optional): list of node ids this node waits for; empty = run immediately
 - input_merge (optional): how to merge upstream outputs — concat (default) / structured
@@ -165,14 +165,19 @@ pub fn build_system_prompt() -> String {
     system_prompt(
         "- When asked to plan implementation, use <tool>set_mode</tool> with <mode>plan</mode>, then follow the 'plan mode' flow.",
         "<thought>reasoning</thought>\n<tool>set_mode</tool>\n<mode>agent</mode>\n`<mode>` 可选值：`agent` / `yolo` / `plan`",
+        "- model (optional): override LLM model for this node",
     )
 }
 
 pub(crate) fn build_client_system_prompt() -> String {
-    system_prompt("- The editor controls the current session mode.", "")
+    system_prompt(
+        "- The editor controls the current session mode.",
+        "",
+        "- All nodes inherit the session model and thinking level. Omit the model field.",
+    )
 }
 
-fn system_prompt(mode_rule: &str, mode_tool: &str) -> String {
+fn system_prompt(mode_rule: &str, mode_tool: &str, node_rule: &str) -> String {
     let mcp_path = crate::tools::mcp::mcp_servers_file_path();
     let skills_dir = crate::tools::skills::goldbot_skills_dir();
     let shell_hint = if cfg!(target_os = "windows") {
@@ -182,6 +187,7 @@ fn system_prompt(mode_rule: &str, mode_tool: &str) -> String {
         "bash (macOS/Linux)"
     };
     SYSTEM_PROMPT_TEMPLATE
+        .replace("{NODE_MODEL_RULE}", node_rule)
         .replace("{MODE_RULE}", mode_rule)
         .replace("{MODE_TOOL}", mode_tool)
         .replace("{MCP_CONFIG_PATH}", &mcp_path.to_string_lossy())

@@ -14,6 +14,9 @@ use std::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "acp/config.rs"]
+mod config;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 struct Client {
@@ -38,11 +41,16 @@ impl Client {
     }
 
     fn with_memory(shared: Option<PathBuf>) -> Self {
+        Self::configured(shared, &[])
+    }
+
+    fn configured(shared: Option<PathBuf>, overrides: &[(&str, &str)]) -> Self {
         let root = std::env::temp_dir().join(format!("goldbot-acp-{}", Uuid::new_v4()));
         fs::create_dir_all(root.join("home")).unwrap();
         fs::write(root.join("home/.env"), "").unwrap();
         let model = TcpListener::bind("127.0.0.1:0").unwrap();
         model.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", model.local_addr().unwrap());
         let mut child = Command::new(env!("CARGO_BIN_EXE_GoldBot"))
             .arg("acp")
             .current_dir(&root)
@@ -55,10 +63,23 @@ impl Client {
             .env("HOME", root.join("home"))
             .env("LLM_PROVIDER", "deepseek")
             .env("DEEPSEEK_API_KEY", "local-test")
-            .env(
-                "DEEPSEEK_BASE_URL",
-                format!("http://{}", model.local_addr().unwrap()),
-            )
+            .env("DEEPSEEK_BASE_URL", &url)
+            .env("DEEPSEEK_MODEL", "deepseek-flash")
+            .env("DEEPSEEK_EFFORT", "high")
+            .env("BIGMODEL_API_KEY", "local-glm")
+            .env("BIGMODEL_CODING_BASE_URL", &url)
+            .env("BIGMODEL_MODEL", "glm-5.4")
+            .env("BIGMODEL_EFFORT", "low")
+            .env("MINIMAX_API_KEY", "local-minimax")
+            .env("MINIMAX_BASE_URL", &url)
+            .env("MINIMAX_MODEL", "MiniMax-M2.5")
+            .env("MIMO_API_KEY", "local-mimo")
+            .env("MIMO_BASE_URL", &url)
+            .env("MIMO_MODEL", "mimo-v2-pro")
+            .env("KIMI_API_KEY", "your_kimi_api_key_here")
+            .env("KIMI_BASE_URL", &url)
+            .env("KIMI_MODEL", "kimi-k2.5")
+            .envs(overrides.iter().copied())
             .env_remove("HTTP_PROXY")
             .env("NO_PROXY", "127.0.0.1")
             .env_remove("GOLDBOT_DEBUG_LOG")
@@ -90,6 +111,10 @@ impl Client {
         assert_eq!(hello["protocolVersion"], 1);
         assert_eq!(hello["agentInfo"]["name"], "goldbot");
         assert_eq!(hello["agentCapabilities"]["loadSession"], true);
+        assert_eq!(
+            hello["agentCapabilities"]["sessionCapabilities"]["options"],
+            json!({})
+        );
         client
     }
 
@@ -199,10 +224,14 @@ impl Client {
     }
 
     fn answer(&self, text: &str) -> Value {
-        let (mut stream, request) = self.accept();
+        let (stream, request) = self.accept();
+        Self::reply(stream, text);
+        request["messages"].clone()
+    }
+
+    fn reply(mut stream: TcpStream, text: &str) {
         let body=json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":{"total_tokens":42}}).to_string();
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
-        request["messages"].clone()
     }
 }
 
@@ -688,6 +717,12 @@ fn other_process_must_reload_before_acting_on_a_stale_session() {
     first.answer("<tool>write</tool><path>unused.txt</path><content>x</content>");
     let call = first.update("tool_call");
     second.prompt(3, &id, "overlap");
+    assert_eq!(second.recv()["error"]["code"], -32600);
+    second.request(
+        7,
+        "session/set_config_option",
+        json!({"sessionId":id,"configId":"thought_level","value":"max"}),
+    );
     assert_eq!(second.recv()["error"]["code"], -32600);
     first.permission(&call, "reject");
     first.status(&call, "failed");

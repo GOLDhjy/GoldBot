@@ -176,7 +176,7 @@ pub(super) async fn authorize(
     turn.start(call.clone().status(ToolCallStatus::Pending))?;
     match decision {
         Decision::Deny(reason) => return Ok(Some(reason)),
-        Decision::Ask if app.assist_mode == AssistMode::Plan => {
+        Decision::Ask if app.client_mode() == AssistMode::Plan => {
             return Ok(Some("计划模式仅允许工作区内的只读分析".into()));
         }
         Decision::Ask => {
@@ -186,6 +186,10 @@ pub(super) async fn authorize(
             ];
             let request = RequestPermissionRequest::new(turn.id.clone(), call.into(), options);
             let response = turn.cx.send_request(request).block_task().await;
+            // 审批期间用户可能已经切换到只读模式，迟到的允许不能放行写入。
+            if app.client_mode() == AssistMode::Plan {
+                return Ok(Some("会话已切换到计划模式，操作已取消".into()));
+            }
             if !matches!(response.map(|r| r.outcome), Ok(RequestPermissionOutcome::Selected(s)) if &*s.option_id.0 == "allow")
             {
                 return Ok(Some("未获得用户授权，请勿绕过或重复执行".into()));

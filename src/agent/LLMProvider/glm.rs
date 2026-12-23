@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::agent::provider::{LlmProvider, Message, Role, Usage, response::read_response};
+use crate::agent::provider::{
+    LlmProvider, Message, RequestThinking, Role, Usage, response::read_response,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GlmProvider;
@@ -45,7 +47,7 @@ impl LlmProvider for GlmProvider {
         client: &reqwest::Client,
         messages: &[Message],
         model: &str,
-        _show_thinking: bool,
+        thinking: RequestThinking,
         on_delta: F,
         on_thinking_delta: G,
     ) -> Result<(String, Usage)>
@@ -53,7 +55,17 @@ impl LlmProvider for GlmProvider {
         F: FnMut(&str),
         G: FnMut(&str),
     {
-        chat_stream_with_impl(client, messages, model, on_delta, on_thinking_delta).await
+        let (base_url, api_key, body) = build_request(messages, model, true, thinking)?;
+
+        let resp = client
+            .post(format!("{base_url}/chat/completions"))
+            .header("Authorization", format!("Bearer {api_key}"))
+            .json(&body)
+            .send()
+            .await
+            .context("HTTP request failed")?;
+
+        read_response(resp, on_delta, on_thinking_delta).await
     }
 }
 
@@ -66,34 +78,11 @@ pub(crate) fn base_url_from_env() -> String {
     DEFAULT_BASE_URL.to_string()
 }
 
-async fn chat_stream_with_impl<F, G>(
-    client: &reqwest::Client,
-    messages: &[Message],
-    model: &str,
-    on_delta: F,
-    on_thinking_delta: G,
-) -> Result<(String, Usage)>
-where
-    F: FnMut(&str),
-    G: FnMut(&str),
-{
-    let (base_url, api_key, body) = build_request(messages, model, true)?;
-
-    let resp = client
-        .post(format!("{base_url}/chat/completions"))
-        .header("Authorization", format!("Bearer {api_key}"))
-        .json(&body)
-        .send()
-        .await
-        .context("HTTP request failed")?;
-
-    read_response(resp, on_delta, on_thinking_delta).await
-}
-
 fn build_request(
     messages: &[Message],
     model: &str,
     stream: bool,
+    thinking: RequestThinking,
 ) -> Result<(String, String, ApiRequest)> {
     let api_key = std::env::var("BIGMODEL_API_KEY").context("BIGMODEL_API_KEY env var not set")?;
     let model = normalize_glm_model(model);
@@ -117,7 +106,7 @@ fn build_request(
         stream: if stream { Some(true) } else { None },
         // GLM-5.4 禁止关闭思考，show_thinking 仅控制本地显示，API 侧恒为 enabled。
         thinking: Some(ThinkingParam { kind: "enabled" }),
-        reasoning_effort: crate::agent::provider::glm_effort_from_env(),
+        reasoning_effort: thinking.effort,
     };
 
     Ok((base_url_from_env(), api_key, body))
@@ -252,9 +241,25 @@ mod tests {
         }
 
         let messages = vec![crate::agent::provider::Message::user("hi")];
-        let (_, _, body) = build_request(&messages, "glm-5.4", true).unwrap();
+        let backend = crate::agent::provider::LlmBackend::from_label("GLM", "glm-5.4").unwrap();
+        let (_, _, body) =
+            build_request(&messages, "glm-5.4", true, backend.request_thinking(false)).unwrap();
         assert_eq!(body.reasoning_effort.as_deref(), Some("max"));
         assert_eq!(body.thinking.as_ref().unwrap().kind, "enabled");
+
+        let mut session = backend.clone();
+        session.use_session_defaults();
+        assert_eq!(session.thought_level(), Some("max"));
+        assert!(session.set_thought_level("low"));
+        assert!(!session.set_thought_level("off"));
+        let (_, _, body) =
+            build_request(&messages, "glm-5.4", true, session.request_thinking(false)).unwrap();
+        assert_eq!(body.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(body.thinking.as_ref().unwrap().kind, "enabled");
+        assert_eq!(
+            backend.request_thinking(true).effort.as_deref(),
+            Some("max")
+        );
 
         unsafe {
             std::env::remove_var("BIGMODEL_API_KEY");

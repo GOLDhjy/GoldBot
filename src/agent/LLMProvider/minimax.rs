@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::agent::provider::{LlmProvider, Message, Role, Usage, response::read_response};
+use crate::agent::provider::{
+    LlmProvider, Message, RequestThinking, Role, Usage, response::read_response,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct MiniMaxProvider;
@@ -37,7 +39,7 @@ impl LlmProvider for MiniMaxProvider {
         client: &reqwest::Client,
         messages: &[Message],
         model: &str,
-        show_thinking: bool,
+        thinking: RequestThinking,
         on_delta: F,
         on_thinking_delta: G,
     ) -> Result<(String, Usage)>
@@ -45,7 +47,7 @@ impl LlmProvider for MiniMaxProvider {
         F: FnMut(&str),
         G: FnMut(&str),
     {
-        let (base_url, api_key, body) = build_request(messages, model, true, show_thinking)?;
+        let (base_url, api_key, body) = build_request(messages, model, true, thinking.enabled)?;
 
         let resp = client
             .post(format!("{base_url}/chat/completions"))

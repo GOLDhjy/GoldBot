@@ -1088,8 +1088,9 @@ fn start_dag(
         Arc::new(app.skills.clone()),
         app.file_edits.fork(),
     );
-    if app.client_run.is_some() {
+    if let Some(run) = &app.client_run {
         dag_config.read_only_root = Some(app.workspace.clone());
+        dag_config.session_settings = Some(run.settings.clone());
     }
     dag_config.preloaded_skill_contexts = app.active_skill_contents.clone();
     dag_config.cancel_flag = Some(Arc::clone(&app.dag_cancel_flag));
@@ -1575,6 +1576,8 @@ async fn do_compact(app: &mut App, screen: &mut Screen) -> Option<(String, usize
         None => summarize_for_compaction_fallback(&older),
     };
 
+    // 等待摘要期间可能切换模型，按最新模型的上下文窗口保留消息。
+    app.sync_client_settings(screen);
     let budget = current_context_budget(app);
     let compacted = loop {
         let mut candidate = app.messages[..prefix_end].to_vec();
@@ -1752,7 +1755,7 @@ pub(crate) async fn maybe_spawn_llm_worker(
         return None;
     }
 
-    // 在 compact 之前写入长期记忆
+    app.sync_client_settings(screen);
     maybe_flush_and_compact_before_call(app, screen).await;
     app.needs_agent_executor = false;
     app.llm_calling = true;

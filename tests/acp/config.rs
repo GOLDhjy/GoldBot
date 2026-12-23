@@ -1,0 +1,367 @@
+//! 通过模拟模型收到的完整 HTTP 请求验证会话选择，而不只检查配置回显。
+
+use std::fs;
+
+use serde_json::{Value, json};
+
+use super::Client;
+
+const FLASH: &str = "deepseek/deepseek-flash";
+const PRO: &str = "deepseek/deepseek-v4-pro";
+const GLM: &str = "glm/glm-5.4";
+const MIMO: &str = "mimo/mimo-v2-pro";
+const MINIMAX: &str = "minimax/MiniMax-M2.5";
+
+fn option<'a>(result: &'a Value, id: &str) -> &'a Value {
+    result["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap_or(&Value::Null)
+}
+
+fn current(result: &Value, id: &str) -> String {
+    option(result, id)["currentValue"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+impl Client {
+    fn select(&mut self, session: &str, key: &str, value: &str) -> Value {
+        self.request(
+            100,
+            "session/set_config_option",
+            json!({
+                "sessionId":session, "configId":key, "value":value
+            }),
+        );
+        self.result(100)
+    }
+
+    fn options(&mut self, cwd: &std::path::Path, id: Option<&str>) -> Value {
+        self.request(101, "session/options", json!({"cwd":cwd,"sessionId":id}));
+        self.result(101)
+    }
+
+    fn ask_and_capture(&mut self, session: &str) -> Value {
+        self.prompt(103, session, "test");
+        let (stream, body) = self.accept();
+        Self::reply(stream, "<final>done</final>");
+        self.finished(103, "done");
+        body
+    }
+}
+
+#[test]
+fn options_are_read_only_and_session_setup_applies_initial_values_in_order() {
+    let mut c = Client::new();
+    let cwd = c.root.clone();
+    let defaults = c.options(&cwd, None);
+    assert_eq!(current(&defaults, "model"), FLASH);
+    assert_eq!(current(&defaults, "thought_level"), "high");
+    assert_eq!(
+        option(&defaults, "thought_level")["category"],
+        "thought_level"
+    );
+    assert!(!defaults.to_string().contains("kimi-k2.5"));
+    assert!(!defaults.to_string().contains("local-test"));
+    assert!(!defaults.to_string().contains("127.0.0.1"));
+    c.request(
+        2,
+        "session/new",
+        json!({"cwd":cwd,"mcpServers":[],"configOptions":[
+            {"configId":"model","value":GLM},{"configId":"model","value":PRO}
+        ]}),
+    );
+    assert_eq!(c.recv()["error"]["code"], -32602);
+    c.request(3, "session/list", json!({}));
+    assert_eq!(c.result(3)["sessions"], json!([]));
+    c.request(
+        4,
+        "session/new",
+        json!({"cwd":cwd,"mcpServers":[],"configOptions":[
+            {"configId":"model","value":MIMO},{"configId":"thought_level","value":"on"},
+            {"configId":"unknown","value":"skip"},{"configId":"mode","value":"plan"}
+        ]}),
+    );
+    let session = c.result(4);
+    let id = session["sessionId"].as_str().unwrap();
+    assert_eq!(current(&session, "model"), MIMO);
+    assert_eq!(current(&session, "thought_level"), "on");
+    assert_eq!(session["modes"]["currentModeId"], "plan");
+    let file = c.root.join(format!("home/acp/sessions/{id}.json"));
+    let saved = fs::read(&file).unwrap();
+    let snapshot = c.options(&cwd, Some(id));
+    assert_eq!(snapshot["configOptions"], session["configOptions"]);
+    assert_eq!(fs::read(&file).unwrap(), saved);
+    c.request(
+        5,
+        "session/load",
+        json!({"sessionId":id, "cwd":cwd,"mcpServers":[],"configOptions":[
+            {"configId":"model","value":GLM},{"configId":"thought_level","value":"off"}
+        ]}),
+    );
+    let loaded = c.result(5);
+    assert_eq!(current(&loaded, "model"), GLM);
+    assert_eq!(current(&loaded, "thought_level"), "low");
+    assert_eq!(current(&loaded, "mode"), "plan");
+    let sent = c.ask_and_capture(id);
+    assert_eq!(sent["model"], "glm-5.4");
+    assert_eq!(sent["thinking"]["type"], "enabled");
+    assert_eq!(sent["reasoning_effort"], "low");
+}
+
+#[test]
+fn live_switch_takes_effect_on_next_request_and_leaves_parallel_sessions_alone() {
+    let mut c = Client::new();
+    let a = c.session("a");
+    let b = c.session("b");
+    fs::write(c.root.join("a/item.txt"), "one").unwrap();
+    c.prompt(3, &a, "read");
+    let (pending, original) = c.accept();
+    assert_eq!(original["model"], "deepseek-flash");
+    assert_eq!(original["reasoning_effort"], "high");
+    c.select(&a, "model", PRO);
+    let after = c.select(&a, "thought_level", "max");
+    assert_eq!(current(&after, "mode"), "agent");
+    assert_eq!(current(&after, "model"), PRO);
+    assert_eq!(current(&after, "thought_level"), "max");
+    let other = c.ask_and_capture(&b);
+    assert_eq!(other["model"], "deepseek-flash");
+    assert_eq!(other["reasoning_effort"], "high");
+    c.select(&b, "thought_level", "off");
+    Client::reply(pending, "<tool>read</tool><path>item.txt</path>");
+    let read = c.update("tool_call");
+    c.status(&read, "in_progress");
+    c.status(&read, "completed");
+    let (next, sent) = c.accept();
+    assert_eq!(sent["model"], "deepseek-v4-pro");
+    assert_eq!(sent["reasoning_effort"], "max");
+    assert_eq!(sent["thinking"]["type"], "enabled");
+    Client::reply(next, "<final>finished</final>");
+    c.finished(3, "finished");
+    let disabled = c.ask_and_capture(&b);
+    assert_eq!(disabled["thinking"]["type"], "disabled");
+    assert!(disabled.get("reasoning_effort").is_none());
+    assert_eq!(c.ask_and_capture(&a)["reasoning_effort"], "max");
+    let third = c.session("c");
+    let untouched = c.ask_and_capture(&third);
+    assert_eq!(untouched["model"], "deepseek-flash");
+    assert_eq!(untouched["reasoning_effort"], "high");
+    assert_eq!(fs::read(c.root.join("home/.env")).unwrap(), b"");
+}
+
+#[test]
+fn invalid_or_unconfigured_choices_do_not_modify_session_configuration() {
+    let mut c = Client::new();
+    let id = c.session("unsupported");
+    let snapshot = c.select(&id, "model", MINIMAX);
+    assert!(option(&snapshot, "thought_level").is_null());
+    let file = c.root.join(format!("home/acp/sessions/{id}.json"));
+    let saved = fs::read(&file).unwrap();
+    for (key, value) in [
+        ("thought_level", "high"),
+        ("model", "kimi/kimi-k2.5"),
+        ("model", "missing"),
+        ("mode", "yolo"),
+        ("api_key", "private-key"),
+        ("base_url", "private-url"),
+    ] {
+        c.request(
+            4,
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":key,"value":value}),
+        );
+        let error = c.recv();
+        assert_eq!(error["error"]["code"], -32602);
+        assert!(!error.to_string().contains("private-"));
+    }
+    c.request(
+        5,
+        "session/set_config_option",
+        json!({"sessionId":id,"configId":"model","type":"boolean","value":true}),
+    );
+    assert_eq!(c.recv()["error"]["code"], -32602);
+    assert_eq!(fs::read(file).unwrap(), saved);
+    let result = c.select(&id, "model", MIMO);
+    assert_eq!(current(&result, "thought_level"), "off");
+    c.select(&id, "thought_level", "on");
+    let body = c.ask_and_capture(&id);
+    assert_eq!(body["model"], "mimo-v2-pro");
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn saved_settings_survive_restart_and_older_sessions_still_load() {
+    let mut first = Client::new();
+    let a = first.session("saved");
+    let b = first.session("legacy");
+    first.select(&a, "model", PRO);
+    first.select(&a, "thought_level", "max");
+    first.select(&a, "mode", "plan");
+    let memory = first.root.join("home");
+    let old_path = memory.join(format!("acp/sessions/{b}.json"));
+    let old = fs::read_to_string(&old_path).unwrap().replace(
+        r#""model":"deepseek/deepseek-flash","thought_level":"high","#,
+        "",
+    );
+    assert!(!old.contains("thought_level"));
+    fs::write(&old_path, old).unwrap();
+    let saved_path = memory.join(format!("acp/sessions/{a}.json"));
+    let data = fs::read_to_string(saved_path).unwrap();
+    assert!(!data.contains("local-test") && !data.contains("127.0.0.1"));
+    first.child.stdin.take();
+    assert!(first.child.wait().unwrap().success());
+    let mut second = Client::configured(Some(memory), &[("DEEPSEEK_EFFORT", "low")]);
+    let cwd = first.root.join("saved");
+    let before = second.options(&cwd, Some(&a));
+    assert_eq!(current(&before, "model"), PRO);
+    second.request(
+        5,
+        "session/load",
+        json!({"sessionId":a, "cwd":cwd, "mcpServers":[]}),
+    );
+    let loaded = second.result(5);
+    assert_eq!(current(&loaded, "thought_level"), "max");
+    assert_eq!(loaded["modes"]["currentModeId"], "plan");
+    let sent = second.ask_and_capture(&a);
+    assert_eq!(sent["model"], "deepseek-v4-pro");
+    assert_eq!(sent["reasoning_effort"], "max");
+    second.request(
+        6,
+        "session/load",
+        json!({"sessionId":b, "cwd":first.root.join("legacy"), "mcpServers":[]}),
+    );
+    let legacy = second.result(6);
+    assert_eq!(current(&legacy, "thought_level"), "low");
+    second.select(&b, "thought_level", "high");
+    assert!(
+        fs::read_to_string(old_path)
+            .unwrap()
+            .contains("thought_level")
+    );
+}
+
+#[test]
+fn delegated_tasks_inherit_the_session_even_when_the_graph_requests_another_model() {
+    let mut c = Client::new();
+    let id = c.session("dag");
+    c.select(&id, "model", PRO);
+    c.select(&id, "thought_level", "max");
+    c.prompt(3, &id, "delegate");
+    c.answer(r#"<tool>sub_agent</tool><graph>{"nodes":[{"id":"inspect","task":"inspect","model":"deepseek-flash"}],"output_nodes":["inspect"]}</graph>"#);
+    let call = c.update("tool_call");
+    c.status(&call, "in_progress");
+    let (stream, child) = c.accept();
+    assert_eq!(child["model"], "deepseek-v4-pro");
+    assert_eq!(child["reasoning_effort"], "max");
+    c.select(&id, "model", FLASH);
+    c.select(&id, "thought_level", "low");
+    Client::reply(stream, "<tool>read</tool><path>item.txt</path>");
+    let (stream, next) = c.accept();
+    assert_eq!(next["model"], "deepseek-flash");
+    assert_eq!(next["reasoning_effort"], "low");
+    Client::reply(stream, "<final>inspected</final>");
+    c.update("agent_message_chunk");
+    c.status(&call, "completed");
+    c.answer("<final>ok</final>");
+    c.finished(3, "ok");
+}
+
+#[test]
+fn change_during_compaction_is_used_by_the_following_request() {
+    let mut c = Client::configured(None, &[("GOLDBOT_CONTEXT_WINDOW_TOKENS", "100")]);
+    let id = c.session("compact");
+    c.select(&id, "thought_level", "max");
+    for _ in 0..3 {
+        c.ask_and_capture(&id);
+    }
+    c.prompt(4, &id, "continue");
+    let (stream, summary) = c.accept();
+    assert_eq!(summary["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(summary["model"], "deepseek-flash");
+    assert_eq!(summary["reasoning_effort"], "max");
+    c.select(&id, "model", GLM);
+    c.select(&id, "thought_level", "low");
+    Client::reply(stream, "summary");
+    let (stream, main) = c.accept();
+    assert_eq!(main["model"], "glm-5.4");
+    assert_eq!(main["reasoning_effort"], "low");
+    assert!(main["messages"].to_string().contains("[Context compacted]"));
+    Client::reply(stream, "<final>ok</final>");
+    c.finished(4, "ok");
+}
+
+#[test]
+fn removed_custom_model_keeps_history_accessible_but_requires_a_new_selection() {
+    let mut first = Client::configured(None, &[("MIMO_MODEL", "custom-v1")]);
+    let id = first.session("removed");
+    first.select(&id, "model", "mimo/custom-v1");
+    first.select(&id, "thought_level", "on");
+    first.child.stdin.take();
+    assert!(first.child.wait().unwrap().success());
+    let mut second = Client::configured(
+        Some(first.root.join("home")),
+        &[("MIMO_MODEL", "custom-v2")],
+    );
+    let cwd = first.root.join("removed");
+    assert_eq!(
+        current(&second.options(&cwd, Some(&id)), "model"),
+        "mimo/custom-v1"
+    );
+    let mut load = json!({"sessionId":id,"cwd":cwd,"mcpServers":[]});
+    second.request(4, "session/load", load.clone());
+    assert_eq!(current(&second.result(4), "model"), "mimo/custom-v1");
+    second.prompt(5, &id, "blocked");
+    assert_eq!(second.recv()["error"]["code"], -32602);
+    assert!(second.model.accept().is_err());
+    load["configOptions"] = json!([{"configId":"model","value":"mimo/custom-v2"}]);
+    second.request(6, "session/load", load);
+    assert_eq!(current(&second.result(6), "thought_level"), "on");
+    assert_eq!(second.ask_and_capture(&id)["model"], "custom-v2");
+}
+
+#[test]
+fn custom_kimi_model_uses_the_session_thinking_switch() {
+    let mut c = Client::configured(
+        None,
+        &[
+            ("KIMI_API_KEY", "local-kimi"),
+            ("KIMI_MODEL", "custom-local"),
+        ],
+    );
+    let id = c.session("custom");
+    let result = c.select(&id, "model", "kimi/custom-local");
+    assert_eq!(current(&result, "thought_level"), "off");
+    c.select(&id, "thought_level", "on");
+    let body = c.ask_and_capture(&id);
+    assert_eq!(body["model"], "custom-local");
+    assert_eq!(body["thinking"]["type"], "enabled");
+}
+
+#[test]
+fn switching_to_plan_while_waiting_for_permission_prevents_the_write() {
+    let mut c = Client::new();
+    let id = c.session("work");
+    c.prompt(3, &id, "write");
+    c.answer("<tool>write</tool><path>no.txt</path><content>blocked</content>");
+    let call = c.update("tool_call");
+    let permission = c.recv();
+    assert_eq!(permission["method"], "session/request_permission");
+    c.select(&id, "mode", "plan");
+    c.send(json!({"jsonrpc":"2.0","id":permission["id"],
+        "result":{"outcome":{"outcome":"selected","optionId":"allow"}}}));
+    c.status(&call, "failed");
+    let messages = c.answer("<final>stopped</final>");
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Plan mode is enabled")
+    );
+    c.finished(3, "stopped");
+    assert!(!c.root.join("work/no.txt").exists());
+}

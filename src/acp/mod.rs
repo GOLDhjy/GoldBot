@@ -1,6 +1,7 @@
 //! ACP v1 的标准输入输出入口。所有客户端共享相同的协议处理逻辑。
 
 mod agent;
+mod config;
 mod events;
 mod history;
 mod permission;

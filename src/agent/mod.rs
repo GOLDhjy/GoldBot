@@ -1,3 +1,4 @@
+pub(crate) mod credentials;
 pub mod dag;
 pub mod executor;
 pub(crate) mod plan;

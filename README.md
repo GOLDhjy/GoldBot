@@ -132,12 +132,34 @@ GoldBot 支持 [Agent Client Protocol v1](https://agentclientprotocol.com/protoc
 }
 ```
 
+#### 按会话切换模型和思考等级
+
+在支持 [ACP 会话配置](https://agentclientprotocol.com/protocol/v1/session-config-options) 的客户端中，可单独设置每个会话的模型、思考等级和工作模式（`agent` 或 `plan`）。切换从下一次模型调用开始生效，包括同一轮里的后续调用和子代理。已发出的请求继续使用原设置。选择随会话保存，重新加载时恢复，旧版会话使用本机默认值。
+
+| 模型 | 可选的 `thought_level` | ACP 默认值 |
+|---|---|---|
+| DeepSeek | `off`、`low`、`high`、`max` | `DEEPSEEK_EFFORT`，缺省为 `high` |
+| GLM | `low`、`high`、`max` | `BIGMODEL_EFFORT`，缺省为 `high` |
+| MiMo、Kimi 通用端点 | `off`、`on` | `off` |
+| MiniMax、Kimi Coding 端点 | 不显示此选项 | 由服务决定 |
+
+客户端可用 `session/options` 预览配置，传入绝对路径 `cwd`，查看历史会话时再带上 `sessionId`。`session/new` 和 `session/load` 也会返回 `configOptions`。如需指定初始值，按模型、思考等级的顺序传入 `configOptions`，例如 `[{"configId":"model","value":"deepseek/deepseek-v4-pro"},{"configId":"thought_level","value":"max"}]`。
+
+会话进行中可依次发送以下两条 JSON-RPC 请求。用实际的会话 ID 替换 `SESSION_ID`，模型 ID 从返回的选项里取。每次用响应中的完整 `configOptions` 刷新界面。切换模型时保留兼容的思考等级，否则采用新模型的默认值。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"session/set_config_option","params":{"sessionId":"SESSION_ID","configId":"model","value":"deepseek/deepseek-v4-pro"}}
+{"jsonrpc":"2.0","id":2,"method":"session/set_config_option","params":{"sessionId":"SESSION_ID","configId":"thought_level","value":"max"}}
+```
+
+可选模型来自本机已配置密钥的供应商。密钥、服务地址和全局默认值仍在本机管理，修改后请重启 Agent。会话切换不会改写 `.env`。若历史模型已移除或缺少密钥，可打开历史并选择其他模型后继续。
+
 #### 会话与权限
 
 - 支持文本、资源链接、流式回复、待办计划、工具状态、文件差异和取消。资源链接作为引用传给模型，不会自动下载。文件工具直接访问磁盘，编辑器中未保存的内容不会自动同步。
 - Plan 模式仅允许只读分析。Agent 模式下，写文件、Shell、项目验证、联网搜索、写记忆和调用 MCP 工具都需逐次授权。被安全策略禁止的命令仍会拦截。子任务仅可执行只读分析。
 - 工作区由客户端提供的绝对路径 `cwd` 指定。原生文件工具受工作区限制。授权的命令及 MCP 进程拥有本机用户的权限，请检查操作内容。只启动客户端明确传入的 stdio MCP 服务，服务命令需要绝对路径，建立会话时会启动服务发现工具。
-- 不同会话可并行，同一会话一次执行一个请求。客户端可列出、加载和关闭会话。关闭后保留历史，恢复时不会重跑工具。历史以明文 JSON 保存到 `~/.goldbot/acp/sessions/`（或 `$GOLDBOT_MEMORY_DIR/acp/sessions/`），可能包含提示词、工具输入输出及文件差异，请妥善保管。
+- 不同会话可并行，同一会话一次执行一轮对话。客户端可列出、加载和关闭会话。关闭后保留历史，恢复时不会重跑工具。历史以明文 JSON 保存到 `~/.goldbot/acp/sessions/`（或 `$GOLDBOT_MEMORY_DIR/acp/sessions/`），可能包含提示词、工具输入输出及文件差异，请妥善保管。
 
 ### 按键
 

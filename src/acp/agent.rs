@@ -15,15 +15,22 @@ use agent_client_protocol::{
         InitializeResponse, ListSessionsRequest, LoadSessionRequest, LoadSessionResponse,
         NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities,
         SessionCloseCapabilities, SessionId, SessionListCapabilities, SessionNotification,
-        SessionUpdate, SetSessionModeRequest, SetSessionModeResponse,
+        SessionOptionsCapabilities, SessionOptionsRequest, SessionOptionsResponse, SessionUpdate,
+        SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+        SetSessionModeResponse,
     },
 };
 use tokio::sync::{Mutex, watch};
 
-use super::{Connection, history, invalid, missing_session, session::Conversation};
+use super::{
+    Connection, history, invalid, missing_session,
+    session::{Conversation, SessionState, workspace},
+};
+use crate::types::SessionSettings as Settings;
 
 struct Slot {
     conversation: Arc<Mutex<Conversation>>,
+    state: Arc<Mutex<SessionState>>,
     cancel: watch::Sender<()>,
 }
 
@@ -42,26 +49,64 @@ impl Sessions {
         }
     }
 
-    async fn insert(&self, session: Conversation, replay: Option<&Connection>) -> Result<()> {
+    async fn insert(&self, session: Conversation, replay: Option<&Connection>) -> Result<Settings> {
         let mut slots = self.slots.lock().await;
         if let Some(slot) = slots.get(&session.id) {
-            // 允许其他编辑器更新后重新加载，但不能覆盖运行中或发现工具期间已变化的会话。
-            let current = slot.conversation.try_lock().map_err(|_| busy())?;
-            if current.history.updated_at != session.history.updated_at {
-                session.history.begin_write()?;
-            }
+            // 先检查同一会话是否空闲，避免加载请求提前改写运行中的配置。
+            drop(slot.conversation.try_lock().map_err(|_| busy())?);
         }
+        let mut state = session.state.lock().await;
         if let Some(cx) = replay {
-            session.history.replay(cx)?;
+            state.resume(cx)?;
         }
+        let settings = state.current();
+        drop(state);
         slots.insert(
             session.id.clone(),
             Slot {
+                state: session.state.clone(),
                 conversation: Arc::new(Mutex::new(session)),
                 cancel: watch::channel(()).0,
             },
         );
-        Ok(())
+        Ok(settings)
+    }
+
+    async fn change(&self, id: &SessionId, key: &str, value: &str) -> Result<Settings> {
+        let slots = self.slots.lock().await;
+        let slot = slots.get(id).ok_or_else(|| missing_session(id))?;
+        let mut state = slot.state.lock().await;
+        state.set(key, value)
+    }
+
+    fn options(&self, req: SessionOptionsRequest) -> Result<SessionOptionsResponse> {
+        self.ready()?;
+        if !req.additional_directories.is_empty() {
+            return Err(invalid("不支持额外目录"));
+        }
+        let cwd = workspace(&req.cwd)?;
+        // 查询不创建会话、不启动 MCP，也不向客户端回放任何消息。
+        let settings = match req.session_id {
+            Some(id) => Settings::restore(&history::History::load(&cwd, &id)?)?,
+            None => Settings::defaults(),
+        };
+        Ok(SessionOptionsResponse::new()
+            .modes(settings.modes())
+            .config_options(settings.options()))
+    }
+
+    async fn change_option(
+        &self,
+        req: SetSessionConfigOptionRequest,
+    ) -> Result<SetSessionConfigOptionResponse> {
+        let value = req
+            .value
+            .as_value_id()
+            .ok_or_else(|| invalid("配置值必须为选项标识符"))?;
+        let settings = self
+            .change(&req.session_id, &req.config_id.0, &value.0)
+            .await?;
+        Ok(SetSessionConfigOptionResponse::new(settings.options()))
     }
 
     async fn change_mode(
@@ -69,12 +114,7 @@ impl Sessions {
         req: SetSessionModeRequest,
         cx: &Connection,
     ) -> Result<SetSessionModeResponse> {
-        let slots = self.slots.lock().await;
-        let slot = slots
-            .get(&req.session_id)
-            .ok_or_else(|| missing_session(&req.session_id))?;
-        let mut session = slot.conversation.try_lock().map_err(|_| busy())?;
-        session.set_mode(&req.mode_id.0)?;
+        self.change(&req.session_id, "mode", &req.mode_id.0).await?;
         cx.send_notification(SessionNotification::new(
             req.session_id,
             SessionUpdate::CurrentModeUpdate(CurrentModeUpdate::new(req.mode_id)),
@@ -99,6 +139,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                     .load_session(true)
                     .session_capabilities(
                         SessionCapabilities::new()
+                            .options(SessionOptionsCapabilities::new())
                             .close(SessionCloseCapabilities::new())
                             .list(SessionListCapabilities::new()),
                     );
@@ -117,6 +158,12 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
             on_receive_request!(),
         )
         .on_receive_request(
+            async |req: SessionOptionsRequest, reply, _| {
+                reply.respond_with_result(sessions.options(req))
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
             async |req: NewSessionRequest, reply, cx| {
                 if let Err(e) = sessions.ready() {
                     return reply.respond_with_error(e);
@@ -126,10 +173,11 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                 cx.spawn(async move {
                     let result = async {
                         let session = Conversation::open(req, None, http).await?;
-                        let response =
-                            NewSessionResponse::new(session.id.clone()).modes(session.modes());
-                        sessions.insert(session, None).await?;
-                        Ok(response)
+                        let id = session.id.clone();
+                        let settings = sessions.insert(session, None).await?;
+                        Ok(NewSessionResponse::new(id)
+                            .modes(settings.modes())
+                            .config_options(settings.options()))
                     }
                     .await;
                     reply.respond_with_result(result)
@@ -147,13 +195,15 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                 cx.clone().spawn(async move {
                     let result = async {
                         let setup = NewSessionRequest::new(req.cwd)
+                            .config_options(req.config_options)
                             .mcp_servers(req.mcp_servers)
                             .additional_directories(req.additional_directories)
                             .system_prompt(req.system_prompt);
                         let session = Conversation::open(setup, Some(req.session_id), http).await?;
-                        let response = LoadSessionResponse::new().modes(session.modes());
-                        sessions.insert(session, Some(&cx)).await?;
-                        Ok(response)
+                        let settings = sessions.insert(session, Some(&cx)).await?;
+                        Ok(LoadSessionResponse::new()
+                            .modes(settings.modes())
+                            .config_options(settings.options()))
                     }
                     .await;
                     reply.respond_with_result(result)
@@ -172,6 +222,12 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                         .unwrap_or_else(|_| Err(Error::internal_error()));
                     reply.respond_with_result(result)
                 })
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async |req: SetSessionConfigOptionRequest, reply, _| {
+                reply.respond_with_result(sessions.change_option(req).await)
             },
             on_receive_request!(),
         )

@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::agent::provider::{LlmProvider, Message, Role, Usage, response::read_response};
+use crate::agent::provider::{
+    LlmProvider, Message, RequestThinking, Role, Usage, response::read_response,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct DeepSeekProvider;
@@ -47,7 +49,7 @@ impl LlmProvider for DeepSeekProvider {
         client: &reqwest::Client,
         messages: &[Message],
         model: &str,
-        show_thinking: bool,
+        thinking: RequestThinking,
         on_delta: F,
         on_thinking_delta: G,
     ) -> Result<(String, Usage)>
@@ -55,7 +57,7 @@ impl LlmProvider for DeepSeekProvider {
         F: FnMut(&str),
         G: FnMut(&str),
     {
-        let (base_url, api_key, body) = build_request(messages, model, true, show_thinking)?;
+        let (base_url, api_key, body) = build_request(messages, model, true, thinking)?;
 
         let resp = client
             .post(format!("{base_url}/chat/completions"))
@@ -73,7 +75,7 @@ fn build_request(
     messages: &[Message],
     model: &str,
     stream: bool,
-    show_thinking: bool,
+    thinking: RequestThinking,
 ) -> Result<(String, String, ApiRequest)> {
     let api_key = std::env::var("DEEPSEEK_API_KEY").context("DEEPSEEK_API_KEY env var not set")?;
     let base_url = super::deepseek_base_url();
@@ -96,11 +98,14 @@ fn build_request(
         messages: api_messages,
         max_tokens: None,
         stream: if stream { Some(true) } else { None },
-        // 思考模式默认开启，effort 默认 high；show_thinking 控制开关。
         thinking: Some(ThinkingParam {
-            kind: if show_thinking { "enabled" } else { "disabled" },
+            kind: if thinking.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
         }),
-        reasoning_effort: crate::agent::provider::deepseek_effort_from_env(),
+        reasoning_effort: thinking.effort,
     };
 
     Ok((base_url, api_key, body))
@@ -200,7 +205,15 @@ mod tests {
         }
 
         let messages = vec![Message::user("hi")];
-        let (_, _, body) = build_request(&messages, " DeepSeek-Flash ", true, true).unwrap();
+        let backend =
+            crate::agent::provider::LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        let (_, _, body) = build_request(
+            &messages,
+            " DeepSeek-Flash ",
+            true,
+            backend.request_thinking(true),
+        )
+        .unwrap();
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(json["model"], "deepseek-flash");
         assert_eq!(json["messages"][0]["role"], "user");
@@ -209,9 +222,41 @@ mod tests {
         assert_eq!(body.reasoning_effort.as_deref(), Some("max"));
         assert_eq!(body.thinking.as_ref().unwrap().kind, "enabled");
 
-        let (_, _, body) = build_request(&messages, "deepseek-flash", true, false).unwrap();
+        let (_, _, body) = build_request(
+            &messages,
+            "deepseek-flash",
+            true,
+            backend.request_thinking(false),
+        )
+        .unwrap();
         assert_eq!(body.model, "deepseek-flash");
         assert_eq!(body.thinking.as_ref().unwrap().kind, "disabled");
+
+        let mut session = backend.clone();
+        session.use_session_defaults();
+        assert_eq!(session.thought_level(), Some("max"));
+        assert!(session.set_thought_level("low"));
+        let build = |backend: &crate::agent::provider::LlmBackend| {
+            build_request(
+                &messages,
+                backend.model_name(),
+                true,
+                backend.request_thinking(false),
+            )
+            .unwrap()
+            .2
+        };
+        let low = build(&session);
+        assert_eq!(low.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(low.thinking.unwrap().kind, "enabled");
+        assert!(session.set_thought_level("off"));
+        let off = serde_json::to_value(build(&session)).unwrap();
+        assert_eq!(off["thinking"]["type"], "disabled");
+        assert!(off.get("reasoning_effort").is_none());
+        assert_eq!(
+            backend.request_thinking(true).effort.as_deref(),
+            Some("max")
+        );
 
         for (name, previous) in [
             ("DEEPSEEK_API_KEY", previous_key),

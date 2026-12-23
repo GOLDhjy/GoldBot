@@ -95,13 +95,13 @@ impl Message {
 }
 
 #[allow(async_fn_in_trait)]
-pub(crate) trait LlmProvider {
+trait LlmProvider {
     async fn chat_stream_with<F, G>(
         &self,
         client: &reqwest::Client,
         messages: &[Message],
         model: &str,
-        show_thinking: bool,
+        thinking: RequestThinking,
         on_delta: F,
         on_thinking_delta: G,
     ) -> Result<(String, Usage)>
@@ -197,6 +197,7 @@ pub fn build_http_client() -> Result<reqwest::Client> {
 const GLM_MODEL_PRESETS: &[&str] = &["glm-5.4"];
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 const DEFAULT_MIMO_MODEL: &str = "mimo-v2.5-pro";
+const DEFAULT_MINIMAX_MODEL: &str = "MiniMax-M2.5";
 const MIMO_MODEL_PRESETS: &[&str] = &[
     DEFAULT_MIMO_MODEL,
     "mimo-v2-pro",
@@ -214,7 +215,7 @@ pub const BACKEND_PRESETS: &[(&str, &[&str])] = &[
         &[
             "MiniMax-M2.7",
             "MiniMax-M2.7-highspeed",
-            "MiniMax-M2.5",
+            DEFAULT_MINIMAX_MODEL,
             "MiniMax-M2.5-highspeed",
         ],
     ),
@@ -229,12 +230,7 @@ const DEFAULT_DEEPSEEK_CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 const DEFAULT_MINIMAX_CONTEXT_WINDOW_TOKENS: u32 = 204_800;
 
 fn default_kimi_model() -> String {
-    let explicit_base = std::env::var("KIMI_BASE_URL").unwrap_or_default();
-    if explicit_base.contains("api.kimi.com/coding") {
-        return "kimi-for-coding".to_string();
-    }
-    let key = std::env::var("KIMI_API_KEY").unwrap_or_default();
-    if key.starts_with("sk-kimi-") {
+    if kimi::coding_endpoint_from_env() {
         return "kimi-for-coding".to_string();
     }
     "kimi-k2.5".to_string()
@@ -301,123 +297,242 @@ fn default_mimo_context_window_tokens(model: &str) -> u32 {
     }
 }
 
-// ── Backend selector ──────────────────────────────────────────────────────────
+// ── 后端选择与会话设置 ────────────────────────────────────────────────────────
 
-/// 当前使用的 LLM 后端，内部持有已选定的模型名称。
-/// 通过 `LLM_PROVIDER=minimax/glm/kimi/mimo/deepseek` 显式指定，
-/// 或自动检测：优先顺序为 Kimi > DeepSeek > MiniMax > Mimo > GLM。
-#[derive(Clone)]
-pub(crate) enum LlmBackend {
-    /// GLM 后端，持有当前选定的模型名。
-    Glm(String),
-    /// Kimi (Moonshot) 后端，持有当前选定的模型名。
-    Kimi(String),
-    /// Xiaomi MiMo 普通 Chat 后端，持有当前选定的模型名。
-    Mimo(String),
-    /// DeepSeek 后端，持有当前选定的模型名。
-    DeepSeek(String),
-    /// MiniMax 后端，持有当前选定的模型名。
-    MiniMax(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    Glm,
+    Kimi,
+    Mimo,
+    DeepSeek,
+    MiniMax,
 }
 
-impl LlmBackend {
-    pub(crate) fn from_env() -> Self {
+impl Provider {
+    fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "GLM" => Some(Self::Glm),
+            "Kimi" => Some(Self::Kimi),
+            "Mimo" => Some(Self::Mimo),
+            "DeepSeek" => Some(Self::DeepSeek),
+            "MiniMax" => Some(Self::MiniMax),
+            _ => None,
+        }
+    }
+
+    fn from_env() -> Self {
         let provider = std::env::var("LLM_PROVIDER")
             .unwrap_or_default()
             .to_lowercase();
-
         match provider.as_str() {
-            "glm-coding" | "glm_coding" | "glmcoding" => {
-                let model = default_glm_model();
-                LlmBackend::Glm(model)
+            "glm" | "glm-coding" | "glm_coding" | "glmcoding" => Self::Glm,
+            "kimi" => Self::Kimi,
+            "mimo" => Self::Mimo,
+            "deepseek" => Self::DeepSeek,
+            "minimax" => Self::MiniMax,
+            _ if std::env::var("KIMI_API_KEY").is_ok() => Self::Kimi,
+            _ if std::env::var("BIGMODEL_API_KEY").is_ok() => Self::Glm,
+            _ if std::env::var("DEEPSEEK_API_KEY").is_ok() => Self::DeepSeek,
+            _ if std::env::var("MINIMAX_API_KEY").is_ok() => Self::MiniMax,
+            _ if std::env::var("MIMO_API_KEY").is_ok() => Self::Mimo,
+            _ => Self::Glm,
+        }
+    }
+
+    fn default_model(self) -> String {
+        match self {
+            Self::Glm => default_glm_model(),
+            Self::Kimi => std::env::var("KIMI_MODEL").unwrap_or_else(|_| default_kimi_model()),
+            Self::Mimo => default_mimo_model(),
+            Self::DeepSeek => default_deepseek_model(),
+            Self::MiniMax => {
+                std::env::var("MINIMAX_MODEL").unwrap_or_else(|_| DEFAULT_MINIMAX_MODEL.into())
             }
-            "kimi" => {
-                let model = std::env::var("KIMI_MODEL").unwrap_or_else(|_| default_kimi_model());
-                LlmBackend::Kimi(model)
-            }
-            "mimo" => {
-                let model = default_mimo_model();
-                LlmBackend::Mimo(model)
-            }
-            "deepseek" => {
-                let model = default_deepseek_model();
-                LlmBackend::DeepSeek(model)
-            }
-            "minimax" => {
-                let model =
-                    std::env::var("MINIMAX_MODEL").unwrap_or_else(|_| "MiniMax-M2.5".to_string());
-                LlmBackend::MiniMax(model)
-            }
-            "glm" => {
-                let model = default_glm_model();
-                LlmBackend::Glm(model)
-            }
-            _ => {
-                // 自动检测优先级：Kimi > DeepSeek > MiniMax > Mimo > GLM
-                if std::env::var("KIMI_API_KEY").is_ok() {
-                    let model =
-                        std::env::var("KIMI_MODEL").unwrap_or_else(|_| default_kimi_model());
-                    LlmBackend::Kimi(model)
-                } else if std::env::var("DEEPSEEK_API_KEY").is_ok()
-                    && std::env::var("BIGMODEL_API_KEY").is_err()
-                {
-                    let model = default_deepseek_model();
-                    LlmBackend::DeepSeek(model)
-                } else if std::env::var("MINIMAX_API_KEY").is_ok()
-                    && std::env::var("BIGMODEL_API_KEY").is_err()
-                {
-                    let model = std::env::var("MINIMAX_MODEL")
-                        .unwrap_or_else(|_| "MiniMax-M2.5".to_string());
-                    LlmBackend::MiniMax(model)
-                } else if std::env::var("MIMO_API_KEY").is_ok()
-                    && std::env::var("BIGMODEL_API_KEY").is_err()
-                {
-                    let model = default_mimo_model();
-                    LlmBackend::Mimo(model)
+        }
+    }
+}
+
+/// 终端跟随 Tab 和全局偏好。外部会话在创建时取得独立快照，后续请求只使用快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Thinking {
+    Terminal,
+    Fixed,
+    Selected(&'static str),
+}
+
+/// 在模型请求发出前确定开关和强度，避免各个请求构造器重复读取全局偏好。
+#[derive(Debug, PartialEq, Eq)]
+struct RequestThinking {
+    enabled: bool,
+    effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LlmBackend {
+    provider: Provider,
+    model: String,
+    thinking: Thinking,
+}
+
+impl LlmBackend {
+    fn new(provider: Provider, model: String) -> Self {
+        Self {
+            provider,
+            model,
+            thinking: Thinking::Terminal,
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        let provider = Provider::from_env();
+        Self::new(provider, provider.default_model())
+    }
+
+    pub(crate) fn from_label(label: &str, model: &str) -> Option<Self> {
+        Some(Self::new(Provider::from_label(label)?, model.to_owned()))
+    }
+
+    /// 子代理覆盖同一后端的模型时，保留调用会话的思考设置。
+    pub(crate) fn with_model(&self, model: &str) -> Self {
+        Self {
+            model: model.to_owned(),
+            ..*self
+        }
+    }
+
+    /// 只允许客户端从已知模型及本机明确配置的模型中选择。
+    pub(crate) fn session_models() -> Vec<Self> {
+        let mut models = Vec::<Self>::new();
+        for &(label, presets) in BACKEND_PRESETS {
+            let provider = Provider::from_label(label).expect("模型预设与后端标签不一致");
+            let configured = provider.default_model();
+            // Kimi 预设随端点变化，自定义网关明确指定的模型名仍应保留。
+            let presets: &[&str] =
+                if provider == Provider::Kimi && !kimi::coding_endpoint_from_env() {
+                    &["kimi-k2.5"]
                 } else {
-                    let model = default_glm_model();
-                    LlmBackend::Glm(model)
+                    presets
+                };
+            // 自动回退到其他可用后端时，也要优先使用该后端的本机默认模型。
+            for model in std::iter::once(configured.as_str()).chain(presets.iter().copied()) {
+                let mut backend = Self::new(provider, model.to_owned());
+                backend.use_session_defaults();
+                if !models
+                    .iter()
+                    .any(|m| m.provider == provider && m.model == backend.model)
+                {
+                    models.push(backend);
                 }
             }
         }
+        models
     }
 
-    /// 后端标签，与 `BACKEND_PRESETS` 中的 key 一致。
-    pub(crate) fn backend_label(&self) -> &str {
-        match self {
-            Self::Glm(_) => "GLM",
-            Self::Kimi(_) => "Kimi",
-            Self::Mimo(_) => "Mimo",
-            Self::DeepSeek(_) => "DeepSeek",
-            Self::MiniMax(_) => "MiniMax",
+    pub(crate) fn use_session_defaults(&mut self) {
+        self.model = match (self.provider, self.model.trim()) {
+            (Provider::Mimo, "") => DEFAULT_MIMO_MODEL,
+            (Provider::MiniMax, "") => DEFAULT_MINIMAX_MODEL,
+            (Provider::Kimi, "") => "kimi-k2.5",
+            (_, model) => model,
         }
-    }
-
-    /// 当前选定的模型名。
-    pub(crate) fn model_name(&self) -> &str {
-        match self {
-            Self::Glm(m) | Self::Kimi(m) | Self::Mimo(m) | Self::DeepSeek(m) | Self::MiniMax(m) => {
-                m
+        .to_owned();
+        self.thinking = match self.provider {
+            Provider::Glm => {
+                Thinking::Selected(effort_from_env("BIGMODEL_EFFORT", false).unwrap_or("high"))
             }
+            Provider::DeepSeek => {
+                Thinking::Selected(effort_from_env("DEEPSEEK_EFFORT", true).unwrap_or("high"))
+            }
+            Provider::Kimi if kimi::coding_endpoint_from_env() => {
+                self.model = kimi::normalize_model_for_endpoint(&self.model, true);
+                Thinking::Fixed
+            }
+            Provider::Kimi | Provider::Mimo => Thinking::Selected("off"),
+            Provider::MiniMax => Thinking::Fixed,
+        };
+    }
+
+    pub(crate) fn thought_levels(&self) -> &'static [&'static str] {
+        match self.provider {
+            Provider::Glm => &["low", "high", "max"],
+            Provider::DeepSeek => &["off", "low", "high", "max"],
+            Provider::Kimi if self.thinking == Thinking::Fixed => &[],
+            Provider::Kimi | Provider::Mimo => &["off", "on"],
+            Provider::MiniMax => &[],
         }
+    }
+
+    pub(crate) fn thought_level(&self) -> Option<&'static str> {
+        match self.thinking {
+            Thinking::Selected(level) => Some(level),
+            Thinking::Terminal | Thinking::Fixed => None,
+        }
+    }
+
+    pub(crate) fn set_thought_level(&mut self, level: &str) -> bool {
+        let Some(&value) = self.thought_levels().iter().find(|&&v| v == level) else {
+            return false;
+        };
+        self.thinking = Thinking::Selected(value);
+        true
+    }
+
+    fn request_thinking(&self, show_thinking: bool) -> RequestThinking {
+        match self.thinking {
+            Thinking::Terminal => RequestThinking {
+                enabled: show_thinking,
+                effort: match self.provider {
+                    Provider::Glm => glm_effort_from_env(),
+                    Provider::DeepSeek => deepseek_effort_from_env(),
+                    _ => None,
+                },
+            },
+            Thinking::Selected("off") => RequestThinking {
+                enabled: false,
+                effort: None,
+            },
+            // MiniMax 的开关仅控制思考是否分流，客户端总是将它与正文分开。
+            Thinking::Selected("on") | Thinking::Fixed => RequestThinking {
+                enabled: true,
+                effort: None,
+            },
+            Thinking::Selected(level) => RequestThinking {
+                enabled: true,
+                effort: Some(level.into()),
+            },
+        }
+    }
+
+    pub(crate) fn backend_label(&self) -> &'static str {
+        match self.provider {
+            Provider::Glm => "GLM",
+            Provider::Kimi => "Kimi",
+            Provider::Mimo => "Mimo",
+            Provider::DeepSeek => "DeepSeek",
+            Provider::MiniMax => "MiniMax",
+        }
+    }
+
+    pub(crate) fn model_name(&self) -> &str {
+        &self.model
     }
 
     pub(crate) fn context_window_tokens(&self) -> u32 {
         env_u32("GOLDBOT_CONTEXT_WINDOW_TOKENS")
-            .or_else(|| match self {
-                Self::Glm(_) => env_u32("BIGMODEL_CONTEXT_WINDOW_TOKENS")
+            .or_else(|| match self.provider {
+                Provider::Glm => env_u32("BIGMODEL_CONTEXT_WINDOW_TOKENS")
                     .or_else(|| env_u32("BIGMODEL_CODING_CONTEXT_WINDOW_TOKENS")),
-                Self::Kimi(_) => env_u32("KIMI_CONTEXT_WINDOW_TOKENS"),
-                Self::Mimo(_) => env_u32("MIMO_CONTEXT_WINDOW_TOKENS"),
-                Self::DeepSeek(_) => env_u32("DEEPSEEK_CONTEXT_WINDOW_TOKENS"),
-                Self::MiniMax(_) => env_u32("MINIMAX_CONTEXT_WINDOW_TOKENS"),
+                Provider::Kimi => env_u32("KIMI_CONTEXT_WINDOW_TOKENS"),
+                Provider::Mimo => env_u32("MIMO_CONTEXT_WINDOW_TOKENS"),
+                Provider::DeepSeek => env_u32("DEEPSEEK_CONTEXT_WINDOW_TOKENS"),
+                Provider::MiniMax => env_u32("MINIMAX_CONTEXT_WINDOW_TOKENS"),
             })
-            .unwrap_or_else(|| match self {
-                Self::Glm(_) => DEFAULT_GLM_CONTEXT_WINDOW_TOKENS,
-                Self::Kimi(_) => DEFAULT_KIMI_CONTEXT_WINDOW_TOKENS,
-                Self::Mimo(model) => default_mimo_context_window_tokens(model),
-                Self::DeepSeek(_) => DEFAULT_DEEPSEEK_CONTEXT_WINDOW_TOKENS,
-                Self::MiniMax(_) => DEFAULT_MINIMAX_CONTEXT_WINDOW_TOKENS,
+            .unwrap_or_else(|| match self.provider {
+                Provider::Glm => DEFAULT_GLM_CONTEXT_WINDOW_TOKENS,
+                Provider::Kimi => DEFAULT_KIMI_CONTEXT_WINDOW_TOKENS,
+                Provider::Mimo => default_mimo_context_window_tokens(&self.model),
+                Provider::DeepSeek => DEFAULT_DEEPSEEK_CONTEXT_WINDOW_TOKENS,
+                Provider::MiniMax => DEFAULT_MINIMAX_CONTEXT_WINDOW_TOKENS,
             })
     }
 
@@ -435,62 +550,64 @@ impl LlmBackend {
         G: FnMut(&str),
     {
         maybe_write_debug_log(messages);
-        match self {
-            Self::Glm(model) => {
+        let model = &self.model;
+        let thinking = self.request_thinking(show_thinking);
+        match self.provider {
+            Provider::Glm => {
                 GlmProvider
                     .chat_stream_with(
                         client,
                         messages,
                         model,
-                        show_thinking,
+                        thinking,
                         on_delta,
                         on_thinking_delta,
                     )
                     .await
             }
-            Self::Kimi(model) => {
+            Provider::Kimi => {
                 KimiProvider
                     .chat_stream_with(
                         client,
                         messages,
                         model,
-                        show_thinking,
+                        thinking,
                         on_delta,
                         on_thinking_delta,
                     )
                     .await
             }
-            Self::Mimo(model) => {
+            Provider::Mimo => {
                 MimoProvider
                     .chat_stream_with(
                         client,
                         messages,
                         model,
-                        show_thinking,
+                        thinking,
                         on_delta,
                         on_thinking_delta,
                     )
                     .await
             }
-            Self::DeepSeek(model) => {
+            Provider::DeepSeek => {
                 DeepSeekProvider
                     .chat_stream_with(
                         client,
                         messages,
                         model,
-                        show_thinking,
+                        thinking,
                         on_delta,
                         on_thinking_delta,
                     )
                     .await
             }
-            Self::MiniMax(model) => {
+            Provider::MiniMax => {
                 MiniMaxProvider
                     .chat_stream_with(
                         client,
                         messages,
                         model,
-                        show_thinking,
+                        thinking,
                         on_delta,
                         on_thinking_delta,
                     )
@@ -499,62 +616,32 @@ impl LlmBackend {
         }
     }
 
-    /// 返回 (model名, provider主机) 供 UI 启动信息展示。
+    /// 返回模型名和服务主机，供终端启动信息展示。
     pub(crate) fn display_info(&self) -> (String, String) {
-        match self {
-            Self::Glm(model) => {
-                // 标题栏展示当前思考等级，例如 `glm-5.4 · max`。
-                let effort = glm_effort_from_env();
-                let label = match effort {
-                    Some(e) => format!("{model} · {e}"),
-                    None => model.clone(),
-                };
-                (label, base_url_from_env())
-            }
-            Self::Kimi(model) => {
-                let default_base = if std::env::var("KIMI_API_KEY")
-                    .unwrap_or_default()
-                    .starts_with("sk-kimi-")
-                {
-                    "https://api.kimi.com/coding/v1"
-                } else {
-                    "https://api.moonshot.cn/v1"
-                };
-                (
-                    model.clone(),
-                    std::env::var("KIMI_BASE_URL").unwrap_or_else(|_| default_base.to_string()),
-                )
-            }
-            Self::MiniMax(model) => (
-                model.clone(),
-                std::env::var("MINIMAX_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.minimaxi.com/v1".to_string()),
-            ),
-            Self::Mimo(model) => (
-                model.clone(),
-                std::env::var("MIMO_BASE_URL")
-                    .unwrap_or_else(|_| "https://api.xiaomimimo.com/v1".to_string()),
-            ),
-            Self::DeepSeek(model) => {
-                // 标题栏展示当前思考等级，例如 `deepseek-flash · high`。
-                let effort = deepseek_effort_from_env();
-                let label = match effort {
-                    Some(e) => format!("{model} · {e}"),
-                    None => model.clone(),
-                };
-                (label, deepseek_base_url())
-            }
-        }
+        let base = match self.provider {
+            Provider::Glm => base_url_from_env(),
+            Provider::Kimi => kimi::base_url_from_env(),
+            Provider::MiniMax => std::env::var("MINIMAX_BASE_URL")
+                .unwrap_or_else(|_| "https://api.minimaxi.com/v1".to_string()),
+            Provider::Mimo => std::env::var("MIMO_BASE_URL")
+                .unwrap_or_else(|_| "https://api.xiaomimimo.com/v1".to_string()),
+            Provider::DeepSeek => deepseek_base_url(),
+        };
+        let label = match self.request_thinking(true).effort {
+            Some(e) => format!("{} · {e}", self.model),
+            None => self.model.clone(),
+        };
+        (label, base)
     }
 
-    /// 当前 provider 所需 API Key 的环境变量名。
+    /// 当前后端所需密钥的环境变量名。
     pub(crate) fn required_key_name(&self) -> &'static str {
-        match self {
-            Self::Glm(_) => "BIGMODEL_API_KEY",
-            Self::Kimi(_) => "KIMI_API_KEY",
-            Self::Mimo(_) => "MIMO_API_KEY",
-            Self::DeepSeek(_) => "DEEPSEEK_API_KEY",
-            Self::MiniMax(_) => "MINIMAX_API_KEY",
+        match self.provider {
+            Provider::Glm => "BIGMODEL_API_KEY",
+            Provider::Kimi => "KIMI_API_KEY",
+            Provider::Mimo => "MIMO_API_KEY",
+            Provider::DeepSeek => "DEEPSEEK_API_KEY",
+            Provider::MiniMax => "MINIMAX_API_KEY",
         }
     }
 }
@@ -563,20 +650,27 @@ fn env_u32(name: &str) -> Option<u32> {
     std::env::var(name).ok()?.trim().parse::<u32>().ok()
 }
 
-/// 从 `BIGMODEL_EFFORT` 读取 GLM 思考等级，仅接受 low/high/max，非法值忽略。
-pub(crate) fn glm_effort_from_env() -> Option<String> {
-    std::env::var("BIGMODEL_EFFORT").ok().and_then(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        matches!(v.as_str(), "low" | "high" | "max").then_some(v)
-    })
+fn effort_from_env(name: &str, allow_off: bool) -> Option<&'static str> {
+    match std::env::var(name)
+        .ok()?
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "low" => Some("low"),
+        "high" => Some("high"),
+        "max" => Some("max"),
+        "off" if allow_off => Some("off"),
+        _ => None,
+    }
 }
 
-/// 从 `DEEPSEEK_EFFORT` 读取 DeepSeek 思考强度，仅接受 low/high/max，非法值忽略。
+pub(crate) fn glm_effort_from_env() -> Option<String> {
+    effort_from_env("BIGMODEL_EFFORT", false).map(str::to_owned)
+}
+
 pub(crate) fn deepseek_effort_from_env() -> Option<String> {
-    std::env::var("DEEPSEEK_EFFORT").ok().and_then(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        matches!(v.as_str(), "low" | "high" | "max").then_some(v)
-    })
+    effort_from_env("DEEPSEEK_EFFORT", false).map(str::to_owned)
 }
 
 /// 全局环境变量测试锁，防止并行测试读写同一环境变量时互相干扰。
@@ -594,13 +688,98 @@ mod tests {
     use super::ENV_LOCK;
 
     #[test]
+    fn session_thinking_controls_match_provider_capabilities() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let models = LlmBackend::session_models();
+        for backend in &models {
+            let label = backend.backend_label();
+            let levels: &[&str] = match label {
+                "GLM" => &["low", "high", "max"],
+                "DeepSeek" => &["off", "low", "high", "max"],
+                "MiniMax" => &[],
+                "Kimi" if super::kimi::coding_endpoint_from_env() => &[],
+                "Kimi" | "Mimo" => &["off", "on"],
+                _ => panic!("模型目录包含未知后端"),
+            };
+            assert_eq!(backend.thought_levels(), levels);
+            assert_eq!(backend.thought_level().is_some(), !levels.is_empty());
+            let mut selected = backend.clone();
+            for &level in levels {
+                assert!(selected.set_thought_level(level));
+                assert_eq!(selected.thought_level(), Some(level));
+                let request = selected.request_thinking(false);
+                assert_eq!(request.enabled, level != "off");
+                assert_eq!(
+                    request.effort.as_deref(),
+                    (!matches!(level, "on" | "off")).then_some(level)
+                );
+            }
+            if levels.is_empty() {
+                assert!(!selected.set_thought_level("high"));
+                assert_eq!(selected.thought_level(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn session_catalog_is_unique_and_preserves_configured_defaults() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let models = LlmBackend::session_models();
+        let mut unique = std::collections::HashSet::new();
+        for backend in &models {
+            assert!(!backend.model_name().is_empty());
+            assert!(unique.insert((backend.backend_label(), backend.model_name())));
+        }
+        for &(label, presets) in BACKEND_PRESETS {
+            let provider = super::Provider::from_label(label).unwrap();
+            let mut configured = LlmBackend::new(provider, provider.default_model());
+            configured.use_session_defaults();
+            assert_eq!(
+                models.iter().find(|m| m.backend_label() == label),
+                Some(&configured)
+            );
+            if label != "Kimi" {
+                assert!(
+                    presets
+                        .iter()
+                        .all(|model| unique.contains(&(label, *model)))
+                );
+            }
+        }
+        assert!(LlmBackend::from_label("unknown", "glm-5.4").is_none());
+    }
+
+    #[test]
+    fn cloned_backends_isolate_sessions_and_keep_effort_on_model_override() {
+        let mut first = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        assert!(first.set_thought_level("max"));
+        let mut second = first.clone();
+        assert!(second.set_thought_level("off"));
+        assert!(!second.set_thought_level("on"));
+        assert!(!second.set_thought_level("unsupported"));
+        assert_eq!(second.thought_level(), Some("off"));
+        let disabled = second.request_thinking(true);
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.effort, None);
+
+        let child = first.with_model("deepseek-v4-pro");
+        assert_eq!(first.model_name(), "deepseek-flash");
+        assert_eq!(child.model_name(), "deepseek-v4-pro");
+        assert_eq!(child.thought_level(), Some("max"));
+        let enabled = first.request_thinking(false);
+        assert!(enabled.enabled);
+        assert_eq!(enabled.effort.as_deref(), Some("max"));
+        assert_eq!(child.request_thinking(false), enabled);
+    }
+
+    #[test]
     fn glm_display_info_includes_effort_level() {
         let _guard = ENV_LOCK.lock().unwrap();
 
         unsafe {
             std::env::set_var("BIGMODEL_EFFORT", "high");
         }
-        let backend = LlmBackend::Glm("glm-5.4".to_string());
+        let backend = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
         let (label, _) = backend.display_info();
         assert_eq!(label, "glm-5.4 · high");
 
@@ -616,7 +795,7 @@ mod tests {
         unsafe {
             std::env::remove_var("BIGMODEL_EFFORT");
         }
-        let backend = LlmBackend::Glm("glm-5.4".to_string());
+        let backend = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
         let (label, _) = backend.display_info();
         assert_eq!(label, "glm-5.4");
     }
@@ -649,7 +828,7 @@ mod tests {
             std::env::remove_var("BIGMODEL_CONTEXT_WINDOW_TOKENS");
             std::env::remove_var("BIGMODEL_CODING_CONTEXT_WINDOW_TOKENS");
         }
-        let backend = LlmBackend::Glm("glm-5.4".to_string());
+        let backend = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
         assert_eq!(backend.context_window_tokens(), 1_000_000);
     }
 

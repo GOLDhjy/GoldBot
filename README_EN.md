@@ -117,6 +117,28 @@ Choose Add Custom Agent in AI Chat to edit `~/.jetbrains/acp.json`.
 }
 ```
 
+#### Per-session models and thinking levels
+
+Clients that support [ACP session configuration](https://agentclientprotocol.com/protocol/v1/session-config-options) can select a model, thinking level and mode (`agent` or `plan`) independently for each session. Changes apply to the next model call, including later steps of the same turn and subagent calls. Requests already in flight keep their settings. GoldBot restores saved selections on load and uses local defaults for older sessions.
+
+| Model | Available `thought_level` values | ACP default |
+|---|---|---|
+| DeepSeek | `off`, `low`, `high`, `max` | `DEEPSEEK_EFFORT`, defaults to `high` |
+| GLM | `low`, `high`, `max` | `BIGMODEL_EFFORT`, defaults to `high` |
+| MiMo, standard Kimi endpoint | `off`, `on` | `off` |
+| MiniMax, Kimi Coding endpoint | Option omitted | Provider controlled |
+
+To preview settings, call `session/options` with an absolute `cwd` and, for an existing session, its `sessionId`. Both `session/new` and `session/load` return `configOptions`. To set initial values, pass the model first and then the thinking level in `configOptions`, for example `[{"configId":"model","value":"deepseek/deepseek-v4-pro"},{"configId":"thought_level","value":"max"}]`.
+
+For an open session, send the following requests in order, substituting the actual session ID and a model ID from the available options. Refresh the UI with the full `configOptions` list in each response. GoldBot keeps the current thinking level when supported and otherwise uses the new model's default.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"session/set_config_option","params":{"sessionId":"SESSION_ID","configId":"model","value":"deepseek/deepseek-v4-pro"}}
+{"jsonrpc":"2.0","id":2,"method":"session/set_config_option","params":{"sessionId":"SESSION_ID","configId":"thought_level","value":"max"}}
+```
+
+The model list uses providers with locally configured keys. Manage credentials, endpoints and global defaults locally and restart the agent after changing them. Session choices leave `.env` untouched. If a saved model or key is no longer available, open the session and select another model to continue.
+
 #### Sessions and permissions
 
 - GoldBot supports text, resource links, streamed replies, plans, tool status, file diffs and cancellation. Links are references and are never downloaded automatically. File tools use on-disk content, so save editor buffers before asking GoldBot to read them.

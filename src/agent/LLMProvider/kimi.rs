@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::agent::provider::{LlmProvider, Message, Role, Usage, response::read_response};
+use crate::agent::provider::{
+    LlmProvider, Message, RequestThinking, Role, Usage, response::read_response,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct KimiProvider;
@@ -45,7 +47,7 @@ impl LlmProvider for KimiProvider {
         client: &reqwest::Client,
         messages: &[Message],
         model: &str,
-        show_thinking: bool,
+        thinking: RequestThinking,
         on_delta: F,
         on_thinking_delta: G,
     ) -> Result<(String, Usage)>
@@ -53,7 +55,7 @@ impl LlmProvider for KimiProvider {
         F: FnMut(&str),
         G: FnMut(&str),
     {
-        let (base_url, api_key, body) = build_request(messages, model, true, show_thinking)?;
+        let (base_url, api_key, body) = build_request(messages, model, true, thinking.enabled)?;
 
         let mut req = client
             .post(format!("{base_url}/chat/completions"))
@@ -82,13 +84,7 @@ fn build_request(
 ) -> Result<(String, String, ApiRequest)> {
     let api_key = std::env::var("KIMI_API_KEY").context("KIMI_API_KEY env var not set")?;
 
-    // sk-kimi- 前缀 → Kimi for Coding 端点；其他 → Moonshot 通用端点
-    let default_base = if api_key.starts_with("sk-kimi-") {
-        "https://api.kimi.com/coding/v1"
-    } else {
-        "https://api.moonshot.cn/v1"
-    };
-    let base_url = std::env::var("KIMI_BASE_URL").unwrap_or_else(|_| default_base.to_string());
+    let base_url = base_url_from_env();
     let coding_endpoint = is_kimi_coding_endpoint(&base_url);
 
     let api_messages: Vec<ApiMessage> = messages
@@ -125,11 +121,25 @@ fn build_request(
     Ok((base_url, api_key, body))
 }
 
+pub(super) fn base_url_from_env() -> String {
+    std::env::var("KIMI_BASE_URL").unwrap_or_else(|_| {
+        if std::env::var("KIMI_API_KEY").is_ok_and(|key| key.starts_with("sk-kimi-")) {
+            "https://api.kimi.com/coding/v1".to_string()
+        } else {
+            "https://api.moonshot.cn/v1".to_string()
+        }
+    })
+}
+
+pub(super) fn coding_endpoint_from_env() -> bool {
+    is_kimi_coding_endpoint(&base_url_from_env())
+}
+
 fn is_kimi_coding_endpoint(base_url: &str) -> bool {
     base_url.contains("api.kimi.com/coding")
 }
 
-fn normalize_model_for_endpoint(model: &str, coding_endpoint: bool) -> String {
+pub(super) fn normalize_model_for_endpoint(model: &str, coding_endpoint: bool) -> String {
     if !coding_endpoint {
         return model.to_string();
     }

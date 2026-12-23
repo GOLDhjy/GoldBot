@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::agent::provider::{
-    LlmProvider, Message, Role, Usage, normalize_mimo_model_name, response::read_response,
+    LlmProvider, Message, RequestThinking, Role, Usage, normalize_mimo_model_name,
+    response::read_response,
 };
 
 #[derive(Clone, Copy)]
@@ -50,7 +51,7 @@ impl LlmProvider for MimoProvider {
         client: &reqwest::Client,
         messages: &[Message],
         model: &str,
-        show_thinking: bool,
+        thinking: RequestThinking,
         on_delta: F,
         on_thinking_delta: G,
     ) -> Result<(String, Usage)>
@@ -58,7 +59,7 @@ impl LlmProvider for MimoProvider {
         F: FnMut(&str),
         G: FnMut(&str),
     {
-        let (base_url, api_key, body) = build_request(messages, model, true, show_thinking)?;
+        let (base_url, api_key, body) = build_request(messages, model, true, thinking.enabled)?;
 
         let resp = client
             .post(format!("{base_url}/chat/completions"))

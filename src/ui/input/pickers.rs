@@ -1,5 +1,6 @@
 use crossterm::style::Stylize;
 
+use crate::agent::credentials::normalize_api_key_value;
 use crate::agent::executor::sync_context_budget;
 use crate::agent::provider::BACKEND_PRESETS;
 use crate::memory::Session;
@@ -70,34 +71,6 @@ fn read_key_from_dot_env(key_name: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn normalize_api_key_value(key_name: &str, raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
-    if trimmed.is_empty() || is_placeholder_api_key(key_name, trimmed) {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-fn is_placeholder_api_key(key_name: &str, value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    let known_placeholder = match key_name {
-        "BIGMODEL_API_KEY" => "your_bigmodel_api_key_here",
-        "KIMI_API_KEY" => "your_kimi_api_key_here",
-        "MIMO_API_KEY" => "your_mimo_api_key_here",
-        "DEEPSEEK_API_KEY" => "your_deepseek_api_key_here",
-        "MINIMAX_API_KEY" => "your_minimax_api_key_here",
-        _ => "",
-    };
-    if !known_placeholder.is_empty() && lower == known_placeholder {
-        return true;
-    }
-    matches!(
-        lower.as_str(),
-        "changeme" | "replace_me" | "your_api_key_here"
-    ) || (lower.starts_with("your_") && lower.ends_with("_here") && lower.contains("api_key"))
 }
 
 pub(super) fn enter_at_file_mode(app: &mut App, screen: &mut Screen) {
@@ -772,13 +745,11 @@ fn persist_effort_to_env(backend: &str, effort: &str) {
 
 /// 应用选定的后端与模型：切换 backend、持久化、刷新 MCP / system prompt。
 fn apply_model_selection(app: &mut App, screen: &mut Screen, backend: String, model: String) {
-    app.backend = match backend.as_str() {
-        "Kimi" => crate::agent::provider::LlmBackend::Kimi(model.clone()),
-        "Mimo" => crate::agent::provider::LlmBackend::Mimo(model.clone()),
-        "DeepSeek" => crate::agent::provider::LlmBackend::DeepSeek(model.clone()),
-        "MiniMax" => crate::agent::provider::LlmBackend::MiniMax(model.clone()),
-        _ => crate::agent::provider::LlmBackend::Glm(model.clone()),
+    let Some(selected) = crate::agent::provider::LlmBackend::from_label(&backend, &model) else {
+        cancel_model_picker(app, screen);
+        return;
     };
+    app.backend = selected;
     app.prompt_token_scale = 1.0;
     app.recent_completion_tokens_ema = 0;
     persist_backend_to_env(app.backend.backend_label(), app.backend.model_name());

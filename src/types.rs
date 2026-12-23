@@ -2,6 +2,15 @@ use std::collections::VecDeque;
 
 use serde_json::Value;
 
+use crate::agent::provider::LlmBackend;
+
+/// 外部会话的完整选择。每次模型调用只读取一次，调用期间保持不变。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionSettings {
+    pub mode: AssistMode,
+    pub backend: LlmBackend,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TodoStatus {
     Pending,

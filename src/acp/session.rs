@@ -1,26 +1,31 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
 use agent_client_protocol::{
     Error, Result,
     v1::schema::{
-        ContentBlock, McpServer, NewSessionRequest, SessionId, SessionMode, SessionModeState,
-        StopReason,
+        ContentBlock, McpServer, NewSessionRequest, SessionId, SessionUpdate, StopReason,
     },
 };
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 
-use super::{Connection, events::Turn, history::History, invalid, permission::authorize};
+use super::{
+    Connection,
+    events::Turn,
+    history::{History, WriteGuard},
+    invalid,
+    permission::authorize,
+};
 use crate::{
     App,
     agent::{
         executor::{self, execute_actions, execute_command, push_tool_result_to_llm},
         plan::is_plan_echo,
-        provider::{LlmBackend, Message},
+        provider::Message,
         runtime::{AgentRuntime, ClientRun},
         verification,
     },
@@ -29,15 +34,67 @@ use crate::{
         mcp::{LocalServerSpec, McpRegistry},
         skills::discover_skills_in,
     },
-    types::{AgentEvent, AssistMode, LlmAction},
+    types::{AgentEvent, LlmAction, SessionSettings as Settings},
     ui::screen::Screen,
 };
 
 const MAX_TURN_REQUESTS: usize = 128;
 
+/// 写锁只保护持久化。主任务和子代理通过 watch 读取最近一次成功保存的配置。
+pub(super) struct SessionState {
+    history: History,
+    settings: watch::Sender<Settings>,
+    writer: Option<WriteGuard>,
+}
+
+impl SessionState {
+    pub fn current(&self) -> Settings {
+        self.settings.borrow().clone()
+    }
+
+    pub fn set(&mut self, id: &str, value: &str) -> Result<Settings> {
+        let mut next = self.current();
+        next.set(id, value)?;
+        // 生成期间复用同一份文件锁。空闲时也要验证磁盘版本，防止覆盖其他进程的修改。
+        let mut idle;
+        let writer = if let Some(active) = &mut self.writer {
+            active
+        } else {
+            idle = self.history.begin_write()?;
+            &mut idle
+        };
+        if *self.settings.borrow() != next {
+            self.history.save(writer, &next, vec![])?;
+            self.settings.send_replace(next.clone());
+        }
+        Ok(next)
+    }
+
+    pub fn resume(&mut self, cx: &Connection) -> Result<()> {
+        let mut writer = self.history.begin_write()?;
+        let settings = self.settings.borrow();
+        if *settings != Settings::restore(&self.history)? {
+            self.history.save(&mut writer, &settings, vec![])?;
+        }
+        self.history.replay(cx)
+    }
+
+    fn begin_turn(&mut self) -> Result<ClientRun> {
+        self.settings.borrow().check_ready()?;
+        self.writer = Some(self.history.begin_write()?);
+        Ok(ClientRun::new(self.settings.subscribe()))
+    }
+
+    fn finish_turn(&mut self, updates: Vec<SessionUpdate>) -> Result<()> {
+        let mut writer = self.writer.take().ok_or_else(Error::internal_error)?;
+        self.history
+            .save(&mut writer, &self.settings.borrow(), updates)
+    }
+}
+
 pub(super) struct Conversation {
     pub id: SessionId,
-    pub history: History,
+    pub state: Arc<Mutex<SessionState>>,
     app: App,
     screen: Screen,
     http: reqwest::Client,
@@ -109,51 +166,37 @@ impl Conversation {
         }
         let cwd = workspace(&req.cwd)?;
         let specs = servers(&cwd, req.mcp_servers)?;
-        let history = History::open(cwd.clone(), id)?;
+        let (history, settings) = if let Some(id) = id {
+            let history = History::load(&cwd, &id)?;
+            let mut settings = Settings::restore(&history)?;
+            settings.apply_initial(&req.config_options)?;
+            (history, settings)
+        } else {
+            let mut settings = Settings::defaults();
+            settings.apply_initial(&req.config_options)?;
+            (History::create(cwd.clone(), &settings)?, settings)
+        };
         let registry = McpRegistry::for_client(specs).await;
         let skills = discover_skills_in(&cwd);
-        let mode = if history.mode == "plan" {
-            AssistMode::Plan
-        } else {
-            AssistMode::Off
-        };
-        let mut app = App::for_workspace(cwd, LlmBackend::from_env(), skills, registry, Some(mode));
+        let mode = settings.mode;
+        let mut app =
+            App::for_workspace(cwd, settings.backend.clone(), skills, registry, Some(mode));
         app.http_client = Some(http.clone());
-        app.show_thinking = false;
         history.restore(&mut app.messages);
         let mut screen = Screen::new_headless().map_err(|_| Error::internal_error())?;
         screen.assist_mode = mode;
         screen.workspace = app.workspace.to_string_lossy().into_owned();
         Ok(Self {
             id: history.id.clone(),
-            history,
+            state: Arc::new(Mutex::new(SessionState {
+                history,
+                settings: watch::channel(settings).0,
+                writer: None,
+            })),
             app,
             screen,
             http,
         })
-    }
-
-    pub fn modes(&self) -> SessionModeState {
-        SessionModeState::new(
-            self.app.assist_mode.display_name().to_owned(),
-            vec![
-                SessionMode::new("agent", "Agent").description("修改文件和执行命令前请求确认"),
-                SessionMode::new("plan", "Plan").description("只读分析并制定计划"),
-            ],
-        )
-    }
-
-    pub fn set_mode(&mut self, id: &str) -> Result<()> {
-        let mode = match id {
-            "agent" => AssistMode::Off,
-            "plan" => AssistMode::Plan,
-            _ => return Err(invalid("未知的会话模式")),
-        };
-        let write = self.history.begin_write()?;
-        self.history.save(write, id, vec![])?;
-        self.app.assist_mode = mode;
-        self.screen.assist_mode = mode;
-        Ok(())
     }
 
     pub async fn prompt(
@@ -163,12 +206,12 @@ impl Conversation {
         mut cancel: watch::Receiver<()>,
     ) -> Result<StopReason> {
         let text = prompt_text(&blocks)?;
-        let write = self.history.begin_write()?;
+        let run = self.state.lock().await.begin_turn()?;
         let mut turn = Turn::new(self.id.clone(), cx.clone(), blocks);
         let mut runtime = AgentRuntime::new();
-        let run = ClientRun::default();
         self.app.dag_cancel_flag = run.cancel.clone();
         self.app.client_run = Some(run);
+        self.app.sync_client_settings(&mut self.screen);
         if self.app.pending_question.take().is_some() {
             self.app.rebuild_system_message();
             self.app
@@ -180,7 +223,7 @@ impl Conversation {
         } else {
             executor::start_task(&mut self.app, &mut self.screen, text);
         }
-        let outcome = tokio::select! {
+        let mut outcome = tokio::select! {
             biased;
             _ = cancel.changed() => Ok(StopReason::Cancelled),
             _ = cx.incoming_closed() => Ok(StopReason::Cancelled),
@@ -194,11 +237,12 @@ impl Conversation {
                 "任务已停止"
             };
             self.app.messages.push(Message::user(format!("[{reason}]")));
-            turn.complete(-1, reason.into())?;
+            if let Err(error) = turn.complete(-1, reason.into()) {
+                outcome = Err(error);
+            }
         }
         self.app.client_run = None;
-        self.history
-            .save(write, self.app.assist_mode.display_name(), turn.updates)?;
+        self.state.lock().await.finish_turn(turn.updates)?;
         outcome
     }
 
