@@ -6,15 +6,21 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/session/mod.rs` | `SessionManager` 创建、预览、打开、列出和删除会话。`Session` 管理版本校验、配置变更、轮次互斥、关闭和清空上下文。 |
+| `src/session/mod.rs` | `SessionManager` 创建、预览、打开、列出、改名和删除会话。`Session` 管理版本校验、配置与标题变更、轮次互斥、关闭和清空上下文。 |
 | `src/session/history.rs` | `Turn` 保存可见事件和结束状态。`SessionContext` 保存下一轮需要的消息、待答问题和对应任务。 |
 | `src/session/settings.rs` | 各入口共用模型目录、模型和思考等级校验、配置恢复、本机可用性与操作权限检查。 |
 | `src/session/store.rs` 与 `legacy.rs` | 负责私有文件、锁、原子提交、版本校验和旧数据导入。 |
 | `src/session/cancel.rs` | `TurnCancel` 用同一信号通知异步请求和阻塞工具。每轮创建独立信号。 |
 | `src/paths.rs` 与 `src/memory/project.rs` | 所有入口用同一个数据目录。运行时按会话的工作区创建项目记忆，避免读取其他项目。 |
-| `src/agent/turn.rs` 与 `runtime.rs` | 为 Agent 装载上下文，处理问题与回答，将运行结果提交给当前会话。 |
+| `src/agent/state.rs` 与 `events.rs` | `AgentState` 保存单个会话的执行状态，`EventSink` 接收 `AgentEvent`。状态与事件不依赖终端控件或 ACP SDK。 |
+| `src/agent/turn.rs` 与 `runtime.rs` | 装载上下文，提交输入，驱动模型和工具，处理提问、取消和收尾，提交当前轮次。 |
+| `src/agent/executor.rs` 与 `approval.rs` | 共用工具批次分派、审批范围、记忆与执行前复核。等待异步审批时保留剩余动作，每次只恢复已审核的一项。 |
 | `src/agent/context.rs` 与 `dispatch.rs` | 按当前模型预算压缩消息，执行工具前检查会话模式、工作区和子任务权限。 |
-| `src/ui/session.rs` 与 `src/acp/` | 终端菜单和文字展示、协议请求路由、权限交互及历史回放。 |
+| `src/tools/workspace.rs` 与 `command.rs` | 解析本次打开授予的文件根目录，发现模板和技能，统一展开斜杠命令。 |
+| `src/tools/shell.rs` 与 `terminal.rs` | 本机和宿主终端共用命令检查、超时、取消和输出限制，使用同一份 `ToolResult` 记录退出码和耗时。 |
+| `src/tools/file_edits.rs` 与 `mcp/` | 读取缓冲区与磁盘版本，复核后在本机原子替换文件或请求编辑器写入。MCP 注册表负责工具发现、传输和执行。 |
+| `src/ui/events.rs` 与 `src/ui/session.rs` | 将核心事件渲染为状态栏、工具输出和菜单，维护本地预览，恢复已保存的历史。 |
+| `src/acp/` | 协商客户端能力，转换输入和事件，适配权限、文件、终端及表单请求。 |
 
 同一工作区可以有多个会话。下图中，项目记忆按工作区共享，配置、对话和取消信号按会话隔离。
 
@@ -23,6 +29,7 @@ flowchart TD
     T["终端与单次任务"] --> A["Agent 运行时"]
     C["编辑器或独立 UI"] --> P["ACP 适配器"]
     P --> A
+    G["同进程 GUI 宿主"] --> A
     T --> M["SessionManager"]
     P --> M
     M --> S["Session"]
@@ -36,12 +43,14 @@ flowchart TD
 
 1. 入口将工作区解析为已存在的绝对路径。终端初始使用 `draft`，避免只打开界面就产生空文件。显式新建用 `create`，恢复用 `open`。只读查询用 `inspect`。
 2. 异步初始化按 ID 预留连接内的加载任务。加载前检查占用，启动 MCP 后再核对预留和磁盘版本。关闭会取消正在加载的任务，等待它退出，避免迟到的回放或重新注册。
-3. 用 `App::for_session` 为活动会话建立新的运行时。工作区和配置取自该会话。恢复时重建系统提示，按 `SessionContext` 还原上下文，按可见事件回放历史。审批选择、可执行工具实例、撤销栈和未完成的后台任务留在当前运行时。
-4. 文本输入用 `submit_text`，含资源引用的输入用 `submit_turn`。两者都在调用模型或工具前取得该 ID 的写入权。上轮有待答问题时，下一条输入作为回答处理。提问本身会结束当前轮次并释放锁。
+3. 用 `AgentState::for_session` 为活动会话建立新的运行时。工作区和配置取自该会话。恢复时重建系统提示，按 `SessionContext` 还原上下文，按可见事件回放历史。审批选择、可执行工具实例、撤销栈和未完成的后台任务留在当前运行时。
+4. 所有入口用 `submit_turn` 提交有序的用户事件，纯文本由 `submit_text` 包装。共享入口按事件顺序生成用户消息，验证后再取得该 ID 的写入权。资源链接只提供引用，内嵌文本保留原文，图片与文本按输入顺序交给模型。会话在同一把锁内检查已选模型能否处理历史和本轮中的图片。终端菜单和文本提问会保存待答状态并释放锁，下一条输入作为回答。原生表单在当前轮次等待，提交后沿用同一个锁、文件版本和调用预算。
 5. 模型切换通过 `Session::change` 提交。先写入磁盘，成功后才发布新配置。已发出的请求继续使用其原有配置，后续模型调用读取最新选择。终端允许任务节点显式指定模型，ACP 的子任务跟随会话模型。
-6. 结束、取消、出错和达到上限均通过 `finish_turn` 收尾。把工具结果和调用 ID 配对，补齐未完成调用的中断回执，分别保存回放事件和下一轮模型上下文。取消时可以保留已展示的部分文字，后续请求不会把这些文字当成完整答复。
+6. 结束、取消、出错和达到上限均通过 `finish_turn` 收尾。释放会话锁前先等待后台工作退出。外部宿主使用 `AgentRuntime::settle_turn`，即使主模型在自动修复中失败并返回诊断，仍会关闭子任务。把工具结果和调用 ID 配对，补齐未完成调用的中断回执，分别保存回放事件和下一轮模型上下文。取消时可以保留已展示的部分文字，后续请求不会把这些文字当成完整答复。
 
-Plan 模式跟随会话。执行器在操作前检查当前权限，ACP 在收到审批后再检查一次。切换入口不会放宽只读限制，模型也不能用工具自行退出 Plan 或开启 Yolo。用户可在终端用 Shift+Tab 切到 Agent，或在编辑器中主动切换。
+终端、单次任务、ACP 和同进程 GUI 共用新会话默认值。未指定模式时使用 `yolo`，自动批准文件读写、Shell、MCP 调用、联网搜索和记忆写入。重开时保留 `agent` 和 `plan`，将 `yolo` 恢复为 `agent`，清空审批记忆。模型不能自行退出只读的 `plan` 或开启 `yolo`。
+
+执行器在操作前和审批后复核权限。切换到 `yolo` 仍遵守当前会话记住的拒绝、命令拦截、文件版本检查和 ACP 子代理只读限制。自定义项目验证单独授权。终端仅在显式传入 `-y` 且仍处于 Yolo 时，才会自动批准自定义验证或保存 MCP 配置。
 
 | 操作 | 会话 ID | 历史 | 下一轮模型输入 |
 | --- | --- | --- | --- |
@@ -55,7 +64,7 @@ Plan 模式跟随会话。执行器在操作前检查当前权限，ACP 在收�
 
 数据目录默认为 `~/.goldbot`，可用 `GOLDBOT_MEMORY_DIR` 指定。相对目录按进程启动位置解析，终端进入工作区后仍使用该位置。跨进程共享时建议使用相同的绝对目录。
 
-- `sessions/<uuid>.json` 保存带版本号的元数据、可见历史和模型上下文。写入先核对原内容，再原子替换。会话文件以明文保存，请保护提示词和工具结果中可能包含的敏感信息。
+- `sessions/<uuid>.json` 保存带版本号的元数据、可见历史和模型上下文。写入先核对原内容，再原子替换。会话文件以明文保存，其中可能包含未保存的编辑器内容、差异和 Base64 原图。压缩模型上下文会保留可回放的原始历史。
 - `sessions/<uuid>.lock` 是跨进程锁的固定载体。文件存在不代表正在使用。持锁的进程退出后，系统会释放锁。
 - `sessions/<uuid>.deleted` 归档已删除的记录。未导入的旧记录用标记文件隐藏。保留旧文件时单独移除标记可能使它重新出现。
 - 旧版 `acp/sessions/<uuid>.json` 保留原 ID。旧版 `memory/<项目键>/sessions/*.md` 根据项目键和文件名生成稳定 ID。预览不写入，首次打开再导入。旧进程持有写锁时请等它完成，导入后使用新版继续对话。原文件保留，后续不会双向同步。旧记录没有可靠轮次状态，导入时只使用能从原文恢复的信息。
@@ -63,7 +72,38 @@ Plan 模式跟随会话。执行器在操作前检查当前权限，ACP 在收�
 
 ## 新入口与后续系统
 
-独立 UI 可以通过 ACP 调用 `session/list`、`session/new`、`session/load`、`session/prompt`、`session/set_config_option`、`session/cancel`、`session/close` 和 `session/delete`。同进程入口直接使用共享核心。两种方式都无需扫描历史目录、拼接提示词或根据画面反推工具是否已经执行。
+独立 GUI 可以启动 `goldbot acp`，通过标准输入输出收发 JSON-RPC。同进程入口直接使用共享核心。两种方式都无需扫描历史目录、拼接提示词或根据画面反推工具是否已经执行。
+
+### 同进程接入
+
+1. 为每个活动会话创建独立的 `AgentState`。异步宿主通过 `AgentState::for_session` 选择外部交互方式，设置工作区授权、工具和 HTTP 客户端。按 `Session::history` 构造初始视图。
+2. 用 `TurnInput::new` 校验按顺序排列的输入块。含图片时，请在阻塞线程解码。调用 `AgentRuntime::run_turn`，传入执行状态、已校验的输入、宿主、HTTP 客户端和取消信号。运行时负责提交输入、挂接文件接口和回收任务。事件接收示例见 `src/agent/runtime.rs` 的 `RecordingHost` 测试。
+3. 实现 `Reviewer` 和 `Host`，接收事件、展示权限、处理提问，按需提供终端。工具 ID、预览、审批记忆、并行回执配对和中断收尾由核心负责。客户端收到的 `AgentEvent::History` 与 `Session::history` 采用同一数据结构，连续正文在保存时合并。
+4. 已有事件循环的 TUI 通过 `AgentRuntime::poll` 和 `advance` 驱动同一执行器，通过 `EventSink` 处理控件和状态栏。渲染缓存和按键不会进入会话记录。
+
+这些是仓库内部 Rust 接口。独立进程可直接使用下表中的 ACP 接口。
+
+### ACP 接入
+
+| GUI 操作 | 协议约定 |
+| --- | --- |
+| 打开会话 | 通过 `session/list` 查找 ID，或用 `session/new` 新建。`session/load` 在返回前推送回放事件。已有完整缓存时用 `session/resume` 跳过历史。重新打开时传入本次使用的工作区和 MCP 服务。 |
+| 多根工作区 | 在新建、加载或恢复时用 `additionalDirectories` 传入已存在的绝对目录。相对路径从 `cwd` 解析。额外授权只影响文件工具，项目配置、技能发现和验证继续使用主根。会话列表只显示当前连接已打开的会话的附加目录。 |
+| 追加指令 | `systemPrompt` 使用 `mode: "append"` 和非空的文本块列表。主代理和子代理都收到追加内容。目录授权与追加指令仅对本次打开生效。历史仍可能包含工具读到的内容或模型引用的指令。 |
+| 命令菜单 | 新建、加载或恢复成功后用 `available_commands_update` 替换列表。提交一个文本块，如 `/commit 只检查暂存区`。共享入口解析模板与技能。回放原始输入，续聊使用展开后的模型上下文。带附件、分块或待答输入不展开。 |
+| 发送图片 | 确认 `promptCapabilities.image`，选择支持图片的模型。按顺序发送文本和 `image` 内容块，`data` 使用原始 Base64。接受 PNG、JPEG、WebP，单轮最多 4 张，每张最多 4 MiB，合计最多 8 MiB。模型设置和解码限制见 [README](../README.md#附件与模型)。 |
+| 修改标题 | `session/set_title` 返回整理空白后的标题。已打开的会话同时收到 `session_info_update`，按 ID 更新同一条记录即可。旧 Markdown 缺少绝对路径，首次改名前先用带 `cwd` 的列表定位。 |
+| 处理轮次 | 发出 `session/prompt` 后继续处理双向请求。按 `sessionId` 和 `toolCallId` 合并状态。用 `session/set_config_option` 调整配置，用 `session/cancel` 中断，结束使用后调用 `session/close`。删除使用 `session/delete`。 |
+| 选择模式 | 在新会话的 `configOptions` 中指定 `mode`，或用 `session/set_mode` 切换。模式 ID 为 `yolo`、`agent`、`plan`。GUI 根据服务端返回的模式更新界面。 |
+| 处理审批 | 对 `session/request_permission` 返回所选的 `optionId`。仅当前运行时记住 `allow_always` 和 `reject_always`。不同编辑操作、完整命令、项目验证、MCP 工具与参数、搜索词和记忆正文分别匹配。GUI 无需缓存或自动批准。 |
+| 展示问题 | 声明 `elicitation.form` 后处理 `elicitation/create`。提交预设项 `answer` 或允许的自定义值 `custom`，两者选一。回答保存在可回放历史中，请勿填入密钥。拒绝结束当前轮次，取消返回 `cancelled`。收到 `$/cancel_request` 时关闭对应的表单或审批框。 |
+| 读取编辑器内容 | 声明 `fs.readTextFile` 后，对 `fs/read_text_file` 返回完整 UTF-8 文本，保留原换行符和 BOM。核心负责分行、裁剪、版本与写前复核。未声明或方法未实现时可读磁盘。拒绝、超时或取消时不回退。搜索和项目验证以磁盘为准。 |
+| 编辑缓冲区 | 声明 `fs.writeTextFile` 后处理 `fs/write_text_file`。读写能力齐全时支持编辑未保存的内容，只有写能力时需落盘确认。写前复核版本，写入失败、取消或状态不明时不在本机重试。ACP v1 没有原子版本条件或删除接口，撤销由编辑器负责。 |
+| 显示命令 | `tool_call.name` 是工具名，`title` 供界面显示。声明 `terminal` 后处理 `terminal/create`、`terminal/output`、`terminal/wait_for_exit`、`terminal/kill` 和 `terminal/release`。未声明时使用本机执行器。取消时尽力终止并释放，失联或缺少终端 ID 时无法保证远端进程已停止，执行器不会再次运行命令。按调用 ID 替换 `in_progress` 的输出快照，避免重复追加。终态 `rawOutput` 可含 `exitCode`、`durationMs`、`timedOut`。中途取消时 `interrupted` 为真，退出码为空。审批拒绝和旧历史可能没有这些字段。 |
+| 上下文和压缩 | 按 `usage_update.used` 和 `size` 显示当前占用估计和窗口大小。声明 `session.compaction` 后按 `compactionId` 合并 `compaction_update`。完成摘要只说明压缩条数，手动压缩不增加用户轮数。 |
+| 展示子任务 | 声明 `subagents` 后，在父会话的 `subagent_update` 中按子会话 `sessionId` 关联标题、运行及空闲状态。先登记该 ID，再处理发往它的缓冲区读取、工具开始与结果摘要、公开答复和上下文占用。子任务事件保存在父会话内，不能独立加载、修改或删除。取消通过父会话发起。未声明时，读取使用父会话 ID。 |
+
+ACP 只在连接期间保存客户端能力。实时展示和历史回放都按当前连接选择计划格式，并按能力发送子代理和压缩事件。工具调用前的模型正文、工具终态和任务生命周期随会话保存。临时进度通知、命令输出预览、主会话用量和模型显式提供的公开推理摘要仅实时显示。子任务保留工具摘要、公开结论和上下文用量，避免在详情中复制工具返回的文件原文。原始推理不会发给 ACP 客户端。
 
 其他子系统也沿用这一分工。把状态转换、规则、写入和测试放在共享模块里，终端与协议适配器处理各自的输入输出和授权交互。例如子任务沿用会话的取消信号和现有 Shell、搜索实现，客户端能够授予的权限仍由当前入口限制。
 

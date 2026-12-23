@@ -1,119 +1,39 @@
-# 仓库指南
+# GoldBot 开发指南
 
-## 项目结构与模块组织
-`GoldBot` 是一个 Rust TUI Agent。核心代码位于 `src/`：
-- `src/main.rs`: 应用入口、终端生命周期、事件循环。
-- `src/agent/`: ReAct 主流程、子代理 DAG、计划、角色与各类 provider 集成。
-- `src/tools/`: shell 执行、命令分类、安全检查、搜索、skills 与 MCP 支持。
-- `src/ui/`: TUI 渲染、输入处理、格式化与 GE 模式。
-- `src/memory/`: 记忆持久化、压缩与检索。
-- `src/consensus/`: 多代理编排、评估、审计与外部接口。
-- `src/types.rs`: 跨模块共享的枚举和类型。
+TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心，界面负责输入和展示，ACP 只做协议适配。** 参见 [README](README.md#共享架构) 和 [会话与 GUI 接入](docs/session.md)。
 
-辅助目录与文件：
-- `scripts/`: 安装或辅助脚本。
-- `builtin-commands/`、`builtin-skills/`、`myskills/`: 命令和技能资源。
-- `.github/`: CI、发布与自动化配置。
-- `README.md`、`README_EN.md`、`CLAUDE.md`、`CONSENSUS.md`: 文档与协作说明。
+## 代码分工
 
-运行时产物通常写入 `memory/` 和 `MEMORY.md`。构建输出位于 `target/`，不应提交。
+| 改动 | 入口 |
+| --- | --- |
+| 终端启动、按键、渲染 | `src/main.rs` 的 `App` 和 `src/ui/` 的 `Screen` |
+| 协议、能力协商、宿主请求 | `src/acp/`，标准输出只传 JSON-RPC |
+| 执行状态、轮次与调度 | `src/agent/state.rs`、`turn.rs`、`runtime.rs` |
+| ReAct、工具分派、审批 | `src/agent/` 下的 `engine.rs`、`executor.rs`、`dispatch.rs`、`approval.rs` |
+| 模型、压缩、子代理、验证 | `src/agent/` 下的 `LLMProvider/`、`context.rs`、`sub_agent/`、`dag.rs`、`verification/` |
+| 会话与锁、项目记忆、工具 | `src/session/`、`src/memory/`、`src/tools/` |
 
-## 构建、测试和开发命令
-- `cargo run`: 本地启动 TUI。
-- `GOLDBOT_USE_CODEX=1 GOLDBOT_TASK="整理当前目录的大文件" cargo run`: 使用 Codex provider 和预设任务运行。
-- `cargo check`: 快速编译验证，不生成最终二进制。
-- `cargo test`: 运行全部测试。
-- `cargo test <test_name>`: 运行匹配名称模式的测试，例如 `cargo test rm_requires_confirmation`。
-- `cargo test -- <test_name>`: 运行精确名称测试。
-- `cargo test <module>::tests::<test_name>`: 运行模块内特定测试。
-- `cargo test -- --nocapture`: 显示测试中的 `println!` 输出。
-- `cargo clippy --all-targets --all-features`: 检查正确性与风格问题。
-- `cargo fmt`: 提交前格式化代码。
+## 架构约束
 
-## 代码风格与格式化
-使用 Rust 2024 版本和 `rustfmt` 默认格式（4 空格缩进）。提交前运行 `cargo fmt`。保持合理行宽，优先拆分长行，而不是调整 `rustfmt` 配置。
+- 核心不依赖 `App`、`Screen`、`crossterm` 或 ACP SDK。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`。异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`。独立 GUI 走 `goldbot acp`。
+- 用 `TurnInput::new` 校验输入，`AgentState` 隔离会话执行状态，`SessionManager` 和 `Session` 管理会话。取消后等工具和子任务退出再释放写锁。
+- 统一使用 `AgentEvent`。可回放事件写入 `HistoryEvent`，与模型上下文分开保存。回放不得重跑工具。临时预览、原始推理、审批选择和密钥不进入可见历史。
+- 主代理和子代理共用工具核心。审批后复核权限、路径和文件版本。宿主写入或命令执行结果不明时禁止在本机重试。
+- 新会话默认 `yolo`，显式选择优先。自动批准仍受本会话已记住的拒绝、命令拦截和 ACP 子代理只读限制约束。自定义验证单独授权。重开时保留 `agent` 和 `plan`，`yolo` 恢复为 `agent`，清空审批记忆。
 
-## 导入
-按逻辑分组导入：标准库优先，其次外部 crate，最后是当前 crate 模块。同一模块的多个导入使用 `{}`：
+## 开发与验证
 
-```rust
-use std::{collections::HashMap, path::PathBuf};
-use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
-use crate::types::LlmAction;
+- Rust 2024，默认 `rustfmt`，中文注释，短函数签名尽量单行。按标准库、外部 crate、仓库模块分组导入。共享类型放 `src/types.rs`，按需公开。
+- 沿用模块的错误类型，用 `?` 传播错误，在边界补充上下文并隐藏敏感输入。Tokio 任务应可取消、可回收，阻塞操作移出异步执行线程。
+- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，跨端测试复用 `tests/acp.rs` 和 `tests/acp/`，覆盖成功、拒绝、取消和回放。
+
+```bash
+cargo fmt --check
+cargo check --locked --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets --all-features
 ```
 
-共享类型优先从 `crate::types` 引入，而不是在中间模块重复导出。
+`cargo run` 启动 TUI，`cargo run -- acp` 启动协议进程。用 `cargo test --locked --test acp` 或 `cargo test --locked session::` 做定向回归。
 
-## 命名约定
-- 模块、文件、函数和局部变量使用 `snake_case`。
-- 结构体、枚举和 trait 使用 `PascalCase`。
-- 常量使用 `SCREAMING_SNAKE_CASE`，例如 `MAX_OUTPUT_CHARS`。
-- 私有辅助函数使用描述性的 `snake_case` 名称，例如 `extract_last_tag`、`normalize_note`。
-
-## 类型
-跨多个模块共享的领域类型放在 `src/types.rs`。需要复制的类型优先使用 `#[derive(Debug, Clone)]`；体量小、语义明确的枚举可进一步派生 `Copy`。仅在需要暴露接口时使用 `pub`，尽量保持实现细节私有。
-
-多变体枚举的 `match` 应尽量覆盖完整分支。涉及 JSON 序列化时，优先使用 `serde` 派生：
-
-```rust
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct Message {
-    pub role: Role,
-    pub content: String,
-}
-```
-
-## 错误处理
-使用 `anyhow::Result<T>` 作为可失败函数的返回类型，并在错误边界通过 `.context()` 补充上下文：
-
-```rust
-let content = fs::read_to_string(&path)
-    .context("failed to read config file")?;
-```
-
-对预期错误使用 `anyhow!()` 构造清晰、可操作的错误信息。不要在错误消息中输出机密、token 或原始敏感输入。优先使用 `?` 提前返回；对于正常的缺省分支，可考虑使用 `Option` 而不是过度包装为 `Result`。
-
-## 异步与并发
-异步逻辑基于 `tokio`。异步函数显式标记为 `async fn`。涉及多任务协作时，优先使用结构化并发，避免难以追踪的后台任务泄漏。
-
-## 测试指南
-单元测试优先放在源文件底部的 `#[cfg(test)] mod tests` 中，测试名应描述行为：
-
-```rust
-#[test]
-fn rm_requires_confirmation() {
-    let (risk, _) = assess_command("rm README.md");
-    assert_eq!(risk, RiskLevel::Confirm);
-}
-```
-
-对解析器、安全策略、记忆存储和 provider 逻辑同时覆盖成功路径和失败路径。需要临时目录时，优先复用现有辅助函数（例如 `memory/store.rs` 中的 `unique_base()`）来隔离测试环境，并在测试后清理资源。
-
-当前仓库没有固定的 `tests/` 集成测试目录；新增跨模块行为测试时再创建 `tests/`，并保持场景聚焦、命名清晰。
-
-## 常量与配置
-模块级常量放在文件顶部，使用 `SCREAMING_SNAKE_CASE`：
-
-```rust
-const MAX_OUTPUT_CHARS: usize = 10_000;
-const DEFAULT_CMD_TIMEOUT_SECS: u64 = 120;
-```
-
-环境变量使用 `std::env::var()` 读取，并通过 `.unwrap_or_else()` 或等价方式提供合理默认值。
-
-## 提交与拉取请求指南
-提交信息遵循 Conventional Commit 风格，例如 `feat: ...`、`fix: ...`。单个提交尽量只做一件事。PR 应包含：
-- 清晰的摘要和动机。
-- 验证结果，例如 `cargo test`、`cargo clippy`。
-- 涉及 TUI 渲染变更时的终端截图或 GIF。
-- 关联的问题或任务，以及必要的环境/配置更新说明，例如 `GOLDBOT_USE_CODEX`、`API_TIMEOUT_MS`。
-
-## 代码排版规则
-
-- 不要把函数竖着写，比如。除非名字特别长
-  pub fn build_sub_agent_prompt(
-    custom_prompt: Option<&str>,
-    role: Option<&BuiltinRole>,
-    base_prompt: &str,)
-- 注释要写中文
+提交前运行 `cargo fmt`，遵循 Conventional Commits。PR 说明动机、验证结果和配置影响，TUI 渲染改动附截图或 GIF。不要提交 `target/`、密钥或运行时数据。

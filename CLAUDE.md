@@ -1,145 +1,38 @@
-# CLAUDE.md
+# GoldBot 开发指南
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心，界面负责输入和展示，ACP 只做协议适配。** 参见 [README](README.md#共享架构) 和 [会话与 GUI 接入](docs/session.md)。
 
-## Commands
+## 代码分工
+
+| 改动 | 入口 |
+| --- | --- |
+| 终端启动、按键、渲染 | `src/main.rs` 的 `App` 和 `src/ui/` 的 `Screen` |
+| 协议、能力协商、宿主请求 | `src/acp/`，标准输出只传 JSON-RPC |
+| 执行状态、轮次与调度 | `src/agent/state.rs`、`turn.rs`、`runtime.rs` |
+| ReAct、工具分派、审批 | `src/agent/` 下的 `engine.rs`、`executor.rs`、`dispatch.rs`、`approval.rs` |
+| 模型、压缩、子代理、验证 | `src/agent/` 下的 `LLMProvider/`、`context.rs`、`sub_agent/`、`dag.rs`、`verification/` |
+| 会话与锁、项目记忆、工具 | `src/session/`、`src/memory/`、`src/tools/` |
+
+## 架构约束
+
+- 核心不依赖 `App`、`Screen`、`crossterm` 或 ACP SDK。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`。异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`。独立 GUI 走 `goldbot acp`。
+- 用 `TurnInput::new` 校验输入，`AgentState` 隔离会话执行状态，`SessionManager` 和 `Session` 管理会话。取消后等工具和子任务退出再释放写锁。
+- 统一使用 `AgentEvent`。可回放事件写入 `HistoryEvent`，与模型上下文分开保存。回放不得重跑工具。临时预览、原始推理、审批选择和密钥不进入可见历史。
+- 主代理和子代理共用工具核心。审批后复核权限、路径和文件版本。宿主写入或命令执行结果不明时禁止在本机重试。Yolo 和审批记忆不跨会话恢复。
+
+## 开发与验证
+
+- Rust 2024，默认 `rustfmt`，中文注释，短函数签名尽量单行。按标准库、外部 crate、仓库模块分组导入。共享类型放 `src/types.rs`，按需公开。
+- 沿用模块的错误类型，用 `?` 传播错误，在边界补充上下文并隐藏敏感输入。Tokio 任务应可取消、可回收，阻塞操作移出异步执行线程。
+- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，跨端测试复用 `tests/acp.rs` 和 `tests/acp/`，覆盖成功、拒绝、取消和回放。
 
 ```bash
-# Build (debug)
-cargo build
-
-# Build (release)
-cargo build --release
-
-# Run
-cargo run
-
-# Run with predefined task
-GOLDBOT_TASK="整理当前目录的大文件" cargo run
-
-# Run tests
-cargo test
-
-# Run a single test
-cargo test <test_name>
-
-# Check without building
-cargo check
-
-# Lint
-cargo clippy
+cargo fmt --check
+cargo check --locked --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets --all-features
 ```
 
-## Architecture
+`cargo run` 启动 TUI，`cargo run -- acp` 启动协议进程。用 `cargo test --locked --test acp` 或 `cargo test --locked session::` 做定向回归。
 
-GoldBot is a **cross-platform TUI agent** built with Rust that uses LLMs to automate shell command execution. It features a ReAct (Reasoning-Acting) loop, streaming responses with native thinking support, MCP (Model Context Protocol) integration, and a GE (Golden Experience) supervision mode for structured development workflows.
-
-### Execution Flow
-
-`main.rs` owns the main event loop. The `App` struct holds all runtime state including message history, MCP registry, skills, and todo items. The loop processes:
-
-1. **LLM streaming responses** via `LlmWorkerEvent` channels (separate `Delta` and `ThinkingDelta` streams)
-2. **Keyboard/paste input** via `handle_key` and `handle_paste`
-3. **MCP discovery** refreshes the available function schemas asynchronously
-4. **GE mode events** via `drain_ge_events`
-
-When a task starts (`start_task` in `agent/executor.rs`):
-1. `maybe_flush_and_compact_before_call()` - summarizes older messages when the context budget runs low
-2. The provider separates `content`, reasoning fields and indexed `tool_calls` in the stream.
-3. `process_llm_result()` parses response via `parse_llm_response()` from `agent/react.rs`
-4. The executor handles validated calls in order and returns `tool` messages. A text-only reply completes the task.
-5. For shell commands: `assess_command()` classifies as Safe/Confirm/Block
-
-### Module Map
-
-| Module | Purpose |
-|---|---|
-| `src/main.rs` | Entry point, event loop, `App` struct, async LLM worker spawning |
-| `src/types.rs` | `Event`, `LlmAction`, `TodoItem`, `Mode`, `TodoStatus`, GE-related enums |
-| `src/agent/react.rs` | System prompts, batch validation and tool result pairing |
-| `src/agent/protocol.rs` | Native function declarations and JSON argument validation |
-| `src/agent/executor.rs` | Core step lifecycle: `start_task`, `process_llm_result`, command execution, context compaction |
-| `src/agent/LLMProvider/mod.rs` | `Message` type, HTTP client with proxy support, `chat_stream_with()` for streaming API calls |
-| `src/tools/shell.rs` | Command execution (bash on Unix, PowerShell on Windows), command classification (Read/Write/Update/Search/Bash) |
-| `src/tools/safety.rs` | `assess_command()` - three-tier risk: Block (dangerous), Confirm (destructive), Safe (read-only) |
-| `src/tools/mcp.rs` | MCP server discovery (stdio), tool registration, execution, `model_tools()` |
-| `src/tools/web_search.rs` | DeepSeek integration for internet search |
-| `src/tools/skills.rs` | Skill discovery from `~/.goldbot/skills/*/SKILL.md` |
-| `src/paths.rs` | Shared data directory and display paths |
-| `src/session/` | Shared TUI, CLI and ACP session lifecycle, settings, history, context and storage |
-| `src/agent/turn.rs` | Shared turn submission, pending questions and completion |
-| `src/memory/project.rs` | Workspace-specific project notes and retrieval |
-| `src/ui/screen.rs` | TUI rendering, event emission, status bar |
-| `src/ui/format.rs` | Markdown rendering, event formatting |
-| `src/ui/input.rs` | Keyboard and paste handling |
-| `src/ui/ge.rs` | GE mode-specific UI rendering |
-| `src/consensus/engine.rs` | GE mode state management, interview flow (Purpose/Rules/Scope) |
-| `src/consensus/evaluate.rs` | Multi-model evaluation (Claude → Codex → GoldBot review) |
-| `src/consensus/external.rs` | External LLM API calls for GE workflow |
-| `src/consensus/model.rs` | `Consensus`, `AuditEvent` data structures |
-| `src/consensus/audit.rs` | JSONL audit logging to `GE_LOG.jsonl` |
-
-### LLM Response Format
-
-The Chat Completions request carries `tools` separately from the system prompt. A typical assistant message looks like this.
-
-```json
-{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"glob","arguments":"{\"pattern\":\"**/*.rs\"}"}}]}
-```
-
-Parse only `tool_calls[].function.arguments` as tool inputs. Keep the original calls and append one `role: "tool"` response per `tool_call_id`, including denials and interruptions. Validate a full batch before dispatch. Any blocking call must be last. Treat assistant text as progress alongside calls or as the final answer when no calls are present. Keep private reasoning out of saved sessions.
-
-### Memory System
-
-- Use `SessionManager` and `Session` for every conversation. See [the shared session guide](docs/session.md).
-- Save visible history and model context separately in `sessions/<uuid>.json` under the GoldBot data directory.
-- Project notes live in `memory/<project-key>/MEMORY.md`. When enabled, the terminal includes up to five relevant notes in a new task.
-- Preserve complete call/result batches when summarizing older messages. Keep the original transcript for replay.
-
-### GE (Golden Experience) Mode
-
-Supervision mode for structured development:
-
-1. **Interview** (if no `CONSENSUS.md`): Three questions (Purpose/Rules/Scope)
-2. **Todo Planning**: LLM generates 8-12 granular steps
-3. **Execution**: Claude executes → Codex optimizes → GoldBot reviews
-4. **Auto-commit**: Git commits after each Todo (excludes `GE_LOG.jsonl`)
-5. **Audit log**: All operations logged to `GE_LOG.jsonl`
-
-Trigger with `GE` prefix in input.
-
-### Keybindings
-
-| Key | Action |
-|---|---|
-| `Ctrl+C` | Quit |
-| `Ctrl+D` | Toggle detail/collapsed view |
-| `Tab` | Toggle native thinking ON/OFF |
-| `↑` / `↓` | Navigate menus |
-| `Enter` | Confirm selection |
-| Type characters | Enter custom input in question menu |
-| `Esc` | Exit input mode |
-
-### Environment Variables
-
-| Variable | Required | Default | Purpose |
-|---|---|---|
-| `BIGMODEL_API_KEY` | Yes | — | GLM API key |
-| `BIGMODEL_CODING_BASE_URL` | No | `https://open.bigmodel.cn/api/coding/paas/v4` | GLM coding endpoint |
-| `BIGMODEL_MODEL` | No | `glm-5` | Model name. Supports `glm-5`, `glm-5.1`, `glm-5.2`, and `glm-5v-turbo` |
-| `DEEPSEEK_API_KEY` | No | — | DeepSeek API key for chat and web search |
-| `GOLDBOT_TASK` | No | — | Predefined task on startup |
-| `GOLDBOT_MCP_SERVERS` | No | — | MCP config JSON |
-| `GOLDBOT_MCP_SERVERS_FILE` | No | `~/.goldbot/mcp_servers.json` | MCP config path |
-| `HTTP_PROXY` | No | — | HTTP proxy |
-| `API_TIMEOUT_MS` | No | — | Request timeout |
-
-Config stored at `~/.goldbot/.env` (auto-created from template on first run).
-
-## 代码排版规则
-
-- 不要把函数竖着写，比如。除非名字特别长
-  pub fn build_sub_agent_prompt(
-    custom_prompt: Option<&str>,
-    role: Option<&BuiltinRole>,
-    base_prompt: &str,
+提交前运行 `cargo fmt`，遵循 Conventional Commits。PR 说明动机、验证结果和配置影响，TUI 渲染改动附截图或 GIF。不要提交 `target/`、密钥或运行时数据。

@@ -65,18 +65,6 @@ Every shell command passes through `tools/safety.rs: assess_command()` → `Risk
 - **Injection**: Both are injected into the system prompt on each LLM call (last 30 long-term entries + 2 days short-term).
 - **Compaction**: `memory/compactor.rs` handles context compression at the 48-message threshold.
 
-### GE (Golden Experience) Mode
-
-Triggered by prefixing input with `GE`. A structured multi-model supervision workflow:
-
-1. If no `CONSENSUS.md` exists, runs a 3-question interview (Purpose / Rules / Scope) via `consensus/engine.rs`.
-2. LLM generates 8–12 granular todo steps.
-3. Per todo: Claude executes → Codex optimizes → GoldBot self-reviews (`consensus/evaluate.rs`).
-4. Auto-commits after each completed todo (excluding `GE_LOG.jsonl`).
-5. All events are appended to `GE_LOG.jsonl` via `consensus/audit.rs`.
-
-`Mode` enum (in `types.rs`): `Normal` | `GeInterview` | `GeRun` | `GeIdle`.
-
 ### Sub-Agent DAG
 
 The `<tool>sub_agent</tool>` action dispatches a dependency graph of typed sub-agents (`agent/sub_agent.rs`). Nodes have roles (`search`, `coding`, `analysis`, `writer`, `reviewer`, `docs`), optional `depends_on` lists, and `input_merge` strategies (`concat` / `structured`). The graph executes with topological ordering; independent nodes run in parallel.
@@ -156,6 +144,5 @@ Config auto-created at `~/.goldbot/.env` on first run.
 ## Runtime Artifacts (Do Not Commit)
 
 - `target/` — build output
-- `GE_LOG.jsonl` — GE mode audit log
 - `memory/` — short-term memory logs
 - `MEMORY.md` — long-term project memory (workspace-scoped)
