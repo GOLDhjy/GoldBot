@@ -42,7 +42,7 @@ Use shell commands to create a skill directory and SKILL.md file:
 
 /// Returns GoldBot's own skills directory: `$GOLDBOT_MEMORY_DIR/skills` or `~/.goldbot/skills`.
 pub fn goldbot_skills_dir() -> PathBuf {
-    crate::tools::mcp::goldbot_home_dir().join("skills")
+    crate::paths::data_dir().join("skills")
 }
 
 /// Build the assistant-prompt appendix for skill creation guidance.
@@ -80,7 +80,7 @@ fn discover_skills_under(roots: &[PathBuf], boundary: Option<&Path>) -> Vec<Skil
     scan_dir(&goldbot_skills_dir(), &mut skills, &mut seen, None);
 
     // Other global dirs under home directory.
-    if let Some(home) = crate::tools::home_dir() {
+    if let Some(home) = crate::paths::home_dir() {
         for sub in GLOBAL_SUBDIRS {
             scan_dir(&home.join(sub), &mut skills, &mut seen, None);
         }
@@ -99,8 +99,7 @@ pub fn skills_system_prompt(skills: &[Skill]) -> String {
          If the user's task matches one of the skills below, you MUST load it FIRST \
          before taking any other action. Loading a skill gives you specialized instructions \
          for that task — do not attempt the task without loading the relevant skill first.\n\
-         <thought>this task matches skill X</thought>\n\
-         <skill>skill-name</skill>\n\n\
+         Call the skill function with the exact skill name.\n\n\
          Skills:\n",
     );
     for s in skills {

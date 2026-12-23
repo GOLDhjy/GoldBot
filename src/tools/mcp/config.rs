@@ -9,9 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    CREATE_MCP_ASSIST_PROMPT_APPENDIX_TEMPLATE, DEFAULT_MCP_DISCOVERY_TIMEOUT_MS,
-    DEFAULT_MCP_SERVERS_FILENAME, ENV_MCP_DISCOVERY_TIMEOUT_MS, ENV_MCP_SERVERS_FILE,
-    ENV_MEMORY_DIR,
+    DEFAULT_MCP_DISCOVERY_TIMEOUT_MS, DEFAULT_MCP_SERVERS_FILENAME, ENV_MCP_DISCOVERY_TIMEOUT_MS,
+    ENV_MCP_SERVERS_FILE,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,27 +207,7 @@ pub(super) fn extract_local_command_and_args(
     Some((command, args))
 }
 
-/// Returns GoldBot's home directory (`$GOLDBOT_MEMORY_DIR` or `~/.goldbot`).
-pub fn goldbot_home_dir() -> PathBuf {
-    default_memory_base_dir()
-}
-
-/// Returns the resolved path of the MCP servers config file.
-pub fn mcp_servers_file_path() -> PathBuf {
-    resolve_mcp_servers_file_path()
-}
-
-/// Build the assistant-prompt appendix for `create_mcp` guidance.
-/// This is intended for command-specific injection (not always-on system prompt).
-#[allow(dead_code)]
-pub fn create_mcp_assist_prompt_appendix() -> String {
-    let path = mcp_servers_file_path();
-    CREATE_MCP_ASSIST_PROMPT_APPENDIX_TEMPLATE.replace("{MCP_CONFIG_PATH}", &path.to_string_lossy())
-}
-
-/// Add or overwrite a server entry in the MCP config file.
-/// `config` must be a JSON object with at minimum a `command` field.
-/// Returns the path of the config file that was written.
+/// 写入本地 MCP 服务配置，保留其他服务及外层配置。
 pub fn create_mcp_server(name: &str, config: &serde_json::Value) -> anyhow::Result<PathBuf> {
     use anyhow::{Context, bail};
 
@@ -242,21 +221,14 @@ pub fn create_mcp_server(name: &str, config: &serde_json::Value) -> anyhow::Resu
         bail!("MCP server config requires a `command` field");
     }
 
-    let path = mcp_servers_file_path();
+    let path = resolve_mcp_servers_file_path();
 
-    // Read existing config, or start fresh.
-    let mut root: serde_json::Map<String, serde_json::Value> = match fs::read_to_string(&path)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(text) => match serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-        {
-            Some(obj) => obj,
-            None => serde_json::Map::new(),
-        },
-        None => serde_json::Map::new(),
+    // 配置不可读或格式异常时保留原文件，避免添加单个服务覆盖全部已有配置。
+    let mut root: serde_json::Map<String, Value> = match fs::read_to_string(&path) {
+        Ok(text) if text.trim().is_empty() => Default::default(),
+        Ok(text) => serde_json::from_str(&text).context("MCP 配置必须是有效的 JSON 对象")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(error) => return Err(error).context("无法读取已有 MCP 配置"),
     };
 
     // Normalise into canonical format: command array, explicit type + enabled.
@@ -328,7 +300,7 @@ fn resolve_mcp_servers_file_path() -> PathBuf {
         }
     }
 
-    default_memory_base_dir().join(DEFAULT_MCP_SERVERS_FILENAME)
+    crate::paths::data_dir().join(DEFAULT_MCP_SERVERS_FILENAME)
 }
 
 pub(super) fn mcp_discovery_timeout() -> Duration {
@@ -338,19 +310,4 @@ pub(super) fn mcp_discovery_timeout() -> Duration {
         .filter(|v| *v > 0)
         .unwrap_or(DEFAULT_MCP_DISCOVERY_TIMEOUT_MS);
     Duration::from_millis(ms)
-}
-
-fn default_memory_base_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(ENV_MEMORY_DIR) {
-        let p = PathBuf::from(dir);
-        if !p.as_os_str().is_empty() {
-            return p;
-        }
-    }
-
-    if let Some(home) = crate::tools::home_dir() {
-        return home.join(".goldbot");
-    }
-
-    PathBuf::from(".goldbot")
 }

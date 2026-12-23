@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use super::{MAX_FIELD_CHARS, MAX_SCHEMA_FIELDS, types::McpToolSpec};
+use super::types::McpToolSpec;
+
+const MAX_FUNCTION_NAME: usize = 64;
 
 pub(super) fn unique_action_name(
     server_name: &str,
@@ -11,7 +13,9 @@ pub(super) fn unique_action_name(
 ) -> String {
     let server = sanitize_token(server_name);
     let tool = sanitize_token(tool_name);
-    let base = format!("mcp_{server}_{tool}");
+    // 名称已转为 ASCII。截断时给冲突后缀留出空间，仍能回查原始 MCP 名称。
+    let mut base = format!("mcp_{server}_{tool}");
+    base.truncate(MAX_FUNCTION_NAME);
 
     if used.insert(base.clone()) {
         return base;
@@ -19,7 +23,9 @@ pub(super) fn unique_action_name(
 
     let mut index = 2usize;
     loop {
-        let candidate = format!("{base}_{index}");
+        let suffix = format!("_{index}");
+        base.truncate(MAX_FUNCTION_NAME - suffix.len());
+        let candidate = format!("{base}{suffix}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -61,54 +67,6 @@ pub(super) fn normalize_action_name_for_lookup(action_name: &str) -> Option<Stri
         None
     } else {
         Some(normalized)
-    }
-}
-
-pub(super) fn summarize_input_schema(schema: &Value) -> String {
-    let required: BTreeSet<&str> = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
-        return "object".to_string();
-    };
-    if properties.is_empty() {
-        return "object".to_string();
-    }
-
-    let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-
-    let mut parts = Vec::new();
-    for key in keys.iter().take(MAX_SCHEMA_FIELDS) {
-        let ty = properties
-            .get(*key)
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("any");
-        let req = if required.contains(*key) { "*" } else { "" };
-        parts.push(format!(
-            "{}:{}{}",
-            truncate_chars(key, MAX_FIELD_CHARS),
-            truncate_chars(ty, MAX_FIELD_CHARS),
-            req
-        ));
-    }
-
-    if keys.len() > MAX_SCHEMA_FIELDS {
-        parts.push(format!("+{}", keys.len() - MAX_SCHEMA_FIELDS));
-    }
-
-    parts.join(", ")
-}
-
-pub(super) fn fallback_if_empty<'a>(value: &'a str, fallback: &'a str) -> &'a str {
-    if value.trim().is_empty() {
-        fallback
-    } else {
-        value
     }
 }
 

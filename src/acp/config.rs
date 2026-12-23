@@ -3,105 +3,20 @@
 use std::collections::HashSet;
 
 use agent_client_protocol::{
-    Error, Result,
+    Result,
     v1::schema::{
         InitialSessionConfigOption, SessionConfigOption, SessionConfigOptionCategory as Category,
         SessionConfigSelectOption as Choice, SessionMode, SessionModeState,
     },
 };
 
-use super::{history::History, invalid};
+use super::invalid;
 use crate::{
-    agent::{credentials::normalize_api_key_value, provider::LlmBackend},
-    types::{AssistMode, SessionSettings},
+    session::settings::{available_models, configured, model_id},
+    types::SessionSettings,
 };
 
-fn model_id(backend: &LlmBackend) -> String {
-    format!(
-        "{}/{}",
-        backend.backend_label().to_ascii_lowercase(),
-        backend.model_name()
-    )
-}
-
-fn configured(backend: &LlmBackend) -> bool {
-    let key = backend.required_key_name();
-    std::env::var(key).is_ok_and(|value| normalize_api_key_value(key, &value).is_some())
-}
-
-fn available_models() -> Vec<LlmBackend> {
-    LlmBackend::session_models()
-        .into_iter()
-        .filter(configured)
-        .collect()
-}
-
 impl SessionSettings {
-    pub fn defaults() -> Self {
-        let mut backend = LlmBackend::from_env();
-        backend.use_session_defaults();
-        // 模板中的占位密钥不应盖过用户实际配置的其他后端。
-        if !configured(&backend)
-            && std::env::var("LLM_PROVIDER")
-                .unwrap_or_default()
-                .trim()
-                .is_empty()
-            && let Some(first) = available_models().into_iter().next()
-        {
-            backend = first;
-        }
-        Self {
-            mode: AssistMode::Off,
-            backend,
-        }
-    }
-
-    pub(super) fn restore(history: &History) -> Result<Self> {
-        let mut settings = Self::defaults();
-        if history.mode == "plan" {
-            settings.mode = AssistMode::Plan;
-        }
-        if let Some(saved) = &history.model {
-            // 本机移除自定义模型后仍允许查看历史。发起请求前再校验，避免静默换用其他模型。
-            let (provider, model) = saved
-                .split_once('/')
-                .ok_or_else(|| invalid("历史模型标识无效"))?;
-            settings.backend = LlmBackend::session_models()
-                .into_iter()
-                .find(|b| b.backend_label().eq_ignore_ascii_case(provider))
-                .ok_or_else(|| invalid("未知的历史模型供应商"))?
-                .with_model(model);
-            if let Some(level) = &history.thought_level {
-                settings.backend.set_thought_level(level);
-            }
-        }
-        Ok(settings)
-    }
-
-    pub fn model_id(&self) -> String {
-        model_id(&self.backend)
-    }
-
-    pub fn check_ready(&self) -> Result<()> {
-        if !configured(&self.backend) {
-            return Err(Error::new(
-                -32603,
-                format!(
-                    "请在 GoldBot 本机配置中设置 {} 并重启 Agent，或切换到已配置的模型",
-                    self.backend.required_key_name()
-                ),
-            ));
-        }
-        let current = self.model_id();
-        if !LlmBackend::session_models()
-            .iter()
-            .any(|m| model_id(m) == current)
-        {
-            return Err(invalid("历史模型已不在本机配置中，请先切换到可用模型"));
-        }
-        Ok(())
-    }
-
     pub fn modes(&self) -> SessionModeState {
         SessionModeState::new(
             self.mode.display_name(),
@@ -169,37 +84,6 @@ impl SessionSettings {
             );
         }
         options
-    }
-
-    pub fn set(&mut self, id: &str, value: &str) -> Result<()> {
-        match id {
-            "mode" => {
-                self.mode = match value {
-                    "agent" => AssistMode::Off,
-                    "plan" => AssistMode::Plan,
-                    _ => return Err(invalid("未知的会话模式")),
-                }
-            }
-            "model" if value == self.model_id() => {}
-            "model" => {
-                let mut selected = available_models()
-                    .into_iter()
-                    .find(|b| model_id(b) == value)
-                    .ok_or_else(|| invalid("请选择当前会话可用的模型"))?;
-                // 同一会话切换模型时保留兼容的等级，否则采用新模型的本机默认值。
-                if let Some(level) = self.backend.thought_level() {
-                    selected.set_thought_level(level);
-                }
-                self.backend = selected;
-            }
-            "thought_level" => {
-                if !self.backend.set_thought_level(value) {
-                    return Err(invalid("当前模型不支持该思考等级"));
-                }
-            }
-            _ => return Err(invalid("未知的会话配置项")),
-        }
-        Ok(())
     }
 
     pub fn apply_initial(&mut self, initial: &[InitialSessionConfigOption]) -> Result<()> {

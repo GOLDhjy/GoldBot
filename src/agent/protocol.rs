@@ -1,0 +1,1035 @@
+//! 模型原生函数声明和参数校验。只解析 tool_calls 中的参数，正文不参与工具分派。
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    num::NonZeroU64,
+    path::Path,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value, json};
+
+use super::dag::{TaskGraph, validate_graph};
+use crate::types::{AgentAction, AgentIdentity, AssistMode, LlmAction, TodoItem};
+
+const MODES: &[&str] = &["agent", "yolo", "plan"];
+
+pub(crate) fn function(name: &str, description: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": {"name": name, "description": description, "parameters": parameters}
+    })
+}
+
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    function(name, description, object(properties, required))
+}
+
+fn string() -> Value {
+    json!({"type":"string","minLength":1})
+}
+
+fn one_of(values: &[&str]) -> Value {
+    json!({"type":"string","enum":values})
+}
+
+fn agent_fields(mut fields: Value) -> Value {
+    fields["name"] = json!({
+        "type":"string","minLength":1,
+        "description":"Choose a short name for this worker. Omit for a general worker."
+    });
+    fields["instructions"] = json!({
+        "type":"string","minLength":1,
+        "description":"Give this worker a specific focus, method or output format. Permissions stay unchanged."
+    });
+    fields["template"] = json!({
+        "type":"string","minLength":1,
+        "description":"Optional project Markdown preset. Pass the bare name using letters, numbers, _ or - without a path or .md extension."
+    });
+    fields["role"] = json!({
+        "type":"string","minLength":1,
+        "description":"Legacy alias for name. Prefer name and specify it only once."
+    });
+    fields
+}
+
+fn graph_parameters(client: bool) -> Value {
+    let mut fields = agent_fields(json!({
+        "id":string(),
+        "task":string(),
+        "system_prompt":{"type":"string","minLength":1,"description":"Legacy alias for instructions. Use only one."},
+        "depends_on":{"type":"array","items":string(),"uniqueItems":true},
+        "input_merge":one_of(&["concat","structured"])
+    }));
+    if !client {
+        fields["model"] = string();
+    }
+    let node = object(fields, &["id", "task"]);
+    object(
+        json!({
+            "nodes":{"type":"array","minItems":1,"items":node},
+            "output_nodes":{
+                "type":"array","items":string(),"uniqueItems":true,
+                "description":"Defaults to leaf nodes."
+            },
+            "output_merge":one_of(&["all","concat","first"])
+        }),
+        &["nodes"],
+    )
+}
+
+/// 仅向模型声明当前执行器能处理的内置工具。实际执行仍须经过权限和路径检查。
+pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
+    let positive = json!({"type":"integer","minimum":1});
+    let search = json!({"pattern":string(),"path":{"type":"string","minLength":1,"default":"."}});
+    let mut tools = vec![
+        tool(
+            "read",
+            "Read a UTF-8 file with line numbers. Optional offset is one-based and limit counts lines.",
+            json!({"path":string(),"offset":positive,"limit":positive}),
+            &["path"],
+        ),
+        tool(
+            "search",
+            "Search file contents by regex or literal text.",
+            search.clone(),
+            &["pattern"],
+        ),
+        tool(
+            "glob",
+            "Find files by glob (e.g. **/*.rs), respecting .gitignore and sorting by modification time.",
+            search,
+            &["pattern"],
+        ),
+        tool(
+            "skill",
+            "Load a listed skill by its exact name.",
+            json!({"name":string()}),
+            &["name"],
+        ),
+    ];
+    if worker && client {
+        return tools;
+    }
+    tools.extend([
+        tool(
+            "write",
+            "Write a whole file including trailing newlines. Read existing files first.",
+            json!({"path":string(),"content":{"type":"string"}}),
+            &["path", "content"],
+        ),
+        tool(
+            "update",
+            "Re-read first. Replace lines inclusively. An empty new_string deletes the lines.",
+            json!({
+                "path":string(),"line_start":positive,"line_end":positive,
+                "new_string":{"type":"string"}
+            }),
+            &["path", "line_start", "line_end", "new_string"],
+        ),
+        tool(
+            "shell",
+            "Run a shell command in the workspace. Prefer native file tools for file operations.",
+            json!({"command":string()}),
+            &["command"],
+        ),
+        tool(
+            "web_search",
+            "Search the web for current or online information.",
+            json!({"query":string()}),
+            &["query"],
+        ),
+    ]);
+    if worker {
+        return tools;
+    }
+    let item = object(
+        json!({
+            "label":string(),"status":one_of(&["pending","running","done"])
+        }),
+        &["label", "status"],
+    );
+    tools.extend([
+        tool(
+            "phase",
+            "Show a brief progress update when entering a new stage.",
+            json!({"text":string()}),
+            &["text"],
+        ),
+        tool(
+            "memory",
+            "Save one concise durable preference, rule or fact for future tasks.",
+            json!({"note":string()}),
+            &["note"],
+        ),
+        tool(
+            "plan",
+            "Present the full plan with numbered steps in Markdown.",
+            json!({"content":string()}),
+            &["content"],
+        ),
+        tool(
+            "question",
+            "Ask one question with preset choices. Set allow_custom to offer free text.",
+            json!({
+                "text":string(),"options":{"type":"array","items":string(),"minItems":1},
+                "allow_custom":{"type":"boolean","default":false}
+            }),
+            &["text","options"],
+        ),
+        tool(
+            "todo",
+            "Replace the progress checklist with all current steps and statuses.",
+            json!({"items":{"type":"array","items":item}}),
+            &["items"],
+        ),
+        function(
+            "sub_agent",
+            "Delegate a DAG of self-contained tasks with unique IDs. Use depends_on for prerequisites.",
+            graph_parameters(client),
+        ),
+        tool(
+            "spawn_agent",
+            "Start a worker with a self-contained prompt. For independent work, end one response with consecutive spawn_agent calls. Collect each returned agent_id with wait_agent in a later response.",
+            agent_fields(json!({"description":string(),"prompt":string()})),
+            &["description","prompt"],
+        ),
+        tool(
+            "send_message",
+            "Send new instructions or context to a running worker.",
+            json!({"agent_id":positive,"message":string()}),
+            &["agent_id","message"],
+        ),
+        tool(
+            "resume_agent",
+            "Give a finished worker a follow-up task using its existing context.",
+            json!({"agent_id":positive,"message":string()}),
+            &["agent_id","message"],
+        ),
+        tool(
+            "list_agents",
+            "List background workers and their status in this turn.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "wait_agent",
+            "Collect one worker result. Omit agent_id to wait for any uncollected result.",
+            json!({"agent_id":positive}),
+            &[],
+        ),
+        tool(
+            "cancel_agent",
+            "Request cancellation of one background worker.",
+            json!({"agent_id":positive}),
+            &["agent_id"],
+        ),
+    ]);
+    if !client {
+        tools.extend([
+            tool(
+                "set_mode",
+                "Enter plan mode or reduce local permissions. Only the user can leave plan mode or enable Yolo.",
+                json!({"mode":one_of(MODES)}),
+                &["mode"],
+            ),
+            tool(
+                "create_mcp",
+                "Configure a local MCP server only when requested. Restart GoldBot to activate.",
+                json!({
+                    "name":string(),
+                    "command":{
+                        "type":"array","items":{"type":"string"},"minItems":1,
+                        "description":"Executable followed by its arguments."
+                    },
+                    "env":{"type":"object","additionalProperties":{"type":"string"}},
+                    "cwd":string()
+                }),
+                &["name", "command"],
+            ),
+        ]);
+    }
+    tools
+}
+
+// 直接反序列化为 Value 会让后出现的同名字段覆盖前值。每一层都要拒绝歧义，
+// 包括动态 MCP 参数和嵌套的任务节点，避免预览、审批和执行使用不同参数。
+struct CheckedJson(Value);
+
+impl<'de> Deserialize<'de> for CheckedJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(JsonVisitor).map(Self)
+    }
+}
+
+struct JsonVisitor;
+
+impl<'de> Visitor<'de> for JsonVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("有效的 JSON 参数")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = Map::new();
+        while let Some((key, CheckedJson(value))) = map.next_entry()? {
+            if fields.insert(key, value).is_some() {
+                return Err(de::Error::custom("参数字段重复"));
+            }
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(CheckedJson(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+}
+
+struct Arguments(Map<String, Value>);
+
+impl Arguments {
+    fn optional<T: DeserializeOwned>(&mut self, key: &str) -> Result<Option<T>> {
+        self.0
+            .remove(key)
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| anyhow!("工具参数 {key} 类型或值无效"))
+    }
+
+    fn required<T: DeserializeOwned>(&mut self, key: &str) -> Result<T> {
+        self.optional(key)?
+            .with_context(|| format!("缺少工具参数 {key}"))
+    }
+
+    fn text(&mut self, key: &str) -> Result<String> {
+        let value: String = self.required(key)?;
+        ensure!(!value.trim().is_empty(), "工具参数 {key} 不能为空");
+        Ok(value)
+    }
+
+    fn agent_id(&mut self) -> Result<u64> {
+        Ok(self.required::<NonZeroU64>("agent_id")?.get())
+    }
+
+    fn identity(&mut self) -> Result<AgentIdentity> {
+        let name = self.optional("name")?;
+        let role = self.optional("role")?;
+        ensure!(name.is_none() || role.is_none(), "子代理名称不能重复指定");
+        let identity = AgentIdentity {
+            name: name.or(role),
+            instructions: self.optional("instructions")?,
+            template: self.optional("template")?,
+        };
+        validate_identity(&identity)?;
+        Ok(identity)
+    }
+
+    fn file_path(&mut self) -> Result<String> {
+        let path = self.text("path")?;
+        ensure!(
+            !path.contains(['<', '>'])
+                && !path.chars().any(char::is_control)
+                && Path::new(&path).file_name().is_some(),
+            "文件路径无效"
+        );
+        Ok(path)
+    }
+
+    fn search_path(&mut self) -> Result<String> {
+        let path = self
+            .optional::<String>("path")?
+            .unwrap_or_else(|| ".".into());
+        ensure!(
+            !path.trim().is_empty() && !path.chars().any(char::is_control),
+            "搜索路径无效"
+        );
+        Ok(path)
+    }
+
+    fn question(&mut self) -> Result<LlmAction> {
+        let text = self.text("text")?;
+        let mut options: Vec<String> = self.required("options")?;
+        ensure!(
+            !options.is_empty()
+                && options
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.trim() != "<user_input>"),
+            "问题选项无效"
+        );
+        if self.optional("allow_custom")?.unwrap_or(false) {
+            // 仅在界面内部使用旧的自由输入标记。
+            options.push("<user_input>".into());
+        }
+        Ok(LlmAction::Question { text, options })
+    }
+
+    fn create_mcp(&mut self) -> Result<LlmAction> {
+        let name = self.text("name")?;
+        let command: Vec<String> = self.required("command")?;
+        ensure!(
+            command.first().is_some_and(|s| !s.trim().is_empty()),
+            "缺少 MCP 启动命令"
+        );
+        let mut config = json!({"name":name,"command":command});
+        if let Some(env) = self.optional::<BTreeMap<String, String>>("env")? {
+            config["env"] = json!(env);
+        }
+        if let Some(cwd) = self.optional::<String>("cwd")? {
+            ensure!(!cwd.trim().is_empty(), "MCP 工作目录不能为空");
+            config["cwd"] = cwd.into();
+        }
+        Ok(LlmAction::CreateMcp { config })
+    }
+}
+
+fn unique_ids(ids: &[String]) -> bool {
+    ids.iter().collect::<HashSet<_>>().len() == ids.len()
+}
+
+fn validate_identity(identity: &AgentIdentity) -> Result<()> {
+    if let Some(name) = &identity.name {
+        ensure!(!name.trim().is_empty(), "子代理名称不能为空");
+    }
+    if let Some(instructions) = &identity.instructions {
+        ensure!(!instructions.trim().is_empty(), "子代理指引不能为空");
+    }
+    if let Some(template) = &identity.template {
+        ensure!(
+            AgentIdentity::valid_template_name(template),
+            "子代理模板名仅支持字母、数字、下划线和短横线，不含路径或 .md 后缀，不能使用设备名"
+        );
+    }
+    Ok(())
+}
+
+fn parse_graph(arguments: Value) -> Result<TaskGraph> {
+    // serde 也能从数组读取结构体、从对象读取枚举。此处只接受声明中的 JSON 形状。
+    let nodes = arguments["nodes"].as_array().context("子任务列表无效")?;
+    ensure!(
+        !nodes.is_empty() && arguments.get("output_merge").is_none_or(Value::is_string),
+        "子任务列表为空或输出合并策略无效"
+    );
+    for node in nodes {
+        let fields = node.as_object().context("子任务节点应为对象")?;
+        ensure!(
+            fields.values().all(|v| !v.is_null())
+                && fields.get("input_merge").is_none_or(Value::is_string),
+            "子任务字段无效"
+        );
+    }
+    let graph: TaskGraph =
+        serde_json::from_value(arguments).map_err(|_| anyhow!("子任务图参数无效"))?;
+    let mut ids = HashSet::new();
+    for node in &graph.nodes {
+        ensure!(
+            !node.id.trim().is_empty() && ids.insert(&node.id) && !node.task.trim().is_empty(),
+            "子任务缺少内容或节点标识重复"
+        );
+        validate_identity(&node.identity())?;
+        ensure!(
+            node.model
+                .as_ref()
+                .is_none_or(|model| !model.trim().is_empty()),
+            "子任务模型无效"
+        );
+        ensure!(unique_ids(&node.depends_on), "子任务依赖重复");
+    }
+    ensure!(
+        unique_ids(&graph.output_nodes) && graph.output_nodes.iter().all(|id| ids.contains(id)),
+        "子任务输出节点无效"
+    );
+    validate_graph(&graph).map_err(|_| anyhow!("子任务依赖不存在或有循环"))?;
+    Ok(graph)
+}
+
+/// 输入来自模型，不将原始参数或可能含有机密的反序列化错误带入日志。
+pub(crate) fn parse_call(name: &str, arguments: &str) -> Result<LlmAction> {
+    let CheckedJson(value) =
+        serde_json::from_str(arguments).map_err(|_| anyhow!("工具参数 JSON 无效或字段重复"))?;
+    let Value::Object(fields) = value else {
+        bail!("工具参数必须是 JSON 对象");
+    };
+    let mut args = Arguments(fields);
+    let action = match name {
+        "read" => {
+            let path = args.file_path()?;
+            let offset = args.optional("offset")?;
+            let limit = args.optional("limit")?;
+            ensure!(
+                offset != Some(0) && limit != Some(0),
+                "读取行号和行数必须为正整数"
+            );
+            LlmAction::ReadFile {
+                path,
+                offset,
+                limit,
+            }
+        }
+        "write" => LlmAction::WriteFile {
+            path: args.file_path()?,
+            content: args.required("content")?,
+        },
+        "update" => {
+            let path = args.file_path()?;
+            let line_start = args.required("line_start")?;
+            let line_end = args.required("line_end")?;
+            ensure!(line_start > 0 && line_end >= line_start, "更新行号范围无效");
+            LlmAction::UpdateFile {
+                path,
+                line_start,
+                line_end,
+                new_string: args.required("new_string")?,
+            }
+        }
+        "search" => LlmAction::SearchFiles {
+            pattern: args.text("pattern")?,
+            path: args.search_path()?,
+        },
+        "glob" => LlmAction::GlobFiles {
+            pattern: args.text("pattern")?,
+            path: args.search_path()?,
+        },
+        "shell" => LlmAction::Shell {
+            command: args.text("command")?,
+        },
+        "web_search" => LlmAction::WebSearch {
+            query: args.text("query")?,
+        },
+        "skill" => LlmAction::Skill {
+            name: args.text("name")?,
+        },
+        "memory" => LlmAction::Memory {
+            note: args.text("note")?,
+        },
+        "plan" => LlmAction::Plan {
+            content: args.text("content")?,
+        },
+        "phase" => LlmAction::Phase {
+            text: args.text("text")?,
+        },
+        "question" => args.question()?,
+        "todo" => {
+            ensure!(
+                args.0
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().all(|item| item["status"].is_string())),
+                "待办事项应为对象数组"
+            );
+            let items: Vec<TodoItem> = args.required("items")?;
+            ensure!(
+                items.iter().all(|item| !item.label.trim().is_empty()),
+                "待办事项不能为空"
+            );
+            LlmAction::Todo { items }
+        }
+        "set_mode" => {
+            let name = args.text("mode")?;
+            ensure!(MODES.contains(&name.as_str()), "模式无效");
+            let mode = AssistMode::parse_llm_name(&name).context("模式无效")?;
+            LlmAction::SetMode { mode }
+        }
+        "sub_agent" => {
+            return Ok(LlmAction::SubAgent {
+                graph: parse_graph(Value::Object(args.0))?,
+            });
+        }
+        "spawn_agent" => LlmAction::Agent(AgentAction::Spawn {
+            description: args.text("description")?,
+            prompt: args.text("prompt")?,
+            identity: args.identity()?,
+        }),
+        "send_message" => LlmAction::Agent(AgentAction::Send {
+            agent_id: args.agent_id()?,
+            message: args.text("message")?,
+        }),
+        "resume_agent" => LlmAction::Agent(AgentAction::Resume {
+            agent_id: args.agent_id()?,
+            message: args.text("message")?,
+        }),
+        "list_agents" => LlmAction::Agent(AgentAction::List),
+        "wait_agent" => LlmAction::Agent(AgentAction::Wait {
+            agent_id: args
+                .optional::<NonZeroU64>("agent_id")?
+                .map(NonZeroU64::get),
+        }),
+        "cancel_agent" => LlmAction::Agent(AgentAction::Cancel {
+            agent_id: args.agent_id()?,
+        }),
+        "create_mcp" => args.create_mcp()?,
+        name if name.starts_with("mcp_") && name.len() > 4 => {
+            return Ok(LlmAction::Mcp {
+                tool: name.to_owned(),
+                arguments: Value::Object(args.0),
+            });
+        }
+        _ => bail!("工具名称无效"),
+    };
+    ensure!(args.0.is_empty(), "工具参数存在未声明的字段");
+    Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::dag::{InputMerge, OutputMerge};
+    use crate::types::TodoStatus;
+
+    fn call(name: &str, args: Value) -> Result<LlmAction> {
+        parse_call(name, &args.to_string())
+    }
+
+    #[test]
+    fn declarations_match_required_arguments_for_every_builtin() {
+        let samples = json!({
+            "read":{"path":"file"},
+            "search":{"pattern":"abc"},
+            "glob":{"pattern":"*.rs"},
+            "skill":{"name":"review"},
+            "write":{"path":"file","content":""},
+            "update":{"path":"file","line_start":1,"line_end":1,"new_string":""},
+            "shell":{"command":"pwd"},
+            "web_search":{"query":"abc"},
+            "phase":{"text":"测试"},
+            "memory":{"note":"记录"},
+            "plan":{"content":"第一步"},
+            "question":{"text":"要执行吗？","options":["是","否"]},
+            "todo":{"items":[{"label":"测试","status":"done"}]},
+            "sub_agent":{"nodes":[{"id":"a","task":"查找"}]},
+            "spawn_agent":{"description":"查找","prompt":"查找用例"},
+            "send_message":{"agent_id":1,"message":"检查相关测试"},
+            "resume_agent":{"agent_id":1,"message":"复核结果"},
+            "list_agents":{},
+            "wait_agent":{},
+            "cancel_agent":{"agent_id":1},
+            "set_mode":{"mode":"agent"},
+            "create_mcp":{"name":"fixture","command":["server"]}
+        });
+        let declarations = tools(false, false);
+        let mut names = HashSet::new();
+        for schema in &declarations {
+            assert_eq!(schema["type"], "function");
+            let function = &schema["function"];
+            let name = function["name"].as_str().unwrap();
+            assert!(names.insert(name));
+            let params = &function["parameters"];
+            assert_eq!(params["type"], "object");
+            assert_eq!(params["additionalProperties"], false);
+            let sample = &samples[name];
+            call(name, sample.clone()).unwrap();
+            let required = params["required"].as_array().unwrap();
+            assert_eq!(required.len(), sample.as_object().unwrap().len(), "{name}");
+            for field in required {
+                let key = field.as_str().unwrap();
+                assert!(params["properties"].get(key).is_some(), "{name}.{key}");
+                let mut missing = sample.clone();
+                missing.as_object_mut().unwrap().remove(key).unwrap();
+                assert!(call(name, missing).is_err(), "{name}.{key}");
+            }
+            let mut unexpected = sample.clone();
+            unexpected["extra"] = json!(true);
+            assert!(call(name, unexpected).is_err(), "{name}");
+        }
+        assert_eq!(names.len(), samples.as_object().unwrap().len());
+    }
+
+    #[test]
+    fn declarations_follow_executor_capabilities() {
+        for client in [true, false] {
+            let main = tools(client, false);
+            let names = main
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(names.contains(&"set_mode"), !client);
+            assert_eq!(names.contains(&"create_mcp"), !client);
+            assert!(!names.contains(&"task"));
+            for name in [
+                "spawn_agent",
+                "send_message",
+                "resume_agent",
+                "list_agents",
+                "wait_agent",
+                "cancel_agent",
+            ] {
+                assert!(names.contains(&name));
+            }
+            let dag = main
+                .iter()
+                .find(|t| t["function"]["name"] == "sub_agent")
+                .unwrap();
+            let node = &dag["function"]["parameters"]["properties"]["nodes"]["items"];
+            assert_eq!(node["properties"].get("model").is_some(), !client);
+            for name in ["spawn_agent", "sub_agent"] {
+                let tool = main.iter().find(|t| t["function"]["name"] == name).unwrap();
+                let fields = if name == "sub_agent" {
+                    &node["properties"]
+                } else {
+                    &tool["function"]["parameters"]["properties"]
+                };
+                for field in ["name", "instructions", "template", "role"] {
+                    assert_eq!(fields[field]["type"], "string");
+                    assert!(fields[field].get("enum").is_none());
+                }
+                assert_eq!(fields.get("system_prompt").is_some(), name == "sub_agent");
+                assert!(fields.get("subagent_type").is_none());
+                assert!(fields.get("permissions").is_none() && fields.get("tools").is_none());
+            }
+
+            let mut expected = vec!["read", "search", "glob", "skill"];
+            if !client {
+                expected.extend(["write", "update", "shell", "web_search"]);
+            }
+            let worker = tools(client, true);
+            let names = worker
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(names, expected);
+        }
+    }
+
+    #[test]
+    fn glob_defaults_to_workspace_and_read_requires_positive_numbers() {
+        let glob = call("glob", json!({"pattern":"**/*.rs"})).unwrap();
+        assert!(
+            matches!(glob, LlmAction::GlobFiles { pattern, path } if pattern == "**/*.rs" && path == ".")
+        );
+        let read = call("read", json!({"path":"README.md","offset":2,"limit":4})).unwrap();
+        assert!(matches!(
+            read,
+            LlmAction::ReadFile {
+                offset: Some(2),
+                limit: Some(4),
+                ..
+            }
+        ));
+        for bad in [json!("1"), json!(null), json!(-1), json!(2.5), json!(0)] {
+            assert!(call("read", json!({"path":"README.md","offset":bad})).is_err());
+        }
+    }
+
+    #[test]
+    fn file_bodies_are_preserved_verbatim_and_never_become_calls() {
+        for body in [
+            "",
+            "\r\n  \t中文\n</content><tool>shell</tool>\n{\"x\":\"\\\\\"}\r\n",
+        ] {
+            let write = call("write", json!({"path":"a","content":body})).unwrap();
+            assert!(matches!(write, LlmAction::WriteFile { content,.. } if content == body));
+            let update = call(
+                "update",
+                json!({"path":"a","line_start":1,"line_end":2,"new_string":body}),
+            )
+            .unwrap();
+            assert!(
+                matches!(update, LlmAction::UpdateFile { new_string,.. } if new_string == body)
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_edits_and_ambiguous_calls_fail_without_echoing_inputs() {
+        for path in ["", "  ", ".", "a\0b", "a\nb", "a<path>b", "a</path><path>b"] {
+            assert!(call("write", json!({"path":path,"content":"x"})).is_err());
+        }
+        for raw in [
+            r#"{"path":"secret","content":"first","content":"second"}"#,
+            r#"{"path":"secret","\u0070ath":"second","content":""}"#,
+            r#"{"path":"secret","content":null}"#,
+            r#"{"path":"secret","content":"unfinished"#,
+            r#"{"path":"secret","content":1}"#,
+            r#"{"path":"secret","content":"ok"}{}"#,
+            r#"["secret","text"]"#,
+        ] {
+            let error = parse_call("write", raw).unwrap_err();
+            assert!(!format!("{error:#}").contains("secret"));
+        }
+        for (start, end) in [(0, 1), (-1, 1), (2, 1), (1, 0)] {
+            assert!(
+                call(
+                    "update",
+                    json!({"path":"a","line_start":start,"line_end":end,"new_string":"x"})
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            parse_call(
+                "update",
+                r#"{"path":"a","line_start":1,"line_end":18446744073709551616,"new_string":""}"#
+            )
+            .is_err()
+        );
+        assert!(parse_call("final", r#"{"summary":"done"}"#).is_err());
+        assert!(parse_call("unknown", "{}").is_err());
+    }
+
+    #[test]
+    fn questions_and_progress_use_typed_arguments() {
+        let question = call(
+            "question",
+            json!({"text":"a < b?","options":["yes"],"allow_custom":true}),
+        )
+        .unwrap();
+        assert!(
+            matches!(question, LlmAction::Question {text,options} if text == "a < b?" && options == ["yes","<user_input>"])
+        );
+        assert!(call("question", json!({"text":"Q","options":[]})).is_err());
+        let todo = call(
+            "todo",
+            json!({"items":[{"label":"读文件","status":"running"}]}),
+        )
+        .unwrap();
+        assert!(matches!(todo, LlmAction::Todo {items} if items[0].status == TodoStatus::Running));
+        for item in [
+            json!(["a", "pending"]),
+            json!({"label":"a","status":"invalid"}),
+            json!({"label":"a","status":{"done":null}}),
+            json!({"label":"a"}),
+        ] {
+            assert!(call("todo", json!({"items":[item]})).is_err());
+        }
+        assert!(call("set_mode", json!({"mode":"unknown"})).is_err());
+    }
+
+    fn delegated_identity(tool: &str, mut fields: Value) -> Result<AgentIdentity> {
+        if tool == "sub_agent" {
+            fields["id"] = json!("a");
+            fields["task"] = json!("检查");
+            fields = json!({"nodes":[fields]});
+        } else {
+            fields["description"] = json!("查找");
+            fields["prompt"] = json!("检查");
+        }
+        match call(tool, fields)? {
+            LlmAction::SubAgent { graph } => Ok(graph.nodes[0].identity()),
+            LlmAction::Agent(AgentAction::Spawn { identity, .. }) => Ok(identity),
+            _ => panic!("未得到子代理操作"),
+        }
+    }
+
+    #[test]
+    fn delegation_accepts_custom_identities_and_maps_legacy_fields() {
+        let expected = AgentIdentity {
+            name: Some("兼容性评审员".into()),
+            instructions: Some("检查兼容性\n标出差异".into()),
+            template: Some("跨平台_v2-beta".into()),
+        };
+        for tool in ["spawn_agent", "sub_agent"] {
+            assert_eq!(
+                delegated_identity(tool, json!({})).unwrap(),
+                AgentIdentity::default()
+            );
+            let fields = json!({
+                "name":expected.name, "instructions":expected.instructions, "template":expected.template
+            });
+            assert_eq!(delegated_identity(tool, fields).unwrap(), expected);
+            let old = delegated_identity(tool, json!({"role":"任意名称"})).unwrap();
+            assert_eq!(old.name.as_deref(), Some("任意名称"));
+        }
+        let legacy = json!({
+            "role":expected.name, "system_prompt":expected.instructions, "template":expected.template
+        });
+        assert_eq!(delegated_identity("sub_agent", legacy).unwrap(), expected);
+    }
+
+    #[test]
+    fn delegation_rejects_ambiguous_identity_paths_and_access_overrides() {
+        for tool in ["spawn_agent", "sub_agent"] {
+            for bad in [
+                json!({"subagent_type":"explore"}),
+                json!({"name":"n","role":"r"}),
+                json!({"name":"  "}),
+                json!({"role":null}),
+                json!({"instructions":"\n"}),
+                json!({"template":null}),
+                json!({"permissions":"all"}),
+                json!({"tools":["shell"]}),
+            ] {
+                assert!(delegated_identity(tool, bad).is_err(), "{tool}");
+            }
+            for template in [
+                "", " ", ".", "..", "../a", r"a\b", "c:a", "a.md", "a\0b", "NUL", "com1",
+            ] {
+                assert!(
+                    delegated_identity(tool, json!({"template":template})).is_err(),
+                    "{tool}"
+                );
+            }
+        }
+        assert!(delegated_identity("spawn_agent", json!({"system_prompt":"test"})).is_err());
+        let conflict = json!({"instructions":"a","system_prompt":"b"});
+        assert!(delegated_identity("sub_agent", conflict).is_err());
+    }
+
+    #[test]
+    fn background_agents_support_typed_messages_and_wait_targets() {
+        let spawn = call(
+            "spawn_agent",
+            json!({"description":"查找","prompt":"查找用例","role":"search"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            spawn,
+            LlmAction::Agent(AgentAction::Spawn { description, prompt, identity })
+                if description == "查找" && prompt == "查找用例" && identity.name.as_deref() == Some("search")
+        ));
+        let args = json!({"agent_id":7,"message":"检查测试"});
+        assert!(matches!(
+            call("send_message", args.clone()).unwrap(),
+            LlmAction::Agent(AgentAction::Send { agent_id: 7, message }) if message == "检查测试"
+        ));
+        assert!(matches!(
+            call("resume_agent", args).unwrap(),
+            LlmAction::Agent(AgentAction::Resume { agent_id: 7, message }) if message == "检查测试"
+        ));
+        for (name, args, expected) in [
+            ("list_agents", json!({}), AgentAction::List),
+            (
+                "wait_agent",
+                json!({}),
+                AgentAction::Wait { agent_id: None },
+            ),
+            (
+                "wait_agent",
+                json!({"agent_id":7}),
+                AgentAction::Wait { agent_id: Some(7) },
+            ),
+            (
+                "cancel_agent",
+                json!({"agent_id":7}),
+                AgentAction::Cancel { agent_id: 7 },
+            ),
+        ] {
+            assert!(
+                matches!(call(name, args).unwrap(), LlmAction::Agent(action) if action == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn background_agents_reject_invalid_fields_ids_and_blank_messages() {
+        for bad in [
+            json!({"description":"查找","prompt":"测试","role":" "}),
+            json!({"description":"查找","prompt":"测试","role":null}),
+            json!({"description":"查找","prompt":"测试","model":"other"}),
+            json!({"description":"查找","prompt":"测试","system_prompt":"override"}),
+            json!({"description":"查找","prompt":"  "}),
+            json!({"description":"","prompt":"测试"}),
+        ] {
+            assert!(call("spawn_agent", bad).is_err());
+        }
+        for bad in [json!(null), json!(0), json!(-1), json!(1.5), json!("1")] {
+            for name in ["wait_agent", "cancel_agent"] {
+                assert!(call(name, json!({"agent_id":bad})).is_err());
+            }
+            for name in ["send_message", "resume_agent"] {
+                assert!(call(name, json!({"agent_id":bad,"message":"检查"})).is_err());
+            }
+        }
+        for name in ["send_message", "resume_agent"] {
+            assert!(call(name, json!({"agent_id":1,"message":"  "})).is_err());
+        }
+    }
+
+    #[test]
+    fn removed_task_tool_is_rejected_but_dag_nodes_still_require_task() {
+        let mut args = json!({"description":"查找","prompt":"查找用例"});
+        assert!(call("task", args.clone()).is_err());
+        args["subagent_type"] = json!("explore");
+        assert!(call("task", args).is_err());
+        assert!(call("sub_agent", json!({"nodes":[{"id":"a"}]})).is_err());
+        let nodes = json!([{"id":"a","task":"查找用例"}]);
+        let LlmAction::SubAgent { graph } = call("sub_agent", json!({"nodes":nodes})).unwrap()
+        else {
+            panic!("应当解析为任务图");
+        };
+        assert_eq!(graph.nodes[0].task, "查找用例");
+    }
+
+    #[test]
+    fn dag_uses_typed_nodes_and_validates_references() {
+        let args = json!({"nodes":[
+            {"id":"a","task":"read"},
+            {"id":"b","task":"write","role":"docs","depends_on":["a"],"input_merge":"structured"}
+        ]});
+        let LlmAction::SubAgent { graph } = call("sub_agent", args).unwrap() else {
+            panic!()
+        };
+        assert_eq!(graph.nodes[0].input_merge, InputMerge::Concat);
+        assert_eq!(graph.nodes[1].input_merge, InputMerge::Structured);
+        assert_eq!(graph.output_merge, OutputMerge::All);
+        for bad in [
+            json!({"nodes":[]}),
+            json!({"nodes":[{"id":"a","task":"read"},{"id":"a","task":"write"}]}),
+            json!({"nodes":[{"id":"a","task":"read","depends_on":["a"]}]}),
+            json!({"nodes":[{"id":"a","task":"read","depends_on":["b"]}]}),
+            json!({"nodes":[{"id":"a","task":"read"}],"output_nodes":["b"]}),
+            json!({"nodes":[{"id":"a","task":"read","role":""}]}),
+            json!({"nodes":[{"id":"a","task":"read","input_merge":"invalid"}]}),
+        ] {
+            assert!(call("sub_agent", bad).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_arguments_are_objects_with_unique_fields_at_every_depth() {
+        let params = json!({"query":{"items":[1,-2,0.5,null,false,"文本"]}});
+        let action = call("mcp_example", params.clone()).unwrap();
+        assert!(
+            matches!(action,LlmAction::Mcp {tool,arguments} if tool == "mcp_example" && arguments == params)
+        );
+        for bad in [
+            r#"[1,2]"#,
+            r#"{"a":{"k":1,"k":2}}"#,
+            r#"{"a":[{"q":null,"q":0}]}"#,
+        ] {
+            assert!(parse_call("mcp_example", bad).is_err());
+        }
+        assert!(call("create_mcp", json!({"name":"s","command":[]})).is_err());
+    }
+}

@@ -1,183 +1,264 @@
-#![allow(dead_code)]
+//! 动态子代理和 DAG 节点共用一个管理器。
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+mod manager;
+mod worker;
 
-use crate::agent::provider::{LlmBackend, Message};
+use std::sync::{Arc, Mutex};
 
-// ── SubAgent 标识 ─────────────────────────────────────────────
-/// 每个 SubAgent 实例的唯一运行时 ID（调度器内部分配）
-pub type SubAgentId = u64;
+use anyhow::{Result, ensure};
+use serde_json::json;
+use tokio::sync::mpsc;
 
-/// DAG 节点 ID — 字符串，由 LLM 在 graph JSON 中指定，便于引用依赖
-pub type NodeId = String;
+use super::{
+    dag::{DagRun, TaskGraph},
+    provider::Message,
+};
+use crate::session::TurnCancel;
+use crate::types::{AgentAction, AgentIdentity};
 
-// ── DAG 节点 ─────────────────────────────────────────────────
-/// DAG 中的一个任务节点
-#[derive(Debug, Clone)]
-pub struct TaskNode {
-    /// 节点唯一标识，在同一 TaskGraph 中不可重复
-    pub id: NodeId,
-    /// 子任务描述，直接传给 Sub-Agent 作为其任务（应包含所有必要上下文）
-    pub task: String,
-    /// 可选指定后端模型；None = 继承主 Agent 当前模型
-    pub model: Option<String>,
-    /// 前缀提示词，二选一填法：
-    /// - `role`：内置预设名（"search" / "coding" / "analysis" / "writer" / "reviewer" / "docs"）
-    /// - `system_prompt`：自定义文本（优先级高于 role）
-    /// 两者都是在默认执行提示词前面加一段前缀，最终结构：[前缀] + [默认执行提示词]
-    pub role: Option<String>,
-    pub system_prompt: Option<String>,
-    /// 上游依赖节点 ID 列表；空 = 无依赖，可立即启动
-    pub depends_on: Vec<NodeId>,
-    /// 当有多个上游依赖时，如何合并它们的输出作为本节点的输入
-    pub input_merge: InputMerge,
+pub(super) use manager::Manager;
+pub(super) use worker::WorkerConfig;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentView {
+    pub id: u64,
+    pub title: String,
+    pub status: &'static str,
+    pub active: bool,
+    pub current: String,
+    pub tools: usize,
+    pub commands: usize,
+    pub history: Vec<String>,
 }
 
-/// 多上游输出的合并策略
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InputMerge {
-    /// 按上游节点完成顺序顺序拼接输出文本（默认）
-    #[default]
-    Concat,
-    /// 以结构化 JSON 数组传入：`[{"from":"a","output":"..."},...]`
-    /// 适合下游节点需要区分各路输入来源的场景
-    Structured,
-}
+/// 发送和最终确认共用一个短临界区。没有新消息时才封口，否则继续接受后续指令。
+#[derive(Clone)]
+struct Mailbox(Arc<Mutex<mpsc::UnboundedSender<String>>>);
 
-impl InputMerge {
-    pub fn from_str(s: &str) -> Self {
-        match s.trim() {
-            "structured" => Self::Structured,
-            _ => Self::Concat,
+impl Mailbox {
+    fn channel() -> (Self, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Self(Arc::new(Mutex::new(tx))), rx)
+    }
+
+    fn send(&self, text: String) -> Result<(), mpsc::error::SendError<String>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).send(text)
+    }
+
+    fn close_if_idle(&self, inbox: &mut mpsc::UnboundedReceiver<String>) -> bool {
+        let _guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !inbox.is_empty() {
+            return false;
         }
+        inbox.close();
+        true
     }
 }
 
-// ── 完整 DAG ─────────────────────────────────────────────────
-/// 主 Agent 一次性提交的完整任务 DAG
-///
-/// 示例（A、B 并行 → C，C 和 D 的结果合并返回）:
-/// ```json
-/// {
-///   "nodes": [
-///     {"id": "a", "task": "..."},
-///     {"id": "b", "task": "..."},
-///     {"id": "c", "task": "...", "depends_on": ["a", "b"]},
-///     {"id": "d", "task": "..."}
-///   ],
-///   "output_nodes": ["c", "d"],
-///   "output_merge": "all"
-/// }
-/// ```
-/// 调度器根据 `depends_on` 拓扑排序自动推导并行/串行，无需手动指定。
-#[derive(Debug, Clone)]
-pub struct TaskGraph {
-    pub nodes: Vec<TaskNode>,
-    /// 哪些节点的输出最终汇总返回给主 Agent；空 = 所有叶节点
-    pub output_nodes: Vec<NodeId>,
-    /// 最终多路输出的汇总策略
-    pub output_merge: OutputMerge,
+pub(super) struct WorkerRequest {
+    id: u64,
+    job: Job,
+    cancel: TurnCancel,
+    parent_cancel: TurnCancel,
+    mailbox: Mailbox,
+    inbox: mpsc::UnboundedReceiver<String>,
+    events: mpsc::UnboundedSender<(u64, Activity)>,
 }
 
-/// 最终输出汇总策略
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OutputMerge {
-    /// 收集所有 output_nodes 的完整结果（默认）
-    #[default]
-    All,
-    /// 只取最先完成的节点输出（竞争/赛马模式）
-    First,
-    /// 将所有输出文本顺序拼接后作为单一结果
-    Concat,
+pub(super) enum Activity {
+    Thinking,
+    Tool(&'static str, Option<String>),
+    Message,
 }
 
-impl OutputMerge {
-    pub fn from_str(s: &str) -> Self {
-        match s.trim() {
-            "first" => Self::First,
-            "concat" => Self::Concat,
-            _ => Self::All,
-        }
-    }
-}
-
-// ── SubAgent 配置 ─────────────────────────────────────────────
-/// 调度器实例化 Sub-Agent 时使用的配置
-#[derive(Clone)]
-pub struct SubAgentConfig {
-    pub backend: LlmBackend,
-    pub system_prompt: Option<String>,
-    pub max_steps: usize,
-    pub timeout: Duration,
-}
-// ── 请求/响应消息 ────────────────────────────────────────────
-/// 调度器向单个 Sub-Agent 发送的执行请求
-pub struct SubAgentRequest {
-    pub id: SubAgentId,
-    /// 对应的 DAG 节点 ID
-    pub node_id: NodeId,
-    pub task: String,
-    pub config: SubAgentConfig,
-    /// 上游节点的输出（已按 InputMerge 策略合并）
-    pub input: Option<String>,
-    /// 可选的历史上下文消息
-    pub context: Vec<Message>,
-}
-
-/// Sub-Agent 完成后返回给调度器的结果
-#[derive(Clone)]
-pub struct SubAgentResult {
-    pub id: SubAgentId,
-    pub node_id: NodeId,
+pub(super) struct SubAgentResult {
     pub status: SubAgentStatus,
     pub output: String,
     pub messages: Vec<Message>,
-    pub elapsed: Duration,
 }
 
-/// Sub-Agent 任务的完成状态
-#[derive(Clone)]
-pub enum SubAgentStatus {
+pub(super) enum SubAgentStatus {
     Completed,
     Failed(String),
     Timeout,
     Cancelled,
+    Skipped,
 }
 
-// ── 运行时状态 ──────────────────────────────────────────────
-/// 调度器对单个 Sub-Agent 实例的运行时追踪
-pub struct SubAgentHandle {
-    pub id: SubAgentId,
-    pub node_id: NodeId,
-    pub config: SubAgentConfig,
-    pub status: SubAgentRunState,
-}
-
-pub enum SubAgentRunState {
-    /// 依赖尚未全部满足，等待中
-    Pending,
-    /// 已启动
-    Running { started_at: Instant },
-    /// 已完成（含成功/失败/超时）
-    Done(SubAgentResult),
-}
-
-// ── ID 生成器 ───────────────────────────────────────────────
-pub struct SubAgentIdGen(AtomicU64);
-
-impl SubAgentIdGen {
-    pub fn new() -> Self {
-        Self(AtomicU64::new(1))
-    }
-
-    pub fn next(&self) -> SubAgentId {
-        self.0.fetch_add(1, Ordering::Relaxed)
+impl SubAgentStatus {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Completed => "已完成",
+            Self::Failed(_) => "失败",
+            Self::Timeout => "已超时",
+            Self::Cancelled => "已取消",
+            Self::Skipped => "已跳过",
+        }
     }
 }
 
-impl Default for SubAgentIdGen {
-    fn default() -> Self {
-        Self::new()
+impl SubAgentResult {
+    pub(super) fn success(&self) -> bool {
+        matches!(self.status, SubAgentStatus::Completed)
+    }
+
+    pub(super) fn stopped(status: SubAgentStatus, output: &str) -> Self {
+        Self {
+            status,
+            output: output.to_owned(),
+            messages: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Job {
+    pub prompt: String,
+    pub identity: AgentIdentity,
+    pub model: Option<String>,
+    pub context: Vec<Message>,
+}
+
+/// 只有需要把结果交给当前调用的操作才挂起主模型。
+enum Pending {
+    Wait(Option<u64>),
+    Graph(Box<DagRun>),
+    Collect,
+}
+
+#[derive(Default)]
+pub(crate) struct SubAgents {
+    pub(super) manager: Manager,
+    pending: Option<Pending>,
+    pub(super) watching: bool,
+    pub(super) closing: Option<crate::session::TurnStatus>,
+}
+
+pub(super) struct Reply {
+    pub output: String,
+    pub failed: bool,
+    pub automatic: bool,
+}
+
+impl SubAgents {
+    pub(crate) fn busy(&self) -> bool {
+        self.blocking() || self.manager.busy()
+    }
+
+    pub(crate) fn blocking(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn collect_before_finish(&mut self) {
+        self.pending = Some(Pending::Collect);
+    }
+
+    pub(super) fn graph(&mut self, graph: TaskGraph) -> Result<()> {
+        let run = DagRun::start(graph, &mut self.manager)?;
+        self.pending = Some(Pending::Graph(Box::new(run)));
+        Ok(())
+    }
+
+    pub(super) fn manage(&mut self, action: AgentAction) -> Result<Option<String>> {
+        let manager = &mut self.manager;
+        let id = match action {
+            AgentAction::Spawn {
+                description,
+                prompt,
+                identity,
+            } => {
+                let id = manager.reserve(identity.title(&description), true);
+                manager.queue(
+                    id,
+                    Job {
+                        prompt,
+                        identity,
+                        ..Default::default()
+                    },
+                );
+                id
+            }
+            AgentAction::Wait { agent_id } => {
+                if let Some(id) = agent_id {
+                    manager.check_dynamic(id)?;
+                } else {
+                    ensure!(manager.has_unclaimed(), "没有待领取的子代理结果");
+                }
+                self.pending = Some(Pending::Wait(agent_id));
+                return Ok(None);
+            }
+            AgentAction::Send { agent_id, message } => {
+                manager.send(agent_id, message)?;
+                return Ok(Some(json!({"agent_id":agent_id,"sent":true}).to_string()));
+            }
+            AgentAction::Resume { agent_id, message } => {
+                manager.resume(agent_id, message)?;
+                agent_id
+            }
+            AgentAction::List => return Ok(Some(manager.list())),
+            AgentAction::Cancel { agent_id } => {
+                manager.cancel_one(agent_id)?;
+                return Ok(Some(
+                    json!({"agent_id":agent_id,"cancellation_requested":true}).to_string(),
+                ));
+            }
+        };
+        Ok(Some(json!({"agent_id":id}).to_string()))
+    }
+
+    pub(super) fn poll(&mut self) -> Option<Reply> {
+        let finished = self.manager.poll();
+        let manager = &mut self.manager;
+        let mut automatic = false;
+        let (failed, output) = match self.pending.as_mut()? {
+            Pending::Graph(graph) => graph.advance(&finished, manager)?,
+            Pending::Wait(id) => manager.collect((*id).or_else(|| manager.next_completed())?)?,
+            Pending::Collect => {
+                if manager.busy() {
+                    return None;
+                }
+                automatic = true;
+                let mut results = Vec::new();
+                while let Some(id) = manager.next_completed() {
+                    results.push(manager.collect(id)?.1);
+                }
+                (false, results.join("\n"))
+            }
+        };
+        self.pending = None;
+        Some(Reply {
+            output,
+            failed,
+            automatic,
+        })
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.pending = None;
+        self.manager.cancel_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_titles_include_the_name_and_description_without_instructions() {
+        let mut agents = SubAgents::default();
+        let identity = AgentIdentity {
+            name: Some("回归测试".into()),
+            instructions: Some("仅执行指定目录下的测试".into()),
+            template: None,
+        };
+        agents
+            .manage(AgentAction::Spawn {
+                description: "检查单元测试".into(),
+                prompt: "单测".into(),
+                identity,
+            })
+            .unwrap();
+        let views = agents.manager.snapshot().unwrap();
+        assert_eq!(views[0].title, "回归测试 · 检查单元测试");
     }
 }

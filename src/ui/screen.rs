@@ -7,7 +7,10 @@ use crossterm::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::agent::sub_agent::AgentView;
+use crate::session::Session;
 use crate::types::{AssistMode, TodoItem, TodoStatus};
+use crate::ui::agents::AgentPanel;
 use crate::ui::symbols::Symbols;
 
 const TITLE_BORDER_COLOR: Color = Color::Rgb {
@@ -153,8 +156,6 @@ pub(crate) struct Screen {
     pub todo_items: Vec<TodoItem>,
     /// Current Shift+Tab assist mode.
     pub assist_mode: AssistMode,
-    /// Current workspace path (shown in UI hint bar).
-    pub workspace: String,
     /// Whether the agent is currently running (shows animated spinner).
     pub is_running: bool,
     /// Spinner animation frame counter, incremented by the main loop.
@@ -177,9 +178,8 @@ pub(crate) struct Screen {
     pub model_picker_labels: Vec<String>,
     /// /model 选择器：当前选中的索引
     pub model_picker_sel: usize,
-    /// Live DAG tree shown in managed area during SubAgent execution.
-    /// Set when DAG starts, updated on node completion, cleared when DAG ends.
-    pub dag_tree: Option<String>,
+    /// 同一轮的动态子代理和 DAG 节点共用活动面板。
+    pub(super) agents: AgentPanel,
     /// 排队中的用户消息队列显示（预览文本）
     pub message_queue_labels: Vec<String>,
 }
@@ -201,7 +201,6 @@ impl Screen {
             question_labels: Vec::new(),
             todo_items: Vec::new(),
             assist_mode: AssistMode::default(),
-            workspace: String::new(),
             is_running: false,
             spinner_tick: 0,
             input_cursor: 0,
@@ -213,46 +212,18 @@ impl Screen {
             command_sel: 0,
             model_picker_labels: Vec::new(),
             model_picker_sel: 0,
-            dag_tree: None,
+            agents: AgentPanel::default(),
             message_queue_labels: Vec::new(),
         })
     }
 
-    pub(crate) fn new() -> io::Result<Self> {
-        let mut s = Self {
-            stdout: io::stdout(),
-            headless: false,
-            status: String::new(),
-            status_right: String::new(),
-            input: String::new(),
-            task_lines: 0,
-            task_rendered: Vec::new(),
-            managed_lines: 2,
-            confirm_selected: None,
-            pending_undo: false,
-            input_focused: true,
-            question_labels: Vec::new(),
-            todo_items: Vec::new(),
-            assist_mode: AssistMode::default(),
-            workspace: String::new(),
-            is_running: false,
-            spinner_tick: 0,
-            input_cursor: 0,
-            cursor_rows_above_hint: 0,
-            last_status_rows: 1,
-            at_file_labels: Vec::new(),
-            at_file_sel: 0,
-            command_labels: Vec::new(),
-            command_sel: 0,
-            model_picker_labels: Vec::new(),
-            model_picker_sel: 0,
-            dag_tree: None,
-            message_queue_labels: Vec::new(),
-        };
+    pub(crate) fn new(session: &Session) -> io::Result<Self> {
+        let mut s = Self::new_headless()?;
+        s.headless = false;
         let cols = crossterm::terminal::size()
             .map(|(c, _)| c.max(1) as usize)
             .unwrap_or(80);
-        let subtitle_lines = startup_subtitle_lines();
+        let subtitle_lines = startup_subtitle_lines(session);
         execute!(s.stdout, cursor::MoveToColumn(0), Print("\r\n"))?;
         for line in render_title_banner_lines(cols, &subtitle_lines) {
             execute!(
@@ -294,13 +265,20 @@ impl Screen {
         );
     }
 
+    pub(crate) fn set_agents(&mut self, agents: Vec<AgentView>) {
+        self.agents.update(agents);
+    }
+
+    pub(crate) fn clear_agents(&mut self) {
+        self.agents = AgentPanel::default();
+    }
+
     pub(crate) fn draw_managed(&mut self) {
         if self.headless {
             return;
         }
-        let cols = crossterm::terminal::size()
-            .map(|(c, _)| c.max(1) as usize)
-            .unwrap_or(80);
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let cols = cols.max(1) as usize;
 
         // ── Todo panel (topmost in managed area) ──
         let todo_rows = self.draw_todo_panel(cols);
@@ -335,24 +313,28 @@ impl Screen {
             } else {
                 (
                     &[],
-                    format!("{} ↑/↓ 选择，Enter 确认，或直接输入自定义内容", sym.prompt),
+                    format!("{} ↑/↓ 选择，Enter 确认，Esc 返回", sym.prompt),
                 )
             };
 
-            let display_labels: Vec<String> = if self.question_labels.is_empty() {
-                labels.iter().map(|s| s.to_string()).collect()
-            } else {
-                self.question_labels.clone()
-            };
-
-            for (i, label) in display_labels.iter().enumerate() {
+            // 会话列表可以很长，只绘制选中项附近的窗口。
+            let choices = self
+                .question_labels
+                .iter()
+                .map(String::as_str)
+                .chain(labels.iter().copied());
+            let count = self.question_labels.len() + labels.len();
+            let visible = count.min(8);
+            let start = selected.saturating_sub(visible / 2).min(count - visible);
+            for (i, item) in choices.enumerate().skip(start).take(visible) {
                 let num = format!("{}.", i + 1);
+                let label = fit_single_line_tail(item, cols.saturating_sub(6 + num.len()));
                 let line = if i == selected {
                     format!(
                         "  {} {} {}\r\n",
                         sym.prompt.cyan().bold(),
                         num.cyan().bold(),
-                        label.clone().bold().white()
+                        label.bold().white()
                     )
                 } else {
                     format!("    {} {}\r\n", num, label).grey().to_string()
@@ -366,7 +348,7 @@ impl Screen {
                 + at_file_rows
                 + command_rows
                 + model_picker_rows
-                + display_labels.len()
+                + visible
                 + 1;
         } else {
             let sym = Symbols::current();
@@ -382,22 +364,6 @@ impl Screen {
             } else {
                 self.status.clone()
             };
-            // ── Live DAG tree ──
-            let dag_tree_rows = if let Some(tree) = &self.dag_tree.clone() {
-                let mut rows = 0;
-                for line in tree.lines() {
-                    let shown = fit_single_line_tail(line, cols.saturating_sub(2));
-                    let _ = execute!(
-                        self.stdout,
-                        Print(format!("  {}\r\n", shown.dark_cyan().to_string()))
-                    );
-                    rows += 1;
-                }
-                rows
-            } else {
-                0
-            };
-
             let max_status_lines = if self.is_running { 3 } else { 1 };
             let status_budget = cols.saturating_sub(rendered_text_width("  "));
             let status_lines = compose_status_lines(
@@ -412,6 +378,22 @@ impl Screen {
                 status_lines.len()
             };
             self.last_status_rows = status_rows;
+            // 给输入、状态和提示行留足空间，避免面板挤出终端后无法原地刷新。
+            let input_lines: Vec<&str> = self.input.split('\n').collect();
+            let input_row_count = input_lines.len();
+            let other_rows = todo_rows
+                + queue_rows
+                + at_file_rows
+                + command_rows
+                + model_picker_rows
+                + status_rows
+                + input_row_count
+                + 1;
+            let available = (rows as usize).saturating_sub(other_rows);
+            let agent_lines = self.agents.lines(cols.saturating_sub(3), available);
+            for line in &agent_lines {
+                let _ = execute!(self.stdout, Print(format!("  {line}\r\n")));
+            }
             if status_lines.is_empty() {
                 let _ = execute!(self.stdout, Print("\r\n"));
             } else {
@@ -425,9 +407,6 @@ impl Screen {
             let prompt_width = rendered_text_width(&prompt_str);
             let input_budget = cols.saturating_sub(prompt_width);
             let indent = " ".repeat(prompt_width);
-
-            let input_lines: Vec<&str> = self.input.split('\n').collect();
-            let input_row_count = input_lines.len();
 
             for (i, line) in input_lines.iter().enumerate() {
                 let shown = fit_single_line_tail(line, input_budget);
@@ -472,15 +451,7 @@ impl Screen {
                 ),
             };
             let _ = execute!(self.stdout, Print(mode_hint));
-            self.managed_lines = todo_rows
-                + queue_rows
-                + at_file_rows
-                + command_rows
-                + model_picker_rows
-                + dag_tree_rows
-                + status_rows
-                + input_row_count
-                + 1;
+            self.managed_lines = other_rows + agent_lines.len();
 
             // 光标归位
             if self.input_focused {
@@ -738,6 +709,11 @@ impl Screen {
 
     /// 清空整个终端屏幕，重置任务记录，重新绘制底部管理区。
     pub(crate) fn clear_screen(&mut self) {
+        if self.headless {
+            self.reset_task_lines();
+            self.input_cursor = 0;
+            return;
+        }
         let reserve_rows = self.managed_lines.max(3);
         self.task_lines = 0;
         self.task_rendered.clear();
@@ -1082,13 +1058,13 @@ impl Screen {
     }
 }
 
-fn startup_subtitle_lines() -> Vec<String> {
+fn startup_subtitle_lines(session: &Session) -> Vec<String> {
     let version = env!("CARGO_PKG_VERSION");
-    let (model, base_url) = crate::agent::provider::LlmBackend::from_env().display_info();
-    let provider = extract_host_from_url(&base_url).unwrap_or(base_url);
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| ".".to_string());
+    let (model, base_url) = session.settings().backend.display_info();
+    let provider = extract_host_from_url(&base_url).unwrap_or_else(|| "本地配置".into());
+    let cwd = crate::paths::display_path(session.cwd())
+        .to_string_lossy()
+        .replace('\\', "/");
 
     vec![
         format!("GoldBot v{version}"),
@@ -1098,13 +1074,13 @@ fn startup_subtitle_lines() -> Vec<String> {
 }
 
 fn extract_host_from_url(url: &str) -> Option<String> {
-    let no_scheme = url.split("://").nth(1).unwrap_or(url);
-    let host = no_scheme.split('/').next().unwrap_or(no_scheme).trim();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
+    // 只呈现主机和端口，忽略私有网关 URL 携带的登录信息和查询参数。
+    let url = reqwest::Url::parse(url).ok()?;
+    let mut host = url.host_str()?.to_owned();
+    if let Some(port) = url.port() {
+        host.push_str(&format!(":{port}"));
     }
+    Some(host)
 }
 
 pub(crate) fn strip_ansi(s: &str) -> String {
@@ -1348,7 +1324,40 @@ pub(crate) fn format_mcp_status_line(ok: &[(String, usize)], failed: &[String]) 
 
 #[cfg(test)]
 mod tests {
-    use super::{render_title_banner_lines, strip_ansi};
+    use super::{
+        extract_host_from_url, render_title_banner_lines, startup_subtitle_lines, strip_ansi,
+    };
+
+    #[test]
+    fn title_reads_the_session_model_effort_and_directory() {
+        use crate::{
+            agent::provider::LlmBackend,
+            session::SessionManager,
+            types::{AssistMode, SessionSettings},
+        };
+        let mut backend = LlmBackend::from_label("DeepSeek", "deepseek-v4-pro").unwrap();
+        backend.set_thought_level("max");
+        let dir = std::env::temp_dir();
+        let session = SessionManager::new(dir.clone())
+            .draft(
+                dir,
+                SessionSettings {
+                    backend,
+                    mode: AssistMode::Off,
+                },
+            )
+            .unwrap();
+        let lines = startup_subtitle_lines(&session);
+        assert!(lines[1].starts_with("deepseek-v4-pro · max · "));
+        assert_eq!(
+            lines[2],
+            crate::paths::display_path(session.cwd())
+                .to_string_lossy()
+                .replace('\\', "/")
+        );
+        let host = extract_host_from_url("https://name:secret@example.test:8443/v1?key=private");
+        assert_eq!(host.as_deref(), Some("example.test:8443"));
+    }
 
     #[test]
     fn title_banner_renders_frame() {

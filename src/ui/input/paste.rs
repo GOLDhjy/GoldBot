@@ -81,6 +81,12 @@ fn run_to_paste_text(run: &[CEvent]) -> Option<String> {
     for k in &keys {
         text.push(paste_char(k)?);
     }
+    // 长命令和最后一次 Enter 可能在同一帧到达。仅放行完整内置命令，保留多行粘贴保护。
+    if let Some(name) = text.strip_prefix('/').and_then(|s| s.strip_suffix('\r'))
+        && crate::tools::command::is_builtin(name)
+    {
+        return None;
+    }
     // 终端可能把一个 `\r\n` 拆成 CR、LF 两个按键送来，按 CRLF 规则归一化成一个换行。
     Some(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
@@ -211,6 +217,19 @@ mod tests {
         let out = coalesce_pasted_keys(events);
         assert_eq!(out.len(), 3);
         assert!(matches!(&out[2], CEvent::Key(k) if k.code == KeyCode::Enter));
+    }
+
+    #[test]
+    fn fast_session_commands_keep_enter_but_multiline_input_stays_a_paste() {
+        let mut keys: Vec<_> = "/delete-session".chars().map(ch).collect();
+        keys.push(enter());
+        let out = coalesce_pasted_keys(keys.clone());
+        assert!(matches!(out.last(), Some(CEvent::Key(k)) if k.code == KeyCode::Enter));
+        keys.extend([ch('x'), enter()]);
+        assert_eq!(
+            only_paste(&coalesce_pasted_keys(keys)),
+            Some("/delete-session\nx\n")
+        );
     }
 
     #[test]

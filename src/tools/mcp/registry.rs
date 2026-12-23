@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{
     ENV_MCP_SERVERS, ENV_MCP_SERVERS_FILE, GLOBAL_MCP_CONFIG_FILES, GLOBAL_TOML_CONFIG_FILES,
-    LOCAL_MCP_CONFIG_FILES, MAX_DESC_CHARS, MAX_PROMPT_TOOLS,
+    LOCAL_MCP_CONFIG_FILES, MAX_MCP_TOOLS,
     config::{
         RawServerEntry, extract_local_command_and_args, mcp_discovery_timeout,
         parse_server_entries, parse_toml_mcp_servers, walk_to_git_root_mcp,
@@ -24,8 +24,8 @@ use super::{
         RemoteServerSpec, ServerSpec,
     },
     util::{
-        fallback_if_empty, normalize_action_name_for_lookup, normalize_arguments_for_tool,
-        resolve_env_var_refs, summarize_input_schema, truncate_chars, unique_action_name,
+        normalize_action_name_for_lookup, normalize_arguments_for_tool, resolve_env_var_refs,
+        unique_action_name,
     },
 };
 
@@ -172,7 +172,7 @@ impl McpRegistry {
         }
 
         // Global: under home directory.
-        if let Some(home) = crate::tools::home_dir() {
+        if let Some(home) = crate::paths::home_dir() {
             for &sub in GLOBAL_MCP_CONFIG_FILES {
                 let path = home.join(sub);
                 if let Ok(text) = fs::read_to_string(&path) {
@@ -380,53 +380,9 @@ impl McpRegistry {
         }
     }
 
-    pub fn augment_system_prompt(&self, base_prompt: &str) -> String {
-        if self.tools.is_empty() {
-            return base_prompt.to_string();
-        }
-
-        let mut out = String::new();
-        out.push_str(base_prompt);
-        out.push_str(
-            "\n\n## Available MCP tools\n\
-             Use the MCP call format above. `<tool>` must be exactly one name from this list;\
-             `<arguments>` must be a JSON object.\n\
-             Prefer shell for filesystem/terminal work; use MCP for external context or APIs.\n\n",
-        );
-
-        for tool in self.tools.values().take(MAX_PROMPT_TOOLS) {
-            let desc = truncate_chars(&tool.description, MAX_DESC_CHARS);
-            let args = summarize_input_schema(&tool.input_schema);
-            let ro = if tool.read_only_hint {
-                "read-only"
-            } else {
-                "read/write"
-            };
-            let extra = if tool.server_name == "context7" && tool.tool_name == "resolve-library-id"
-            {
-                " | note: provide BOTH `libraryName` and `query`"
-            } else {
-                ""
-            };
-            out.push_str(&format!(
-                "- {} => server=`{}` tool=`{}` ({ro}), args: {}, desc: {}{}\n",
-                tool.action_name,
-                tool.server_name,
-                tool.tool_name,
-                args,
-                fallback_if_empty(&desc, "(no description)"),
-                extra
-            ));
-        }
-
-        if self.tools.len() > MAX_PROMPT_TOOLS {
-            out.push_str(&format!(
-                "- ... {} more MCP tools omitted for brevity.\n",
-                self.tools.len() - MAX_PROMPT_TOOLS
-            ));
-        }
-
-        out
+    /// 保持稳定的工具顺序，避免发现顺序影响请求内容。
+    pub(crate) fn model_tools(&self) -> impl Iterator<Item = &McpToolSpec> {
+        self.tools.values().take(MAX_MCP_TOOLS)
     }
 
     pub fn execute_tool(&self, action_name: &str, arguments: &Value) -> Result<McpCallResult> {
@@ -442,7 +398,7 @@ impl McpRegistry {
         };
 
         if !arguments.is_object() {
-            bail!("MCP <arguments> must be a JSON object");
+            bail!("MCP arguments must be a JSON object");
         }
 
         let normalized_arguments = normalize_arguments_for_tool(tool, arguments);

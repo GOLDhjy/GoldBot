@@ -1,11 +1,10 @@
 use crossterm::style::Stylize;
 
 use crate::agent::credentials::normalize_api_key_value;
-use crate::agent::executor::sync_context_budget;
-use crate::agent::provider::BACKEND_PRESETS;
-use crate::memory::Session;
+use crate::agent::provider::{BACKEND_PRESETS, LlmBackend};
 use crate::tools::command::{BuiltinCommand, CommandAction, all_commands, filter_commands};
 use crate::ui::screen::Screen;
+use crate::ui::session;
 use crate::{App, AtFileChunk};
 
 use super::submit::clear_input_buffer;
@@ -28,10 +27,9 @@ pub(super) fn submit_api_key_input(app: &mut App, screen: &mut Screen, raw: Stri
     clear_input_buffer(app, screen);
 
     app.pending_api_key_name = None;
-    app.running = true;
-    app.needs_agent_executor = true;
-    screen.status = "API key saved. Retrying...".grey().to_string();
-    screen.emit(&[format!("  {} updated. Retrying current task...", key_name)]);
+    app.refresh_model_tools();
+    screen.status.clear();
+    screen.emit(&[format!("  {} 已保存。", key_name)]);
     screen.refresh();
 }
 
@@ -56,7 +54,7 @@ pub(super) fn resolve_valid_api_key(key_name: &str) -> Option<String> {
 }
 
 fn read_key_from_dot_env(key_name: &str) -> Option<String> {
-    let env_path = crate::tools::mcp::goldbot_home_dir().join(".env");
+    let env_path = crate::paths::data_dir().join(".env");
     let raw = std::fs::read_to_string(env_path).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -278,10 +276,11 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
 }
 
 fn preview_undo(app: &mut App, screen: &mut Screen) {
-    if app.running
+    if app.session.is_active()
+        || app.running
         || app.llm_calling
         || app.shell_task_running
-        || app.dag_task_running
+        || app.subagents.busy()
         || app.mode != crate::types::Mode::Normal
     {
         screen.emit(&["  请等待当前任务结束后再撤销。".to_string()]);
@@ -330,6 +329,7 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 "  键位绑定：".to_string(),
                 "    Ctrl+C         退出".to_string(),
                 "    Ctrl+D         展开/折叠任务详情".to_string(),
+                "    Ctrl+G         展开/收起子代理，↑/↓ 切换，PgUp/PgDn 翻阅活动".to_string(),
                 "    Tab            切换原生 Thinking ON/OFF".to_string(),
                 "    Shift+Tab      循环切换协助模式 (agent / Yolo / plan)".to_string(),
                 "    ↑ / ↓          导航菜单选项".to_string(),
@@ -339,37 +339,18 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 "    /              打开命令选择器".to_string(),
                 "    GE <目标>       进入 Golden Experience 督导模式".to_string(),
                 String::new(),
-                "  内置命令：/help  /clear  /compact  /undo  /memory  /nomemory  /thinking  /skills  /mcp  /status"
+                "  内置命令：/help  /Session  /new  /clear  /delete-session  /compact  /undo  /memory  /nomemory  /model  /thinking  /skills  /mcp  /status"
                     .to_string(),
             ]);
         }
-        BuiltinCommand::Clear => {
-            app.file_edits = Default::default();
-            app.verification = Default::default();
-            let clear_session_error = Session::current().clear_current_session().err();
-            app.messages.truncate(1);
-            app.task_events.clear();
-            app.task.clear();
-            app.final_summary = None;
-            app.running = false;
-            app.needs_agent_executor = false;
-            app.current_phase_summary = None;
-            app.task_started_at = None;
-            app.last_task_elapsed = None;
-            app.pending_confirm = None;
-            app.pending_confirm_note = false;
-            app.pending_question = None;
-            app.answering_question = false;
-            app.pending_manual_compact = false;
-            app.pending_session_list = None;
-            app.clear_message_queue(screen);
-            app.llm_stream_preview.clear();
-            app.llm_preview_shown.clear();
-            sync_context_budget(app, screen);
-            screen.status.clear();
-            screen.clear_screen();
-            if let Some(err) = clear_session_error {
-                screen.emit(&[format!("  /clear: 清理当前 session 失败：{err}")]);
+        BuiltinCommand::Clear | BuiltinCommand::NewSession | BuiltinCommand::DeleteSession => {
+            let result = match cmd {
+                BuiltinCommand::Clear => session::clear(app, screen),
+                BuiltinCommand::NewSession => session::new_session(app, screen),
+                _ => session::confirm_delete(app, screen),
+            };
+            if let Err(error) = result {
+                app.report_session_error(screen, &error);
             }
         }
         BuiltinCommand::Undo => preview_undo(app, screen),
@@ -378,7 +359,7 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 screen.emit(&["  /compact: 已在排队，等待当前步骤结束后执行。".to_string()]);
             } else {
                 app.pending_manual_compact = true;
-                let busy = app.llm_calling || app.shell_task_running || app.dag_task_running;
+                let busy = app.llm_calling || app.shell_task_running || app.subagents.busy();
                 if busy {
                     screen.emit(&[
                         "  /compact: 已加入队列，将在当前步骤结束后走 LLM 压缩摘要。".to_string(),
@@ -388,53 +369,21 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 }
             }
         }
-        BuiltinCommand::Memory => {
-            let store = crate::memory::project::ProjectStore::current();
-            match store.build_memory_message(None) {
-                Some(mem) => {
-                    let lines: Vec<String> = mem.lines().map(|l| format!("  {l}")).collect();
-                    screen.emit(&lines);
-                }
-                None => {
-                    screen.emit(&["  （暂无项目记忆内容）".to_string()]);
-                }
+        BuiltinCommand::Memory => match app.project.build_memory_message(None) {
+            Some(mem) => {
+                let lines: Vec<String> = mem.lines().map(|l| format!("  {l}")).collect();
+                screen.emit(&lines);
             }
-        }
-        BuiltinCommand::Session => {
-            let store = Session::current();
-            let sessions = store.list_sessions();
-            if sessions.is_empty() {
-                screen.emit(&["  （暂无历史会话）".to_string()]);
-            } else {
-                let labels: Vec<String> = sessions
-                    .iter()
-                    .map(|id| {
-                        let ts = Session::format_session_timestamp(id);
-                        let active_session_id = Session::active_id();
-                        let marker = if id == &active_session_id {
-                            "  ← 当前"
-                        } else {
-                            ""
-                        };
-                        format!("{ts}{marker}")
-                    })
-                    .collect();
-                screen.emit(&{
-                    let mut v = vec!["  历史会话（↑↓ 选择，Enter 恢复）:".to_string()];
-                    for (i, l) in labels.iter().enumerate() {
-                        v.push(format!("  {}. {l}", i + 1));
-                    }
-                    v
-                });
-                screen.question_labels = labels;
-                screen.confirm_selected = Some(0);
-                screen.input_focused = false;
-                app.pending_session_list = Some(sessions);
-                screen.refresh();
+            None => {
+                screen.emit(&["  （暂无项目记忆内容）".to_string()]);
             }
-        }
+        },
+        BuiltinCommand::Session => session::picker(app, screen),
         BuiltinCommand::Thinking => {
-            app.show_thinking = !app.show_thinking;
+            if let Err(error) = toggle_thinking(app, screen) {
+                app.report_session_error(screen, &error);
+                return;
+            }
             let state = if app.show_thinking { "ON" } else { "OFF" };
             let label = format!("  Thinking: {}", state);
             screen.emit(&[label]);
@@ -472,19 +421,31 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
             }
         }
         BuiltinCommand::Status => {
-            let ws = app.workspace.to_string_lossy().replace('\\', "/");
+            let ws = crate::paths::display_path(&app.workspace)
+                .to_string_lossy()
+                .replace('\\', "/");
             let mode_str = app.assist_mode.display_name();
-            let thinking = if app.show_thinking { "ON" } else { "OFF" };
+            let thinking = app
+                .backend
+                .thought_level()
+                .unwrap_or("fixed")
+                .to_uppercase();
+            let preview = if app.show_thinking { "ON" } else { "OFF" };
             let memory = if app.use_memory { "ON" } else { "OFF" };
             screen.emit(&[
                 format!("  Workspace:  {}", ws),
+                format!("  Session:    {}", app.session.id()),
                 format!("  Backend:    {}", app.backend.backend_label()),
                 format!("  Model:      {}", app.backend.model_name()),
                 format!("  Mode:       {}", mode_str),
                 format!("  Thinking:   {}", thinking),
+                format!("  Preview:    {}", preview),
                 format!("  Memory:     {}", memory),
                 format!("  Skills:     {}", app.skills.len()),
-                format!("  Commands:   {} 用户 + 10 内置", app.user_commands.len()),
+                format!(
+                    "  Commands:   {} 可用",
+                    all_commands(&app.user_commands).len()
+                ),
                 format!("  Messages:   {}", app.messages.len()),
             ]);
         }
@@ -494,59 +455,31 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
     }
 }
 
-fn persist_backend_to_env(backend_label: &str, model: &str) {
-    let env_path = crate::tools::mcp::goldbot_home_dir().join(".env");
-    let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
-
-    let provider_value = match backend_label {
-        "Kimi" => "kimi",
-        "Mimo" => "mimo",
-        "MiniMax" => "minimax",
-        "DeepSeek" => "deepseek",
-        _ => "glm",
-    };
-    let model_key = match backend_label {
-        "Kimi" => "KIMI_MODEL",
-        "Mimo" => "MIMO_MODEL",
-        "MiniMax" => "MINIMAX_MODEL",
-        "DeepSeek" => "DEEPSEEK_MODEL",
-        _ => "BIGMODEL_MODEL",
-    };
-
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let mut found_provider = false;
-    let mut found_model = false;
-
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("LLM_PROVIDER=") || trimmed.starts_with("LLM_PROVIDER =") {
-            *line = format!("LLM_PROVIDER={}", provider_value);
-            found_provider = true;
-        } else if trimmed.starts_with(&format!("{}=", model_key))
-            || trimmed.starts_with(&format!("{} =", model_key))
-        {
-            *line = format!("{}={}", model_key, model);
-            found_model = true;
+pub(super) fn toggle_thinking(app: &mut App, screen: &mut Screen) -> crate::session::Result<()> {
+    let enabled = !app.show_thinking;
+    if app.backend.thought_levels().contains(&"off") {
+        let previous = app.backend.thought_level();
+        let level = if !enabled {
+            "off"
+        } else if app.backend.thought_levels().contains(&"on") {
+            "on"
+        } else {
+            app.previous_effort.unwrap_or("high")
+        };
+        app.change_settings(screen, |settings| settings.set("thought_level", level))?;
+        if !enabled {
+            app.previous_effort = previous;
         }
     }
-    if !found_provider {
-        lines.push(format!("LLM_PROVIDER={}", provider_value));
-    }
-    if !found_model {
-        lines.push(format!("{}={}", model_key, model));
-    }
-
-    let content = lines.join("\n") + "\n";
-    let _ = std::fs::write(&env_path, content);
-    // 同步当前进程环境，确保切换后无需重启即可让 from_env() 读到新值。
-    unsafe {
-        std::env::set_var("LLM_PROVIDER", provider_value);
-        std::env::set_var(model_key, model);
-    }
+    // 切换预览来源时，不把已缓存的思考内容拼到正文中。
+    app.llm_stream_preview.clear();
+    app.llm_preview_shown.clear();
+    app.show_thinking = enabled;
+    Ok(())
 }
 
 fn persist_api_key_to_env(key_name: &str, key_value: &str) {
-    let env_path = crate::tools::mcp::goldbot_home_dir().join(".env");
+    let env_path = crate::paths::data_dir().join(".env");
     let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
 
     let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
@@ -575,9 +508,18 @@ pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Scree
     app.model_picker.stage = crate::ModelPickerStage::Backend;
     app.model_picker.pending_backend = None;
     app.model_picker.sel = 0;
+    let models = LlmBackend::session_models();
     app.model_picker.labels = BACKEND_PRESETS
         .iter()
-        .map(|(label, models)| format!("{label}  ({} 个模型)", models.len()))
+        .map(|(label, _)| {
+            format!(
+                "{label}  ({} 个模型)",
+                models
+                    .iter()
+                    .filter(|m| m.backend_label() == *label)
+                    .count()
+            )
+        })
         .collect();
     app.model_picker.values = BACKEND_PRESETS
         .iter()
@@ -590,10 +532,15 @@ pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Scree
 }
 
 pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen, backend: &str) {
-    let Some(preset) = BACKEND_PRESETS.iter().find(|(l, _)| *l == backend) else {
+    let models = LlmBackend::session_models()
+        .into_iter()
+        .filter(|m| m.backend_label() == backend)
+        .map(|m| m.model_name().to_owned())
+        .collect::<Vec<_>>();
+    if models.is_empty() {
         cancel_model_picker(app, screen);
         return;
-    };
+    }
     let current_model = if app.backend.backend_label() == backend {
         app.backend.model_name().to_string()
     } else {
@@ -602,14 +549,13 @@ pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen,
     app.model_picker.stage = crate::ModelPickerStage::Model;
     app.model_picker.pending_backend = Some(backend.to_string());
     app.model_picker.pending_model = None;
-    app.model_picker.labels = preset
-        .1
+    app.model_picker.labels = models
         .iter()
         .map(|m| {
-            let label = match (backend, *m) {
+            let label = match (backend, m.as_str()) {
                 ("DeepSeek", "deepseek-flash") => "DeepSeek-V4.1-Flash",
                 ("DeepSeek", "deepseek-v4-pro") => "DeepSeek-V4-Pro",
-                _ => *m,
+                _ => m.as_str(),
             };
             if *m == current_model {
                 format!("{label}  ✓")
@@ -618,9 +564,10 @@ pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen,
             }
         })
         .collect();
-    app.model_picker.values = preset.1.iter().map(|m| m.to_string()).collect();
-    app.model_picker.sel = preset
-        .1
+    app.model_picker.values = models;
+    app.model_picker.sel = app
+        .model_picker
+        .values
         .iter()
         .position(|m| *m == current_model)
         .unwrap_or(0);
@@ -640,45 +587,29 @@ pub(super) fn cancel_model_picker(app: &mut App, screen: &mut Screen) {
     screen.model_picker_sel = 0;
 }
 
-/// GLM / DeepSeek 后端支持的思考等级（low/high/max）。
-const EFFORT_LEVELS: &[&str] = &["low", "high", "max"];
-
-/// 读取指定后端当前的思考等级环境变量值，非法值时返回 None。
-fn current_effort_from_env(backend: &str) -> Option<String> {
-    match backend {
-        "DeepSeek" => crate::agent::provider::deepseek_effort_from_env(),
-        _ => crate::agent::provider::glm_effort_from_env(),
-    }
-}
-
-/// 思考等级对应的环境变量名。
-fn effort_env_name(backend: &str) -> &'static str {
-    match backend {
-        "DeepSeek" => "DEEPSEEK_EFFORT",
-        _ => "BIGMODEL_EFFORT",
-    }
-}
-
-pub(super) fn enter_model_picker_effort_stage(app: &mut App, screen: &mut Screen, backend: &str) {
-    if backend != "GLM" && backend != "DeepSeek" {
-        return;
-    }
-    let current = current_effort_from_env(backend);
+fn enter_effort_stage(app: &mut App, screen: &mut Screen, selected: &LlmBackend) {
+    let mut settings = app.session.settings();
+    settings.select_model(selected.clone());
+    let current = settings.backend.thought_level();
+    let levels = selected.thought_levels();
     app.model_picker.stage = crate::ModelPickerStage::Effort;
-    app.model_picker.labels = EFFORT_LEVELS
+    app.model_picker.labels = levels
         .iter()
-        .map(|level| {
-            if Some(level.to_string()) == current {
+        .map(|&level| {
+            if Some(level) == current {
                 format!("{level}  ✓")
             } else {
-                level.to_string()
+                level.to_owned()
             }
         })
         .collect();
-    app.model_picker.values = EFFORT_LEVELS.iter().map(|l| l.to_string()).collect();
-    app.model_picker.sel = 0;
+    app.model_picker.values = levels.iter().map(|l| l.to_string()).collect();
+    app.model_picker.sel = levels
+        .iter()
+        .position(|&level| Some(level) == current)
+        .unwrap_or(0);
     screen.model_picker_labels = app.model_picker.labels.clone();
-    screen.model_picker_sel = 0;
+    screen.model_picker_sel = app.model_picker.sel;
     screen.refresh();
 }
 
@@ -692,81 +623,55 @@ pub(super) fn select_model_item(app: &mut App, screen: &mut Screen) {
         crate::ModelPickerStage::Backend => {
             enter_model_picker_model_stage(app, screen, &value);
         }
-        crate::ModelPickerStage::Model => {
+        crate::ModelPickerStage::Model | crate::ModelPickerStage::Effort => {
             let backend = app.model_picker.pending_backend.clone().unwrap_or_default();
-            app.model_picker.pending_model = Some(value.clone());
-            if backend == "GLM" || backend == "DeepSeek" {
-                enter_model_picker_effort_stage(app, screen, &backend);
+            let effort = if app.model_picker.stage == crate::ModelPickerStage::Model {
+                app.model_picker.pending_model = Some(value);
+                None
             } else {
-                apply_model_selection(app, screen, backend, value);
+                Some(value)
+            };
+            let model = app
+                .model_picker
+                .pending_model
+                .as_deref()
+                .unwrap_or_default();
+            let Some(selected) = LlmBackend::session_models()
+                .into_iter()
+                .find(|m| m.backend_label() == backend && m.model_name() == model)
+            else {
+                cancel_model_picker(app, screen);
+                return;
+            };
+            if effort.is_none() && !selected.thought_levels().is_empty() {
+                enter_effort_stage(app, screen, &selected);
+            } else {
+                apply_model_selection(app, screen, selected, effort);
             }
         }
-        crate::ModelPickerStage::Effort => {
-            let backend = app.model_picker.pending_backend.clone().unwrap_or_default();
-            let model = app.model_picker.pending_model.clone().unwrap_or_default();
-            persist_effort_to_env(&backend, &value);
-            apply_model_selection(app, screen, backend, model);
-        }
     }
 }
 
-/// 将思考等级写入 `~/.goldbot/.env` 的对应环境变量（BIGMODEL_EFFORT / DEEPSEEK_EFFORT），
-/// 并同步到当前进程环境变量。
-fn persist_effort_to_env(backend: &str, effort: &str) {
-    let env_name = effort_env_name(backend);
-    let env_path = crate::tools::mcp::goldbot_home_dir().join(".env");
-    let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
-
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let mut found = false;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with(&format!("{env_name}="))
-            || trimmed.starts_with(&format!("{env_name} ="))
-        {
-            *line = format!("{env_name}={effort}");
-            found = true;
+/// 选择只影响当前会话，密钥由本机单独管理。
+fn apply_model_selection(
+    app: &mut App,
+    screen: &mut Screen,
+    selected: LlmBackend,
+    effort: Option<String>,
+) {
+    let result = app.change_settings(screen, |settings| {
+        settings.select_model(selected);
+        if let Some(level) = effort {
+            settings.set("thought_level", &level)?;
         }
-    }
-    if !found {
-        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
-            lines.push(String::new());
-        }
-        lines.push(format!("{env_name}={effort}"));
-    }
-
-    let mut content = lines.join("\n");
-    content.push('\n');
-    let _ = std::fs::write(&env_path, content);
-    unsafe {
-        std::env::set_var(env_name, effort);
-    }
-}
-
-/// 应用选定的后端与模型：切换 backend、持久化、刷新 MCP / system prompt。
-fn apply_model_selection(app: &mut App, screen: &mut Screen, backend: String, model: String) {
-    let Some(selected) = crate::agent::provider::LlmBackend::from_label(&backend, &model) else {
+        Ok(())
+    });
+    if let Err(error) = result {
         cancel_model_picker(app, screen);
+        app.report_session_error(screen, &error);
         return;
-    };
-    app.backend = selected;
-    app.prompt_token_scale = 1.0;
-    app.recent_completion_tokens_ema = 0;
-    persist_backend_to_env(app.backend.backend_label(), app.backend.model_name());
-    // 切换 provider 后，刷新内置 MCP 和 system prompt，
-    // 避免“启动时 provider”与“当前 provider”能力集合不一致。
-    app.mcp_registry
-        .inject_builtin_for_backend(app.backend.backend_label());
-    app.rebuild_system_message();
-    if app.mcp_discovery_rx.is_none() && app.mcp_registry.has_servers() {
-        let registry = app.mcp_registry.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(registry.run_discovery());
-        });
-        app.mcp_discovery_rx = Some(rx);
     }
-    sync_context_budget(app, screen);
+    app.show_thinking = app.backend.thought_level() != Some("off");
     cancel_model_picker(app, screen);
     clear_input_buffer(app, screen);
     let mut lines = vec![format!(
@@ -774,10 +679,9 @@ fn apply_model_selection(app: &mut App, screen: &mut Screen, backend: String, mo
         app.backend.backend_label(),
         app.backend.model_name()
     )];
-    if let Some(effort) = current_effort_from_env(app.backend.backend_label()) {
+    if let Some(effort) = app.backend.thought_level() {
         lines.push(format!("  思考等级: {effort}"));
     }
-    lines.push("  已刷新当前 provider 的 MCP / system prompt。".to_string());
     app.pending_api_key_name = None;
     screen.status.clear();
     let key_name = app.backend.required_key_name().to_string();
@@ -786,7 +690,7 @@ fn apply_model_selection(app: &mut App, screen: &mut Screen, backend: String, mo
             std::env::set_var(&key_name, &key_value);
         }
     } else {
-        let env_path = crate::tools::mcp::goldbot_home_dir().join(".env");
+        let env_path = crate::paths::data_dir().join(".env");
         app.pending_api_key_name = Some(key_name.clone());
         app.running = false;
         app.needs_agent_executor = false;
@@ -823,7 +727,13 @@ mod tests {
 
         let mut app = App::new();
         let mut screen = Screen::new_headless().unwrap();
-        let file = std::env::temp_dir().join(format!("goldbot-undo-{}.txt", std::process::id()));
+        let root = std::env::temp_dir().join(format!("goldbot-undo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = crate::session::SessionManager::new(root.clone());
+        app.session = manager
+            .draft(app.workspace.clone(), app.session.settings())
+            .unwrap();
+        let file = root.join("undo.txt");
         app.file_edits.apply(&file, Edit::Write("example")).unwrap();
         for cancel in [KeyCode::Enter, KeyCode::Esc] {
             dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Undo);
@@ -836,6 +746,19 @@ mod tests {
         handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
         assert!(!screen.pending_undo && !file.exists());
         assert!(app.messages.last().unwrap().content.contains("/undo"));
+        let reopened = manager.open(&app.workspace, app.session.id()).unwrap();
+        assert!(
+            reopened
+                .context()
+                .unwrap()
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("/undo")
+        );
+        assert_eq!(reopened.history().unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

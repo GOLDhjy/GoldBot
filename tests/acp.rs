@@ -1,6 +1,7 @@
 //! 通过真正的 stdio 子进程和本机模拟模型，验证协议、审批与工作区边界。
 
 use std::{
+    collections::HashSet,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -16,8 +17,52 @@ use uuid::Uuid;
 
 #[path = "acp/config.rs"]
 mod config;
+#[path = "acp/session.rs"]
+mod session;
 
 const WAIT: Duration = Duration::from_secs(10);
+
+fn function_call(name: &str, arguments: Value) -> Value {
+    json!({
+        "id": format!("call_{}", Uuid::new_v4()),
+        "type": "function",
+        "function": {"name":name, "arguments":arguments.to_string()}
+    })
+}
+
+fn tool_schema<'a>(request: &'a Value, name: &str) -> Option<&'a Value> {
+    request["tools"].as_array()?.iter().find_map(|tool| {
+        (tool["type"] == "function" && tool["function"]["name"] == name)
+            .then_some(&tool["function"]["parameters"])
+    })
+}
+
+// 每次请求都检查历史，避免审批拒绝、取消、压缩或恢复会话后留下孤立的调用或结果。
+fn assert_tool_pairs(messages: &[Value]) {
+    let mut pending = HashSet::new();
+    for message in messages {
+        if message["role"] == "tool" {
+            let id = message["tool_call_id"]
+                .as_str()
+                .expect("工具结果缺少调用 ID");
+            assert!(pending.remove(id), "无法匹配工具结果 {id}");
+            assert!(message["content"].is_string());
+            continue;
+        }
+        assert!(pending.is_empty(), "未返回结果的调用 {pending:?}");
+        if let Some(calls) = message["tool_calls"].as_array() {
+            assert_eq!(message["role"], "assistant");
+            for call in calls {
+                let id = call["id"].as_str().unwrap();
+                assert!(!id.is_empty() && pending.insert(id));
+                assert_eq!(call["type"], "function");
+                let args = call["function"]["arguments"].as_str().unwrap();
+                assert!(serde_json::from_str::<Value>(args).unwrap().is_object());
+            }
+        }
+    }
+    assert!(pending.is_empty(), "未返回结果的调用 {pending:?}");
+}
 
 struct Client {
     root: PathBuf,
@@ -111,6 +156,10 @@ impl Client {
         assert_eq!(hello["protocolVersion"], 1);
         assert_eq!(hello["agentInfo"]["name"], "goldbot");
         assert_eq!(hello["agentCapabilities"]["loadSession"], true);
+        assert_eq!(
+            hello["agentCapabilities"]["sessionCapabilities"]["delete"],
+            json!({})
+        );
         assert_eq!(
             hello["agentCapabilities"]["sessionCapabilities"]["options"],
             json!({})
@@ -220,7 +269,9 @@ impl Client {
         }
         let mut body = vec![0; length.unwrap()];
         reader.read_exact(&mut body).unwrap();
-        (reader.into_inner(), serde_json::from_slice(&body).unwrap())
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_tool_pairs(request["messages"].as_array().unwrap());
+        (reader.into_inner(), request)
     }
 
     fn answer(&self, text: &str) -> Value {
@@ -229,8 +280,36 @@ impl Client {
         request["messages"].clone()
     }
 
-    fn reply(mut stream: TcpStream, text: &str) {
-        let body=json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":{"total_tokens":42}}).to_string();
+    fn tool(&self, name: &str, arguments: Value) -> Value {
+        let (stream, request) = self.accept();
+        Self::reply_tool(stream, name, arguments);
+        request["messages"].clone()
+    }
+
+    fn reply(stream: TcpStream, text: &str) {
+        Self::reply_message(stream, json!({"role":"assistant","content":text}));
+    }
+
+    fn reply_tool(stream: TcpStream, name: &str, arguments: Value) {
+        Self::reply_message(
+            stream,
+            json!({
+                "role":"assistant", "content":null, "tool_calls":[function_call(name, arguments)]
+            }),
+        );
+    }
+
+    fn reply_message(mut stream: TcpStream, message: Value) {
+        let reason = if message.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let body = json!({
+            "choices":[{"message":message,"finish_reason":reason}],
+            "usage":{"total_tokens":42}
+        })
+        .to_string();
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
     }
 }
@@ -242,18 +321,28 @@ fn conversational_history_replays_only_visible_content() {
     let cwd = c.root.join("项目");
     c.request(3,"session/prompt",json!({"sessionId":id,"prompt":[
         {"type":"text","text":"看一下"},{"type":"resource_link","name":"说明","uri":"file:///notes.txt"}]}));
-    let messages = c.answer("<thought>private</thought><final>你好</final>");
+    let (stream, request) = c.accept();
+    Client::reply_message(
+        stream,
+        json!({
+            "role":"assistant", "content":"你好", "reasoning_content":"private-reasoning"
+        }),
+    );
     assert!(
-        messages[1]["content"]
+        request["messages"][1]["content"]
             .as_str()
             .unwrap()
             .contains("file:///notes.txt")
     );
     c.finished(3, "你好");
     c.prompt(4, &id, "继续");
-    let messages = c.answer("<final>完成</final>");
-    assert!(messages.to_string().contains("<final>你好</final>"));
+    let messages = c.answer("完成");
+    assert_eq!(messages[2]["role"], "assistant");
+    assert_eq!(messages[2]["content"], "你好");
+    assert_eq!(messages[2]["reasoning_content"], "private-reasoning");
     c.finished(4, "完成");
+    let snapshot = fs::read_to_string(c.root.join(format!("home/sessions/{id}.json"))).unwrap();
+    assert!(!snapshot.contains("private-reasoning"));
     c.request(5, "session/list", json!({"cwd":cwd}));
     let list = c.result(5);
     assert_eq!(list["sessions"][0]["sessionId"], id);
@@ -279,9 +368,9 @@ fn conversational_history_replays_only_visible_content() {
         c.result(7);
     }
     c.prompt(8, &id, "恢复后");
-    let restored = c.answer("<final>收到</final>");
-    assert!(restored.to_string().contains("<final>完成</final>"));
-    assert!(!restored.to_string().contains("<thought>private"));
+    let restored = c.answer("收到");
+    assert_eq!(restored[4]["content"], "完成");
+    assert!(!restored.to_string().contains("private-reasoning"));
     c.finished(8, "收到");
 }
 
@@ -293,11 +382,14 @@ fn permissions_are_scoped_to_the_exact_file_version() {
     fs::write(&file, "original\n").unwrap();
     for (i, decision) in ["unrecognized", "allow", "allow"].into_iter().enumerate() {
         c.prompt(3, &id, "更新");
-        c.answer("<tool>read</tool><path>a.txt</path>");
+        c.tool("read", json!({"path":"a.txt"}));
         let read = c.update("tool_call");
         c.status(&read, "in_progress");
         c.status(&read, "completed");
-        c.answer("<tool>update</tool><path>a.txt</path><line_start>1</line_start><line_end>1</line_end><new_string>new</new_string>");
+        c.tool(
+            "update",
+            json!({"path":"a.txt","line_start":1,"line_end":1,"new_string":"new"}),
+        );
         let call = c.update("tool_call");
         let diff = &call["content"][0];
         assert_eq!(diff["type"], "diff");
@@ -318,7 +410,7 @@ fn permissions_are_scoped_to_the_exact_file_version() {
             fs::read_to_string(&file).unwrap(),
             ["original\n", "external\n", "new\n"][i]
         );
-        c.answer("<final>已处理</final>");
+        c.answer("已处理");
         c.finished(3, "已处理");
     }
 }
@@ -335,19 +427,19 @@ fn cancellation_and_workspaces_are_isolated() {
     assert_eq!(c.recv()["error"]["code"], -32600);
     c.prompt(5, &b, "read");
     fs::write(c.root.join("b/b.txt"), "only-b").unwrap();
-    c.answer("<tool>read</tool><path>b.txt</path>");
+    c.tool("read", json!({"path":"b.txt"}));
     let call = c.update("tool_call");
     c.status(&call, "in_progress");
     assert!(c.status(&call, "completed").to_string().contains("only-b"));
     c.cancel(&a);
     assert_eq!(c.result(3)["stopReason"], "cancelled");
-    c.answer("<final>ok</final>");
+    c.answer("ok");
     c.finished(5, "ok");
     c.prompt(6, &a, "other project");
-    c.answer("<tool>read</tool><path>../b/b.txt</path>");
+    c.tool("read", json!({"path":"../b/b.txt"}));
     let call = c.update("tool_call");
     assert!(!c.status(&call, "failed").to_string().contains("only-b"));
-    c.answer("<final>done</final>");
+    c.answer("done");
     c.finished(6, "done");
 }
 
@@ -376,7 +468,7 @@ fn invalid_requests_do_not_poison_the_connection() {
     );
     assert_eq!(c.recv()["error"]["code"], -32602);
     c.prompt(8, &id, "continue");
-    c.answer("<final>OK</final>");
+    c.answer("OK");
     c.finished(8, "OK");
 }
 
@@ -392,17 +484,33 @@ fn plan_mode_rejects_model_escalation_and_continues_questions() {
     assert_eq!(c.update("current_mode_update")["currentModeId"], "plan");
     c.result(3);
     c.prompt(4, &id, "plan");
-    c.answer(r#"<tool>todo</tool><todo>[{"label":"Check","status":"running"}]</todo><tool>set_mode</tool><mode>yolo</mode><tool>write</tool><path>no.txt</path><content>oops</content>"#);
+    let (stream, request) = c.accept();
+    assert!(tool_schema(&request, "set_mode").is_none());
+    let calls = [
+        function_call(
+            "todo",
+            json!({"items":[{"label":"Check","status":"running"}]}),
+        ),
+        function_call("set_mode", json!({"mode":"yolo"})),
+        function_call("write", json!({"path":"no.txt","content":"oops"})),
+    ];
+    Client::reply_message(
+        stream,
+        json!({
+            "role":"assistant", "content":null, "tool_calls":calls
+        }),
+    );
     assert_eq!(c.update("plan")["entries"][0]["status"], "in_progress");
     let call = c.update("tool_call");
     c.status(&call, "failed");
     assert!(!c.root.join("plan/no.txt").exists());
-    c.answer(
-        "<tool>question</tool><question>继续吗</question><option>好</option><option>不</option>",
-    );
+    let followup = c.tool("question", json!({"text":"继续吗","options":["好","不"]}));
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(followup[index + 3]["tool_call_id"], call["id"]);
+    }
     c.finished(4, "继续吗\n- 好\n- 不");
     c.prompt(5, &id, "好");
-    let context = c.answer("<final>计划</final>");
+    let context = c.answer("计划");
     assert!(context.to_string().contains("[回答]: 好"));
     c.finished(5, "计划");
 }
@@ -412,7 +520,7 @@ fn cancel_during_permission_never_executes_the_command() {
     let mut c = Client::new();
     let id = c.session("work");
     c.prompt(3, &id, "cancel");
-    c.answer("<tool>shell</tool><command>echo unsafe > ignored</command>");
+    c.tool("shell", json!({"command":"echo unsafe > ignored"}));
     let call = c.update("tool_call");
     let req = c.recv();
     assert_eq!(req["method"], "session/request_permission");
@@ -424,7 +532,7 @@ fn cancel_during_permission_never_executes_the_command() {
     assert_eq!(c.result(3)["stopReason"], "cancelled");
     c.send(json!({"jsonrpc":"2.0","id":req["id"],"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}));
     c.prompt(4, &id, "followup");
-    c.answer("<final>ok</final>");
+    c.answer("ok");
     c.finished(4, "ok");
     assert!(!c.root.join("work/ignored").exists());
 }
@@ -440,7 +548,7 @@ fn verification_gets_a_separate_permission_after_edit() {
     )
     .unwrap();
     c.prompt(3, &id, "write");
-    c.answer("<tool>write</tool><path>note.txt</path><content>OK</content>");
+    c.tool("write", json!({"path":"note.txt","content":"OK"}));
     let edit = c.update("tool_call");
     c.permission(&edit, "allow");
     c.status(&edit, "in_progress");
@@ -449,7 +557,7 @@ fn verification_gets_a_separate_permission_after_edit() {
         fs::read_to_string(c.root.join("project/note.txt")).unwrap(),
         "OK"
     );
-    c.answer("<final>完成</final>");
+    c.answer("完成");
     let check = c.update("tool_call");
     assert_ne!(edit["toolCallId"], check["toolCallId"]);
     assert_eq!(check["rawInput"]["command"], "echo verified");
@@ -481,29 +589,29 @@ fn subprocess_mcp_is_scoped_and_exposes_no_launch_secrets() {
     );
     let id = c.result(2)["sessionId"].as_str().unwrap().to_owned();
     c.prompt(3, &id, "mcp");
-    let context = c.answer(r#"<tool>mcp_fixture_echo</tool><arguments>{"q":"hello"}</arguments>"#);
-    assert!(
-        context[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("mcp_fixture_echo")
-    );
-    assert!(!context.to_string().contains("private-value"));
+    let (stream, request) = c.accept();
+    let schema = tool_schema(&request, "mcp_fixture_echo").unwrap();
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["properties"]["q"]["type"], "string");
+    assert!(!request["messages"].to_string().contains("mcp_fixture_echo"));
+    assert!(!request.to_string().contains("private-value"));
+    Client::reply_tool(stream, "mcp_fixture_echo", json!({"q":"hello"}));
     let call = c.update("tool_call");
     assert_eq!(call["rawInput"]["q"], "hello");
     c.permission(&call, "allow");
     c.status(&call, "in_progress");
     let result = c.status(&call, "completed");
     assert_eq!(result["content"][0]["content"]["text"], "hello");
-    let followup = c.answer("<final>done</final>");
+    let followup = c.answer("done");
     assert!(!followup.to_string().contains("private-value"));
     c.finished(3, "done");
-    let saved = fs::read_to_string(c.root.join(format!("home/acp/sessions/{id}.json"))).unwrap();
+    let saved = fs::read_to_string(c.root.join(format!("home/sessions/{id}.json"))).unwrap();
     assert!(!saved.contains("private-value"));
     let other = c.session("other");
     c.prompt(4, &other, "new");
-    let context = c.answer("<final>ok</final>");
-    assert!(!context.to_string().contains("mcp_fixture_echo"));
+    let (stream, request) = c.accept();
+    assert!(!request.to_string().contains("mcp_fixture_echo"));
+    Client::reply(stream, "ok");
     c.finished(4, "ok");
 }
 
@@ -514,11 +622,18 @@ fn local_mcp_fixture() {
     if std::env::var("GOLDBOT_TEST_TOKEN").as_deref() != Ok("private-value") {
         return;
     }
+    if std::env::var("GOLDBOT_TEST_DELAY").as_deref() == Ok("1") {
+        fs::write("discovery-started", "yes").unwrap();
+        thread::sleep(WAIT);
+        fs::write("discovery-finished", "yes").unwrap();
+    }
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let msg: Value = serde_json::from_str(&line).unwrap();
         let result = match msg["method"].as_str().unwrap() {
             "initialize" => json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}),
-            "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
+            "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{
+                "type":"object","properties":{"q":{"type":"string"}},"required":["q"]
+            }}]}),
             "tools/call" => {
                 json!({"content":[{"type":"text","text":msg["params"]["arguments"]["q"]}]})
             }
@@ -543,17 +658,21 @@ fn streams_clean_text_before_provider_eof_and_fills_in_buffered_tail() {
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
-    for chunk in ["<thou", "ght>private</thought><fi", "nal>  测试 "] {
-        let event = json!({"choices":[{"delta":{"content":chunk,"reasoning_content":"secret"}}]});
+    for delta in [
+        json!({"role":"assistant","reasoning_content":"private"}),
+        json!({"content":"测试","reasoning_content":"secret"}),
+    ] {
+        let event = json!({"choices":[{"delta":delta}]});
         write!(stream, "data: {event}\n\n").unwrap();
     }
     stream.flush().unwrap();
     assert_eq!(c.update("agent_message_chunk")["content"]["text"], "测试");
-    for chunk in ["hello <x>", " world\n</fi", "nal>"] {
+    for chunk in [" hello <", "x> world"] {
         let event = json!({"choices":[{"delta":{"content":chunk}}]});
         write!(stream, "data: {event}\n\n").unwrap();
     }
-    write!(stream, "data: [DONE]\n\n").unwrap();
+    let done = json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
+    write!(stream, "data: {done}\n\ndata: [DONE]\n\n").unwrap();
     drop(stream);
     let mut answer = String::from("测试");
     loop {
@@ -565,7 +684,7 @@ fn streams_clean_text_before_provider_eof_and_fills_in_buffered_tail() {
         answer.push_str(msg["params"]["update"]["content"]["text"].as_str().unwrap());
     }
     assert_eq!(answer, "测试 hello <x> world");
-    let history = fs::read_to_string(c.root.join(format!("home/acp/sessions/{id}.json"))).unwrap();
+    let history = fs::read_to_string(c.root.join(format!("home/sessions/{id}.json"))).unwrap();
     assert!(history.contains(&answer));
     assert!(!history.contains("secret") && !history.contains("private"));
 }
@@ -575,14 +694,14 @@ fn approved_shell_uses_only_the_selected_workspace_and_can_be_cancelled() {
     let mut c = Client::new();
     let id = c.session("shell");
     c.prompt(3, &id, "run");
-    c.answer("<tool>shell</tool><command>echo hello > result.txt</command>");
+    c.tool("shell", json!({"command":"echo hello > result.txt"}));
     let call = c.update("tool_call");
     c.permission(&call, "allow");
     c.status(&call, "in_progress");
     c.status(&call, "completed");
     assert!(c.root.join("shell/result.txt").exists());
     assert!(!c.root.join("result.txt").exists());
-    c.answer("<final>done</final>");
+    c.answer("done");
     c.finished(3, "done");
     c.prompt(4, &id, "long");
     let command = if cfg!(windows) {
@@ -590,7 +709,7 @@ fn approved_shell_uses_only_the_selected_workspace_and_can_be_cancelled() {
     } else {
         "echo yes > started.txt; sleep 60"
     };
-    c.answer(&format!("<tool>shell</tool><command>{command}</command>"));
+    c.tool("shell", json!({"command":command}));
     let call = c.update("tool_call");
     c.permission(&call, "allow");
     c.status(&call, "in_progress");
@@ -603,7 +722,7 @@ fn approved_shell_uses_only_the_selected_workspace_and_can_be_cancelled() {
     c.status(&call, "failed");
     assert_eq!(c.result(4)["stopReason"], "cancelled");
     c.prompt(5, &id, "again");
-    c.answer("<final>yes</final>");
+    c.answer("yes");
     c.finished(5, "yes");
 }
 
@@ -612,16 +731,19 @@ fn delegated_tasks_cannot_bypass_the_editor_approval_policy() {
     let mut c = Client::new();
     let id = c.session("dag");
     c.prompt(3, &id, "delegate");
-    c.answer("<tool>task</tool><description>inspect</description><subagent_type>explore</subagent_type><prompt>inspect the project</prompt>");
-    let call = c.update("tool_call");
-    c.status(&call, "in_progress");
-    c.answer("<tool>write</tool><path>bad.txt</path><content>bad</content>");
-    let messages = c.answer("<final>done</final>");
+    c.tool(
+        "spawn_agent",
+        json!({"description":"inspect","name":"explore","prompt":"inspect the project"}),
+    );
+    let spawn = c.update("tool_call");
+    let (wait, worker, _) = c.wait_for_worker(&spawn);
+    Client::reply_tool(worker, "write", json!({"path":"bad.txt","content":"bad"}));
+    let messages = c.answer("done");
     assert!(messages.to_string().contains("子代理只可读取"));
     assert!(!c.root.join("bad.txt").exists() && !c.root.join("dag/bad.txt").exists());
     c.update("agent_message_chunk");
-    c.status(&call, "completed");
-    c.answer("<final>ok</final>");
+    c.status(&wait, "completed");
+    c.answer("ok");
     c.finished(3, "ok");
 }
 
@@ -638,16 +760,18 @@ fn client_context_does_not_inherit_parent_instructions_or_skills() {
     }
     let id = c.session("child");
     c.prompt(3, &id, "read");
-    let first = c.answer("<final>ready</final>");
-    let context = first[0]["content"].as_str().unwrap();
+    let (stream, first) = c.accept();
+    let context = first["messages"][0]["content"].as_str().unwrap();
+    Client::reply(stream, "ready");
     assert!(context.contains("child-skill"));
-    assert!(!context.contains("<tool>set_mode</tool>"));
+    assert!(tool_schema(&first, "set_mode").is_none());
+    assert!(tool_schema(&first, "create_mcp").is_none());
     assert!(!context.contains("parent-skill"));
     assert!(!context.contains("parent-secret"));
     c.finished(3, "ready");
     fs::write(project.join("AGENTS.md"), "child-policy").unwrap();
     c.prompt(4, &id, "again");
-    let second = c.answer("<final>updated</final>");
+    let second = c.answer("updated");
     assert!(
         second[0]["content"]
             .as_str()
@@ -659,7 +783,7 @@ fn client_context_does_not_inherit_parent_instructions_or_skills() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let file = c.root.join("home/acp/sessions").join(format!("{id}.json"));
+        let file = c.root.join("home/sessions").join(format!("{id}.json"));
         assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
     }
 }
@@ -688,19 +812,19 @@ fn file_tools_reject_external_links_and_edits_through_links() {
     link(&actual, project.join("alias.txt")).unwrap();
     let id = c.session("repo");
     c.prompt(3, &id, "inspect");
-    let first = c.answer("<tool>read</tool><path>AGENTS.md</path>");
+    let first = c.tool("read", json!({"path":"AGENTS.md"}));
     assert!(!first.to_string().contains("private-content"));
     let rejected = c.update("tool_call");
     c.status(&rejected, "failed");
-    let second = c.answer("<tool>read</tool><path>a.txt</path>");
+    let second = c.tool("read", json!({"path":"a.txt"}));
     assert!(!second.to_string().contains("private-content"));
     let read = c.update("tool_call");
     c.status(&read, "in_progress");
     c.status(&read, "completed");
-    c.answer("<tool>write</tool><path>alias.txt</path><content>new</content>");
+    c.tool("write", json!({"path":"alias.txt","content":"new"}));
     let edit = c.update("tool_call");
     c.status(&edit, "failed");
-    c.answer("<final>done</final>");
+    c.answer("done");
     c.finished(3, "done");
     assert_eq!(fs::read_to_string(actual).unwrap(), "old");
 }
@@ -714,7 +838,7 @@ fn other_process_must_reload_before_acting_on_a_stale_session() {
     second.request(2, "session/load", load.clone());
     second.result(2);
     first.prompt(3, &id, "check");
-    first.answer("<tool>write</tool><path>unused.txt</path><content>x</content>");
+    first.tool("write", json!({"path":"unused.txt","content":"x"}));
     let call = first.update("tool_call");
     second.prompt(3, &id, "overlap");
     assert_eq!(second.recv()["error"]["code"], -32600);
@@ -726,7 +850,7 @@ fn other_process_must_reload_before_acting_on_a_stale_session() {
     assert_eq!(second.recv()["error"]["code"], -32600);
     first.permission(&call, "reject");
     first.status(&call, "failed");
-    first.answer("<final>declined</final>");
+    first.answer("declined");
     first.finished(3, "declined");
     second.prompt(4, &id, "stale");
     assert_eq!(second.recv()["error"]["code"], -32600);
@@ -738,7 +862,7 @@ fn other_process_must_reload_before_acting_on_a_stale_session() {
     second.update("agent_message_chunk");
     second.result(5);
     second.prompt(6, &id, "continue");
-    let context = second.answer("<final>ok</final>");
+    let context = second.answer("ok");
     assert!(context.to_string().contains("declined"));
     assert!(!context.to_string().contains("overlap"));
     second.finished(6, "ok");
@@ -753,9 +877,17 @@ fn glob_and_search_use_the_client_workspace() {
     fs::write(c.root.join("outside.rs"), "const UNIQUE: i32 = 5;").unwrap();
     c.prompt(3, &id, "locate");
     for (tool, pattern) in [("glob", "*.rs"), ("search", "UNIQUE")] {
-        c.answer(&format!(
-            "<tool>{tool}</tool><pattern>{pattern}</pattern><path>.</path>"
-        ));
+        let (stream, request) = c.accept();
+        let schema = tool_schema(&request, tool).unwrap();
+        assert_eq!(schema["properties"]["pattern"]["type"], "string");
+        assert_eq!(schema["required"], json!(["pattern"]));
+        assert!(
+            !request["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<tool>")
+        );
+        Client::reply_tool(stream, tool, json!({"pattern":pattern}));
         let call = c.update("tool_call");
         assert_eq!(call["kind"], "search");
         c.status(&call, "in_progress");
@@ -763,27 +895,73 @@ fn glob_and_search_use_the_client_workspace() {
         assert!(output.contains("inside.rs"), "{output}");
         assert!(!output.contains("outside.rs"));
     }
-    c.answer("<final>done</final>");
+    c.answer("done");
     c.finished(3, "done");
 }
 
 #[test]
-fn streamed_final_with_memory_still_requests_permission_without_repeating_text() {
+fn streamed_text_before_a_call_is_progress_and_is_delivered_once() {
+    let mut c = Client::new();
+    let id = c.session("progress");
+    c.prompt(3, &id, "find");
+    let (mut stream, _) = c.accept();
+    let start = json!({"choices":[{"delta":{"role":"assistant","content":"查找文件"}}]});
+    let mut call = function_call("glob", json!({"pattern":"*.rs"}));
+    call["index"] = json!(0);
+    let end = json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                    data: {start}\n\ndata: {end}\n\ndata: [DONE]\n\n"
+    )
+    .unwrap();
+    drop(stream);
+    assert_eq!(
+        c.update("agent_message_chunk")["content"]["text"],
+        "查找文件"
+    );
+    assert_eq!(c.update("agent_message_chunk")["content"]["text"], "\n\n");
+    let event = c.update("tool_call");
+    c.status(&event, "in_progress");
+    c.status(&event, "completed");
+    let messages = c.answer("查找结束");
+    assert_eq!(messages[2]["content"], "查找文件");
+    assert_eq!(messages[3]["tool_call_id"], call["id"]);
+    c.finished(3, "查找结束");
+}
+
+#[test]
+fn streamed_memory_requires_permission_and_only_the_next_answer_finishes() {
     let mut c = Client::new();
     let id = c.session("notes");
     let memories = c.root.join("home/memory");
     for (turn, choice) in [(3, "reject"), (4, "allow")] {
         c.prompt(turn, &id, "save");
-        let (mut stream, _) = c.accept();
-        let chunk = "<final>answer</final><memory>user prefers Rust</memory>";
-        let event = json!({"choices":[{"delta":{"content":chunk}}]});
+        let (mut stream, request) = c.accept();
+        if turn == 4 {
+            assert_eq!(
+                request["messages"][2]["reasoning_content"],
+                "private-stream"
+            );
+        }
+        let call_id = format!("memory_{turn}");
+        let first = json!({"choices":[{"delta":{
+            "role":"assistant","reasoning_content":"private-stream",
+            "tool_calls":[{"index":0,"id":call_id,"type":"function",
+                "function":{"name":"memory","arguments":"{\"note\":\"user prefers "}}]
+        }}]});
+        let tail = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":"Rust\"}"}}
+        ]}}]});
+        let done = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\ndata: [DONE]\n\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {first}\n\ndata: {tail}\n\ndata: {done}\n\ndata: [DONE]\n\n"
         )
         .unwrap();
         drop(stream);
-        assert_eq!(c.update("agent_message_chunk")["content"]["text"], "answer");
+        // 工具参数分片与思考内容都不能作为正文发给编辑器。
         let call = c.update("tool_call");
         assert!(
             call["title"]
@@ -810,6 +988,35 @@ fn streamed_final_with_memory_still_requests_permission_without_repeating_text()
                     .contains("user prefers Rust")
             );
         }
-        assert_eq!(c.result(turn)["stopReason"], "end_turn");
+        let followup = c.answer("answer");
+        let messages = followup.as_array().unwrap();
+        let assistant = &messages[messages.len() - 2];
+        assert_eq!(assistant["tool_calls"][0]["id"], call_id);
+        assert_eq!(assistant["reasoning_content"], "private-stream");
+        assert_eq!(messages.last().unwrap()["tool_call_id"], call_id);
+        c.finished(turn, "answer");
+        let snapshot = fs::read_to_string(c.root.join(format!("home/sessions/{id}.json"))).unwrap();
+        assert!(!snapshot.contains("private-stream"));
     }
+}
+
+#[test]
+fn malformed_arguments_never_execute_and_plain_text_examples_stay_text() {
+    let mut c = Client::new();
+    let id = c.session("strict");
+    c.prompt(3, &id, "example");
+    let (stream, _) = c.accept();
+    let mut call = function_call("write", json!({}));
+    call["function"]["arguments"] = json!("{\"path\":\"bad.txt\",\"content\":\"private-partial");
+    Client::reply_message(
+        stream,
+        json!({
+            "role":"assistant","content":null,"tool_calls":[call]
+        }),
+    );
+    let example = "<tool>write</tool><path>bad.txt</path><content>example</content>";
+    let retry = c.answer(example);
+    assert!(!retry.to_string().contains("private-partial"));
+    c.finished(3, example);
+    assert!(!c.root.join("strict/bad.txt").exists());
 }

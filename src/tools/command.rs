@@ -29,6 +29,8 @@ pub enum BuiltinCommand {
     Memory,
     NoMemory,
     Session,
+    NewSession,
+    DeleteSession,
     Thinking,
     Skills,
     Mcp,
@@ -40,7 +42,17 @@ pub enum BuiltinCommand {
 
 /// (variant, name, description)
 const BUILTIN_COMMANDS: &[(BuiltinCommand, &str, &str)] = &[
-    (BuiltinCommand::Clear, "clear", "清除会话历史，重新开始对话"),
+    (
+        BuiltinCommand::Clear,
+        "clear",
+        "清空模型上下文，保留会话历史和配置",
+    ),
+    (BuiltinCommand::NewSession, "new", "保留当前会话并新建会话"),
+    (
+        BuiltinCommand::DeleteSession,
+        "delete-session",
+        "确认后从列表移除当前会话",
+    ),
     (
         BuiltinCommand::Compact,
         "compact",
@@ -78,7 +90,7 @@ const BUILTIN_COMMANDS: &[(BuiltinCommand, &str, &str)] = &[
 
 /// GoldBot 用户命令目录：`~/.goldbot/commands/`
 pub fn goldbot_command_dir() -> PathBuf {
-    crate::tools::mcp::goldbot_home_dir().join("commands")
+    crate::paths::data_dir().join("commands")
 }
 
 /// 扫描用户命令目录，返回所有有效的用户自定义命令。
@@ -91,7 +103,7 @@ pub fn discover_commands() -> Vec<Command> {
     scan_flat_dir(&goldbot_command_dir(), &mut commands, &mut seen);
 
     // Claude Code 兼容目录
-    if let Some(home) = crate::tools::home_dir() {
+    if let Some(home) = crate::paths::home_dir() {
         scan_flat_dir(
             &home.join(".claude").join("commands"),
             &mut commands,
@@ -116,19 +128,30 @@ pub fn all_commands(user_commands: &[Command]) -> Vec<Command> {
     out
 }
 
+pub(crate) fn is_builtin(name: &str) -> bool {
+    BUILTIN_COMMANDS
+        .iter()
+        .any(|(_, builtin, _)| builtin.eq_ignore_ascii_case(name))
+}
+
 /// 按 query 包含匹配过滤命令列表（大小写不敏感）。query 为空返回全部。
 pub fn filter_commands<'a>(commands: &'a [Command], query: &str) -> Vec<&'a Command> {
     if query.is_empty() {
         return commands.iter().collect();
     }
     let q = query.to_lowercase();
-    commands
+    let mut matched: Vec<_> = commands
         .iter()
         .filter(|c| c.name.to_lowercase().contains(&q) || c.description.to_lowercase().contains(&q))
-        .collect()
+        .collect();
+    // 完整命令优先于前缀和描述匹配，输入 /Session 时不能默认选中 /delete-session。
+    matched.sort_by_cached_key(|c| {
+        let name = c.name.to_lowercase();
+        (name != q, !name.starts_with(&q))
+    });
+    matched
 }
 
-/// 若存在用户自定义命令，返回启动时状态行提示字符串。
 // ── 私有辅助 ──────────────────────────────────────────────────────────────────
 
 /// 扫描平铺目录：每个 `<name>.md` 文件即一个命令。

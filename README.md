@@ -9,13 +9,13 @@
 ## 特性
 
 - ReAct 循环：思考-执行-观察-再思考，支持 shell / plan / question / web_search / MCP / SubAgent 多种动作
-- SubAgent 子代理：DAG 任务图调度，拓扑排序自动并行/串行，依赖节点输出自动合并，支持 role 角色预设（search/coding/analysis/writer/reviewer）
+- **子代理** 支持后台并行、追加指令、单独取消与上下文恢复。按 `Ctrl+G` 查看各代理的活动记录。对依赖明确的任务，可使用 DAG 自动调度。
 - 三级安全控制：Safe/Confirm/Block，heredoc 内容不误判
 - 文件变更 diff：命令执行后自动对比前后内容，行号级红绿高亮显示
 - 实时 TUI：流式显示思考过程，完成后默认折叠
-- 原生 LLM 深度思考：Tab 键切换，控制 API 层 `reasoning_content` 流
+- 通过 `/model` 为当前会话选择思考等级。支持关闭思考的模型也可用 Tab 切换
 - 上下文自动压缩：消息超阈值时自动摘要并截断，防止 token 膨胀
-- 持久化记忆：短期按日期存储，长期自动提取偏好，每次请求随 System Prompt 发送
+- 会话历史可在终端和 ACP 间续聊，同项目的偏好和规则可按需载入
 - MCP 工具接入：启动时自动发现并映射为 `mcp_<server>_<tool>`
 - 联网搜索：内置 DeepSeek 服务端搜索，可检索网页并获取来源链接和摘要
 - Skills 系统：启动时自动发现 `~/.goldbot/skills/` 下的技能，注入系统提示词
@@ -77,12 +77,14 @@ goldbot
 |---|---|
 | `update` | 自更新子命令：检查最新版本并按平台执行官方安装脚本，完成后退出 |
 | `acp` | 作为 [ACP Agent](#acp) 通过标准输入输出与编辑器通信 |
+| `--list-sessions` | 列出当前工作区的会话 ID、更新时间和标题，不请求模型 |
+| `--session <ID>` | 打开当前工作区的已有会话，可与 `-p` 一起使用 |
 | `-p <消息>` / `--prompt <消息>` | 启动时直接发送一条聊天消息，无需手动输入 |
 | `-y` / `--yes` | 启动时进入 Yolo 模式，自动执行所有 Confirm 级命令（Block 级命令仍会被拦截） |
 | `-M` / `--memory` | 启用记忆注入（默认不注入历史记忆） |
 
 ```bash
-# 启动后自动发送消息（仍需手动确认 risky 命令）
+# 启动后自动发送消息
 goldbot -p "整理当前目录的大文件"
 
 # 交互模式，并进入 Yolo 模式自动执行所有 Confirm 命令
@@ -91,6 +93,24 @@ goldbot -y
 # 完全自动化：自动发消息 + Yolo 模式执行命令
 goldbot -p "整理当前目录的大文件" -y
 ```
+
+### 跨端续聊
+
+终端、单次任务和 ACP 共用会话。让两个入口指向同一工作区和 GoldBot 数据目录，在终端用 `/Session` 选择历史，或按 ID 继续编辑器中的会话。
+
+```bash
+goldbot --list-sessions
+goldbot --session SESSION_ID
+goldbot --session SESSION_ID -p "接着上次的工具结果分析"
+```
+
+将 `SESSION_ID` 换成列表里的 UUID。终端用 `/status` 查看当前 ID。反向切回 ACP 时，在同一工作区调用 `session/list`，再用 `session/load` 打开这个 ID。已打开旧版本的客户端要先重新加载。不同会话可以并行，同一会话在所有进程间一次只执行一轮。
+
+从编辑器切回终端后，Plan 模式仍只允许工作区内的只读分析。需要执行修改时，在终端用 Shift+Tab 切到 Agent，或在编辑器中切换模式。模型不能自行退出 Plan 或开启 Yolo。
+
+会话保留模型、思考等级、工作模式、待回答的问题和工具结果。恢复时不重跑工具。系统提示、可用工具、审批和撤销记录由当前入口重新建立。终端的 Yolo 授权不会写入历史，再次打开时恢复为 `agent`。切换供应商后，下一次请求会把当前模型上下文发给新供应商。
+
+会话以明文 JSON 存放在 `~/.goldbot/sessions/` 或 `$GOLDBOT_MEMORY_DIR/sessions/`，可能包含提示词、工具参数、文件正文和差异。首次打开旧 ACP JSON 或旧项目 Markdown 时会导入新目录，原文件保留。旧 Markdown 只在指定工作区中可见，原记录已丢失的内容无法补回。详见[会话核心和接入约定](docs/session.md)。
 
 ### ACP
 
@@ -159,7 +179,7 @@ GoldBot 支持 [Agent Client Protocol v1](https://agentclientprotocol.com/protoc
 - 支持文本、资源链接、流式回复、待办计划、工具状态、文件差异和取消。资源链接作为引用传给模型，不会自动下载。文件工具直接访问磁盘，编辑器中未保存的内容不会自动同步。
 - Plan 模式仅允许只读分析。Agent 模式下，写文件、Shell、项目验证、联网搜索、写记忆和调用 MCP 工具都需逐次授权。被安全策略禁止的命令仍会拦截。子任务仅可执行只读分析。
 - 工作区由客户端提供的绝对路径 `cwd` 指定。原生文件工具受工作区限制。授权的命令及 MCP 进程拥有本机用户的权限，请检查操作内容。只启动客户端明确传入的 stdio MCP 服务，服务命令需要绝对路径，建立会话时会启动服务发现工具。
-- 不同会话可并行，同一会话一次执行一轮对话。客户端可列出、加载和关闭会话。关闭后保留历史，恢复时不会重跑工具。历史以明文 JSON 保存到 `~/.goldbot/acp/sessions/`（或 `$GOLDBOT_MEMORY_DIR/acp/sessions/`），可能包含提示词、工具输入输出及文件差异，请妥善保管。
+- `session/close` 取消当前工作并释放会话，保留历史。`session/delete` 从列表移除空闲会话并保留本地归档，重复调用也可成功。需要永久清理数据时，还要处理本地 `.deleted` 归档和可能存在的旧格式文件。
 
 ### 按键
 
@@ -167,7 +187,7 @@ GoldBot 支持 [Agent Client Protocol v1](https://agentclientprotocol.com/protoc
 |---|---|---|
 | `Ctrl+C` | 任意 | 退出 |
 | `Ctrl+D` | 任务完成后 | 折叠/展开详情 |
-| `Tab` | 非菜单模式 | 切换深度思考 ON/OFF |
+| `Tab` | 非菜单模式 | 切换思考开关。模型不支持关闭时，只切换终端预览 |
 | `Shift+Tab` | 非菜单模式 | 循环切换协助模式（agent / Yolo / plan） |
 | `@` | 输入框为空时 | 打开文件搜索选择器 |
 | `/` | 输入框为空时 | 打开 slash 命令选择器 |
@@ -235,15 +255,19 @@ max_repairs = 2
 | 命令 | 说明 |
 |---|---|
 | `/help` | 显示键位绑定和可用命令列表 |
-| `/clear` | 清除会话历史，重新开始对话 |
-| `/compact` | 立即截断上下文，保留最近 18 条消息 |
+| `/Session` | 选择并恢复当前工作区的会话，支持键盘上下选择 |
+| `/new` | 新建会话，原会话仍可恢复 |
+| `/clear` | 清空模型上下文和待答问题，保留 ID、配置和可回放的历史 |
+| `/compact` | 压缩早期上下文，保存摘要和近期消息，保留完整回放 |
+| `/delete-session` | 确认后归档当前会话，转到新会话 |
 | `/undo` | 预览并确认撤销本轮原生文件工具的修改 |
-| `/memory` | 查看当前长期和短期记忆内容 |
+| `/memory` | 查看当前项目最近的记忆 |
+| `/nomemory` | 切换后续任务的项目记忆注入 |
 | `/thinking` | 切换原生 Thinking 模式（同 Tab 键） |
-| `/model` | 选择 LLM 后端、模型及支持的思考强度 |
+| `/model` | 为当前会话选择供应商、模型和思考等级，不改全局默认值 |
 | `/skills` | 列出所有已发现的 Skill |
 | `/mcp` | 列出所有已注册的 MCP 工具及状态 |
-| `/status` | 显示 workspace、模型、Thinking 状态等配置摘要 |
+| `/status` | 显示工作区、会话 ID、模型和思考状态等 |
 
 ### 用户自定义命令
 
@@ -309,7 +333,9 @@ GE（黄金体验）是面向开发任务的持续监督模式，执行链路固
 
 也可通过环境变量 `GOLDBOT_MCP_SERVERS` 临时覆盖（JSON 字符串，格式同上）。
 
-启动时自动执行 `tools/list` 发现工具，并在系统提示词中暴露为 `mcp_<server>_<tool>`。
+本地终端中，`create_mcp` 保存或覆盖服务配置前会显示启动命令并请求确认。只有显式传入 `-y` 且仍处于 Yolo 模式时才会自动保存。非交互运行时，未获授权的请求会被拒绝。Plan 模式和 ACP 会话不允许保存服务配置。
+
+启动时自动执行 `tools/list` 发现工具，并将前 64 个 MCP 工具的参数定义注册到模型请求的 `tools` 数组，函数名为 `mcp_<server>_<tool>`。
 
 ### 配置字段
 
@@ -325,7 +351,7 @@ GE（黄金体验）是面向开发任务的持续监督模式，执行链路固
 
 - `Failed to load MCP tools...`：确认 `command` 数组中的命令本地可执行，且 server 支持 stdio MCP
 - `unknown MCP tool`：重启并检查 `enabled` 及依赖安装
-- 传参报错：`<arguments>` 必须是 JSON 对象，不能是数组或纯文本
+- 传参报错：`function.arguments` 是 JSON 编码的字符串，解码后必须是符合工具参数定义的对象
 
 ## Skills
 
@@ -396,25 +422,43 @@ DEEPSEEK_EFFORT=high
 
 ## 技术细节
 
+### 模型工具调用
+
+GoldBot 通过 Chat Completions 的 `tools` 字段发送工具名称、用途和 JSON Schema。自定义网关需支持原生函数调用，并在流式响应中保留 `delta.tool_calls` 的 `index`、调用 ID 和参数分片。
+
+例如，模型查找 Rust 文件时，下面两条消息会一起出现在下一次请求中。第一条来自模型，第二条由 GoldBot 根据本地执行结果生成。
+
+```json
+[
+  {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [{
+      "id": "call_1",
+      "type": "function",
+      "function": {"name": "glob", "arguments": "{\"pattern\":\"**/*.rs\",\"path\":\"src\"}"}
+    }]
+  },
+  {"role": "tool", "tool_call_id": "call_1", "content": "Tool result (exit=0):\n1 file matched\nsrc/main.rs"}
+]
+```
+
+主代理可以先发进度更新等调用，再发一个需要等待结果的操作，或连续发出多个 `spawn_agent`。GoldBot 先校验整批调用，再按调用顺序回填结果。最终答复直接使用 `content`，正文中的 XML、JSON 示例和代码不会触发工具。旧会话仍可恢复，历史文本不会重新执行。
+
 ### ReAct 流程
 
 ```text
-用户输入 → start_task() → LLM 调用 → process_llm_result()
-
-├─ shell    → execute_command()
-  │     ├─ Safe    → 直接执行，捕获前后文件内容生成 diff
-  │     ├─ Confirm → 弹出确认菜单
-  │     └─ Block   → 显示被拦截命令，返回错误给 LLM
-  ├─ SubAgent  → DAG 调度器
-  │     ├─ 拓扑排序 → 自动并行/串行
-  │     ├─ 依赖合并 → InputMerge (Concat/Structured)
-  │     └─ 输出汇总 → OutputMerge (All/First/Concat)
-  ├─ web_search → DeepSeek → 返回网页来源和摘要继续循环
-  ├─ plan       → 渲染 markdown 计划
-  ├─ question   → 显示选项菜单，等待用户回答
-  ├─ mcp_*      → 调用对应 MCP server
-  └─ final      → 保存记忆 → 折叠显示 → 结束
+主代理或子代理 → 检查上下文预算 → ModelRequest::send
+                                  ↓
+                         ReactEngine::advance
+                         ├─ 无效回复 → 补充纠正指令并重试，最多 2 次
+                         ├─ 工具调用 → 校验权限 → 执行 → 按调用 ID 回填结果 → 下一步
+                         └─ 最终答复 → 主代理收齐结果并按需验证 / 子代理向主代理汇报
 ```
+
+主代理可以在一步内创建多个子代理。子代理每步最多调用一个工具。两者共享模型请求、响应解析、重试、上下文压缩和通用工具的执行代码。每个代理分别维护自己的消息、步数、重试计数、上下文预算和文件读取版本。
+
+[执行引擎](src/agent/engine.rs) 负责推进每一步，[工具分派](src/agent/dispatch.rs) 负责检查会话权限并执行通用工具。[主代理](src/agent/executor.rs) 处理界面、审批和结果验证，[子代理](src/agent/sub_agent/worker.rs) 处理收信、活动上报、超时和取消。
 
 ### 安全评估
 
@@ -428,26 +472,13 @@ heredoc 内容不参与评估，仅外层命令生效。
 
 ### 记忆机制
 
-**短期记忆**
-- 路径：`~/.goldbot/memory/YYYY-MM-DD.md`
-- 格式：每日 Markdown 日志，记录任务与输出摘要
-- 清理：启动时自动删除 **15 天前**的文件
+**会话历史** 由会话核心按 ID 保存，用于[跨端续聊](#跨端续聊)。启动时不会按天数删除历史。`/clear` 清空当前模型上下文，`/delete-session` 经确认后将会话移入归档。这两个操作都保留项目记忆。
 
-**长期记忆**
-- 路径：`~/.goldbot/MEMORY.md`
-- 格式：偏好与规则列表，单条不超过 120 字符
-- 提取：任务完成后检测"记忆意图"关键词（记住/默认/以后/always/prefer...）自动提取
-- 晋升：14 天内重复出现 **3 次以上**的短期任务自动晋升为长期记忆
+**项目记忆** 存放在数据目录的 `memory/<项目键>/MEMORY.md`。同一工作区的不同会话可共享这些偏好和规则。模型调用 `memory` 保存笔记时会去重，单条最多 120 个字符。
 
-**注入机制**
-- 时机：启动时注入一次
-- 内容：**仅长期记忆**（全量注入，无条数限制）
-- 位置：Assistant Message（非 System Prompt）
+终端默认关闭记忆注入。使用 `-M` 或 `/nomemory` 开启后，新任务最多带入 5 条相关项目记忆，附在用户消息开头。`/memory` 显示最近的笔记。
 
-**上下文压缩**
-- 触发：剩余 token 低于动态阈值时自动触发
-- 保留：首选最近 **18 条**消息，最低保留 6 条
-- 摘要：历史对话压缩为单条 User Message
+**上下文压缩** 在剩余 token 低于动态阈值时自动运行，也可以用 `/compact` 手动触发。优先保留最近 18 条消息，至少保留 6 条。工具调用与结果始终成组处理。压缩后的模型上下文包含摘要和近期消息，界面历史仍可完整回放。
 
 ### TUI 渲染分区
 
@@ -466,7 +497,7 @@ heredoc 内容不参与评估，仅外层命令生效。
 │                                     │
 │  [Todo 进度面板]         (可选)      │
 │  [@ / /model 选择器]    (可选)      │
-│  [Live DAG 树形]         (可选)     │ ← screen.dag_tree: Option<String>
+│  [子代理活动]            (可选)     │ ← Ctrl+G 展开或收起
 │  ⣟ Thinking... (3s • esc to stop)  │ ← screen.status / screen.status_right
 │  ❯ 用户输入                          │ ← screen.input
 │    → mode: agent (shift+tab)        │ ← hint 行
@@ -480,7 +511,7 @@ heredoc 内容不参与评估，仅外层命令生效。
 | `emit_live_event(screen, &ev)` | 把事件打印到滚动区，追加到 `task_rendered`，然后重绘管理区 |
 | `screen.refresh()` | `clear_managed()` + `draw_managed()`，重绘整个管理区 |
 | `screen.refresh_status_only()` | 仅原地覆写状态行（spinner 跳帧专用，避免闪烁） |
-| `screen.dag_tree: Option<String>` | SubAgent DAG 执行期间的实时树形；节点完成时更新，DAG 结束后清空 |
+| `screen.agents` | 显示子代理当前活动、调用次数及最近的执行记录，完成后可在本轮内回看 |
 ### 技术栈
 
 - Rust 2024 Edition
@@ -500,25 +531,109 @@ heredoc 内容不参与评估，仅外层命令生效。
 
 ## SubAgent 子代理
 
-SubAgent 是独立的 ReAct 循环，由 MainAgent 编排，负责实际执行工作。
+### 架构图
 
-### DAG 调度机制
+主代理通过 `spawn_agent` 创建子代理，用 `wait_agent` 领取结果，也可以用 `send_message` 向运行中的子代理追加指令。图中的每个 ReAct 循环都运行同一套引擎，使用独立上下文。
 
-- **拓扑排序自动分层**：根据 `depends_on` 依赖关系自动构建执行层级
-- **同层节点并行执行**：无依赖的节点同时启动，提升效率
-- **跨层节点串行执行**：有依赖的节点按顺序执行
-- **依赖输出自动传递**：上游节点的输出自动合并传递给下游
+```text
+                   Main Agent
+                  (ReAct Loop)
+                        │
+        ┌───────────────┼───────────────┐
+        │               │               │
+      spawn           wait            send
+        │               │               │
+        ▼               ▼               ▼
+┌───────────────────────────────────────────────┐
+│               SubAgent Manager                │
+│                                               │
+│  生命周期管理     消息通信       并发控制     │
+│   上下文管理      状态管理      取消与超时    │
+└───────────────────────────────────────────────┘
+        │               │               │
+        ▼               ▼               ▼
+     Agent A         Agent B         Agent C
+   独立上下文      独立上下文      独立上下文
+   ReAct Loop      ReAct Loop      ReAct Loop
+```
 
-### 角色预设（role）
+### 委派方式
 
-| 角色 | 别名 | 职责 | 可用工具 |
-|---|---|---|---|
-| search | researcher | 信息检索与研究 | shell, read, search, web_search, final |
-| coding | code, dev | 代码编写与调试 | shell, read, write, update, search, final |
-| analysis | analyst | 数据分析与报告 | shell, read, search, final |
-| writer | writing | 文案与文档 | shell, read, write, search, final |
-| reviewer | review, critic | 质量审查 | shell, read, search, final |
-| docs | doc, readme | 项目文档维护 | read, write, update, search, final |
+单个任务和并行任务都用 `spawn_agent` 创建子代理，再用 `wait_agent` 领取结果。有明确前后依赖时，可选用 `sub_agent` 运行 DAG。两种方式共用同一个 SubAgent Manager，活动记录都会同步到 TUI 面板。
+
+| 方式 | 适用场景 | 主代理何时继续 |
+|---|---|---|
+| `spawn_agent` → 立即 `wait_agent` | 后续工作依赖一个子代理的结果 | 等待指定子代理完成 |
+| 批量 `spawn_agent` → 分次 `wait_agent` | 独立调查、并行开发、根据中间结果追加工作 | 一次取得所有 `agent_id` 后先做其他工作 |
+| `sub_agent` | 已知多个任务之间的依赖关系 | 整张 DAG 结束后 |
+
+### 查看子代理在做什么
+
+终端默认显示正在工作的子代理、当前动作、工具调用总数及其中的 Shell 命令数。按 **Ctrl+G** 展开或收起活动面板，**↑/↓** 切换代理，**PgUp/PgDn** 翻阅最近 80 条记录。面板展示文件名、常用命令类别与状态，省略命令参数、文件内容和模型推理。完成后可回看，下一轮开始时清空。
+
+展开面板后可以查看每次操作。以下为单个代理完成工作后的显示示例。
+
+```text
+  子代理  1/1  Ctrl+G 收起   ↑↓ 切换   PgUp/PgDn 记录
+    #1  检查调用关系                    已完成  工具 2 次  命令 1 条
+       1  开始工作
+       2  读取文件 demo.rs
+       3  执行命令 Get-ChildItem
+       4  已完成
+```
+
+### 动态编排
+
+主代理可以在同一条模型回复的 `tool_calls` 中连续发出多个 `spawn_agent`。例如，同时检查代码和测试时，模型可以返回下面两次调用。
+
+```json
+{
+  "role": "assistant",
+  "tool_calls": [
+    {"id": "call_code", "type": "function", "function": {"name": "spawn_agent", "arguments": "{\"description\":\"检查实现\",\"prompt\":\"检查 src/agent/ 下的取消流程\"}"}},
+    {"id": "call_tests", "type": "function", "function": {"name": "spawn_agent", "arguments": "{\"description\":\"检查测试\",\"prompt\":\"检查 tests/ 下的取消场景覆盖\"}"}}
+  ]
+}
+```
+
+每次创建都有独立的 `tool_call_id` 和 `agent_id`。主代理下一次请求会同时看到两条创建回执，无需等待子代理完成。首个 `spawn_agent` 之后只能继续创建子代理，`wait_agent` 留到后续回复中单独调用。若任一调用参数无效或混入其他操作，整批都不会执行。子代理不能递归创建其他代理。
+
+| 工具 | 参数 | 行为 |
+|---|---|---|
+| `spawn_agent` | `description`、`prompt`，可选 `name`、`instructions`、`template` | 创建后台子代理并返回 ID |
+| `send_message` | `agent_id`、`message` | 追加指令。模型请求会重新发起，正在执行的工具会先执行完 |
+| `list_agents` | 无 | 查看本轮后台代理的状态、动作、计数和结果领取情况 |
+| `wait_agent` | 可选 `agent_id` | 领取指定结果，省略 ID 时领取最早完成且未领取的一个结果 |
+| `cancel_agent` | `agent_id` | 请求停止单个后台代理，使用 `wait_agent` 确认退出 |
+| `resume_agent` | `agent_id`、`message` | 沿用已结束代理的 ID 和本轮上下文继续工作 |
+
+动态子代理和 DAG 节点共享 **4 个并发名额**，额外任务排队。并行写入应分配不同文件。主模型提前结束或发起提问时，系统会先收齐未领取的后台结果供它复核。按 Esc 中断主任务时会一并停止子任务，等已开始的文件操作退出后再释放会话。子代理的独立上下文只保存在当前轮次的内存中。
+
+### 自定义子代理身份
+
+主代理可以按任务自由命名子代理，指定它关注什么、如何工作、返回什么。下面是一次 `spawn_agent` 的参数。
+
+```json
+{
+  "name": "取消流程审查员",
+  "description": "检查中断后是否仍有命令在运行",
+  "instructions": "沿取消信号追踪任务的退出路径。按文件和行号列出证据，区分已验证的问题和推测。",
+  "prompt": "检查 src/agent/ 下主任务中断和子代理超时的处理，列出还缺哪些测试。"
+}
+```
+
+如果这次调用返回 `{"agent_id": 3}`，主代理就可以在下一次模型回复中调用 `wait_agent`，传入 `{"agent_id": 3}`。两次调用分开发出，结果会包含 `agent_id`、`status` 和 `output`。
+
+- `description` 是活动面板的简短说明，`prompt` 是发给子代理的具体任务。子代理看不到主对话，委派时要写清任务范围和必要背景。
+- `name` 是可选名称，`instructions` 是可选工作指引。省略身份字段时使用通用子代理。恢复时沿用原身份和对话。
+- 需要复用指引时，可在项目中放置 `.goldbot/agents/review.md`，并显式传入 `"template": "review"`。模板是非空 UTF-8 Markdown，最大 64 KiB。模板名只允许字母、数字、下划线和连字符。文件缺失或无效时子任务会报错。单独指定 `name` 不会加载文件。
+- 旧参数 `role` 仍可用作 `name` 的别名。DAG 节点的 `system_prompt` 是 `instructions` 的别名。同一字段只传一种写法。原来的角色名不再附带内置提示词，依赖旧行为的任务应显式提供工作指引。
+
+主、子代理共用[基础提示和工作区规则](src/agent/react/prompt.rs)。身份和模板无法变更会话权限、解除只读限制或开启递归委派。
+
+### 可选 DAG 编排
+
+`sub_agent` 用 `depends_on` 声明依赖。每个节点可独立指定 `name`、`instructions` 和 `template`，节点任务写在 `task` 中。前置节点都成功后，下游立即进入就绪队列，无需等待同一层的无关节点。上游失败、超时或异常退出时，其下游标为跳过，独立分支继续运行。输入按 `depends_on` 的声明顺序合并，默认汇总所有叶节点。
 
 ### 输入合并（input_merge）
 
@@ -528,45 +643,25 @@ SubAgent 是独立的 ReAct 循环，由 MainAgent 编排，负责实际执行�
 ### 输出汇总（output_merge）
 
 - `all`（默认）：返回所有输出节点的完整 JSON
-- `first`：竞争模式，仅返回最先完成的节点
+- `first` 在全图结束后返回最先完成的输出节点内容，其他节点仍会运行
 - `concat`：文本拼接
 
 ### 支持的工具
 
-`shell`, `read`, `write`, `update`, `search`, `web_search`, `final`
+本地子代理可调用 `shell`、`read`、`write`、`update`、`search`、`glob`、`web_search` 和 `skill`。需要确认的命令仅在 Yolo 模式下可由子代理执行，拦截的命令始终拒绝。ACP 子代理和计划模式下的子代理仅可调用 `read`、`search`、`glob` 和 `skill`。
 
-> 注意：SubAgent 不支持 MCP、skill、嵌套 sub_agent
-
-### 配置参数
-
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| max_steps | 30 | 最大步数 |
-| timeout | 600s | 超时时间 |
+每次运行默认最多请求模型 30 步，超时为 600 秒。
 
 ### JSON 配置示例
 
 ```json
 {
   "nodes": [
-    {"id": "search", "task": "搜索 Rust 异步最佳实践", "role": "search"},
-    {"id": "analyze", "task": "分析结果", "role": "analysis", "depends_on": ["search"]},
-    {"id": "code", "task": "编写示例代码", "role": "coding", "depends_on": ["analyze"]},
-    {"id": "review", "task": "审查代码", "role": "reviewer", "depends_on": ["code"]}
+    {"id": "signals", "name": "中断路径检查员", "task": "检查主代理如何向运行中的子代理发送取消信号"},
+    {"id": "tools", "name": "工具退出检查员", "task": "检查阻塞工具收到取消信号后如何退出"},
+    {"id": "review", "task": "汇总两份检查结果", "instructions": "按风险排序，每项附复现步骤和测试建议。", "depends_on": ["signals", "tools"]}
   ],
   "output_nodes": ["review"],
   "output_merge": "all"
 }
-```
-
-### 架构图
-
-```
-MainAgent (编排：意图理解 → 任务拆解 → DAG 分发 → 结果审查)
-    │
-    ▼
-DAG Scheduler (拓扑排序 → 分层并行 → 输入合并 → 输出汇总)
-    │
-    ▼
-SubAgent Workers (独立 ReAct 循环：LLM → 工具执行 → ... → Final)
 ```

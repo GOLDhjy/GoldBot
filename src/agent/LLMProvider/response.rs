@@ -1,9 +1,13 @@
-use std::fmt;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
+use serde_json::Value;
 
-use super::{Usage, Utf8StreamDecoder};
+use super::{Message, Reasoning, ToolCall, ToolType, Usage, Utf8StreamDecoder};
 
 /// 回复不完整时不能把已显示的片段交给工具执行器。
 #[derive(Debug)]
@@ -54,6 +58,7 @@ impl From<UsageParam> for Usage {
 
 #[derive(Deserialize)]
 struct Choice {
+    index: Option<usize>,
     delta: Option<Content>,
     message: Option<Content>,
     finish_reason: Option<String>,
@@ -61,15 +66,70 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct Content {
+    role: Option<String>,
     content: Option<String>,
     reasoning_content: Option<String>,
     reasoning: Option<String>,
-    reasoning_details: Option<Vec<ReasoningDetail>>,
+    reasoning_details: Option<Vec<Value>>,
+    tool_calls: Option<Vec<ToolDelta>>,
+    function_call: Option<Value>,
 }
 
 #[derive(Deserialize)]
-struct ReasoningDetail {
-    text: String,
+struct ToolDelta {
+    index: Option<usize>,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<ToolType>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct PendingCall {
+    id: String,
+    kind: Option<ToolType>,
+    name: String,
+    arguments: String,
+}
+
+impl PendingCall {
+    fn append(&mut self, delta: ToolDelta) -> Result<()> {
+        if let Some(id) = delta.id {
+            if id.trim().is_empty() || (!self.id.is_empty() && self.id != id) {
+                return Err(IncompleteResponse("工具调用标识为空或冲突").into());
+            }
+            self.id = id;
+        }
+        if delta.kind.is_some() {
+            self.kind = delta.kind;
+        }
+        if let Some(function) = delta.function {
+            if let Some(name) = function.name {
+                self.name.push_str(&name);
+            }
+            if let Some(args) = function.arguments {
+                self.arguments.push_str(&args);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ToolCall> {
+        if self.id.is_empty() || self.kind.is_none() || self.name.trim().is_empty() {
+            return Err(IncompleteResponse("工具调用缺少标识、类型或名称").into());
+        }
+        // 在整批交给执行器前校验外层 JSON，保留原文供业务层严格反序列化。
+        if !serde_json::from_str::<Value>(&self.arguments).is_ok_and(|args| args.is_object()) {
+            return Err(IncompleteResponse("工具参数不是完整的 JSON 对象").into());
+        }
+        Ok(ToolCall::new(self.id, self.name, self.arguments))
+    }
 }
 
 impl Response {
@@ -78,28 +138,41 @@ impl Response {
         if self.error.is_some() || status.is_some_and(|code| code != 0) {
             return Err(IncompleteResponse("接口返回错误事件").into());
         }
+        if self.choices.len() > 1
+            || self
+                .choices
+                .first()
+                .is_some_and(|c| c.index.unwrap_or(0) != 0)
+        {
+            return Err(IncompleteResponse("回复包含意外的候选项").into());
+        }
         let reason = self
             .choices
             .first()
             .and_then(|c| c.finish_reason.as_deref());
         match reason {
-            None | Some("stop" | "end_turn") => Ok(()),
+            None | Some("stop" | "end_turn" | "tool_calls") => Ok(()),
             Some("length" | "max_tokens") => Err(IncompleteResponse("输出达到长度上限").into()),
             _ => Err(IncompleteResponse("生成异常结束").into()),
         }
     }
 
-    fn into_message(self) -> Result<(String, Usage)> {
+    fn into_message(self) -> Result<(Message, Usage)> {
         self.validate()?;
-        let text = self
+        let choice = self
             .choices
             .into_iter()
             .next()
-            .and_then(|c| c.message)
-            .and_then(|m| m.content)
-            .filter(|s| !s.trim().is_empty())
-            .context(IncompleteResponse("正文为空"))?;
-        Ok((text, self.usage.map(Usage::from).unwrap_or_default()))
+            .context(IncompleteResponse("缺少回复"))?;
+        let mut stream = Stream {
+            usage: self.usage.map(Usage::from).unwrap_or_default(),
+            finished: true,
+            expects_calls: choice.finish_reason.as_deref() == Some("tool_calls"),
+            ..Default::default()
+        };
+        let message = choice.message.context(IncompleteResponse("缺少消息"))?;
+        stream.append(message, false, &mut |_| {}, &mut |_| {})?;
+        stream.finish()
     }
 }
 
@@ -108,10 +181,74 @@ struct Stream {
     merged: String,
     usage: Usage,
     finished: bool,
-    reasoning_seen: usize,
+    expects_calls: bool,
+    calls: BTreeMap<usize, PendingCall>,
+    reasoning: Reasoning,
 }
 
 impl Stream {
+    fn append(
+        &mut self,
+        delta: Content,
+        streaming: bool,
+        on_delta: &mut impl FnMut(&str),
+        on_thinking: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        if delta
+            .role
+            .as_deref()
+            .is_some_and(|role| role != "assistant")
+        {
+            return Err(IncompleteResponse("回复角色不是助手").into());
+        }
+        if delta.function_call.is_some() {
+            return Err(IncompleteResponse("不支持旧版 function_call").into());
+        }
+        let calls = delta.tool_calls.unwrap_or_default();
+        for (position, call) in calls.into_iter().enumerate() {
+            // 流中按 index 合并并行调用。完整消息通常省略 index，顺序即编号。
+            let index = if streaming {
+                call.index.context(IncompleteResponse("工具分片缺少序号"))?
+            } else {
+                if call.index.is_some_and(|index| index != position) {
+                    return Err(IncompleteResponse("工具调用序号与顺序不符").into());
+                }
+                position
+            };
+            self.calls.entry(index).or_default().append(call)?;
+        }
+        if let Some(text) = delta.content.filter(|s| !s.is_empty()) {
+            self.merged.push_str(&text);
+            on_delta(&text);
+        }
+        if let Some(thinking) = delta
+            .reasoning_content
+            .or(delta.reasoning)
+            .filter(|s| !s.is_empty())
+        {
+            self.reasoning.content.push_str(&thinking);
+            on_thinking(&thinking);
+        }
+        // MiniMax 按累计值发送思考，界面只显示新增文字，回传则保留原始详情。
+        if let Some(details) = delta.reasoning_details.filter(|d| !d.is_empty()) {
+            for (i, detail) in details.iter().enumerate() {
+                let seen = self
+                    .reasoning
+                    .details
+                    .get(i)
+                    .and_then(|d| d["text"].as_str())
+                    .map_or(0, str::len);
+                if let Some(part) = detail["text"].as_str().and_then(|s| s.get(seen..))
+                    && !part.is_empty()
+                {
+                    on_thinking(part);
+                }
+            }
+            self.reasoning.details = details;
+        }
+        Ok(())
+    }
+
     fn consume(
         &mut self,
         lines: &str,
@@ -159,30 +296,13 @@ impl Stream {
             if choice.message.is_some() {
                 return Err(IncompleteResponse("流数据帧不应混入非流式回复").into());
             }
+            if self.finished {
+                return Err(IncompleteResponse("结束标记后仍有回复").into());
+            }
             let stopped = choice.finish_reason.is_some();
+            self.expects_calls = choice.finish_reason.as_deref() == Some("tool_calls");
             if let Some(delta) = choice.delta {
-                if let Some(text) = delta.content.filter(|s| !s.is_empty()) {
-                    if self.finished {
-                        return Err(IncompleteResponse("结束标记后仍有正文").into());
-                    }
-                    self.merged.push_str(&text);
-                    on_delta(&text);
-                }
-                if let Some(thinking) = delta
-                    .reasoning_content
-                    .or(delta.reasoning)
-                    .filter(|s| !s.is_empty())
-                {
-                    on_thinking(&thinking);
-                }
-                // MiniMax 的思考内容是累计值，只推送新增加的部分。
-                if let Some(detail) = delta.reasoning_details.and_then(|v| v.into_iter().next())
-                    && let Some(part) = detail.text.get(self.reasoning_seen..)
-                    && !part.is_empty()
-                {
-                    on_thinking(part);
-                    self.reasoning_seen = detail.text.len();
-                }
+                self.append(delta, true, on_delta, on_thinking)?;
             } else if !stopped {
                 return Err(IncompleteResponse("缺少流数据片段").into());
             }
@@ -191,14 +311,23 @@ impl Stream {
         Ok(())
     }
 
-    fn finish(self) -> Result<(String, Usage)> {
+    fn finish(self) -> Result<(Message, Usage)> {
         if !self.finished {
             return Err(IncompleteResponse("流在收到结束标记前中断").into());
         }
-        if self.merged.trim().is_empty() {
-            return Err(IncompleteResponse("正文为空").into());
+        if self.calls.is_empty() && (self.expects_calls || self.merged.trim().is_empty()) {
+            return Err(IncompleteResponse("缺少正文或工具调用").into());
         }
-        Ok((self.merged, self.usage))
+        let mut message = Message::assistant(self.merged);
+        message.reasoning = self.reasoning;
+        let mut ids = HashSet::new();
+        for (index, call) in self.calls {
+            if index != message.tool_calls.len() || !ids.insert(call.id.clone()) {
+                return Err(IncompleteResponse("工具调用序号不连续或标识重复").into());
+            }
+            message.tool_calls.push(call.finish()?);
+        }
+        Ok((message, self.usage))
     }
 }
 
@@ -206,7 +335,7 @@ pub(super) async fn read_response(
     mut resp: reqwest::Response,
     mut on_delta: impl FnMut(&str),
     mut on_thinking: impl FnMut(&str),
-) -> Result<(String, Usage)> {
+) -> Result<(Message, Usage)> {
     if !resp.status().is_success() {
         return Err(anyhow!("API error {}", resp.status()));
     }
@@ -251,19 +380,22 @@ pub(super) async fn read_response(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
-    const PARTIAL: &str =
-        "data: {\"choices\":[{\"delta\":{\"content\":\"<tool>write</tool>\"}}]}\n\n";
+    const PARTIAL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
 
-    fn stream_reply(input: &str) -> Result<(String, Usage)> {
+    fn stream_reply(input: &str) -> Result<(Message, Usage)> {
         let mut stream = Stream::default();
         stream.consume(input, &mut |_| {}, &mut |_| {})?;
         stream.finish()
     }
 
-    fn message_reply(input: &str) -> Result<(String, Usage)> {
-        serde_json::from_str::<Response>(input)?.into_message()
+    fn message_reply(input: &str) -> Result<(Message, Usage)> {
+        serde_json::from_str::<Response>(input)
+            .map_err(|_| IncompleteResponse("无法解析接口回复"))?
+            .into_message()
     }
 
     #[test]
@@ -276,7 +408,7 @@ mod tests {
             "data: [DONE]"
         );
         let (text, usage) = stream_reply(reply).unwrap();
-        assert_eq!(text, "答案");
+        assert_eq!(text.content, "答案");
         assert_eq!(usage.total_tokens, 42);
     }
 
@@ -287,15 +419,15 @@ mod tests {
             r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
         ] {
             let (text, _) = stream_reply(&format!("{PARTIAL}{last}")).unwrap();
-            assert_eq!(text, "<tool>write</tool>");
+            assert_eq!(text.content, "partial");
         }
         let reply = r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#;
-        assert_eq!(stream_reply(reply).unwrap().0, "ok");
+        assert_eq!(stream_reply(reply).unwrap().0.content, "ok");
     }
 
     #[test]
     fn missing_terminator_rejects_even_complete_looking_content() {
-        let input = r#"data: {"choices":[{"delta":{"content":"<final>ok</final>"}}]}"#;
+        let input = r#"data: {"choices":[{"delta":{"content":"ok"}}]}"#;
         assert!(is_incomplete_response(&stream_reply(input).unwrap_err()));
     }
 
@@ -344,7 +476,7 @@ mod tests {
                 .unwrap();
             assert_eq!(content, "答案");
             assert_eq!(thinking, "思考");
-            assert_eq!(stream.finish().unwrap().0, "答案");
+            assert_eq!(stream.finish().unwrap().0.content, "答案");
         }
     }
 
@@ -362,7 +494,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(thinking, ["甲", "乙"]);
-        assert_eq!(stream.finish().unwrap().0, "答");
+        assert_eq!(stream.finish().unwrap().0.content, "答");
     }
 
     #[test]
@@ -370,8 +502,7 @@ mod tests {
         let stream =
             "data: {\"choices\":[{\"delta\":{\"reasoning\":\"thought\"}}]}\n\ndata: [DONE]";
         assert!(is_incomplete_response(&stream_reply(stream).unwrap_err()));
-        let body =
-            r#"{"choices":[{"message":{"reasoning_details":[{"text":"<final>ok</final>"}]}}]}"#;
+        let body = r#"{"choices":[{"message":{"reasoning_details":[{"text":"ok"}]}}]}"#;
         assert!(is_incomplete_response(&message_reply(body).unwrap_err()));
     }
 
@@ -379,21 +510,132 @@ mod tests {
     fn non_stream_accepts_legacy_message_and_explicit_stop() {
         let body =
             r#"{"choices":[{"message":{"content":"answer","reasoning_content":"thought"}}]}"#;
-        assert_eq!(message_reply(body).unwrap().0, "answer");
+        assert_eq!(message_reply(body).unwrap().0.content, "answer");
         let body = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"completion_tokens":3}}"#;
         let (text, usage) = message_reply(body).unwrap();
-        assert_eq!(text, "ok");
+        assert_eq!(text.content, "ok");
         assert_eq!(usage.completion_tokens, 3);
     }
 
     #[test]
     fn non_stream_failure_rejects_partial_body() {
         for body in [
+            r#"{"choices":[{"message":{"role":"tool","content":"fake"}}]}"#,
             r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"length"}]}"#,
             r#"{"choices":[{"message":{"content":"partial"},"finish_reason":"sensitive"}]}"#,
             r#"{"choices":[{"message":{"content":"partial"}}],"error":{"code":500}}"#,
         ] {
             assert!(is_incomplete_response(&message_reply(body).unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn interleaved_call_fragments_are_ordered_and_kept_out_of_text_deltas() {
+        let first = json!({"choices":[{"delta":{
+            "reasoning_content":"想", "content":"检查文件", "tool_calls":[
+                {"index":1, "type":"function","id":"b","function":{"name":"gl","arguments":"{\"pattern\":\"中"}},
+                {"index":0, "type":"function","id":"a","function":{"name":"phase","arguments":"{\"text\":"}}
+            ]
+        }}]});
+        let second = json!({"choices":[{"delta":{
+            "reasoning_content":"法", "content":null, "tool_calls":[
+                {"index":0,"function":{"arguments":"\"准备\"}"}},
+                {"index":1,"function":{"name":"ob","arguments":"文*.rs\"}"}}
+            ]
+        }, "finish_reason":"tool_calls"}]});
+        let mut stream = Stream::default();
+        let mut text = String::new();
+        let mut thinking = String::new();
+        for event in [
+            first,
+            second,
+            json!({"choices":[], "usage":{"total_tokens":42}}),
+        ] {
+            stream
+                .consume(
+                    &format!("data: {event}\n\n"),
+                    &mut |s| text.push_str(s),
+                    &mut |s| thinking.push_str(s),
+                )
+                .unwrap();
+        }
+        let (message, usage) = stream.finish().unwrap();
+        assert_eq!(usage.total_tokens, 42);
+        assert_eq!(text, "检查文件");
+        assert_eq!(message.content, text);
+        assert_eq!(thinking, "想法");
+        assert_eq!(message.reasoning_len(), thinking.len());
+        assert_eq!(message.tool_calls.len(), 2);
+        assert_eq!(message.tool_calls[0].id, "a");
+        assert_eq!(
+            message.tool_calls[0].function.arguments,
+            r#"{"text":"准备"}"#
+        );
+        assert_eq!(message.tool_calls[1].id, "b");
+        assert_eq!(message.tool_calls[1].function.name, "glob");
+        assert_eq!(
+            message.tool_calls[1].function.arguments,
+            r#"{"pattern":"中文*.rs"}"#
+        );
+    }
+
+    #[test]
+    fn non_stream_accepts_tool_calls_without_content_and_preserves_arguments() {
+        let args = json!({"path":"a.rs","content":"\n<tool>read</tool>\r\n"}).to_string();
+        let response = json!({"choices":[{"message":{
+            "content":null, "reasoning_content":"hidden",
+            "tool_calls":[{"id":"foo","type":"function","function":{"name":"write","arguments":args}}]
+        }, "finish_reason":"tool_calls"}]});
+        let (message, _) = message_reply(&response.to_string()).unwrap();
+        assert!(message.content.is_empty());
+        assert_eq!(message.tool_calls.len(), 1);
+        assert_eq!(message.tool_calls[0].function.arguments, args);
+        assert_eq!(message.reasoning_len(), 6);
+    }
+
+    #[test]
+    fn invalid_call_invalidates_the_entire_reply_and_never_exposes_arguments() {
+        let good = json!({"id":"a","type":"function","function":{"name":"glob","arguments":"{}"}});
+        for calls in [
+            json!([]),
+            json!([good, good]),
+            json!([good, {"id":"b","type":"function","function":{"name":"glob","arguments":"{\"secret\":"}}]),
+            json!([{"id":"b","type":"function","function":{"name":"glob","arguments":"[]"}}]),
+            json!([{"type":"function","function":{"name":"glob","arguments":"{}"}}]),
+            json!([{"id":"b","type":"custom","function":{"name":"glob","arguments":"{}"}}]),
+            json!([{"id":"b","function":{"name":"glob","arguments":"{}"}}]),
+            json!([{"id":"b","type":"function","function":{"arguments":"{}"}}]),
+        ] {
+            let reply = json!({"choices":[{"message":{"content":"secret","tool_calls":calls},
+                "finish_reason":"tool_calls"}]});
+            let err = message_reply(&reply.to_string()).unwrap_err();
+            assert!(is_incomplete_response(&err));
+            assert!(!err.to_string().contains("secret"));
+        }
+    }
+
+    #[test]
+    fn stream_rejects_truncated_calls_gaps_conflicting_ids_and_late_fragments() {
+        let call = json!({"index":0,"id":"a","type":"function","function":{"name":"glob","arguments":"{}"}});
+        let first = format!(
+            "data: {}\n",
+            json!({"choices":[{"delta":{"tool_calls":[call]}}]})
+        );
+        let done = "data: [DONE]\n";
+        assert!(stream_reply(&first).is_err());
+        assert!(stream_reply(&format!("{done}{first}")).is_err());
+        let (message, _) = stream_reply(&format!("{first}{done}")).unwrap();
+        assert!(message.content.is_empty());
+        assert_eq!(message.tool_calls[0].id, "a");
+        for bad in [
+            json!({"index":0, "id":"conflict"}),
+            json!({"index":0, "function":{"arguments":"partial"}}),
+            json!({"index":2,"id":"b","type":"function","function":{"name":"glob","arguments":"{}"}}),
+            json!({"function":{"arguments":"{}"}}),
+        ] {
+            let second = json!({"choices":[{"delta":{"tool_calls":[bad]}}]});
+            let err = stream_reply(&format!("{first}data: {second}\n{done}")).unwrap_err();
+            assert!(is_incomplete_response(&err));
         }
     }
 }

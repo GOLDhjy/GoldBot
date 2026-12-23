@@ -15,8 +15,6 @@ use std::{
 use anyhow::Result;
 use similar::{ChangeTag, TextDiff};
 
-use crate::memory::Session;
-
 const MAX_OUTPUT_CHARS: usize = 10_000;
 /// Maximum time (in seconds) a shell command is allowed to run before being
 /// killed.  Can be overridden with the `GOLDBOT_CMD_TIMEOUT` environment
@@ -30,7 +28,6 @@ const MAX_PREVIEW_CHARS_PER_LINE: usize = 140;
 const MAX_COMPARE_CAPTURE_BYTES: usize = 64 * 1024;
 /// Maximum number of unified-diff output lines shown per modified file.
 const MAX_DIFF_LINES: usize = 60;
-static SHELL_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperationKind {
@@ -84,18 +81,6 @@ pub fn classify_command(cmd: &str) -> CommandIntent {
     }
 }
 
-pub fn request_cancel_running_shell_commands() {
-    SHELL_CANCEL_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-pub fn is_cancel_requested() -> bool {
-    SHELL_CANCEL_REQUESTED.load(Ordering::Relaxed)
-}
-
-pub fn clear_running_shell_cancel_request() {
-    SHELL_CANCEL_REQUESTED.store(false, Ordering::SeqCst);
-}
-
 /// 在启动时为子进程创建独立进程组，取消时可以一并停止它派生的工作进程。
 pub(super) fn spawn_process_group(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
@@ -135,11 +120,7 @@ pub fn run_command(cmd: &str) -> Result<CommandResult> {
     run_in(&cwd, cmd, Capture::Head, None)
 }
 
-pub(crate) fn run_verification(root: &Path, cmd: &str) -> Result<CommandResult> {
-    run_in(root, cmd, Capture::Tail, None)
-}
-
-pub(crate) fn run_for_client(
+pub(crate) fn run_for_session(
     root: &Path,
     cmd: &str,
     verify: bool,
@@ -173,10 +154,7 @@ fn run_in(
     let changes = before.changes(root);
     // 验证时只记录变更路径，避免生成的文件预览挤掉诊断信息。
     if let Some(before_compare) = before_compare {
-        let (fs_summary, diffs) = build_fs_summary(root, &changes, &before_compare);
-        if cancel.is_none() && !diffs.is_empty() {
-            let _ = Session::current().append_diff_to_session(cmd, &diffs);
-        }
+        let fs_summary = build_fs_summary(root, &changes, &before_compare);
         if !fs_summary.is_empty() {
             if !text.trim_end().is_empty() {
                 text.push('\n');
@@ -337,14 +315,8 @@ fn execute_shell(
         if let Some(status) = child.try_wait()? {
             break ShellExit::Exited(status.code().unwrap_or(-1));
         }
-        if cancel
-            .unwrap_or(&SHELL_CANCEL_REQUESTED)
-            .load(Ordering::SeqCst)
-        {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             terminate_child_process(&mut child);
-            if cancel.is_none() {
-                clear_running_shell_cancel_request();
-            }
             break ShellExit::Canceled;
         }
         if start.elapsed() >= timeout {
@@ -537,10 +509,10 @@ fn absolutize_target_for_display(target: &str) -> String {
 
 fn expand_tilde(target: &str) -> Option<PathBuf> {
     if target == "~" {
-        return crate::tools::home_dir();
+        return crate::paths::home_dir();
     }
     if let Some(rest) = target.strip_prefix("~/") {
-        return crate::tools::home_dir().map(|home| home.join(rest));
+        return crate::paths::home_dir().map(|home| home.join(rest));
     }
     None
 }
@@ -734,19 +706,17 @@ fn build_fs_summary(
     root: &Path,
     changes: &FileChanges,
     before_compare: &HashMap<PathBuf, String>,
-) -> (String, Vec<(String, String)>) {
+) -> String {
     let FileChanges {
         created,
         deleted,
         updated,
     } = changes;
     if created.is_empty() && deleted.is_empty() && updated.is_empty() {
-        return (String::new(), Vec::new());
+        return String::new();
     }
 
     let mut lines: Vec<String> = Vec::new();
-    // 收集 diff 内容，用于写入短期记忆
-    let mut collected_diffs: Vec<(String, String)> = Vec::new();
 
     lines.push("Filesystem changes:".to_string());
     push_change_lines(&mut lines, "created", created, '+');
@@ -760,8 +730,7 @@ fn build_fs_summary(
             let after_text = read_text_limited(&root.join(p), MAX_COMPARE_CAPTURE_BYTES);
             if let (Some(before_text), Some(after_text)) = (before_text, after_text) {
                 let diff = render_unified_diff(before_text, &after_text, 0);
-                // 同一份完整 diff 用于 TUI 显示和写入短期记忆
-                collected_diffs.push((path_label.clone(), diff.clone()));
+                // 差异随工具结果返回，由发起调用的会话统一记录。
                 lines.push(format!("Diff {}:", path_label));
                 lines.extend(diff.lines().map(|l| format!("  {l}")));
                 continue;
@@ -773,7 +742,7 @@ fn build_fs_summary(
         }
     }
 
-    (lines.join("\n"), collected_diffs)
+    lines.join("\n")
 }
 
 fn push_change_lines(lines: &mut Vec<String>, label: &str, paths: &[PathBuf], marker: char) {
@@ -950,7 +919,7 @@ mod tests {
 
     use super::{
         Capture, MAX_OUTPUT_CHARS, OperationKind, WorkspaceSnapshot, classify_command,
-        run_verification,
+        run_for_session,
     };
 
     fn temp_workspace(name: &str) -> std::path::PathBuf {
@@ -992,7 +961,8 @@ mod tests {
         } else {
             "printf new > new.rs; head -c 1048576 /dev/zero; printf FAILED; head -c 1048576 /dev/zero >&2; printf DIAGNOSTIC >&2; exit 37"
         };
-        let result = run_verification(&root, cmd).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = run_for_session(&root, cmd, true, &cancel).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(result.exit_code, 37);
         assert_eq!(result.changed_paths, [Path::new("new.rs")]);

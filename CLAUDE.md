@@ -40,14 +40,14 @@ GoldBot is a **cross-platform TUI agent** built with Rust that uses LLMs to auto
 
 1. **LLM streaming responses** via `LlmWorkerEvent` channels (separate `Delta` and `ThinkingDelta` streams)
 2. **Keyboard/paste input** via `handle_key` and `handle_paste`
-3. **MCP discovery** completes asynchronously, augments system prompt when done
+3. **MCP discovery** refreshes the available function schemas asynchronously
 4. **GE mode events** via `drain_ge_events`
 
-When a task starts (`start_task` in `agent/step.rs`):
-1. `maybe_flush_and_compact_before_call()` - if messages exceed 48, compacts context with summary
-2. LLM is called with streaming (two streams: `content` and `reasoning_content`)
+When a task starts (`start_task` in `agent/executor.rs`):
+1. `maybe_flush_and_compact_before_call()` - summarizes older messages when the context budget runs low
+2. The provider separates `content`, reasoning fields and indexed `tool_calls` in the stream.
 3. `process_llm_result()` parses response via `parse_llm_response()` from `agent/react.rs`
-4. Actions are dispatched: `shell`, `web_search`, `plan`, `question`, `mcp_*`, `skill`, `create_mcp`, `todo`, or `final`
+4. The executor handles validated calls in order and returns `tool` messages. A text-only reply completes the task.
 5. For shell commands: `assess_command()` classifies as Safe/Confirm/Block
 
 ### Module Map
@@ -56,16 +56,19 @@ When a task starts (`start_task` in `agent/step.rs`):
 |---|---|
 | `src/main.rs` | Entry point, event loop, `App` struct, async LLM worker spawning |
 | `src/types.rs` | `Event`, `LlmAction`, `TodoItem`, `Mode`, `TodoStatus`, GE-related enums |
-| `src/agent/react.rs` | System prompt template, `parse_llm_response()` for XML-style tool tags |
-| `src/agent/step.rs` | Core step lifecycle: `start_task`, `process_llm_result`, command execution, context compaction |
-| `src/agent/provider.rs` | `Message` type, HTTP client with proxy support, `chat_stream_with()` for streaming API calls |
+| `src/agent/react.rs` | System prompts, batch validation and tool result pairing |
+| `src/agent/protocol.rs` | Native function declarations and JSON argument validation |
+| `src/agent/executor.rs` | Core step lifecycle: `start_task`, `process_llm_result`, command execution, context compaction |
+| `src/agent/LLMProvider/mod.rs` | `Message` type, HTTP client with proxy support, `chat_stream_with()` for streaming API calls |
 | `src/tools/shell.rs` | Command execution (bash on Unix, PowerShell on Windows), command classification (Read/Write/Update/Search/Bash) |
 | `src/tools/safety.rs` | `assess_command()` - three-tier risk: Block (dangerous), Confirm (destructive), Safe (read-only) |
-| `src/tools/mcp.rs` | MCP server discovery (stdio), tool registration, execution, `augment_system_prompt()` |
+| `src/tools/mcp.rs` | MCP server discovery (stdio), tool registration, execution, `model_tools()` |
 | `src/tools/web_search.rs` | DeepSeek integration for internet search |
 | `src/tools/skills.rs` | Skill discovery from `~/.goldbot/skills/*/SKILL.md` |
-| `src/memory/store.rs` | Dual-layer memory: short-term daily logs (`memory/YYYY-MM-DD.md`), long-term (`MEMORY.md`) |
-| `src/memory/compactor.rs` | Context compression logic |
+| `src/paths.rs` | Shared data directory and display paths |
+| `src/session/` | Shared TUI, CLI and ACP session lifecycle, settings, history, context and storage |
+| `src/agent/turn.rs` | Shared turn submission, pending questions and completion |
+| `src/memory/project.rs` | Workspace-specific project notes and retrieval |
 | `src/ui/screen.rs` | TUI rendering, event emission, status bar |
 | `src/ui/format.rs` | Markdown rendering, event formatting |
 | `src/ui/input.rs` | Keyboard and paste handling |
@@ -78,30 +81,20 @@ When a task starts (`start_task` in `agent/step.rs`):
 
 ### LLM Response Format
 
-The LLM responds with XML-style tags:
+The Chat Completions request carries `tools` separately from the system prompt. A typical assistant message looks like this.
 
-```xml
-<thought>reasoning here</thought>
-<tool>shell</tool><command>ls -la</command>
+```json
+{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"glob","arguments":"{\"pattern\":\"**/*.rs\"}"}}]}
 ```
 
-Supported tools:
-- `shell` - Execute command (risk-assessed)
-- `web_search` - Internet search via DeepSeek
-- `plan` - Render markdown plan to TUI
-- `question` - Ask user with numbered options
-- `mcp_<server>_<tool>` - Call MCP tool
-- `skill` - Load skill content
-- `create_mcp` - Create new MCP server config
-- `todo` - Update todo progress panel
-- `final` - Complete task
+Parse only `tool_calls[].function.arguments` as tool inputs. Keep the original calls and append one `role: "tool"` response per `tool_call_id`, including denials and interruptions. Validate a full batch before dispatch. Any blocking call must be last. Treat assistant text as progress alongside calls or as the final answer when no calls are present. Keep private reasoning out of saved sessions.
 
 ### Memory System
 
-- **Short-term**: `~/.goldbot/memory/YYYY-MM-DD.md` - daily logs
-- **Long-term**: `~/.goldbot/MEMORY.md` - persistent preferences/rules
-- **Injection**: System prompt rebuilt with memory (last 30 long-term + 2 days short-term) on each LLM call
-- **Compaction**: At 48+ messages, old context summarized to `[Context compacted]` block, keeping 18 recent
+- Use `SessionManager` and `Session` for every conversation. See [the shared session guide](docs/session.md).
+- Save visible history and model context separately in `sessions/<uuid>.json` under the GoldBot data directory.
+- Project notes live in `memory/<project-key>/MEMORY.md`. When enabled, the terminal includes up to five relevant notes in a new task.
+- Preserve complete call/result batches when summarizing older messages. Keep the original transcript for replay.
 
 ### GE (Golden Experience) Mode
 

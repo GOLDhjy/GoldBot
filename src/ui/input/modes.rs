@@ -1,15 +1,14 @@
 use crossterm::{event::KeyCode, event::KeyModifiers, style::Stylize};
 
 use crate::App;
-use crate::agent::executor::{
-    execute_command, finish, push_tool_result_to_llm, sync_context_budget,
-};
+use crate::agent::executor::{execute_command, push_tool_result_to_llm, sync_context_budget};
 use crate::agent::provider::Message;
 use crate::agent::verification;
-use crate::memory::Session;
+use crate::session::{HistoryEvent, TurnStatus};
 use crate::types::Event;
 use crate::ui::format::emit_live_event;
 use crate::ui::screen::Screen;
+use crate::ui::session;
 
 use super::insert_char_with_trigger;
 use super::pickers::{
@@ -31,6 +30,30 @@ pub(super) fn handle_confirm_mode(
 ) {
     let sel = screen.confirm_selected.unwrap();
 
+    if app.pending_session_delete || app.pending_mcp.is_some() {
+        match key {
+            KeyCode::Up => screen.confirm_selected = Some(0),
+            KeyCode::Down => screen.confirm_selected = Some(1),
+            KeyCode::Enter | KeyCode::Esc => {
+                screen.confirm_selected = None;
+                screen.question_labels.clear();
+                screen.input_focused = true;
+                let approved = key == KeyCode::Enter && sel == 1;
+                if app.pending_mcp.is_some() {
+                    crate::agent::executor::resolve_mcp_setup(app, screen, approved);
+                } else {
+                    app.pending_session_delete = false;
+                    if approved && let Err(error) = session::delete(app, screen) {
+                        app.report_session_error(screen, &error);
+                    }
+                }
+            }
+            _ => return,
+        }
+        screen.refresh();
+        return;
+    }
+
     if screen.pending_undo {
         match key {
             KeyCode::Up => screen.confirm_selected = Some(0),
@@ -41,14 +64,22 @@ pub(super) fn handle_confirm_mode(
                 screen.question_labels.clear();
                 screen.input_focused = true;
                 if key == KeyCode::Enter && sel == 1 {
+                    // 撤销也会修改工作区，在触碰文件前检查其他入口是否已经推进了会话。
+                    if let Err(error) = app.session.begin_edit(vec![HistoryEvent::user("/undo")]) {
+                        app.report_session_error(screen, &error);
+                        screen.refresh();
+                        return;
+                    }
                     let notice = match app.file_edits.undo() {
                         Ok(count) => format!("已撤销本轮原生文件工具对 {count} 个文件的修改。"),
                         Err(e) => format!("撤销未完成，{e:#}"),
                     };
                     screen.emit(&[format!("  /undo  {notice}")]);
+                    app.record_terminal(HistoryEvent::assistant(&notice));
                     app.messages.push(Message::user(format!(
                         "[GoldBot /undo] {notice} 后续编辑前请重新读取磁盘上的文件。"
                     )));
+                    app.finish_terminal_turn(screen, TurnStatus::Completed);
                     sync_context_budget(app, screen);
                 } else {
                     screen.emit(&["  已取消撤销。".to_string()]);
@@ -77,11 +108,11 @@ pub(super) fn handle_confirm_mode(
                 screen.question_labels.clear();
                 screen.input_focused = true;
 
-                if let Some(id) = sessions.get(sel) {
-                    let store = Session::current();
-                    if let Err(e) = store.restore(app, screen, id) {
-                        screen.emit(&[format!("  ✗ 无法读取会话：{e}")]);
-                    }
+                if let Some(id) = sessions.get(sel)
+                    && let Err(e) =
+                        session::open(app, id).and_then(|_| session::replay(app, screen))
+                {
+                    screen.emit(&[format!("  ✗ 无法读取会话：{e}")]);
                 }
                 screen.refresh();
             }
@@ -100,6 +131,14 @@ pub(super) fn handle_confirm_mode(
     if app.pending_question.is_some() {
         let opt_count = screen.question_labels.len();
         match key {
+            KeyCode::Esc => {
+                // 只收起选项，保留待答问题，允许先切换模型或会话。
+                screen.confirm_selected = None;
+                screen.question_labels.clear();
+                screen.input_focused = true;
+                screen.status = "问题待回答，可输入答案或使用 / 命令。".to_owned();
+                screen.refresh();
+            }
             KeyCode::Up => {
                 screen.confirm_selected = Some(sel.saturating_sub(1));
                 screen.refresh();
@@ -109,8 +148,11 @@ pub(super) fn handle_confirm_mode(
                 screen.refresh();
             }
             KeyCode::Enter => {
-                let (_, options) = app.pending_question.take().unwrap();
-                let raw_opt = options.get(sel).cloned().unwrap_or_default();
+                let (_, options) = app.pending_question.as_ref().unwrap();
+                let raw_opt = options
+                    .get(sel)
+                    .cloned()
+                    .unwrap_or_else(|| "<user_input>".into());
                 screen.confirm_selected = None;
                 screen.question_labels.clear();
                 app.running = false;
@@ -124,7 +166,6 @@ pub(super) fn handle_confirm_mode(
                 }
             }
             KeyCode::Char(c) if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT => {
-                app.pending_question = None;
                 screen.confirm_selected = None;
                 screen.question_labels.clear();
                 screen.input_focused = true;
@@ -169,20 +210,26 @@ pub(super) fn handle_confirm_mode(
                         return;
                     }
                     let msg = format!("User chose to skip this command: {cmd}");
+                    app.record_terminal(HistoryEvent::tool(cmd));
                     push_tool_result_to_llm(app, "Tool result:", &msg);
                     let ev = Event::ToolResult {
-                        exit_code: 0,
+                        exit_code: -1,
                         output: msg,
                     };
                     emit_live_event(screen, &ev);
-                    app.task_events.push(ev);
+                    app.push_task_event(ev);
                     app.needs_agent_executor = true;
                 }
                 2 => {
                     screen.confirm_selected = None;
                     app.pending_confirm_note = false;
                     app.pending_confirm = None;
-                    finish(app, screen, "Task aborted by user".to_string());
+                    app.interrupt_llm_loop_requested = true;
+                    app.running = false;
+                    app.needs_agent_executor = false;
+                    screen.input_focused = true;
+                    screen.emit(&["  任务已取消。".into()]);
+                    screen.refresh();
                 }
                 _ => begin_confirm_note_mode(app, screen, None),
             },
@@ -209,7 +256,9 @@ pub(super) fn handle_note_mode(
             }
 
             let pending_cmd = app.pending_confirm.clone().unwrap_or_default();
+            app.record_terminal(HistoryEvent::user(&note));
             verification::decline_with_note(app);
+            crate::agent::react::close_pending_calls(&mut app.messages, "用户拒绝执行命令");
             app.messages.push(Message::user(format!(
                 "User rejected the pending risky command and added instruction:\n{note}\nPending command was:\n{pending_cmd}"
             )));

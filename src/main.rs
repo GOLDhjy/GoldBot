@@ -3,6 +3,8 @@ mod agent;
 mod cli;
 mod consensus;
 mod memory;
+mod paths;
+mod session;
 mod tools;
 mod types;
 mod ui;
@@ -10,19 +12,19 @@ mod update;
 
 use std::{
     io::{self, IsTerminal},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 
 use agent::{
-    dag::DagResult,
     executor::{
         ShellExecResult, perform_manual_compact, refresh_llm_status,
-        should_run_pending_manual_compact, start_task, sync_context_budget,
+        should_run_pending_manual_compact, sync_context_budget,
     },
     provider::{LlmBackend, Message, build_http_client},
     react::{build_system_prompt, build_workspace_context, find_nearest_agents_md},
     runtime::{AgentRuntime, ClientRun},
+    sub_agent::SubAgents,
 };
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
@@ -30,11 +32,11 @@ use crossterm::{
     style::Print,
     terminal::{disable_raw_mode, enable_raw_mode},
 };
-use memory::Session;
-use memory::project::init_workspace;
+use memory::project::ProjectStore;
+use session::{Session, SessionManager};
 use tools::command::{Command as UserCommand, discover_commands};
 use tools::skills::{Skill, discover_skills, skills_system_prompt};
-use types::{AssistMode, Event, InputQueue, Mode};
+use types::{AssistMode, Event, InputQueue, Mode, SessionSettings};
 use ui::ge::drain_ge_events;
 use ui::input::handle_terminal_events;
 use ui::screen::{Screen, format_mcp_status_line, format_skills_status_line};
@@ -44,14 +46,17 @@ pub(crate) const MAX_COMPACTION_SUMMARY_ITEMS: usize = 8;
 
 // ── App ───────────────────────────────────────────────────────────────────────
 pub(crate) struct App {
+    /// 当前工作区会话。不同入口只持有各自的运行时和展示状态。
+    pub session: Session,
+    pub project: ProjectStore,
+    pub external: bool,
     /// 外部客户端使用独立事件流和取消信号，不读写终端。
     pub client_run: Option<ClientRun>,
     /// 发给 LLM 的协议级对话轨迹。
     /// 这里保存用户/assistant 原始消息，以及 synthetic 的 tool result 回灌消息。
     pub messages: Vec<Message>,
     pub task: String,
-    pub steps_taken: usize,
-    pub invalid_responses: usize,
+    pub(crate) engine: agent::engine::ReactEngine,
     pub file_edits: tools::file_edits::FileEdits,
     pub verification: agent::verification::Verification,
     /// 只有用户显式传入 -y 才允许无交互执行项目自定义验证命令。
@@ -70,18 +75,9 @@ pub(crate) struct App {
     pub shell_task_running: bool,
     pub shell_exec_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ShellExecResult>>,
     pub web_search_pending: bool,
-    pub dag_task_running: bool,
-    pub dag_result_rx: Option<tokio::sync::oneshot::Receiver<anyhow::Result<DagResult>>>,
-    pub dag_progress_rx: Option<tokio::sync::mpsc::UnboundedReceiver<agent::dag::NodeProgress>>,
-    pub dag_cancel_flag: Arc<AtomicBool>,
-    /// `task_events` 中 DAG 树 ToolCall 事件的索引，用于原地刷新展示。
-    pub dag_tree_event_idx: Option<usize>,
-    /// node_id -> (success, elapsed_secs)
-    pub dag_node_done: std::collections::HashMap<String, (bool, f64)>,
-    /// Snapshot of graph nodes for tree rebuilding on progress updates
-    pub dag_graph_nodes: Vec<crate::agent::sub_agent::TaskNode>,
-    /// Snapshot of output_nodes for tree rebuilding
-    pub dag_output_nodes: Vec<String>,
+    pub subagents: SubAgents,
+    /// 当前轮次的工具和子任务只观察该会话的取消信号。
+    pub turn_cancel: session::TurnCancel,
     /// User pressed Esc to stop the active LLM loop; run_loop should abort the in-flight worker.
     pub interrupt_llm_loop_requested: bool,
     /// Next normal user input should be sent as an in-conversation interjection, not a new task.
@@ -89,6 +85,8 @@ pub(crate) struct App {
     pub running: bool,
     pub quit: bool,
     pub pending_confirm: Option<String>,
+    /// 等待本地用户批准的 MCP 启动配置，仅保存在内存中。
+    pub pending_mcp: Option<serde_json::Value>,
     pub pending_confirm_note: bool,
     /// 当前阶段摘要。
     /// 可由 LLM 的 `phase` 工具显式设置，也可由运行时自动生成用于中间进度展示。
@@ -112,8 +110,9 @@ pub(crate) struct App {
     pub mcp_discovery_rx:
         Option<std::sync::mpsc::Receiver<(crate::tools::mcp::McpRegistry, Vec<String>)>>,
     pub skills: Vec<Skill>,
-    /// Base system prompt = SYSTEM_PROMPT + skills section.
-    /// Used as the foundation when rebuilding the full prompt after MCP discovery.
+    /// 工具定义独立于提示词，在工作区或后端变化时刷新。
+    pub llm_tools: Arc<[serde_json::Value]>,
+    /// 基础提示词包含当前可用的技能列表。
     pub base_prompt: String,
     pub mode: Mode,
     pub assist_mode: AssistMode,
@@ -148,16 +147,16 @@ pub(crate) struct App {
     // ── /Session picker ────────────────────────────────────────────────────────
     /// Session IDs shown in the /Session picker (None = picker not active).
     pub pending_session_list: Option<Vec<String>>,
+    pub pending_session_delete: bool,
+    pub previous_effort: Option<&'static str>,
 
     pub total_usage: crate::agent::provider::Usage,
-    pub prompt_token_scale: f32,
-    pub recent_completion_tokens_ema: u32,
-    /// HTTP client shared with SubAgent DAG executor
+    /// 主代理和所有子代理共享 HTTP 连接池。
     pub http_client: Option<reqwest::Client>,
     /// 用户通过 /compact 命令请求手动压缩
     pub pending_manual_compact: bool,
     /// 当前任务内已加载的 skill 完整内容列表。
-    /// 在 start_task 时清空，每次 load_skill 时追加，
+    /// 新任务开始时清空，每次成功加载技能时追加，
     /// 派发 Sub-Agent 时注入到子代理初始上下文，确保 skill 上下文不丢失。
     pub active_skill_contents: Vec<String>,
 }
@@ -228,59 +227,59 @@ pub(crate) struct AtFilePickerState {
     pub chunks: Vec<AtFileChunk>,
 }
 
+fn terminal_workspace() -> anyhow::Result<std::path::PathBuf> {
+    let cwd = std::env::current_dir()?;
+    let root = std::env::var_os("GOLDBOT_WORKSPACE").map_or(cwd.clone(), |path| cwd.join(path));
+    Ok(session::workspace(&root)?)
+}
+
 impl App {
+    #[cfg(test)]
     fn new() -> Self {
-        let backend = LlmBackend::from_env();
+        Self::terminal(terminal_workspace().unwrap(), SessionManager::default()).unwrap()
+    }
+
+    fn terminal(workspace: std::path::PathBuf, manager: SessionManager) -> session::Result<Self> {
+        let mut settings = SessionSettings::defaults();
+        settings.mode = AssistMode::default();
         let (mut mcp_registry, mcp_warnings) = crate::tools::mcp::McpRegistry::from_env();
-        mcp_registry.inject_builtin_for_backend(backend.backend_label());
+        mcp_registry.inject_builtin_for_backend(settings.backend.backend_label());
         for warning in mcp_warnings {
             eprintln!("[mcp] {warning}");
         }
         let skills = discover_skills();
-        // Determine workspace: GOLDBOT_WORKSPACE env var, or current directory.
-        let workspace = std::env::var("GOLDBOT_WORKSPACE")
-            .ok()
-            .and_then(|p| {
-                std::fs::canonicalize(&p)
-                    .ok()
-                    .or_else(|| Some(std::path::PathBuf::from(p)))
-            })
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-        // chdir into workspace so all shell commands run relative to it.
-        let _ = std::env::set_current_dir(&workspace);
-
-        // Initialise process-level workspace state before any stores are used.
-        init_workspace(workspace.clone());
-        Session::current().cleanup_old_sessions();
-        let mut app = Self::for_workspace(workspace, backend, skills, mcp_registry, None);
-        app.rebuild_system_message();
-        app
+        let session = manager.draft(workspace, settings)?;
+        Self::for_session(session, skills, mcp_registry, false)
     }
 
-    fn for_workspace(
-        workspace: std::path::PathBuf,
-        backend: LlmBackend,
+    fn for_session(
+        session: Session,
         skills: Vec<Skill>,
         mcp_registry: tools::mcp::McpRegistry,
-        client_mode: Option<AssistMode>,
-    ) -> Self {
+        external: bool,
+    ) -> session::Result<Self> {
+        let workspace = session.cwd().to_owned();
+        let project = ProjectStore::new(session.manager.data_dir(), &workspace);
+        let SessionSettings { backend, mode } = session.settings();
+        let thinking = backend.thought_level() != Some("off");
         let skills_section = skills_system_prompt(&skills);
-        let mut base_prompt = if client_mode.is_some() {
+        let mut base_prompt = if external {
             agent::react::build_client_system_prompt()
         } else {
             build_system_prompt()
         };
         base_prompt.push_str(&skills_section);
 
-        Self {
+        let mut app = Self {
+            session,
+            project,
+            external,
             client_run: None,
             // 先预留系统消息，入口确定工作区的读取范围后再加载项目指令。
             messages: vec![Message::system(String::new())],
 
             task: String::new(),
-            steps_taken: 0,
-            invalid_responses: 0,
+            engine: Default::default(),
             file_edits: Default::default(),
             verification: Default::default(),
             explicit_yes: false,
@@ -295,26 +294,21 @@ impl App {
             shell_task_running: false,
             shell_exec_rx: None,
             web_search_pending: false,
-            dag_task_running: false,
-            dag_result_rx: None,
-            dag_progress_rx: None,
-            dag_cancel_flag: Arc::new(AtomicBool::new(false)),
-            dag_tree_event_idx: None,
-            dag_node_done: std::collections::HashMap::new(),
-            dag_graph_nodes: Vec::new(),
-            dag_output_nodes: Vec::new(),
+            subagents: SubAgents::default(),
+            turn_cancel: session::TurnCancel::default(),
             interrupt_llm_loop_requested: false,
             interjection_mode: false,
             running: false,
             quit: false,
             pending_confirm: None,
+            pending_mcp: None,
 
             pending_confirm_note: false,
             current_phase_summary: None,
             task_events: Vec::new(),
             final_summary: None,
             task_collapsed: false,
-            show_thinking: true,
+            show_thinking: thinking,
             paste_counter: 0,
             paste_chunks: Vec::new(),
             pending_question: None,
@@ -325,8 +319,9 @@ impl App {
             mcp_discovery_rx: None,
             skills,
             base_prompt,
+            llm_tools: Arc::default(),
             mode: Mode::Normal,
-            assist_mode: client_mode.unwrap_or_default(),
+            assist_mode: mode,
             workspace,
             ge_agent: None,
             todo_items: Vec::new(),
@@ -342,21 +337,47 @@ impl App {
             cmd_picker: CmdPickerState::default(),
             model_picker: ModelPickerState::default(),
             pending_session_list: None,
+            pending_session_delete: false,
+            previous_effort: None,
             total_usage: Default::default(),
-            prompt_token_scale: 1.0,
-            recent_completion_tokens_ema: 0,
             http_client: None,
             pending_manual_compact: false,
             active_skill_contents: Vec::new(),
+        };
+        app.restore_context()?;
+        Ok(app)
+    }
+    pub(crate) fn refresh_model_tools(&mut self) {
+        self.mcp_registry
+            .inject_builtin_for_backend(self.backend.backend_label());
+        self.rebuild_system_message();
+        self.mcp_discovery_rx = None;
+        if self.http_client.is_some() {
+            self.discover_model_tools();
         }
     }
-    /// Rebuild messages[0] (system prompt) with the latest base_prompt + MCP tools + workspace context.
+
+    fn discover_model_tools(&mut self) {
+        if self.mcp_registry.has_servers() {
+            let registry = self.mcp_registry.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(registry.run_discovery());
+            });
+            self.mcp_discovery_rx = Some(rx);
+        }
+    }
+
+    /// 同步模型可用的工具和工作区上下文。
     pub(crate) fn rebuild_system_message(&mut self) {
-        let system = self.mcp_registry.augment_system_prompt(&self.base_prompt);
-        let context = if self.client_run.is_some() {
+        let tools = agent::react::model_tools(self.external, &self.mcp_registry);
+        self.engine.set_tools(&tools);
+        self.llm_tools = tools.into();
+        let system = &self.base_prompt;
+        let context = if self.external {
             agent::react::build_client_context(&self.workspace, self.assist_mode)
         } else {
-            build_workspace_context(&self.workspace, self.assist_mode)
+            build_workspace_context(&self.workspace, self.assist_mode, &self.project)
         };
         if let Some(msg) = self.messages.first_mut() {
             msg.content = format!("{system}\n\n{context}");
@@ -390,7 +411,7 @@ impl App {
 fn configured_http_client() -> anyhow::Result<reqwest::Client> {
     // 在初始化模型及 HTTP 客户端之前读取用户配置。
     cli::ensure_dot_env();
-    let _ = dotenvy::from_path(crate::tools::mcp::goldbot_home_dir().join(".env"));
+    let _ = dotenvy::from_path(crate::paths::data_dir().join(".env"));
     build_http_client()
 }
 
@@ -423,11 +444,23 @@ async fn main() -> anyhow::Result<()> {
     // 清理上次自更新遗留的备份文件（Windows 上运行中的 exe 无法立即删除）。
     update::cleanup_stale_backup();
 
-    let (cli_prompt, cli_yes, cli_use_memory) = cli::parse_cli_args();
-    let headless = cli_prompt.is_some();
+    let options = cli::parse_cli_args()?;
+    let headless = options.prompt.is_some() || std::env::var("GOLDBOT_TASK").is_ok();
 
+    if options.list_sessions {
+        // 查询不要求模型密钥，也不创建模板、启动 MCP 或切换进程目录。
+        let _ = dotenvy::from_path(crate::paths::data_dir().join(".env"));
+        ui::session::list(&SessionManager::default(), &terminal_workspace()?);
+        return Ok(());
+    }
     let http_client = configured_http_client()?;
-    let mut app = App::new();
+    let workspace = terminal_workspace()?;
+    let manager = SessionManager::default();
+    std::env::set_current_dir(&workspace)?;
+    let mut app = App::terminal(workspace, manager)?;
+    if let Some(id) = &options.session {
+        ui::session::open(&mut app, id)?;
+    }
     app.http_client = Some(http_client.clone());
 
     if !headless {
@@ -437,11 +470,13 @@ async fn main() -> anyhow::Result<()> {
     let mut screen = if headless {
         Screen::new_headless()?
     } else {
-        Screen::new()?
+        Screen::new(&app.session)?
     };
-    screen.workspace = app.workspace.to_string_lossy().replace('\\', "/");
     screen.assist_mode = app.assist_mode;
     sync_context_budget(&app, &mut screen);
+    if options.session.is_some() && !headless {
+        ui::session::replay(&app, &mut screen)?;
+    }
 
     // 显示已读入上下文的 AGENTS.md
     if find_nearest_agents_md(&app.workspace).is_some() {
@@ -462,17 +497,17 @@ async fn main() -> anyhow::Result<()> {
     app.user_commands = discover_commands();
 
     // Start MCP discovery in background; results arrive via channel in run_loop.
-    if app.mcp_registry.has_servers() {
-        let registry = app.mcp_registry.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(registry.run_discovery());
-        });
-        app.mcp_discovery_rx = Some(rx);
-    }
+    app.discover_model_tools();
 
-    app.use_memory = cli_use_memory;
-    let run_result = run_loop(&mut app, &mut screen, http_client, cli_prompt, cli_yes).await;
+    app.use_memory = options.use_memory;
+    let run_result = run_loop(
+        &mut app,
+        &mut screen,
+        http_client,
+        options.prompt,
+        options.yes,
+    )
+    .await;
 
     if !headless {
         let _ = execute!(io::stdout(), DisableBracketedPaste);
@@ -505,20 +540,21 @@ async fn run_loop(
     app.explicit_yes = yolo_mode;
     // -y / --yes 直接进入 Yolo 模式，自动执行非 Block 命令。
     if yolo_mode {
-        app.assist_mode = AssistMode::Yolo;
-        app.rebuild_system_message();
-        screen.assist_mode = app.assist_mode;
+        app.change_settings(screen, |settings| {
+            settings.mode = AssistMode::Yolo;
+            Ok(())
+        })?;
     }
     if let Some(task) = startup_task {
         app.headless = true;
-        start_task(app, screen, task);
+        app.submit_text(screen, task)?;
     }
 
     let mut runtime = AgentRuntime::new();
     let mut last_spinner_refresh = std::time::Instant::now();
 
     loop {
-        // 动态检查能用的mcp加入系统提示，并显示当前可用的mcp工具状态
+        // 更新模型可用的 MCP 函数并显示服务状态
         let mcp_result = app
             .mcp_discovery_rx
             .as_ref()
@@ -531,7 +567,6 @@ async fn run_loop(
                 )]);
             }
             app.mcp_registry = registry;
-            // Rebuild system prompt now that tools are known.
             app.rebuild_system_message();
             // Display result below the banner.
             let status = app.mcp_registry.startup_status();
@@ -562,25 +597,20 @@ async fn run_loop(
             app.pending_manual_compact = false;
         }
 
-        // Consume queued user messages as interjections before the next LLM call
+        // 只在没有工具等待回执时消费排队消息。版本冲突保留终端，用户可以重新打开会话。
         if app.running
             && app.pending_confirm.is_none()
+            && app.pending_mcp.is_none()
             && !app.llm_calling
             && !app.shell_task_running
-            && !app.message_queue.is_empty()
+            && !app.subagents.busy()
             && !app.needs_agent_executor
+            && let Some(msg) = app.dequeue_message(screen)
+            && let Err(error) = app.submit_interjection(screen, &msg)
         {
-            if let Some(msg) = app.dequeue_message(screen) {
-                let wrapped = agent::react::build_interjection_user_message(&msg);
-                app.messages.push(agent::provider::Message::user(wrapped));
-                let ev = Event::UserTask { text: msg };
-                ui::format::emit_live_event(screen, &ev);
-                app.task_events.push(ev);
-            }
-            agent::executor::sync_context_budget(app, screen);
-            app.needs_agent_executor = true;
-            screen.status = "Interjection sent. Continuing...".to_string();
-            screen.refresh();
+            app.running = false;
+            app.report_session_error(screen, &error);
+            screen.emit(&[format!("未发送的补充信息：{msg}")]);
         }
 
         runtime.advance(app, screen, &http_client).await;
@@ -608,7 +638,7 @@ async fn run_loop(
                 .unwrap_or_default()
                 .is_empty()
             {
-                let log_path = crate::tools::mcp::goldbot_home_dir().join("llm_context.log");
+                let log_path = crate::paths::data_dir().join("llm_context.log");
                 let _ = std::fs::remove_file(&log_path);
             }
             break;
@@ -617,112 +647,4 @@ async fn run_loop(
     }
 
     Ok(())
-}
-
-// ── Utilities ─────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use crate::App;
-    use crate::agent::executor::{
-        parse_retryable_http_status, retry_delay_for_attempt, should_retry_llm_error,
-        should_run_pending_manual_compact,
-    };
-    use std::time::Duration;
-
-    #[test]
-    fn retries_server_errors_before_streaming() {
-        assert!(should_retry_llm_error(
-            "API error 500 Internal Server Error: boom",
-            false,
-        ));
-        assert!(should_retry_llm_error(
-            "API error 503 Service Unavailable: boom",
-            false,
-        ));
-    }
-
-    #[test]
-    fn retries_forbidden_errors() {
-        assert!(should_retry_llm_error(
-            "API error 403 Forbidden: boom",
-            false,
-        ));
-        // 已经开始流式输出后不重试，403 也不例外
-        assert!(!should_retry_llm_error(
-            "API error 403 Forbidden: boom",
-            true,
-        ));
-    }
-
-    #[test]
-    fn retries_rate_limited_errors() {
-        // 多账号中转站场景：429 多为当前上游账号额度用完，重试会路由到其他账号
-        assert!(should_retry_llm_error(
-            "API error 429 Too Many Requests: quota exceeded",
-            false,
-        ));
-        assert!(!should_retry_llm_error(
-            "API error 429 Too Many Requests: quota exceeded",
-            true,
-        ));
-    }
-
-    #[test]
-    fn does_not_retry_client_errors() {
-        assert!(!should_retry_llm_error(
-            "API error 400 Bad Request: boom",
-            false,
-        ));
-        assert!(!should_retry_llm_error(
-            "API error 401 Unauthorized: boom",
-            false,
-        ));
-    }
-
-    #[test]
-    fn does_not_retry_after_streaming_started() {
-        assert!(!should_retry_llm_error("failed reading stream chunk", true,));
-    }
-
-    #[test]
-    fn parses_http_status_from_provider_errors() {
-        assert_eq!(
-            parse_retryable_http_status("API error 502 Bad Gateway: upstream down"),
-            Some(502)
-        );
-        assert_eq!(
-            parse_retryable_http_status("HTTP request failed: timeout"),
-            None
-        );
-    }
-
-    #[test]
-    fn backs_off_between_retries() {
-        assert_eq!(retry_delay_for_attempt(1), Duration::from_millis(500));
-        assert_eq!(retry_delay_for_attempt(2), Duration::from_secs(1));
-        assert_eq!(retry_delay_for_attempt(3), Duration::from_secs(2));
-    }
-
-    #[test]
-    fn pending_manual_compact_waits_until_agent_is_idle() {
-        let mut app = App::new();
-        app.pending_manual_compact = true;
-        assert!(should_run_pending_manual_compact(&app));
-
-        app.llm_calling = true;
-        assert!(!should_run_pending_manual_compact(&app));
-        app.llm_calling = false;
-
-        app.shell_task_running = true;
-        assert!(!should_run_pending_manual_compact(&app));
-        app.shell_task_running = false;
-
-        app.dag_task_running = true;
-        assert!(!should_run_pending_manual_compact(&app));
-        app.dag_task_running = false;
-
-        app.pending_confirm = Some("rm -rf target".to_string());
-        assert!(!should_run_pending_manual_compact(&app));
-    }
 }

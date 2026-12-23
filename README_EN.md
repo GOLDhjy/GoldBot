@@ -10,9 +10,10 @@ A cross-platform TUI Agent built with Rust that automatically plans and executes
 - **Three-Level Safety**: Safe/Confirm/Block, heredoc content is never misidentified
 - **File Diff**: Automatically compares file content before/after command execution, line-numbered red/green highlighting
 - **Real-time TUI**: Streamed thinking process, collapsed by default after completion
-- **Native Deep Thinking**: Tab key toggles API-level `reasoning_content` stream
+- **Background agents** run independently while the parent continues. Press `Ctrl+G` to inspect activity, use ↑/↓ to switch agents and PgUp/PgDn to browse their recent actions.
+- **Thinking levels** can be set per session with `/model`. Tab toggles thinking on supported models.
 - **Auto Context Compaction**: Summarizes old messages when threshold is reached
-- **Persistent Memory**: Short-term (daily) + long-term (auto-extracted preferences), injected into every request
+- **Shared sessions** let you resume a conversation across clients and load project preferences on demand.
 - **MCP Tools**: Auto-discover and expose MCP tools as `mcp_<server>_<tool>`
 - **Web Search** with DeepSeek returns live web sources and snippets
 - **Skills System**: Auto-discovers skills from `~/.goldbot/skills/` and injects them into the system prompt
@@ -20,6 +21,14 @@ A cross-platform TUI Agent built with Rust that automatically plans and executes
 - **Slash Commands**: Type `/` to open the picker for built-in and user-defined commands
 - **GE Golden Experience**: Multi-model collaboration (Claude executes → Codex optimizes → GoldBot validates), auto git commit
 - **Cross-Platform**: macOS/Linux (bash) / Windows (PowerShell)
+
+## Subagents
+
+The parent can use `spawn_agent` to delegate work, `send_message` to add instructions, `list_agents` to check progress, and `wait_agent` to collect a specific result or the next unclaimed one. Use `cancel_agent` to stop one worker and `resume_agent` to continue a finished worker with its context in the same turn.
+
+The main agent can issue several consecutive `spawn_agent` calls in one model response. Each call receives its own `agent_id` in a reply matched by `tool_call_id`. All IDs are available on the next model request, including IDs for queued workers. Call `wait_agent` in a later response to collect one result at a time.
+
+For tasks with known dependencies, use `sub_agent` to run an optional DAG. A node is ready as soon as its prerequisites succeed. Failed prerequisites skip dependent nodes while independent branches continue. Dynamic workers and DAG nodes share four worker slots per turn. Press **Ctrl+G** to inspect the latest 80 activity entries per worker until the next turn. ACP workers have read-only access. See [custom worker identities](#custom-worker-identities) for an example.
 
 ## Installation
 
@@ -63,11 +72,13 @@ goldbot
 | Flag | Description |
 |---|---|
 | `acp` | Run as an [ACP Agent](#acp) over standard input and output |
+| `--list-sessions` | Print IDs, last update times and titles for this workspace without calling a model |
+| `--session <ID>` | Open a saved session in the current workspace, optionally with `-p` |
 | `-p <message>` / `--prompt <message>` | Send an initial chat message on startup without manual input |
 | `-y` / `--yes` | Start in Yolo mode and auto-run all Confirm-level commands (Block-level commands are still rejected) |
 
 ```bash
-# Send a message on startup (Confirm commands still require approval)
+# Send a message on startup
 goldbot -p "clean up large files in the current directory"
 
 # Interactive mode with Yolo mode for Confirm commands
@@ -76,6 +87,24 @@ goldbot -y
 # Fully automated: auto-send message + Yolo mode command execution
 goldbot -p "clean up large files in the current directory" -y
 ```
+
+### Resume a conversation across clients
+
+The TUI, single-prompt CLI and ACP share the same sessions. Use the same workspace and GoldBot data directory in both clients. Open `/Session` in the terminal or use a session ID from the list.
+
+```bash
+goldbot --list-sessions
+goldbot --session SESSION_ID
+goldbot --session SESSION_ID -p "Continue from the last tool result"
+```
+
+Replace `SESSION_ID` with a listed UUID. Use `/status` to see the active ID. From ACP, call `session/list` with the workspace path and open that ID with `session/load`. Reload a stale session before continuing. Different sessions can run concurrently. Each session supports one active turn across all processes.
+
+Plan mode still limits the agent to read-only analysis inside the workspace after you switch clients. To make changes, switch to Agent with Shift+Tab in the terminal or use the mode selector in the editor. The model cannot leave Plan mode or enable Yolo on its own.
+
+Models, thinking levels, modes, unanswered questions and tool results survive reloads. Loading replays history without running tools again. Each client rebuilds the system prompt and tools and starts with fresh approvals and undo state. Terminal Yolo permissions expire when the session closes. The saved mode is `agent`. Switching providers sends the current context to the selected provider on the next request.
+
+Plaintext JSON files under `~/.goldbot/sessions/` or `$GOLDBOT_MEMORY_DIR/sessions/` can contain prompts, tool arguments, file contents and diffs. GoldBot imports older ACP JSON and project Markdown on first open and keeps the originals. Legacy Markdown appears only in workspace-specific lists. Information missing from the original files cannot be recovered. See the [session architecture guide](docs/session.md) in Chinese.
 
 ### ACP
 
@@ -144,7 +173,7 @@ The model list uses providers with locally configured keys. Manage credentials, 
 - GoldBot supports text, resource links, streamed replies, plans, tool status, file diffs and cancellation. Links are references and are never downloaded automatically. File tools use on-disk content, so save editor buffers before asking GoldBot to read them.
 - Plan mode allows read-only analysis. In Agent mode, file edits, shell commands, project checks, web searches, memory writes and MCP tool calls each require approval. Blocked commands remain unavailable. Subagents can only perform read-only analysis.
 - The client supplies an absolute workspace path as `cwd`. Native file tools stay within that workspace. Review commands and MCP servers carefully because they run with your local user permissions. GoldBot starts only client-supplied stdio MCP servers for tool discovery when opening a session. Use absolute executable paths.
-- Sessions run independently with one active turn per session. Clients can list, load and close sessions. Closing keeps history and loading never reruns tools. History is stored as plain JSON under `~/.goldbot/acp/sessions/` or `$GOLDBOT_MEMORY_DIR/acp/sessions/`. Protect these files as they may contain prompts, tool inputs and outputs, and file diffs.
+- `session/close` cancels active work and retains history. `session/delete` removes an idle session from the list and keeps a local archive. Repeating a delete is safe. Permanent removal also requires clearing the local `.deleted` archive and any legacy originals.
 
 ### Keyboard Shortcuts
 
@@ -152,7 +181,7 @@ The model list uses providers with locally configured keys. Manage credentials, 
 |---|---|---|
 | `Ctrl+C` | Anywhere | Exit |
 | `Ctrl+D` | After task completes | Collapse/expand details |
-| `Tab` | Outside menu | Toggle deep thinking ON/OFF |
+| `Tab` | Outside menu | Toggle thinking on supported models. Otherwise, toggle only the terminal preview |
 | `Shift+Tab` | Outside menu | Cycle assist mode (agent / Yolo / plan) |
 | `@` | Empty input box | Open file attachment picker |
 | `/` | Empty input box | Open slash command picker |
@@ -220,15 +249,19 @@ Type `/` in an empty input box to open the command picker. Type to filter, `↑/
 | Command | Description |
 |---|---|
 | `/help` | Show keyboard shortcuts and available commands |
-| `/clear` | Clear conversation history and start fresh |
-| `/compact` | Immediately truncate context, keeping the last 18 messages |
+| `/Session` | Browse and resume sessions for the current workspace |
+| `/new` | Start a new session and keep the previous one |
+| `/clear` | Reset model context and pending questions while keeping the ID, settings and transcript |
+| `/compact` | Summarize earlier context and save recent messages while retaining the full transcript |
+| `/delete-session` | Confirm archival of the current session and start a new one |
 | `/undo` | Preview and undo the current task's native file edits |
-| `/memory` | View current long-term and short-term memory |
+| `/memory` | View recent project notes |
+| `/nomemory` | Toggle project memory for future tasks |
 | `/thinking` | Toggle native Thinking mode (same as Tab) |
-| `/model` | Select the LLM backend, model, and supported thinking effort |
+| `/model` | Choose a provider, model and supported thinking level for this session |
 | `/skills` | List all discovered Skills |
 | `/mcp` | List all registered MCP tools and their status |
-| `/status` | Show workspace, model, Thinking state, and other config |
+| `/status` | Show workspace, session ID, model and thinking state |
 
 ### User-Defined Commands
 
@@ -294,7 +327,9 @@ Default config path: `~/.goldbot/mcp_servers.json` — compatible with OpenCode 
 
 You can also override with the `GOLDBOT_MCP_SERVERS` environment variable (same JSON format).
 
-On startup, GoldBot runs `tools/list` to discover tools and exposes them as `mcp_<server>_<tool>`.
+In the terminal, `create_mcp` displays the startup command and asks before saving or replacing a server configuration. Automatic approval requires an explicit `-y` flag and active Yolo mode. Headless runs decline requests without approval. Plan mode and ACP sessions cannot save server configurations.
+
+On startup, GoldBot runs `tools/list` to discover tools and registers the input schemas for up to 64 MCP tools in the `tools` array as `mcp_<server>_<tool>`.
 
 ### Config Fields
 
@@ -310,7 +345,7 @@ On startup, GoldBot runs `tools/list` to discover tools and exposes them as `mcp
 
 - `Failed to load MCP tools...`: verify the command array runs locally and the server supports stdio MCP
 - `unknown MCP tool`: restart and check `enabled` and dependency installation
-- Argument errors: `<arguments>` must be a JSON object, not an array or plain text
+- Argument errors: `function.arguments` must be a JSON string that decodes to an object matching the tool schema.
 
 ## Skills
 
@@ -369,21 +404,43 @@ Without `LLM_PROVIDER`, detection checks Kimi first. If no Kimi key is present, 
 
 ## Technical Details
 
+### Native tool calls
+
+GoldBot sends tool descriptions and JSON Schema parameters in the Chat Completions `tools` array. Custom gateways need to preserve streamed `delta.tool_calls` entries, including their indices, IDs and argument fragments.
+
+GoldBot validates each batch before running it. The main agent may send progress updates followed by one blocking operation or a series of `spawn_agent` calls. After the first `spawn_agent`, any other tool invalidates the entire batch. Each `assistant.tool_calls` entry receives a `role: "tool"` reply with the matching `tool_call_id`. A reply with content alone completes the task. Code and XML or JSON examples in that text never trigger tools. Older sessions remain readable.
+
 ### ReAct Flow
 
 ```text
-User input → start_task() → LLM call → process_llm_result()
-
-  ├─ shell      → execute_command()
-  │     ├─ Safe    → Execute directly, capture before/after diff
-  │     ├─ Confirm → Show confirmation menu
-  │     └─ Block   → Show blocked command, return error to LLM
-  ├─ web_search → DeepSeek → return web sources and snippets, continue loop
-  ├─ plan       → Render markdown plan
-  ├─ question   → Show option menu, wait for user answer
-  ├─ mcp_*      → Call MCP server
-  └─ final      → Save memory → collapse display → done
+Main agent or worker → Check context budget → ModelRequest::send
+                                              ↓
+                                     ReactEngine::advance
+                                     ├─ Invalid response → Retry up to twice
+                                     ├─ Tool call → Check permissions → Run → Record result → Next step
+                                     └─ Final answer → Verify or report to parent
 ```
+
+Main and child agents share the [ReAct engine](src/agent/engine.rs), [base prompt and project rules](src/agent/react/prompt.rs), context compaction and [built-in tool dispatcher](src/agent/dispatch.rs). Each agent tracks its own conversation, step count, retry budget and file read versions. The main agent handles approvals and verification. Workers handle incoming messages, cancellation and timeouts.
+
+### Custom worker identities
+
+For example, the main agent can pass the following arguments to `spawn_agent`.
+
+```json
+{
+  "name": "Cancellation reviewer",
+  "description": "Check whether commands outlive cancellation",
+  "instructions": "Trace each cancellation signal and cite file paths and line numbers.",
+  "prompt": "Review cancellation in src/agent/ and identify missing tests."
+}
+```
+
+If the call returns `{"agent_id": 3}`, pass `{"agent_id": 3}` to `wait_agent` in a separate call. The result includes `agent_id`, `status` and `output`.
+
+Workers receive a self-contained assignment and applicable `AGENTS.md` instructions. The parent conversation stays private. Each DAG node uses `task` for the assignment and accepts the same optional `name`, `instructions` and `template` fields. To reuse project instructions from `.goldbot/agents/review.md`, explicitly pass `"template": "review"`. The file must contain nonempty UTF-8 Markdown up to 64 KiB. A worker name alone never loads a file.
+
+Legacy `role` is an alias for `name`. DAG nodes also accept `system_prompt` as an alias for `instructions`. Supply each field once. Old names no longer supply built-in instructions. Identity settings never grant permissions. Workers cannot delegate. ACP and plan-mode workers are restricted to `read`, `search`, `glob` and `skill`.
 
 ### Safety Assessment
 
@@ -397,10 +454,11 @@ Heredoc body content is never evaluated — only the outer command is assessed.
 
 ### Memory
 
-- **Short-term**: `~/.goldbot/memory/YYYY-MM-DD.md` — daily log
-- **Long-term**: `~/.goldbot/MEMORY.md` — preferences and rules, auto-deduplicated
-- **Injection**: loaded once at startup — last 30 long-term entries + 2 days of short-term memory, embedded into the System Prompt
-- **Compaction**: when messages exceed 48, older ones are summarized, keeping the last 18
+**Session history** is saved by ID for [cross-client use](#resume-a-conversation-across-clients). GoldBot keeps old sessions at startup. Clearing context or archiving a session leaves project memory in place.
+
+**Project memory** lives in `memory/<project-key>/MEMORY.md` under your data directory. Sessions in the same workspace share these notes. The `memory` tool removes duplicates and limits each note to 120 characters. Enable `-M` or use `/nomemory` in the terminal to prepend up to five relevant notes to a new task. Use `/memory` to view recent notes.
+
+**Compaction** runs when the token budget is low or when you request `/compact`. It summarizes older messages and keeps each tool call batch together with its results. The transcript remains available for replay.
 
 ### Project Structure
 
@@ -408,10 +466,21 @@ Heredoc body content is never evaluated — only the outer command is assessed.
 src/
 ├── main.rs              # Entry point + event loop + App state
 ├── types.rs             # Core type definitions
+├── paths.rs             # Shared data directory and display paths
+├── session/             # Lifecycle, settings, history, context and storage
+├── acp/                 # ACP requests, events and approvals
 ├── agent/
-│   ├── react.rs         # System prompt + XML response parsing
-│   ├── executor.rs      # start_task → process → execute → finish
-│   └── provider.rs      # LLM HTTP + SSE streaming
+│   ├── turn.rs          # Shared turn submission and completion
+│   ├── engine.rs        # Shared ReAct steps and model retries
+│   ├── context.rs       # Token budget and message compaction
+│   ├── dispatch.rs      # Tool permissions and execution
+│   ├── react.rs         # Tool calls and matching replies
+│   ├── react/prompt.rs  # Shared prompt rules and worker identities
+│   ├── protocol.rs      # Function schemas and JSON argument validation
+│   ├── executor.rs      # Main agent events, approvals and verification
+│   ├── sub_agent/       # Worker management, execution and activity
+│   ├── dag.rs           # Optional dependency scheduling
+│   └── LLMProvider/     # Chat Completions HTTP and SSE streaming
 ├── tools/
 │   ├── shell.rs         # Command execution, classification, diff capture
 │   ├── safety.rs        # Risk assessment (Safe/Confirm/Block)
@@ -420,12 +489,12 @@ src/
 │   ├── skills.rs        # Skills loading
 │   └── command.rs       # Slash command definitions and discovery
 ├── memory/
-│   ├── store.rs         # Memory read/write
-│   └── compactor.rs     # Context compaction
+│   └── project.rs       # Workspace notes and retrieval
 ├── ui/
 │   ├── screen.rs        # TUI screen management
 │   ├── format.rs        # Event formatting and diff highlighting
-│   ├── input.rs         # Keyboard and paste handling
+│   ├── session.rs       # Terminal session selection and replay
+│   ├── input/           # Keyboard and paste handling
 │   └── ge.rs            # GE mode UI
 └── consensus/
     ├── engine.rs        # GE engine: state machine, pipeline orchestration

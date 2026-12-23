@@ -75,9 +75,7 @@ pub fn search_files(
                 use ignore::WalkState;
 
                 if truncated.load(Ordering::Relaxed)
-                    || cancel.map_or_else(crate::tools::shell::is_cancel_requested, |flag| {
-                        flag.load(Ordering::Relaxed)
-                    })
+                    || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
                     || Instant::now() >= deadline
                 {
                     return WalkState::Quit;

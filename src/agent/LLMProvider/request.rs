@@ -1,0 +1,229 @@
+//! 所有 Chat Completions 后端共用的消息和工具协议。各后端只指定自己的生成参数。
+
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{LlmBackend, Message, Provider, Role, deepseek, glm, kimi, mimo, minimax};
+
+#[derive(Serialize)]
+pub(super) struct ThinkingParam {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+}
+
+impl ThinkingParam {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            kind: if enabled { "enabled" } else { "disabled" },
+        }
+    }
+}
+
+#[derive(Serialize, Default)]
+pub(super) struct GenerationParams {
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingParam>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_split: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+}
+
+#[derive(Serialize)]
+struct ApiMessage<'a> {
+    #[serde(flatten)]
+    message: &'a Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_details: Option<&'a [Value]>,
+}
+
+#[derive(Serialize)]
+pub(super) struct ApiRequest<'a> {
+    #[serde(flatten)]
+    params: GenerationParams,
+    messages: Vec<ApiMessage<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [Value]>,
+    stream: bool,
+}
+
+impl<'a> ApiRequest<'a> {
+    pub fn new(
+        backend: &LlmBackend,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        show_thinking: bool,
+    ) -> Self {
+        let thinking = backend.request_thinking(show_thinking);
+        let provider = backend.provider;
+        let model = &backend.model;
+        let params = match provider {
+            Provider::Glm => glm::request_params(model, thinking),
+            Provider::DeepSeek => deepseek::request_params(model, thinking),
+            Provider::Kimi => kimi::request_params(model, thinking),
+            Provider::Mimo => mimo::request_params(model, thinking),
+            Provider::MiniMax => minimax::request_params(model),
+        };
+        let replay =
+            !tools.is_empty() && params.thinking.as_ref().is_none_or(|p| p.kind == "enabled");
+        let messages = messages
+            .iter()
+            .map(|message| {
+                let assistant = replay && message.role == Role::Assistant;
+                let reasoning = &message.reasoning;
+                let same_provider = assistant && reasoning.provider == Some(provider);
+                // DeepSeek 思考模式带工具时要求每条助手消息都有此字段。旧快照没有思考数据。
+                let reasoning_content = if same_provider && !reasoning.content.is_empty() {
+                    Some(reasoning.content.as_str())
+                } else if assistant && provider == Provider::DeepSeek {
+                    Some("")
+                } else {
+                    None
+                };
+                ApiMessage {
+                    message,
+                    reasoning_content,
+                    reasoning_details: (same_provider && !reasoning.details.is_empty())
+                        .then_some(reasoning.details.as_slice()),
+                }
+            })
+            .collect();
+        Self {
+            params,
+            messages,
+            tools: (!tools.is_empty()).then_some(tools),
+            stream: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::agent::provider::{BACKEND_PRESETS, ENV_LOCK, ToolCall};
+
+    fn tools() -> [Value; 1] {
+        [json!({"type": "function", "function": {
+            "name": "glob",
+            "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}}
+        }})]
+    }
+
+    fn call_message() -> Message {
+        let mut message = Message::assistant("");
+        message
+            .tool_calls
+            .push(ToolCall::new("call_1", "glob", r#"{"pattern":"*.rs"}"#));
+        message
+    }
+
+    #[test]
+    fn backends_share_function_calls_and_omit_tools_for_summaries() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let tools = tools();
+        let messages = [
+            Message::system("rules"),
+            Message::user("find"),
+            call_message(),
+            Message::tool("call_1", "main.rs"),
+        ];
+        for &(label, models) in BACKEND_PRESETS {
+            let backend = LlmBackend::from_label(label, models[0]).unwrap();
+            let body =
+                serde_json::to_value(ApiRequest::new(&backend, &messages, &tools, false)).unwrap();
+            assert_eq!(body["tools"], json!(tools));
+            assert_eq!(body["stream"], true);
+            assert_eq!(
+                body["messages"][0],
+                json!({"role":"system","content":"rules"})
+            );
+            assert_eq!(body["messages"][1], json!({"role":"user","content":"find"}));
+            assert_eq!(body["messages"][2]["role"], "assistant");
+            assert_eq!(
+                body["messages"][2]["tool_calls"],
+                json!([{
+                    "id":"call_1", "type":"function",
+                    "function":{"name":"glob","arguments":r#"{"pattern":"*.rs"}"#}
+                }])
+            );
+            assert_eq!(
+                body["messages"][3],
+                json!({
+                    "role":"tool","tool_call_id":"call_1","content":"main.rs"
+                })
+            );
+            let summary =
+                serde_json::to_value(ApiRequest::new(&backend, &messages[..2], &[], false))
+                    .unwrap();
+            assert!(summary.get("tools").is_none());
+        }
+    }
+
+    #[test]
+    fn reasoning_is_only_replayed_to_the_originating_backend_and_never_persisted() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let deepseek = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        let glm = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
+        let mut messages = [
+            call_message(),
+            Message::tool("call_1", "main.rs"),
+            Message::assistant("done"),
+        ];
+        for i in [0, 2] {
+            messages[i].reasoning.provider = Some(Provider::DeepSeek);
+            messages[i].reasoning.content = "hidden".into();
+        }
+        let request = |backend: &LlmBackend, tools: &[Value], enabled| {
+            serde_json::to_value(ApiRequest::new(backend, &messages, tools, enabled)).unwrap()
+        };
+        let body = request(&deepseek, &tools(), true);
+        assert_eq!(body["messages"][0]["reasoning_content"], "hidden");
+        assert_eq!(body["messages"][2]["reasoning_content"], "hidden");
+        assert!(
+            !request(&deepseek, &tools(), false)
+                .to_string()
+                .contains("hidden")
+        );
+        assert!(!request(&glm, &tools(), true).to_string().contains("hidden"));
+        assert!(!request(&deepseek, &[], true).to_string().contains("hidden"));
+        assert!(!format!("{messages:?}").contains("hidden"));
+
+        let snapshot = serde_json::to_string(&messages).unwrap();
+        assert!(!snapshot.contains("hidden"));
+        let context = crate::session::SessionContext::capture(&messages, None, "");
+        assert!(context.messages.iter().all(|m| m.reasoning_len() == 0));
+        assert_eq!(serde_json::to_string(&context.messages).unwrap(), snapshot);
+        assert!(messages[0].reasoning_len() > 0);
+        let loaded: Vec<Message> = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(loaded[0].reasoning_len(), 0);
+        assert_eq!(loaded[0].tool_calls[0].id, "call_1");
+        assert_eq!(loaded[1].tool_call_id.as_deref(), Some("call_1"));
+        let body =
+            serde_json::to_value(ApiRequest::new(&deepseek, &loaded, &tools(), true)).unwrap();
+        assert_eq!(body["messages"][0]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn old_message_snapshots_still_round_trip() {
+        let legacy = json!({"role":"assistant","content":"<final>old answer</final>"});
+        let message = serde_json::from_value::<Message>(legacy.clone()).unwrap();
+        assert!(message.tool_calls.is_empty());
+        assert!(message.tool_call_id.is_none());
+        assert_eq!(serde_json::to_value(message).unwrap(), legacy);
+    }
+}

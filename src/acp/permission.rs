@@ -19,7 +19,7 @@ use crate::{
         safety::{RiskLevel, assess_command},
         workspace_path,
     },
-    types::{AssistMode, LlmAction},
+    types::{AgentAction, LlmAction},
 };
 
 pub(super) enum Decision {
@@ -149,10 +149,6 @@ fn prepare(app: &App, action: &mut LlmAction) -> (ToolCall, Decision) {
             call(ToolKind::Other, format!("保存项目记忆：{note}")),
             Decision::Ask,
         ),
-        LlmAction::Task { description, .. } => (
-            call(ToolKind::Other, format!("只读子任务：{description}")),
-            Decision::Allow,
-        ),
         LlmAction::SubAgent { graph } => (
             call(
                 ToolKind::Other,
@@ -160,6 +156,23 @@ fn prepare(app: &App, action: &mut LlmAction) -> (ToolCall, Decision) {
             ),
             Decision::Allow,
         ),
+        LlmAction::Agent(action) => {
+            // ACP 子代理继承只读限制，管理操作仅作用于本轮的子代理。
+            let title = match action {
+                AgentAction::Spawn {
+                    description,
+                    identity,
+                    ..
+                } => format!("启动只读子任务 · {}", identity.title(description)),
+                AgentAction::Send { agent_id, .. } => format!("向子任务 #{agent_id} 发送消息"),
+                AgentAction::Resume { agent_id, .. } => format!("继续只读子任务 #{agent_id}"),
+                AgentAction::List => "查看子任务状态".into(),
+                AgentAction::Wait { agent_id: Some(id) } => format!("等待子任务 #{id}"),
+                AgentAction::Wait { agent_id: None } => "等待任一子任务".into(),
+                AgentAction::Cancel { agent_id } => format!("取消子任务 #{agent_id}"),
+            };
+            (call(ToolKind::Other, title), Decision::Allow)
+        }
         _ => (
             call(ToolKind::Other, "不支持的操作".into()),
             Decision::Deny("此操作在 ACP 会话中不可用".into()),
@@ -174,11 +187,11 @@ pub(super) async fn authorize(
 ) -> Result<Option<String>> {
     let (call, decision) = prepare(app, action);
     turn.start(call.clone().status(ToolCallStatus::Pending))?;
+    if let Some(reason) = app.session.settings().action_denial(action) {
+        return Ok(Some(reason.into()));
+    }
     match decision {
         Decision::Deny(reason) => return Ok(Some(reason)),
-        Decision::Ask if app.client_mode() == AssistMode::Plan => {
-            return Ok(Some("计划模式仅允许工作区内的只读分析".into()));
-        }
         Decision::Ask => {
             let options = vec![
                 PermissionOption::new("allow", "允许本次", PermissionOptionKind::AllowOnce),
@@ -187,7 +200,7 @@ pub(super) async fn authorize(
             let request = RequestPermissionRequest::new(turn.id.clone(), call.into(), options);
             let response = turn.cx.send_request(request).block_task().await;
             // 审批期间用户可能已经切换到只读模式，迟到的允许不能放行写入。
-            if app.client_mode() == AssistMode::Plan {
+            if app.session.settings().action_denial(action).is_some() {
                 return Ok(Some("会话已切换到计划模式，操作已取消".into()));
             }
             if !matches!(response.map(|r| r.outcome), Ok(RequestPermissionOutcome::Selected(s)) if &*s.option_id.0 == "allow")

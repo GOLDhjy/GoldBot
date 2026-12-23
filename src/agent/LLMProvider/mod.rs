@@ -1,12 +1,16 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 mod deepseek;
 mod glm;
 mod kimi;
 mod mimo;
 mod minimax;
+mod request;
 mod response;
 
+use request::ApiRequest;
 pub(crate) use response::is_incomplete_response;
 
 // ── Debug context logger ──────────────────────────────────────────────────────
@@ -19,7 +23,7 @@ fn maybe_write_debug_log(messages: &[Message]) {
     {
         return;
     }
-    let log_path = crate::tools::mcp::goldbot_home_dir().join("llm_context.log");
+    let log_path = crate::paths::data_dir().join("llm_context.log");
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -30,6 +34,7 @@ fn maybe_write_debug_log(messages: &[Message]) {
             Role::System => "SYSTEM",
             Role::User => "USER",
             Role::Assistant => "ASSISTANT",
+            Role::Tool => "TOOL",
         };
         out.push_str(&format!("--- [{i}] {role} ---\n{}\n", msg.content));
     }
@@ -43,21 +48,13 @@ fn maybe_write_debug_log(messages: &[Message]) {
         });
 }
 
-use self::{
-    deepseek::DeepSeekProvider,
-    glm::{GlmProvider, base_url_from_env},
-    kimi::KimiProvider,
-    mimo::MimoProvider,
-    minimax::MiniMaxProvider,
-};
-
-// ── Conversation message types ────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     System,
     User,
     Assistant,
+    Tool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,47 +64,120 @@ pub struct Usage {
     pub total_tokens: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ToolType {
+    Function,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    kind: ToolType,
+    pub function: FunctionCall,
+}
+
+impl ToolCall {
+    pub(crate) fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            kind: ToolType::Function,
+            function: FunctionCall {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+}
+
+/// 思考数据仅在同一后端的后续请求中回传，不进入会话快照或日志。
+#[derive(Clone, Default)]
+struct Reasoning {
+    provider: Option<Provider>,
+    content: String,
+    details: Vec<Value>,
+}
+
+impl std::fmt::Debug for Reasoning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reasoning(..)")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip)]
+    reasoning: Reasoning,
 }
 
 impl Message {
-    pub fn system(content: impl Into<String>) -> Self {
+    fn new(role: Role, content: impl Into<String>) -> Self {
         Self {
-            role: Role::System,
+            role,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            reasoning: Reasoning::default(),
         }
     }
-    pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: Role::User,
-            content: content.into(),
-        }
-    }
-    pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            role: Role::Assistant,
-            content: content.into(),
-        }
-    }
-}
 
-#[allow(async_fn_in_trait)]
-trait LlmProvider {
-    async fn chat_stream_with<F, G>(
-        &self,
-        client: &reqwest::Client,
-        messages: &[Message],
-        model: &str,
-        thinking: RequestThinking,
-        on_delta: F,
-        on_thinking_delta: G,
-    ) -> Result<(String, Usage)>
-    where
-        F: FnMut(&str),
-        G: FnMut(&str);
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new(Role::System, content)
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new(Role::User, content)
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new(Role::Assistant, content)
+    }
+
+    pub fn tool(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            tool_call_id: Some(id.into()),
+            ..Self::new(Role::Tool, content)
+        }
+    }
+
+    /// 内存中的会话快照也只保留可持久化字段，避免回滚时重新带入私有思考内容。
+    pub(crate) fn session_snapshot(&self) -> Self {
+        Self {
+            role: self.role.clone(),
+            content: self.content.clone(),
+            tool_calls: self.tool_calls.clone(),
+            tool_call_id: self.tool_call_id.clone(),
+            reasoning: Reasoning::default(),
+        }
+    }
+
+    pub(crate) fn reasoning_len(&self) -> usize {
+        self.reasoning.content.len()
+            + self
+                .reasoning
+                .details
+                .iter()
+                .filter_map(|detail| detail["text"].as_str())
+                .map(str::len)
+                .sum::<usize>()
+    }
 }
 
 // ── Stream UTF-8 incremental decoder ─────────────────────────────────────────
@@ -179,12 +249,12 @@ pub fn build_http_client() -> Result<reqwest::Client> {
         builder = builder.proxy(reqwest::Proxy::all(&proxy_url)?);
     }
 
-    if let Ok(ms) = std::env::var("API_TIMEOUT_MS") {
-        if let Ok(ms) = ms.parse::<u64>() {
-            builder = builder
-                .timeout(std::time::Duration::from_millis(ms))
-                .connect_timeout(std::time::Duration::from_secs(10));
-        }
+    if let Ok(ms) = std::env::var("API_TIMEOUT_MS")
+        && let Ok(ms) = ms.parse::<u64>()
+    {
+        builder = builder
+            .timeout(std::time::Duration::from_millis(ms))
+            .connect_timeout(std::time::Duration::from_secs(10));
     }
 
     builder.build().map_err(Into::into)
@@ -388,6 +458,7 @@ impl LlmBackend {
         Self::new(provider, provider.default_model())
     }
 
+    #[cfg(test)]
     pub(crate) fn from_label(label: &str, model: &str) -> Option<Self> {
         Some(Self::new(Provider::from_label(label)?, model.to_owned()))
     }
@@ -536,98 +607,69 @@ impl LlmBackend {
             })
     }
 
-    /// 调用 LLM 流式接口，对外隐藏底层 provider 差异。
+    /// 工具定义由调用方按本轮权限提供，摘要等纯文本请求传空切片。
     pub(crate) async fn chat_stream_with<F, G>(
         &self,
         client: &reqwest::Client,
         messages: &[Message],
+        tools: &[Value],
         show_thinking: bool,
         on_delta: F,
         on_thinking_delta: G,
-    ) -> Result<(String, Usage)>
+    ) -> Result<(Message, Usage)>
     where
         F: FnMut(&str),
         G: FnMut(&str),
     {
         maybe_write_debug_log(messages);
-        let model = &self.model;
-        let thinking = self.request_thinking(show_thinking);
-        match self.provider {
-            Provider::Glm => {
-                GlmProvider
-                    .chat_stream_with(
-                        client,
-                        messages,
-                        model,
-                        thinking,
-                        on_delta,
-                        on_thinking_delta,
-                    )
-                    .await
-            }
-            Provider::Kimi => {
-                KimiProvider
-                    .chat_stream_with(
-                        client,
-                        messages,
-                        model,
-                        thinking,
-                        on_delta,
-                        on_thinking_delta,
-                    )
-                    .await
-            }
-            Provider::Mimo => {
-                MimoProvider
-                    .chat_stream_with(
-                        client,
-                        messages,
-                        model,
-                        thinking,
-                        on_delta,
-                        on_thinking_delta,
-                    )
-                    .await
-            }
-            Provider::DeepSeek => {
-                DeepSeekProvider
-                    .chat_stream_with(
-                        client,
-                        messages,
-                        model,
-                        thinking,
-                        on_delta,
-                        on_thinking_delta,
-                    )
-                    .await
-            }
-            Provider::MiniMax => {
-                MiniMaxProvider
-                    .chat_stream_with(
-                        client,
-                        messages,
-                        model,
-                        thinking,
-                        on_delta,
-                        on_thinking_delta,
-                    )
-                    .await
-            }
+        let key = self.required_key_name();
+        let api_key = std::env::var(key).with_context(|| format!("{key} env var not set"))?;
+        let base_url = self.base_url();
+        let mut request = client
+            .post(format!("{base_url}/chat/completions"))
+            .header("Authorization", format!("Bearer {api_key}"));
+        if self.provider == Provider::Kimi && base_url.contains("api.kimi.com") {
+            request = request.header("X-Kimi-Coding-Agent", "GoldBot");
         }
+        let body = ApiRequest::new(self, messages, tools, show_thinking);
+        let resp = request
+            .json(&body)
+            .send()
+            .await
+            .context("HTTP request failed")?;
+        let (mut message, usage) =
+            response::read_response(resp, on_delta, on_thinking_delta).await?;
+        // 仅为当前后端需要的多轮工具对话保留思考数据。
+        if tools.is_empty()
+            || (self.provider != Provider::DeepSeek && message.tool_calls.is_empty())
+        {
+            message.reasoning = Reasoning::default();
+        } else {
+            message.reasoning.provider = Some(self.provider);
+        }
+        Ok((message, usage))
     }
 
-    /// 返回模型名和服务主机，供终端启动信息展示。
-    pub(crate) fn display_info(&self) -> (String, String) {
-        let base = match self.provider {
-            Provider::Glm => base_url_from_env(),
+    fn base_url(&self) -> String {
+        match self.provider {
+            Provider::Glm => glm::base_url_from_env(),
             Provider::Kimi => kimi::base_url_from_env(),
             Provider::MiniMax => std::env::var("MINIMAX_BASE_URL")
                 .unwrap_or_else(|_| "https://api.minimaxi.com/v1".to_string()),
             Provider::Mimo => std::env::var("MIMO_BASE_URL")
                 .unwrap_or_else(|_| "https://api.xiaomimimo.com/v1".to_string()),
             Provider::DeepSeek => deepseek_base_url(),
-        };
-        let label = match self.request_thinking(true).effort {
+        }
+    }
+
+    /// 返回模型名和服务主机，供终端启动信息展示。
+    pub(crate) fn display_info(&self) -> (String, String) {
+        let base = self.base_url();
+        let label = match self
+            .thought_level()
+            .map(str::to_owned)
+            .or_else(|| self.request_thinking(true).effort)
+        {
             Some(e) => format!("{} · {e}", self.model),
             None => self.model.clone(),
         };

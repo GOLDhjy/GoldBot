@@ -4,7 +4,7 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use super::Client;
+use super::{Client, function_call, tool_schema};
 
 const FLASH: &str = "deepseek/deepseek-flash";
 const PRO: &str = "deepseek/deepseek-v4-pro";
@@ -48,7 +48,8 @@ impl Client {
     fn ask_and_capture(&mut self, session: &str) -> Value {
         self.prompt(103, session, "test");
         let (stream, body) = self.accept();
-        Self::reply(stream, "<final>done</final>");
+        assert!(tool_schema(&body, "glob").is_some());
+        Self::reply(stream, "done");
         self.finished(103, "done");
         body
     }
@@ -91,7 +92,7 @@ fn options_are_read_only_and_session_setup_applies_initial_values_in_order() {
     assert_eq!(current(&session, "model"), MIMO);
     assert_eq!(current(&session, "thought_level"), "on");
     assert_eq!(session["modes"]["currentModeId"], "plan");
-    let file = c.root.join(format!("home/acp/sessions/{id}.json"));
+    let file = c.root.join(format!("home/sessions/{id}.json"));
     let saved = fs::read(&file).unwrap();
     let snapshot = c.options(&cwd, Some(id));
     assert_eq!(snapshot["configOptions"], session["configOptions"]);
@@ -132,7 +133,7 @@ fn live_switch_takes_effect_on_next_request_and_leaves_parallel_sessions_alone()
     assert_eq!(other["model"], "deepseek-flash");
     assert_eq!(other["reasoning_effort"], "high");
     c.select(&b, "thought_level", "off");
-    Client::reply(pending, "<tool>read</tool><path>item.txt</path>");
+    Client::reply_tool(pending, "read", json!({"path":"item.txt"}));
     let read = c.update("tool_call");
     c.status(&read, "in_progress");
     c.status(&read, "completed");
@@ -140,7 +141,7 @@ fn live_switch_takes_effect_on_next_request_and_leaves_parallel_sessions_alone()
     assert_eq!(sent["model"], "deepseek-v4-pro");
     assert_eq!(sent["reasoning_effort"], "max");
     assert_eq!(sent["thinking"]["type"], "enabled");
-    Client::reply(next, "<final>finished</final>");
+    Client::reply(next, "finished");
     c.finished(3, "finished");
     let disabled = c.ask_and_capture(&b);
     assert_eq!(disabled["thinking"]["type"], "disabled");
@@ -154,12 +155,47 @@ fn live_switch_takes_effect_on_next_request_and_leaves_parallel_sessions_alone()
 }
 
 #[test]
+fn switching_providers_keeps_tool_results_and_drops_private_reasoning() {
+    let mut c = Client::new();
+    let id = c.session("history");
+    fs::write(c.root.join("history/a.txt"), "shared result").unwrap();
+    c.prompt(3, &id, "read");
+    let (stream, _) = c.accept();
+    Client::reply_message(
+        stream,
+        json!({
+            "role":"assistant", "content":null, "reasoning_content":"private-deepseek",
+            "tool_calls":[function_call("read", json!({"path":"a.txt"}))]
+        }),
+    );
+    let read = c.update("tool_call");
+    c.status(&read, "in_progress");
+    c.status(&read, "completed");
+    let messages = c.answer("done");
+    assert_eq!(messages[2]["reasoning_content"], "private-deepseek");
+    c.finished(3, "done");
+
+    c.select(&id, "model", GLM);
+    let next = c.ask_and_capture(&id);
+    assert_eq!(next["model"], "glm-5.4");
+    assert!(!next.to_string().contains("private-deepseek"));
+    assert_eq!(next["messages"][2]["tool_calls"], messages[2]["tool_calls"]);
+    assert_eq!(next["messages"][3], messages[3]);
+    assert!(
+        next["messages"][3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("shared result")
+    );
+}
+
+#[test]
 fn invalid_or_unconfigured_choices_do_not_modify_session_configuration() {
     let mut c = Client::new();
     let id = c.session("unsupported");
     let snapshot = c.select(&id, "model", MINIMAX);
     assert!(option(&snapshot, "thought_level").is_null());
-    let file = c.root.join(format!("home/acp/sessions/{id}.json"));
+    let file = c.root.join(format!("home/sessions/{id}.json"));
     let saved = fs::read(&file).unwrap();
     for (key, value) in [
         ("thought_level", "high"),
@@ -203,14 +239,14 @@ fn saved_settings_survive_restart_and_older_sessions_still_load() {
     first.select(&a, "thought_level", "max");
     first.select(&a, "mode", "plan");
     let memory = first.root.join("home");
-    let old_path = memory.join(format!("acp/sessions/{b}.json"));
+    let old_path = memory.join(format!("sessions/{b}.json"));
     let old = fs::read_to_string(&old_path).unwrap().replace(
         r#""model":"deepseek/deepseek-flash","thought_level":"high","#,
         "",
     );
     assert!(!old.contains("thought_level"));
     fs::write(&old_path, old).unwrap();
-    let saved_path = memory.join(format!("acp/sessions/{a}.json"));
+    let saved_path = memory.join(format!("sessions/{a}.json"));
     let data = fs::read_to_string(saved_path).unwrap();
     assert!(!data.contains("local-test") && !data.contains("127.0.0.1"));
     first.child.stdin.take();
@@ -252,22 +288,35 @@ fn delegated_tasks_inherit_the_session_even_when_the_graph_requests_another_mode
     c.select(&id, "model", PRO);
     c.select(&id, "thought_level", "max");
     c.prompt(3, &id, "delegate");
-    c.answer(r#"<tool>sub_agent</tool><graph>{"nodes":[{"id":"inspect","task":"inspect","model":"deepseek-flash"}],"output_nodes":["inspect"]}</graph>"#);
+    c.tool(
+        "sub_agent",
+        json!({
+            "nodes":[{"id":"inspect","task":"inspect","model":"deepseek-flash"}],
+            "output_nodes":["inspect"]
+        }),
+    );
     let call = c.update("tool_call");
     c.status(&call, "in_progress");
     let (stream, child) = c.accept();
     assert_eq!(child["model"], "deepseek-v4-pro");
     assert_eq!(child["reasoning_effort"], "max");
+    assert!(tool_schema(&child, "read").is_some());
+    assert!(tool_schema(&child, "write").is_none());
+    assert!(tool_schema(&child, "sub_agent").is_none());
     c.select(&id, "model", FLASH);
     c.select(&id, "thought_level", "low");
-    Client::reply(stream, "<tool>read</tool><path>item.txt</path>");
+    Client::reply_tool(stream, "read", json!({"path":"item.txt"}));
     let (stream, next) = c.accept();
     assert_eq!(next["model"], "deepseek-flash");
     assert_eq!(next["reasoning_effort"], "low");
-    Client::reply(stream, "<final>inspected</final>");
+    assert_eq!(
+        next["messages"].as_array().unwrap().last().unwrap()["role"],
+        "tool"
+    );
+    Client::reply(stream, "inspected");
     c.update("agent_message_chunk");
     c.status(&call, "completed");
-    c.answer("<final>ok</final>");
+    c.answer("ok");
     c.finished(3, "ok");
 }
 
@@ -276,12 +325,32 @@ fn change_during_compaction_is_used_by_the_following_request() {
     let mut c = Client::configured(None, &[("GOLDBOT_CONTEXT_WINDOW_TOKENS", "100")]);
     let id = c.session("compact");
     c.select(&id, "thought_level", "max");
-    for _ in 0..3 {
-        c.ask_and_capture(&id);
-    }
+    // 构造一批两个调用，让按消息条数切分的边界恰好落在工具调用和结果之间。
+    fs::write(c.root.join("compact/item.txt"), "item").unwrap();
+    c.prompt(3, &id, "inspect");
+    let (stream, _) = c.accept();
+    Client::reply_message(
+        stream,
+        json!({
+            "role":"assistant", "content":null, "reasoning_content":"private-compaction",
+            "tool_calls":[
+                function_call("todo", json!({"items":[{"label":"Read","status":"running"}]})),
+                function_call("read", json!({"path":"item.txt"}))
+            ]
+        }),
+    );
+    c.update("plan");
+    let read = c.update("tool_call");
+    c.status(&read, "in_progress");
+    c.status(&read, "completed");
+    c.answer("done");
+    c.finished(3, "done");
+    c.ask_and_capture(&id);
     c.prompt(4, &id, "continue");
     let (stream, summary) = c.accept();
     assert_eq!(summary["messages"].as_array().unwrap().len(), 2);
+    assert!(summary.get("tools").is_none());
+    assert!(!summary.to_string().contains("private-compaction"));
     assert_eq!(summary["model"], "deepseek-flash");
     assert_eq!(summary["reasoning_effort"], "max");
     c.select(&id, "model", GLM);
@@ -290,8 +359,10 @@ fn change_during_compaction_is_used_by_the_following_request() {
     let (stream, main) = c.accept();
     assert_eq!(main["model"], "glm-5.4");
     assert_eq!(main["reasoning_effort"], "low");
+    assert!(tool_schema(&main, "glob").is_some());
     assert!(main["messages"].to_string().contains("[Context compacted]"));
-    Client::reply(stream, "<final>ok</final>");
+    assert!(!main.to_string().contains("private-compaction"));
+    Client::reply(stream, "ok");
     c.finished(4, "ok");
 }
 
@@ -347,7 +418,7 @@ fn switching_to_plan_while_waiting_for_permission_prevents_the_write() {
     let mut c = Client::new();
     let id = c.session("work");
     c.prompt(3, &id, "write");
-    c.answer("<tool>write</tool><path>no.txt</path><content>blocked</content>");
+    c.tool("write", json!({"path":"no.txt","content":"blocked"}));
     let call = c.update("tool_call");
     let permission = c.recv();
     assert_eq!(permission["method"], "session/request_permission");
@@ -355,7 +426,7 @@ fn switching_to_plan_while_waiting_for_permission_prevents_the_write() {
     c.send(json!({"jsonrpc":"2.0","id":permission["id"],
         "result":{"outcome":{"outcome":"selected","optionId":"allow"}}}));
     c.status(&call, "failed");
-    let messages = c.answer("<final>stopped</final>");
+    let messages = c.answer("stopped");
     assert!(
         messages[0]["content"]
             .as_str()

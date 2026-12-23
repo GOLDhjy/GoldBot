@@ -69,6 +69,10 @@ fn external_tools_can_create_a_project_and_change_or_delete_inputs() {
     assert!(state.needs_checks(&root));
     state.before_external(&root);
     fs::write(root.join("lib.rs"), "pub fn f() {}").unwrap();
+    // 主代理的 MCP 调用嵌在后台子任务期间，不能冲掉最初的文件快照。
+    state.before_external(&root);
+    state.after_external(&root);
+    assert!(state.external.is_some());
     state.after_external(&root);
     assert!(state.files.contains(Path::new("lib.rs")));
     state.files.clear();
@@ -155,7 +159,7 @@ fn custom_checks_require_confirmation_and_restart_at_first_command_after_repair(
         process_llm_result(
             app,
             screen,
-            Ok(("<final>draft</final>".into(), Default::default())),
+            Ok((Message::assistant("draft"), Default::default())),
         );
     };
     respond(&mut app, &mut screen);

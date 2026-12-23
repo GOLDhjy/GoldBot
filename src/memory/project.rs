@@ -9,40 +9,24 @@ const MEMORY_SECTION: &str = "## Memories";
 /// Maximum number of notes injected per LLM call.
 const MEMORY_TOP_N: usize = 5;
 
-// ── Process-level statics ─────────────────────────────────────────────────────
-
-/// Workspace set once at startup; accessible throughout the process.
-static CURRENT_WORKSPACE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// Call once at startup, before any ProjectStore operations.
-pub fn init_workspace(workspace: PathBuf) {
-    let _ = CURRENT_WORKSPACE.set(workspace);
-}
-
-// ── ProjectStore ──────────────────────────────────────────────────────────────
-
-/// Project-level long-term memory storage.
-///
-/// Session logs live in `SessionStore`, but share the same project base path:
-/// `~/.goldbot/projects/<sanitized_workspace_path>`.
+/// 项目记忆与会话记录独立，供同一项目下的多个会话按需使用。
 pub struct ProjectStore {
     base: PathBuf,
 }
 
 impl ProjectStore {
-    /// Build a store for the globally initialised workspace.
-    /// Panics if `init_workspace` was never called.
-    pub fn current() -> Self {
-        let ws = CURRENT_WORKSPACE
-            .get()
-            .expect("init_workspace must be called before ProjectStore::current");
-        Self::new(ws)
-    }
-
-    pub fn new(workspace: &Path) -> Self {
-        Self {
-            base: project_base_for(workspace),
+    pub fn new(data_dir: &Path, workspace: &Path) -> Self {
+        let memory = data_dir.join("memory");
+        let base = memory.join(project_key(workspace));
+        // Windows 旧终端可能以不带扩展前缀的目录生成项目键，优先沿用已有的记忆文件。
+        #[cfg(windows)]
+        if !base.join("MEMORY.md").exists() {
+            let old = memory.join(project_key(&crate::paths::display_path(workspace)));
+            if old.join("MEMORY.md").is_file() {
+                return Self { base: old };
+            }
         }
+        Self { base }
     }
 
     // ── Paths ─────────────────────────────────────────────────────────────────
@@ -132,14 +116,7 @@ impl ProjectStore {
 
 // ── Path helpers ──────────────────────────────────────────────────────────────
 
-pub(crate) fn current_project_base() -> PathBuf {
-    let ws = CURRENT_WORKSPACE
-        .get()
-        .expect("init_workspace must be called before current_project_base");
-    project_base_for(ws)
-}
-
-pub(crate) fn project_base_for(workspace: &Path) -> PathBuf {
+pub(crate) fn project_key(workspace: &Path) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
@@ -152,11 +129,7 @@ pub(crate) fn project_base_for(workspace: &Path) -> PathBuf {
     workspace.hash(&mut hasher);
     let hash = format!("{:x}", hasher.finish());
 
-    let sanitized = format!("{}-{}", name, &hash[..8]);
-
-    crate::memory::store::default_memory_base_dir()
-        .join("memory")
-        .join(sanitized)
+    format!("{}-{}", name, &hash[..hash.len().min(8)])
 }
 
 // ── File helpers ──────────────────────────────────────────────────────────────

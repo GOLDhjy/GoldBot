@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 agent-client-protocol = { version = "5.9", features = ["stdio", "unstable_session_options"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 crossterm = "0.29"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 anyhow = "1"

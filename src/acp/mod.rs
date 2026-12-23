@@ -7,14 +7,27 @@ mod history;
 mod permission;
 mod session;
 
-use std::path::{Path, PathBuf};
-
 use agent_client_protocol::{
     Client, Error,
     v1::{ConnectionTo, schema},
 };
 
+use crate::paths::display_path as protocol_path;
+
 type Connection = ConnectionTo<Client>;
+
+impl From<crate::session::SessionError> for Error {
+    fn from(error: crate::session::SessionError) -> Self {
+        use crate::session::SessionError::*;
+        let code = match error {
+            NotFound => -32002,
+            Busy | Stale => -32600,
+            Invalid(_) => -32602,
+            Storage | Corrupt | NotReady(_) => -32603,
+        };
+        Self::new(code, error.to_string())
+    }
+}
 
 fn invalid(message: &'static str) -> Error {
     Error::new(-32602, message)
@@ -24,20 +37,12 @@ fn missing_session(id: &schema::SessionId) -> Error {
     schema::Error::session_not_found(id.clone()).into()
 }
 
-/// 保留文件操作的规范路径，只转换发送给编辑器的 Windows 路径。
-fn protocol_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(text) = path.to_str() {
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(drive) = text.strip_prefix(r"\\?\")
-            && drive.as_bytes().get(1) == Some(&b':')
-        {
-            return PathBuf::from(drive);
-        }
+fn session_error(id: &schema::SessionId, error: crate::session::SessionError) -> Error {
+    if matches!(error, crate::session::SessionError::NotFound) {
+        missing_session(id)
+    } else {
+        error.into()
     }
-    path.to_owned()
 }
 
 pub(crate) async fn run(http: reqwest::Client) -> anyhow::Result<()> {

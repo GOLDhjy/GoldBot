@@ -1,8 +1,5 @@
 use crossterm::style::Stylize;
 
-use crate::agent::executor::{finish, sync_context_budget};
-use crate::agent::provider::Message;
-use crate::agent::react::build_interjection_user_message;
 use crate::types::{Event, Mode};
 use crate::ui::format::emit_live_event;
 use crate::ui::ge::{drain_ge_events, parse_ge_command};
@@ -12,15 +9,15 @@ use crate::{App, PasteChunk};
 use super::modes::begin_confirm_note_mode;
 
 pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer: String) {
-    app.messages
-        .push(Message::user(format!("[回答]: {answer}")));
+    if let Err(error) = app.submit_text(screen, answer.clone()) {
+        app.report_session_error(screen, &error);
+        return;
+    }
     let ev = Event::Thinking {
         text: format!("用户回答：{answer}"),
     };
     emit_live_event(screen, &ev);
     app.task_events.push(ev);
-    app.running = true;
-    app.needs_agent_executor = true;
     screen.status.clear();
     screen.refresh();
 }
@@ -31,7 +28,7 @@ pub(super) fn submit_user_input(app: &mut App, screen: &mut Screen, task: String
         Err(e) => {
             screen.emit(&[format!(
                 "  {}",
-                crossterm::style::Stylize::red(format!("GE error: {e}"))
+                crossterm::style::Stylize::red(format!("无法提交任务，{e}"))
             )]);
         }
     }
@@ -40,17 +37,19 @@ pub(super) fn submit_user_input(app: &mut App, screen: &mut Screen, task: String
 pub(super) fn should_interrupt_llm_chat_loop(app: &App) -> bool {
     app.mode == Mode::Normal
         && app.running
-        && (app.llm_calling || app.needs_agent_executor || app.shell_task_running)
+        && (app.llm_calling
+            || app.needs_agent_executor
+            || app.shell_task_running
+            || app.subagents.busy())
         && app.pending_confirm.is_none()
+        && app.pending_mcp.is_none()
         && app.pending_question.is_none()
         && !app.pending_confirm_note
 }
 
 pub(super) fn interrupt_llm_chat_loop(app: &mut App, screen: &mut Screen) {
     let canceling_shell = app.shell_task_running && !app.web_search_pending;
-    if canceling_shell {
-        crate::tools::shell::request_cancel_running_shell_commands();
-    }
+    app.turn_cancel.cancel();
     app.interrupt_llm_loop_requested = true;
     app.interjection_mode = true;
     app.running = false;
@@ -75,26 +74,6 @@ pub(super) fn interrupt_llm_chat_loop(app: &mut App, screen: &mut Screen) {
             "  LLM loop interrupted. Type a message and press Enter to interject.",
         )]);
     }
-    screen.refresh();
-}
-
-fn submit_interjection_input(app: &mut App, screen: &mut Screen, task: &str) {
-    app.interjection_mode = false;
-    app.interrupt_llm_loop_requested = false;
-    app.running = true;
-    app.needs_agent_executor = true;
-    app.llm_stream_preview.clear();
-    app.llm_preview_shown.clear();
-    app.final_summary = None;
-    let wrapped = build_interjection_user_message(task);
-    app.messages.push(Message::user(wrapped));
-    sync_context_budget(app, screen);
-    let ev = Event::UserTask {
-        text: task.to_string(),
-    };
-    emit_live_event(screen, &ev);
-    app.task_events.push(ev);
-    screen.status = "Interjection sent. Continuing...".grey().to_string();
     screen.refresh();
 }
 
@@ -163,12 +142,8 @@ fn try_submit_user_input(app: &mut App, screen: &mut Screen, task: &str) -> anyh
             return Ok(());
         }
 
-        if app.running {
-            finish(
-                app,
-                screen,
-                "Stopped current task to enter GE mode.".to_string(),
-            );
+        if app.running || app.session.is_active() || app.interrupt_llm_loop_requested {
+            return Err(crate::session::SessionError::Busy.into());
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         if app.ge_agent.is_none() {
@@ -211,11 +186,11 @@ fn try_submit_user_input(app: &mut App, screen: &mut Screen, task: &str) -> anyh
     }
 
     if app.interjection_mode {
-        submit_interjection_input(app, screen, task);
+        app.submit_interjection(screen, task)?;
         return Ok(());
     }
 
-    crate::agent::executor::start_task(app, screen, task.to_string());
+    app.submit_text(screen, task.to_string())?;
     Ok(())
 }
 

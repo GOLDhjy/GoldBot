@@ -4,21 +4,23 @@ use serde_json::Value;
 
 use crate::agent::provider::LlmBackend;
 
-/// 外部会话的完整选择。每次模型调用只读取一次，调用期间保持不变。
+/// 所有入口共用的会话配置。单次模型请求使用开始时的快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionSettings {
     pub mode: AssistMode,
     pub backend: LlmBackend,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
     Pending,
     Running,
     Done,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TodoItem {
     pub label: String,
     pub status: TodoStatus,
@@ -250,6 +252,66 @@ pub(crate) enum AgentEvent {
     Failed(&'static str),
 }
 
+/// 子代理的名称与工作指引，工具和权限仍由当前会话决定。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub name: Option<String>,
+    pub instructions: Option<String>,
+    pub template: Option<String>,
+}
+
+impl AgentIdentity {
+    pub(crate) fn valid_template_name(name: &str) -> bool {
+        // 模板只接受无扩展名的单段名称，排除 Windows 设备名。
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return false;
+        }
+        let stem = name.to_ascii_uppercase();
+        !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            && !["COM", "LPT"].iter().any(|prefix| {
+                stem.strip_prefix(prefix)
+                    .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n))
+            })
+    }
+
+    pub(crate) fn title(&self, description: &str) -> String {
+        match self.name.as_deref().or(self.template.as_deref()) {
+            Some(name) => format!("{name} · {description}"),
+            None => description.to_owned(),
+        }
+    }
+}
+
+/// 主代理在当前轮次中管理后台子代理的操作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentAction {
+    Spawn {
+        description: String,
+        prompt: String,
+        identity: AgentIdentity,
+    },
+    Send {
+        agent_id: u64,
+        message: String,
+    },
+    Resume {
+        agent_id: u64,
+        message: String,
+    },
+    List,
+    Wait {
+        /// 未指定时领取任意一个尚未领取的结果。
+        agent_id: Option<u64>,
+    },
+    Cancel {
+        agent_id: u64,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum LlmAction {
     Shell {
@@ -302,11 +364,6 @@ pub enum LlmAction {
         pattern: String,
         path: String,
     },
-    Task {
-        description: String,
-        subagent_type: String,
-        prompt: String,
-    },
     ReadFile {
         path: String,
         offset: Option<usize>,
@@ -314,9 +371,10 @@ pub enum LlmAction {
     },
     /// 派发子Agent任务 DAG（一次性提交完整依赖图）
     SubAgent {
-        graph: crate::agent::sub_agent::TaskGraph,
+        graph: crate::agent::dag::TaskGraph,
     },
-    /// Save a note to project-scoped long-term memory (non-blocking; may appear alongside Final).
+    Agent(AgentAction),
+    /// 将一条长期记忆保存到当前项目。
     Memory {
         note: String,
     },

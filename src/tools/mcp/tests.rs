@@ -1,9 +1,9 @@
-﻿use super::{
+use super::{
     config::{RawServerEntry, extract_local_command_and_args, parse_server_entries},
     types::McpToolSpec,
     util::{
         normalize_action_name_for_lookup, normalize_arguments_for_tool, sanitize_token,
-        summarize_input_schema, unique_action_name,
+        unique_action_name,
     },
 };
 use serde_json::json;
@@ -26,18 +26,38 @@ fn unique_action_name_adds_suffix() {
 }
 
 #[test]
-fn summarize_schema_marks_required_fields() {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "libraryName": { "type": "string" },
-            "tokens": { "type": "integer" }
+fn long_names_remain_unique_and_fit_the_api() {
+    let mut used = BTreeSet::new();
+    let server = "x".repeat(80);
+    for index in 0..12 {
+        let name = unique_action_name(&server, &index.to_string(), &mut used);
+        assert_eq!(name.len(), 64);
+        assert!(name.starts_with("mcp_"));
+    }
+    assert_eq!(used.len(), 12);
+}
+
+#[test]
+fn model_tools_preserve_nested_schemas() {
+    let schema = json!({"type":"object", "properties":{
+        "files":{"type":"array", "items":{"type":"string"}}
+    }, "required":["files"]});
+    let mut registry = super::McpRegistry::default();
+    registry.tools.insert(
+        "mcp_server_lookup".into(),
+        McpToolSpec {
+            action_name: "mcp_server_lookup".into(),
+            server_name: "server".into(),
+            tool_name: "lookup".into(),
+            description: "Test lookup".into(),
+            read_only_hint: true,
+            input_schema: schema.clone(),
         },
-        "required": ["libraryName"]
-    });
-    let summary = summarize_input_schema(&schema);
-    assert!(summary.contains("libraryName:string*"));
-    assert!(summary.contains("tokens:integer"));
+    );
+    let tools = crate::agent::react::model_tools(false, &registry);
+    let function = &tools.last().unwrap()["function"];
+    assert_eq!(function["name"], "mcp_server_lookup");
+    assert_eq!(function["parameters"], schema);
 }
 
 #[test]

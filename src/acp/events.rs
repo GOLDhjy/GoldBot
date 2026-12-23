@@ -1,14 +1,13 @@
 use agent_client_protocol::{
     Result,
     v1::schema::{
-        ContentBlock, ContentChunk, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionId,
-        SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallId,
-        ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+        ContentBlock, SessionId, SessionNotification, SessionUpdate, TextContent, ToolCall,
+        ToolCallContent, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     },
 };
 
-use super::Connection;
-use crate::types::{TodoItem, TodoStatus};
+use super::{Connection, history};
+use crate::session::{HistoryEvent, Session};
 
 const MAX_TOOL_OUTPUT: usize = 12_000;
 
@@ -16,58 +15,38 @@ const MAX_TOOL_OUTPUT: usize = 12_000;
 pub(super) struct Turn {
     pub id: SessionId,
     pub cx: Connection,
-    pub updates: Vec<SessionUpdate>,
+    session: Session,
     active: Option<(ToolCallId, Vec<ToolCallContent>)>,
 }
 
 impl Turn {
-    pub fn new(id: SessionId, cx: Connection, prompt: Vec<ContentBlock>) -> Self {
-        let updates = prompt
-            .into_iter()
-            .map(|block| SessionUpdate::UserMessageChunk(ContentChunk::new(block)))
-            .collect();
+    pub fn new(id: SessionId, cx: Connection, session: Session) -> Self {
         Self {
             id,
             cx,
-            updates,
+            session,
             active: None,
         }
     }
 
     pub fn send(&mut self, update: SessionUpdate) -> Result<()> {
+        let event = history::event_for(&update)?;
         self.cx
-            .send_notification(SessionNotification::new(self.id.clone(), update.clone()))?;
-        // 落盘合并相邻正文，避免按 token 保存和恢复成许多条模型消息。
-        if let SessionUpdate::AgentMessageChunk(chunk) = &update
-            && let ContentBlock::Text(next) = &chunk.content
-            && let Some(SessionUpdate::AgentMessageChunk(previous)) = self.updates.last_mut()
-            && let ContentBlock::Text(current) = &mut previous.content
-        {
-            current.text.push_str(&next.text);
-        } else {
-            self.updates.push(update);
-        }
+            .send_notification(SessionNotification::new(self.id.clone(), update))?;
+        self.session.record_chunk(event)?;
+        Ok(())
+    }
+
+    pub fn present(&mut self, event: HistoryEvent) -> Result<()> {
+        let update = history::update_for(event.clone())?;
+        self.cx
+            .send_notification(SessionNotification::new(self.id.clone(), update))?;
+        self.session.record_chunk(event)?;
         Ok(())
     }
 
     pub fn message(&mut self, text: String) -> Result<()> {
-        let block = ContentBlock::Text(TextContent::new(text));
-        self.send(SessionUpdate::AgentMessageChunk(ContentChunk::new(block)))
-    }
-
-    pub fn plan(&mut self, items: Vec<TodoItem>) -> Result<()> {
-        let entries = items
-            .into_iter()
-            .map(|item| {
-                let status = match item.status {
-                    TodoStatus::Pending => PlanEntryStatus::Pending,
-                    TodoStatus::Running => PlanEntryStatus::InProgress,
-                    TodoStatus::Done => PlanEntryStatus::Completed,
-                };
-                PlanEntry::new(item.label, PlanEntryPriority::Medium, status)
-            })
-            .collect();
-        self.send(SessionUpdate::Plan(Plan::new(entries)))
+        self.present(HistoryEvent::assistant(text))
     }
 
     pub fn start(&mut self, call: ToolCall) -> Result<()> {

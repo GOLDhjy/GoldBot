@@ -88,7 +88,7 @@ impl FileEdits {
         }
         if end < total {
             result.push_str(&format!(
-                "... ({} more lines, use <offset>/<limit> to read further)\n",
+                "... ({} more lines, use offset and limit to read further)\n",
                 total - end
             ));
         }

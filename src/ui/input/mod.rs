@@ -46,6 +46,20 @@ pub(crate) fn handle_key(
         interrupt_llm_chat_loop(app, screen);
         return false;
     }
+    // 确认菜单、选择器和多行编辑优先使用方向键。
+    if screen.confirm_selected.is_none()
+        && !app.pending_confirm_note
+        && app.pending_api_key_name.is_none()
+        && app.at_file.query.is_none()
+        && app.cmd_picker.query.is_none()
+        && app.model_picker.labels.is_empty()
+        && !is_ge_mode(app.mode)
+        && !(screen.input.contains('\n') && matches!(key, KeyCode::Up | KeyCode::Down))
+        && screen.agents.handle_key(key, modifiers)
+    {
+        screen.refresh();
+        return false;
+    }
     if is_ge_mode(app.mode) && screen.input.trim().is_empty() {
         let expand_prompt_hotkey = matches!(key, KeyCode::Char('p') | KeyCode::Char('P'))
             && modifiers.contains(KeyModifiers::CONTROL);
@@ -106,7 +120,10 @@ pub(crate) fn handle_key(
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
-        app.show_thinking = !app.show_thinking;
+        if let Err(error) = pickers::toggle_thinking(app, screen) {
+            app.report_session_error(screen, &error);
+            return false;
+        }
         let label = if app.show_thinking {
             format!("{} {}", "Thinking:".grey(), "ON".green().bold())
         } else {
@@ -123,9 +140,7 @@ pub(crate) fn handle_key(
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
-        app.assist_mode = app.assist_mode.cycle();
-        screen.assist_mode = app.assist_mode;
-        app.rebuild_system_message();
+        app.change_mode(screen, app.assist_mode.cycle());
         screen.refresh();
         return false;
     }
