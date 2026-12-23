@@ -1,8 +1,11 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+use super::skills::{Skill, parse_frontmatter};
 
 // ── 数据类型 ──────────────────────────────────────────────────────────────────
 
@@ -10,14 +13,15 @@ use std::{
 pub struct Command {
     pub name: String,
     pub description: String,
+    pub argument_hint: Option<String>,
     pub action: CommandAction,
 }
 
 #[derive(Debug, Clone)]
 pub enum CommandAction {
     Builtin(BuiltinCommand),
-    /// 用户自定义命令：选中后把 body 内容展开发送给 LLM。
-    Template(String),
+    /// 选择器过滤时只复制引用，提交时才将模板正文展开为用户输入。
+    Template(Arc<str>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +44,7 @@ pub enum BuiltinCommand {
 
 // ── 内置命令列表（单一数据源）────────────────────────────────────────────────
 
-/// (variant, name, description)
+/// 终端本地操作只在终端菜单显示，模板和技能不得占用这些名字。
 const BUILTIN_COMMANDS: &[(BuiltinCommand, &str, &str)] = &[
     (
         BuiltinCommand::Clear,
@@ -93,25 +97,70 @@ pub fn goldbot_command_dir() -> PathBuf {
     crate::paths::data_dir().join("commands")
 }
 
-/// 扫描用户命令目录，返回所有有效的用户自定义命令。
-/// 优先级：`~/.goldbot/commands/` → `~/.claude/commands/`
-pub fn discover_commands() -> Vec<Command> {
+/// 随二进制分发，不能从当前项目下同名的 builtin-commands 目录加载。
+const BUNDLED_COMMANDS: &[(&str, &str)] =
+    &[("commit", include_str!("../../builtin-commands/commit.md"))];
+
+/// 命令优先级为 GoldBot 用户模板、Claude 模板、随程序分发的模板、会话可见技能。
+pub fn discover_commands(skills: &[Skill]) -> Vec<Command> {
     let mut commands = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    // GoldBot 专属目录
-    scan_flat_dir(&goldbot_command_dir(), &mut commands, &mut seen);
-
-    // Claude Code 兼容目录
+    scan_flat_dir(&goldbot_command_dir(), &mut commands);
     if let Some(home) = crate::paths::home_dir() {
-        scan_flat_dir(
-            &home.join(".claude").join("commands"),
-            &mut commands,
-            &mut seen,
-        );
+        scan_flat_dir(&home.join(".claude/commands"), &mut commands);
     }
-
+    for &(name, text) in BUNDLED_COMMANDS {
+        if let Some(command) = parse_template(name, text) {
+            commands.push(command);
+        }
+    }
+    for skill in skills {
+        if skill.content.trim().is_empty() {
+            continue;
+        }
+        let body = format!(
+            "请使用技能 `{}` 完成任务。\n\n{}",
+            skill.name, skill.content
+        );
+        commands.push(Command {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            argument_hint: None,
+            action: CommandAction::Template(body.into()),
+        });
+    }
+    let mut seen = HashSet::new();
+    commands.retain(|cmd| !is_builtin(&cmd.name) && seen.insert(cmd.name.to_ascii_lowercase()));
+    // 工作区技能可由项目提供，元数据进入终端与编辑器菜单前去掉控制字符。
+    for command in &mut commands {
+        command.description.retain(|c| !c.is_control());
+        if let Some(hint) = &mut command.argument_hint {
+            hint.retain(|c| !c.is_control());
+        }
+    }
+    commands.sort_by_cached_key(|cmd| cmd.name.to_ascii_lowercase());
     commands
+}
+
+/// 只匹配开头的完整命令名。参数按原文传递，不执行命令替换，也不递归解析展开后的文本。
+pub(crate) fn expand(commands: &[Command], text: &str) -> Option<String> {
+    let raw = text.strip_prefix('/')?;
+    let (name, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+    let command = commands
+        .iter()
+        .find(|cmd| cmd.name.eq_ignore_ascii_case(name))?;
+    let CommandAction::Template(body) = &command.action else {
+        return None;
+    };
+    let args = rest.trim();
+    let expanded = if body.contains("$ARGUMENTS") {
+        // 工作区技能可能重复占位符。只替换首处，展开后的长度不会超过正文与参数之和。
+        body.replacen("$ARGUMENTS", args, 1)
+    } else if args.is_empty() {
+        body.to_string()
+    } else {
+        format!("{body}\n\n{args}")
+    };
+    (!expanded.trim().is_empty()).then_some(expanded)
 }
 
 /// 返回内置命令 + 用户自定义命令的完整列表（内置命令优先）。
@@ -121,6 +170,7 @@ pub fn all_commands(user_commands: &[Command]) -> Vec<Command> {
         .map(|&(variant, name, desc)| Command {
             name: name.to_string(),
             description: desc.to_string(),
+            argument_hint: None,
             action: CommandAction::Builtin(variant),
         })
         .collect();
@@ -155,17 +205,21 @@ pub fn filter_commands<'a>(commands: &'a [Command], query: &str) -> Vec<&'a Comm
 // ── 私有辅助 ──────────────────────────────────────────────────────────────────
 
 /// 扫描平铺目录：每个 `<name>.md` 文件即一个命令。
-fn scan_flat_dir(dir: &Path, commands: &mut Vec<Command>, seen: &mut HashSet<String>) {
+fn scan_flat_dir(dir: &Path, commands: &mut Vec<Command>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("md") {
-            continue;
-        }
-        if let Some(cmd) = parse_flat_command(&path)
-            && seen.insert(cmd.name.clone())
+    let mut files = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .collect::<Vec<_>>();
+    files.sort();
+    for path in files {
+        if path.extension().is_some_and(|ext| ext == "md")
+            && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+            && path.is_file()
+            && let Ok(text) = fs::read_to_string(&path)
+            && let Some(cmd) = parse_template(name, &text)
         {
             commands.push(cmd);
         }
@@ -176,60 +230,90 @@ fn scan_flat_dir(dir: &Path, commands: &mut Vec<Command>, seen: &mut HashSet<Str
 /// - 文件名（不含扩展名）作为命令名
 /// - frontmatter 中 `description` 作为描述（可选）
 /// - frontmatter body 作为模板内容；无 frontmatter 则整个文件作为模板
-fn parse_flat_command(file: &Path) -> Option<Command> {
-    let name = file.file_stem()?.to_str()?.to_string();
+fn parse_template(name: &str, raw: &str) -> Option<Command> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    let raw = fs::read_to_string(file).ok()?;
-    let (description, body) = if let Some((meta, body)) = parse_frontmatter(&raw) {
-        let desc = meta
-            .get("description")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        (desc, body.trim().to_string())
-    } else {
-        (String::new(), raw.trim().to_string())
-    };
-
+    let (mut meta, body) =
+        parse_frontmatter(raw).unwrap_or_else(|| (Default::default(), raw.into()));
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
     Some(Command {
-        name,
-        description,
-        action: CommandAction::Template(body),
+        name: name.to_owned(),
+        description: meta.remove("description").unwrap_or_default(),
+        argument_hint: meta
+            .remove("argument-hint")
+            .filter(|s| !s.trim().is_empty()),
+        action: CommandAction::Template(body.into()),
     })
 }
 
-fn parse_frontmatter(content: &str) -> Option<(HashMap<String, String>, String)> {
-    let mut lines = content.lines();
-    let first = lines.next()?;
-    let first = first.strip_prefix('\u{feff}').unwrap_or(first);
-    if first.trim() != "---" {
-        return None;
-    }
-    let mut meta = HashMap::new();
-    let mut body_lines: Vec<&str> = Vec::new();
-    let mut in_body = false;
-    for line in lines {
-        if !in_body && line.trim() == "---" {
-            in_body = true;
-            continue;
-        }
-        if in_body {
-            body_lines.push(line);
-        } else if let Some((k, v)) = line.split_once(':') {
-            meta.insert(k.trim().to_string(), strip_yaml_quotes(v.trim()));
-        }
-    }
-    if !in_body {
-        return None;
-    }
-    Some((meta, body_lines.join("\n")))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn strip_yaml_quotes(s: &str) -> String {
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
+    #[test]
+    fn template_parsing_preserves_literal_arguments_and_handles_partial_frontmatter() {
+        let source = "\u{feff}---\r\ndescription: '简介'\r\nargument-hint: \"[任务]\"\r\n---\r\n说明：$ARGUMENTS";
+        let command = parse_template("hello", source).unwrap();
+        assert_eq!(command.description, "简介");
+        assert_eq!(command.argument_hint.as_deref(), Some("[任务]"));
+        let commands = [command];
+        let args = "'x y' \n  /hello $ARGUMENTS $(echo 1)";
+        assert_eq!(
+            expand(&commands, &format!("/HELLO  {args}")).unwrap(),
+            format!("说明：{args}")
+        );
+        assert_eq!(expand(&commands, "/hello").unwrap(), "说明：");
+        assert!(parse_template("wrong name", "a").is_none());
+        assert!(parse_template("empty", "---\ndescription: abc\n---\n").is_none());
+        assert!(parse_template("hello", "---\ndescription: '\n---\nbody").is_some());
+    }
+
+    #[test]
+    fn repeated_placeholders_cannot_multiply_the_argument_length() {
+        let body = "$ARGUMENTS".repeat(64);
+        let args = "参数".repeat(1024);
+        let commands = [parse_template("demo", &body).unwrap()];
+        let expanded = expand(&commands, &format!("/demo {args}")).unwrap();
+        assert_eq!(
+            expanded.strip_prefix(&args),
+            body.strip_prefix("$ARGUMENTS")
+        );
+    }
+
+    #[test]
+    fn expansion_requires_an_exact_template_name_at_the_start() {
+        let commands = all_commands(&[parse_template("hello", "/help").unwrap()]);
+        for input in [
+            "/help",
+            "/HEL",
+            "/hello/world",
+            "/hellos",
+            " /hello",
+            "@/hello",
+            "看 /hello",
+            "@note.md\n\nAttached file paths:\n- @note.md (/hello)",
+        ] {
+            assert_eq!(expand(&commands, input), None, "{input}");
+        }
+        assert_eq!(expand(&commands, "/hello").unwrap(), "/help");
+        assert_eq!(expand(&commands, "/hello @a").unwrap(), "/help\n\n@a");
+    }
+
+    #[test]
+    fn bundled_commands_cover_the_distributed_markdown_files() {
+        let mut files = Vec::new();
+        scan_flat_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("builtin-commands"),
+            &mut files,
+        );
+        assert_eq!(files.len(), BUNDLED_COMMANDS.len());
+        for (file, (name, text)) in files.into_iter().zip(BUNDLED_COMMANDS) {
+            assert_eq!(file.name, *name);
+            assert!(parse_template(name, text).is_some());
+        }
     }
 }

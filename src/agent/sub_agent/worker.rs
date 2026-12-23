@@ -8,24 +8,34 @@ use tokio::sync::watch;
 use super::{Activity, SubAgentResult, SubAgentStatus, WorkerRequest};
 use crate::agent::{
     context,
-    dispatch::{self, Scope, Tool},
+    dispatch::{self, ReadBatch, Scope, Tool},
     engine::{self, ModelRequest, Policy, ReactEngine, Step},
     protocol,
     provider::Message,
-    react::{close_pending_calls, sync_worker_access, worker_prompt},
+    react::{
+        close_pending_calls, session_context, skip_remaining_edits, sync_worker_access,
+        worker_prompt,
+    },
 };
-use crate::session::{Session, TurnCancel};
-use crate::tools::{file_edits::FileEdits, skills::Skill};
+use crate::session::{Session, TurnCancel, WorkerEvent};
+use crate::tools::{AdditionalDirectories, file_edits::FileEdits, skills::Skill};
 use crate::types::{AssistMode, LlmAction, SessionSettings};
 
-const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 600;
-const DEFAULT_SUBAGENT_MAX_STEPS: usize = 30;
+const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 1_200;
+const DEFAULT_SUBAGENT_MAX_STEPS: usize = 100;
+const STEP_WARNING_THRESHOLD: usize = 10;
+const SUMMARY_INSTRUCTION: &str = "\
+这是本次子任务的最后一步，不能再调用工具。请直接用正文向主代理总结已有结果，\
+说明已完成的工作、关键结论和依据。若任务尚未完成，请以「[未完成]」开头，\
+列出未完成项和建议的下一步。不要把未验证的结果说成已完成。";
 
 #[derive(Clone)]
 pub(crate) struct WorkerConfig {
     file_edits: FileEdits,
     pub read_only: bool,
     workspace: PathBuf,
+    pub additional_directories: AdditionalDirectories,
+    pub system_prompt_append: String,
     session_settings: watch::Receiver<SessionSettings>,
     http_client: reqwest::Client,
     skills: Arc<Vec<Skill>>,
@@ -45,6 +55,8 @@ impl WorkerConfig {
             file_edits,
             read_only: false,
             workspace: session.cwd().to_owned(),
+            additional_directories: AdditionalDirectories::default(),
+            system_prompt_append: String::new(),
             session_settings: session.subscribe(),
             http_client,
             skills,
@@ -52,6 +64,10 @@ impl WorkerConfig {
             max_steps: DEFAULT_SUBAGENT_MAX_STEPS,
             timeout: Duration::from_secs(DEFAULT_SUBAGENT_TIMEOUT_SECS),
         }
+    }
+
+    pub(super) fn scope_reader(&mut self, id: uuid::Uuid) {
+        self.file_edits.scope_reader(id);
     }
 
     fn initial_messages(&self, request: &mut WorkerRequest) -> Result<Vec<Message>> {
@@ -65,6 +81,7 @@ impl WorkerConfig {
                 mode,
                 &self.skills,
                 &request.job.identity,
+                &session_context(&self.additional_directories, &self.system_prompt_append),
             )?;
             messages.push(Message::system(prompt));
             for skill in &self.preloaded_skill_contexts {
@@ -81,10 +98,49 @@ impl WorkerConfig {
         };
         dispatch::prepare(
             &self.workspace,
+            &self.additional_directories,
             &self.session_settings.borrow(),
             scope,
             action,
         )
+    }
+
+    async fn read_batch(
+        &mut self,
+        request: &WorkerRequest,
+        actions: Vec<LlmAction>,
+        messages: &mut Vec<Message>,
+    ) {
+        let batch = ReadBatch {
+            workspace: self.workspace.clone(),
+            additional_directories: self.additional_directories.clone(),
+            settings: self.session_settings.clone(),
+            scope: Scope::Worker {
+                read_only: self.read_only,
+            },
+            cancel: request.cancel.clone(),
+        };
+        let id = request.id;
+        let events = request.events.clone();
+        let calls: Vec<_> = actions
+            .iter()
+            .map(|action| request.tool_started(action))
+            .collect();
+        let reads = actions.into_iter().map(Ok).collect();
+        let results = batch
+            .run_with_reader(
+                reads,
+                move |action, name| {
+                    let _ = events.send((id, Activity::Tool(name, activity_target(action))));
+                },
+                self.file_edits.reader(),
+            )
+            .await;
+        for (call, result) in calls.into_iter().zip(results) {
+            let (code, output) = dispatch::read_reply(&mut self.file_edits, result);
+            request.tool_finished(call, code, &output);
+            engine::observe(messages, &format!("Tool result (exit={code}):"), &output);
+        }
     }
 
     /// 在阻塞线程中重新检查实时权限，只有实际获准执行的工具才计数。
@@ -101,7 +157,7 @@ impl WorkerConfig {
             Tool::Local(local) => Ok(local.run(&mut self.file_edits, &self.skills)?.into_reply()),
             Tool::Scan(scan) => Ok((0, scan.run(cancel)?)),
             Tool::Shell { command, .. } => {
-                let result = dispatch::shell(&self.workspace, command, false, cancel)?;
+                let result = dispatch::shell(&self.workspace, command, false, cancel, None, None)?;
                 Ok((result.exit_code, result.output))
             }
             Tool::Web(_) | Tool::MainOnly => bail!("不支持的本地工具"),
@@ -110,6 +166,32 @@ impl WorkerConfig {
 }
 
 impl WorkerRequest {
+    fn tool_started(&self, action: &LlmAction) -> String {
+        let call_id = uuid::Uuid::new_v4().to_string();
+        self.report(Activity::Detail(WorkerEvent::ToolStarted {
+            call_id: call_id.clone(),
+            name: action.tool_name().into(),
+            target: activity_target(action),
+        }));
+        call_id
+    }
+
+    fn tool_finished(&self, call_id: String, exit_code: i32, output: &str) {
+        // 结果原文只回灌给实际调用者。跨端时间线避免再复制文件、命令输出和技能正文。
+        let summary = if self.cancel.is_cancelled() {
+            "子任务已取消".into()
+        } else if exit_code == 0 {
+            format!("工具执行成功，返回 {} 字节", output.len())
+        } else {
+            format!("工具执行失败，退出码 {exit_code}")
+        };
+        self.report(Activity::Detail(WorkerEvent::ToolFinished {
+            call_id,
+            exit_code,
+            summary,
+        }));
+    }
+
     fn report(&self, activity: Activity) {
         let _ = self.events.send((self.id, activity));
     }
@@ -198,6 +280,7 @@ pub(super) async fn run(mut request: WorkerRequest, config: WorkerConfig) -> Sub
         Ok(output) => (SubAgentStatus::Completed, output),
         Err(status) => {
             let output = match &status {
+                SubAgentStatus::Incomplete(summary) => summary.clone(),
                 SubAgentStatus::Failed(reason) => format!("[SubAgent failed: {reason}]"),
                 status => format!("[子任务{}]", status.label()),
             };
@@ -232,12 +315,27 @@ async fn supervise(
     Err(status)
 }
 
+fn report_budget(
+    events: &tokio::sync::mpsc::UnboundedSender<(u64, Activity)>,
+    id: u64,
+    engine: &ReactEngine,
+    messages: &[Message],
+    size: u32,
+    last: &mut Option<(u32, u32)>,
+) {
+    let used = engine.meter.budget(messages, size).used_prompt_tokens;
+    if last.replace((used, size)) != Some((used, size)) {
+        let _ = events.send((id, Activity::Detail(WorkerEvent::Usage { used, size })));
+    }
+}
+
 async fn run_loop(
     request: &mut WorkerRequest,
     mut config: WorkerConfig,
     messages: &mut Vec<Message>,
 ) -> Outcome {
     let mut engine = ReactEngine::default();
+    let mut last_usage = None;
     while engine.steps < config.max_steps {
         request.check_cancelled()?;
         while let Ok(text) = request.inbox.try_recv() {
@@ -253,7 +351,21 @@ async fn run_loop(
         }
         let read_only = config.read_only || settings.mode == AssistMode::Plan;
         sync_worker_access(&mut messages[0].content, read_only);
-        let tools = protocol::tools(read_only, true);
+        // 剩余步数包含当前请求。最后一步留给汇报，即使上一步刚用完工具。
+        let remaining = config.max_steps - engine.steps;
+        let summary_only = remaining == 1;
+        let step_instruction = match remaining {
+            1 => Some(Message::user(SUMMARY_INSTRUCTION)),
+            STEP_WARNING_THRESHOLD => Some(Message::user(format!(
+                "本次子任务剩余 {remaining} 步（含本步），最后一步仅用于总结。请优先完成必要的验证，准备汇报已有结果。"
+            ))),
+            _ => None,
+        };
+        let tools = if summary_only {
+            Vec::new()
+        } else {
+            protocol::tools(read_only, true)
+        };
         request.report(Activity::Thinking);
         let llm_result = tokio::select! {
             biased;
@@ -269,9 +381,10 @@ async fn run_loop(
                 if compacted && config.session_settings.has_changed().unwrap_or(false) {
                     return None;
                 }
+                report_budget(&request.events,request.id,&engine,messages,backend.context_window_tokens(),&mut last_usage);
                 let call = ModelRequest {
                     backend: &backend, client: &config.http_client, messages, tools: &tools,
-                    retry: engine.retry.as_ref(),
+                    retry: engine.retry.as_ref(), step_instruction: step_instruction.as_ref(),
                 };
                 Some(call.send(false, |_| {}, |_| {}).await)
             } => match result {
@@ -280,55 +393,93 @@ async fn run_loop(
             },
         };
         request.check_cancelled()?;
-        let policy = Policy::Worker {
-            accept_final: &mut || request.mailbox.close_if_idle(&mut request.inbox),
-        };
-        let action = match engine.advance(messages, llm_result, policy) {
-            Ok(Step::Actions(mut actions)) => actions.pop().expect("子代理每步恰有一个动作"),
-            Ok(Step::Retry | Step::Defer) => continue,
-            Ok(Step::Failed(reason)) => return Err(SubAgentStatus::Failed(reason)),
-            Err(_) => {
-                return Err(SubAgentStatus::Failed(
-                    "子代理模型请求失败，请检查模型配置和网络连接".into(),
-                ));
+        let mut accept_final = || request.mailbox.close_if_idle(&mut request.inbox);
+        let policy = if summary_only {
+            // 指令与总结同时到达时，先收信再重新请求，不能因丢弃草稿耗尽最后一步。
+            if !accept_final() {
+                continue;
+            }
+            Policy::Summary
+        } else {
+            Policy::Worker {
+                accept_final: &mut accept_final,
             }
         };
-        if let LlmAction::Final { summary } = action {
-            return Ok(summary);
+        let step = engine
+            .advance(messages, llm_result, policy)
+            .unwrap_or_else(|_| {
+                Step::Failed("子代理模型请求失败，请检查模型配置和网络连接".into())
+            });
+        report_budget(
+            &request.events,
+            request.id,
+            &engine,
+            messages,
+            backend.context_window_tokens(),
+            &mut last_usage,
+        );
+        let actions = match step {
+            Step::Actions(actions) => actions,
+            Step::Retry | Step::Defer => continue,
+            // 没有下一步可供纠错，保留历史供恢复，并由管理器附上最近的活动。
+            Step::Failed(reason) if summary_only => {
+                return Err(SubAgentStatus::Incomplete(format!("[未完成] {reason}")));
+            }
+            Step::Failed(reason) => return Err(SubAgentStatus::Failed(reason)),
+        };
+        if actions.first().is_some_and(LlmAction::is_parallel_read) {
+            config.read_batch(request, actions, messages).await;
+            continue;
         }
 
-        let result = match action {
-            action @ LlmAction::WebSearch { .. } => match config.prepare(&action) {
-                Ok(Tool::Web(query)) => {
-                    request.report(Activity::Tool("web_search", None));
-                    tokio::select! {
-                        _ = request.cancel.cancelled() => return Err(SubAgentStatus::Cancelled),
-                        result = dispatch::web(&config.http_client, query) => result.map(|body| (0, body)),
-                    }
+        for action in actions {
+            request.check_cancelled()?;
+            if let LlmAction::Final { summary } = action {
+                if summary_only && summary.trim_start().starts_with("[未完成]") {
+                    return Err(SubAgentStatus::Incomplete(summary));
                 }
-                Err(error) => Err(error),
-                _ => unreachable!("网络搜索应由异步工具执行"),
-            },
-            action => {
-                let id = request.id;
-                let events = request.events.clone();
-                let cancel = request.cancel.clone();
-                // 同一子代理串行使用文件读版本，将所有权随工具交回，无需全局锁。
-                let (next, result) = tokio::task::spawn_blocking(move || {
-                    let target = activity_target(&action);
-                    let result = config.local_tool(action, &cancel, |name| {
-                        let _ = events.send((id, Activity::Tool(name, target.clone())));
-                    });
-                    (config, result)
-                })
-                .await
-                .map_err(|_| SubAgentStatus::Failed("子代理工具异常退出".into()))?;
-                config = next;
-                result
+                return Ok(summary);
             }
-        };
-        let (code, output) = result.unwrap_or_else(|e| (-1, format!("{e:#}")));
-        engine::observe(messages, &format!("Tool result (exit={code}):"), &output);
+            let call = request.tool_started(&action);
+            let result = match action {
+                action @ LlmAction::WebSearch { .. } => match config.prepare(&action) {
+                    Ok(Tool::Web(query)) => {
+                        request.report(Activity::Tool("web_search", None));
+                        tokio::select! {
+                            _ = request.cancel.cancelled() => return Err(SubAgentStatus::Cancelled),
+                            result = dispatch::web(&config.http_client, query) => result.map(|body| (0, body)),
+                        }
+                    }
+                    Err(error) => Err(error),
+                    _ => unreachable!("网络搜索应由异步工具执行"),
+                },
+                action => {
+                    let id = request.id;
+                    let events = request.events.clone();
+                    let cancel = request.cancel.clone();
+                    // 同一子代理串行使用文件读版本，将所有权随工具交回，无需全局锁。
+                    let (next, result) = tokio::task::spawn_blocking(move || {
+                        let target = activity_target(&action);
+                        let result = config.local_tool(action, &cancel, |name| {
+                            let _ = events.send((id, Activity::Tool(name, target.clone())));
+                        });
+                        (config, result)
+                    })
+                    .await
+                    .map_err(|_| SubAgentStatus::Failed("子代理工具异常退出".into()))?;
+                    config = next;
+                    result
+                }
+            };
+            let (code, output) = result.unwrap_or_else(|e| (-1, format!("{e:#}")));
+            request.tool_finished(call, code, &output);
+            engine::observe(messages, &format!("Tool result (exit={code}):"), &output);
+            // 只读批次在上面并行处理，此处只有文件编辑可能包含后续调用。
+            if code != 0 {
+                skip_remaining_edits(messages);
+                break;
+            }
+        }
     }
     Err(SubAgentStatus::Failed(
         "达到步数上限，未收到完整的最终答复".into(),

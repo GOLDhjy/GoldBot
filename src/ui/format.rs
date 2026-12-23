@@ -3,37 +3,46 @@ use std::path::Path;
 use crossterm::style::Stylize;
 use unicode_width::UnicodeWidthStr;
 
-use crate::types::Event;
+use crate::types::{AgentEvent, ToolResult};
 use crate::ui::symbols::Symbols;
 
-pub(crate) fn format_event(event: &Event) -> Vec<String> {
+/// 只过滤终端显示，历史和模型仍保留附件中的原文。
+pub(super) fn safe_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+pub(crate) fn format_event(event: &AgentEvent) -> Vec<String> {
     let sym = Symbols::current();
     match event {
-        Event::UserTask { text } => lines_with(text, |i, line| {
+        AgentEvent::UserTask { text } => lines_with(&safe_text(text), |i, line| {
             if i == 0 {
                 format!("{} {}", sym.prompt, line).bold().to_string()
             } else {
                 format!("  {}", line)
             }
         }),
-        Event::Thinking { text } => {
+        AgentEvent::Thinking { text } => {
             lines_with(text, |_, line| format!("  {}", line).grey().to_string())
         }
-        Event::PhaseSummary { text } => lines_with(text, |i, line| {
+        AgentEvent::PhaseSummary { text } => lines_with(text, |i, line| {
             if i == 0 {
                 format!("  {} {}", sym.bullet, line).grey().to_string()
             } else {
                 format!("    {}", line).grey().to_string()
             }
         }),
-        Event::ToolCall { label, command, .. } => {
+        AgentEvent::ToolCall { label, command, .. } => {
             let mut lines = vec![format!("  {} {}", sym.record, label).cyan().to_string()];
             lines.extend(lines_with(command, |_, line| {
                 format!("    {}", line).grey().to_string()
             }));
             lines
         }
-        Event::ToolResult { output, exit_code } => {
+        AgentEvent::ToolResult(ToolResult {
+            output, exit_code, ..
+        }) => {
             let ok = *exit_code == 0;
             lines_with(output, |i, line| {
                 let pfx = if i == 0 {
@@ -48,7 +57,7 @@ pub(crate) fn format_event(event: &Event) -> Vec<String> {
                 }
             })
         }
-        Event::NeedsConfirmation { command, reason } => {
+        AgentEvent::NeedsConfirmation { command, reason } => {
             let mut lines = vec![
                 format!("  {} {}", sym.record, reason)
                     .cyan()
@@ -66,8 +75,8 @@ pub(crate) fn format_event(event: &Event) -> Vec<String> {
             }
             lines
         }
-        Event::Final { summary } => format_final_lines(summary),
-        Event::ConversationCompacted {
+        AgentEvent::Final { summary } => format_final_lines(summary),
+        AgentEvent::ConversationCompacted {
             summary,
             messages_dropped,
         } => {
@@ -89,28 +98,30 @@ pub(crate) fn format_event(event: &Event) -> Vec<String> {
             }
             lines
         }
+        _ => Vec::new(),
     }
 }
 
-pub(crate) fn format_event_live(event: &Event) -> Vec<String> {
+pub(crate) fn format_event_live(event: &AgentEvent) -> Vec<String> {
     let sym = Symbols::current();
     match event {
-        Event::UserTask { .. } | Event::Final { .. } => format_event(event),
-        Event::Thinking { text } => text
+        AgentEvent::UserTask { .. } | AgentEvent::Final { .. } => format_event(event),
+        AgentEvent::Thinking { text } => text
             .lines()
             .filter(|l| !l.trim().is_empty())
             .take(3)
             .map(|line| format!("  {}", shorten_text(line, 110)).grey().to_string())
             .collect(),
-        Event::PhaseSummary { text } => vec![
+        AgentEvent::PhaseSummary { text } => vec![
             format!("  {} {}", sym.bullet, shorten_text(text, 110))
                 .grey()
                 .to_string(),
         ],
-        Event::ToolCall {
+        AgentEvent::ToolCall {
             label,
             command,
             multiline,
+            ..
         } => {
             let mut lines = vec![format!("  {} {}", sym.record, label).cyan().to_string()];
             if *multiline {
@@ -122,37 +133,44 @@ pub(crate) fn format_event_live(event: &Event) -> Vec<String> {
             }
             lines
         }
-        Event::ToolResult { output, exit_code } => compact_tool_result_lines(*exit_code, output),
-        Event::NeedsConfirmation { .. } => format_event(event),
-        Event::ConversationCompacted { .. } => format_event(event),
+        AgentEvent::ToolResult(ToolResult {
+            output, exit_code, ..
+        }) => compact_tool_result_lines(*exit_code, output),
+        AgentEvent::NeedsConfirmation { .. } => format_event(event),
+        AgentEvent::ConversationCompacted { .. } => format_event(event),
+        _ => Vec::new(),
     }
 }
 
-pub(crate) fn emit_live_event(screen: &mut super::screen::Screen, event: &Event) {
-    screen.emit(&format_event_live(event));
+pub(crate) fn emit_live_event(screen: &mut super::screen::Screen, event: &AgentEvent) {
+    if !screen.headless {
+        screen.emit(&format_event_live(event));
+    }
 }
 
-pub(crate) fn format_event_compact(event: &Event) -> Vec<String> {
+pub(crate) fn format_event_compact(event: &AgentEvent) -> Vec<String> {
     let sym = Symbols::current();
     match event {
-        Event::Thinking { text } => text
+        AgentEvent::Thinking { text } => text
             .lines()
             .filter(|l| !l.trim().is_empty())
             .take(3)
             .map(|line| format!("  {}", shorten_text(line, 110)).grey().to_string())
             .collect(),
-        Event::PhaseSummary { text } => {
+        AgentEvent::PhaseSummary { text } => {
             vec![
                 format!("  {} {}", sym.bullet, shorten_text(text, 110))
                     .grey()
                     .to_string(),
             ]
         }
-        Event::ToolCall { label, .. } => {
+        AgentEvent::ToolCall { label, .. } => {
             vec![format!("  {} {}", sym.bullet, label).cyan().to_string()]
         }
-        Event::ToolResult { output, exit_code } => compact_tool_result_lines(*exit_code, output),
-        Event::NeedsConfirmation { command, reason } => {
+        AgentEvent::ToolResult(ToolResult {
+            output, exit_code, ..
+        }) => compact_tool_result_lines(*exit_code, output),
+        AgentEvent::NeedsConfirmation { command, reason } => {
             let mut lines = vec![
                 format!("  {} {}", sym.record, reason)
                     .cyan()
@@ -174,8 +192,8 @@ pub(crate) fn format_event_compact(event: &Event) -> Vec<String> {
             }
             lines
         }
-        Event::Final { .. } | Event::UserTask { .. } => Vec::new(),
-        Event::ConversationCompacted {
+        AgentEvent::Final { .. } | AgentEvent::UserTask { .. } => Vec::new(),
+        AgentEvent::ConversationCompacted {
             messages_dropped, ..
         } => {
             let sym = Symbols::current();
@@ -188,6 +206,7 @@ pub(crate) fn format_event_compact(event: &Event) -> Vec<String> {
                 .to_string(),
             ]
         }
+        _ => Vec::new(),
     }
 }
 
@@ -852,11 +871,7 @@ pub(crate) fn first_non_empty_line(output: &str) -> Option<&str> {
     output.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
-/// Like `first_non_empty_line` but skips lines that contain only emoji /
-
-/// Ensure every emoji is followed by at least one space so that wide-character
-/// glyphs don't bleed into the next character in terminals that count them as
-/// two columns wide.
+/// 为宽字符表情补充空格，避免终端把下一字符覆盖在同一列。
 fn normalize_emoji_spacing(line: &str) -> String {
     let mut out = String::with_capacity(line.len() + 8);
     let mut chars = line.chars().peekable();
@@ -912,12 +927,12 @@ fn parse_tool_label(label: &str) -> (&str, Option<&str>) {
     (kind, Some(target))
 }
 
-pub(crate) fn collapsed_task_event_lines(events: &[Event]) -> Vec<String> {
+pub(crate) fn collapsed_task_event_lines(events: &[AgentEvent]) -> Vec<String> {
     let mut lines = Vec::new();
     let mut i = 0usize;
 
     while i < events.len() {
-        if let Event::ToolCall { label, .. } = &events[i] {
+        if let AgentEvent::ToolCall { label, .. } = &events[i] {
             let (kind, target) = parse_tool_label(label);
             if kind == "Read" {
                 let mut count = 1usize;
@@ -927,11 +942,11 @@ pub(crate) fn collapsed_task_event_lines(events: &[Event]) -> Vec<String> {
 
                 while j < events.len() {
                     match &events[j] {
-                        Event::ToolResult { exit_code, .. } => {
+                        AgentEvent::ToolResult(ToolResult { exit_code, .. }) => {
                             had_error |= *exit_code != 0;
                             j += 1;
                         }
-                        Event::ToolCall { label, .. } => {
+                        AgentEvent::ToolCall { label, .. } => {
                             let (next_kind, next_target) = parse_tool_label(label);
                             if next_kind != "Read" {
                                 break;
@@ -942,12 +957,8 @@ pub(crate) fn collapsed_task_event_lines(events: &[Event]) -> Vec<String> {
                             }
                             j += 1;
                         }
-                        Event::Thinking { .. } => j += 1,
-                        Event::PhaseSummary { .. } => break,
-                        Event::NeedsConfirmation { .. }
-                        | Event::Final { .. }
-                        | Event::UserTask { .. }
-                        | Event::ConversationCompacted { .. } => break,
+                        AgentEvent::Thinking { .. } => j += 1,
+                        _ => break,
                     }
                 }
 
@@ -983,9 +994,9 @@ pub(crate) fn collapsed_task_event_lines(events: &[Event]) -> Vec<String> {
 
 // ── Collapse / expand ─────────────────────────────────────────────────────────
 
-pub(crate) fn collapsed_lines(app: &crate::App) -> Vec<String> {
-    let summary = app.final_summary.as_deref().unwrap_or("");
-    let mut lines = format_event(&Event::UserTask {
+pub(crate) fn collapsed_lines(app: &crate::agent::state::AgentState) -> Vec<String> {
+    let summary = super::events::display_summary(app, app.final_summary.as_deref().unwrap_or(""));
+    let mut lines = format_event(&AgentEvent::UserTask {
         text: app.task.clone(),
     });
     lines.push(String::new());
@@ -993,16 +1004,16 @@ pub(crate) fn collapsed_lines(app: &crate::App) -> Vec<String> {
     if !app.task_events.is_empty() {
         lines.push(String::new());
     }
-    lines.extend(format_event(&Event::Final {
+    lines.extend(format_event(&AgentEvent::Final {
         summary: summary.to_string(),
     }));
     lines.push(String::new());
     lines
 }
 
-pub(crate) fn expanded_lines(app: &crate::App) -> Vec<String> {
-    let summary = app.final_summary.as_deref().unwrap_or("");
-    let mut lines = format_event(&Event::UserTask {
+pub(crate) fn expanded_lines(app: &crate::agent::state::AgentState) -> Vec<String> {
+    let summary = super::events::display_summary(app, app.final_summary.as_deref().unwrap_or(""));
+    let mut lines = format_event(&AgentEvent::UserTask {
         text: app.task.clone(),
     });
     lines.push(String::new());
@@ -1010,7 +1021,7 @@ pub(crate) fn expanded_lines(app: &crate::App) -> Vec<String> {
         lines.extend(format_event(ev));
     }
     lines.push(String::new());
-    lines.extend(format_event(&Event::Final {
+    lines.extend(format_event(&AgentEvent::Final {
         summary: summary.to_string(),
     }));
     lines.push(String::new());
@@ -1021,13 +1032,13 @@ pub(crate) fn toggle_collapse(app: &mut crate::App, screen: &mut super::screen::
     if app.final_summary.is_none() {
         return;
     }
-    if app.task_collapsed {
+    if screen.task_collapsed {
         screen.collapse_to(&expanded_lines(app));
-        app.task_collapsed = false;
+        screen.task_collapsed = false;
         screen.status = "[Ctrl+d] compact view".grey().to_string();
     } else {
         screen.collapse_to(&collapsed_lines(app));
-        app.task_collapsed = true;
+        screen.task_collapsed = true;
         screen.status = "[Ctrl+d] full details".grey().to_string();
     }
     screen.refresh();
@@ -1131,33 +1142,27 @@ mod tests {
     #[test]
     fn collapsed_groups_consecutive_reads() {
         let events = vec![
-            Event::ToolCall {
+            AgentEvent::ToolCall {
+                name: "read".into(),
                 label: "Read(/tmp/a.rs)".to_string(),
                 command: "cat /tmp/a.rs".to_string(),
                 multiline: false,
             },
-            Event::ToolResult {
-                exit_code: 0,
-                output: "Read 10 lines".to_string(),
-            },
-            Event::ToolCall {
+            AgentEvent::ToolResult(ToolResult::new(0, "Read 10 lines")),
+            AgentEvent::ToolCall {
+                name: "read".into(),
                 label: "Read(/tmp/b.rs)".to_string(),
                 command: "cat /tmp/b.rs".to_string(),
                 multiline: false,
             },
-            Event::ToolResult {
-                exit_code: 0,
-                output: "Read 20 lines".to_string(),
-            },
-            Event::ToolCall {
+            AgentEvent::ToolResult(ToolResult::new(0, "Read 20 lines")),
+            AgentEvent::ToolCall {
+                name: "read".into(),
                 label: "Read(/tmp/c.rs)".to_string(),
                 command: "cat /tmp/c.rs".to_string(),
                 multiline: false,
             },
-            Event::ToolResult {
-                exit_code: 0,
-                output: "Read 30 lines".to_string(),
-            },
+            AgentEvent::ToolResult(ToolResult::new(0, "Read 30 lines")),
         ];
 
         let lines = collapsed_task_event_lines(&events).join("\n");
@@ -1169,15 +1174,13 @@ mod tests {
     #[test]
     fn collapsed_keeps_single_read_detail() {
         let events = vec![
-            Event::ToolCall {
+            AgentEvent::ToolCall {
+                name: "read".into(),
                 label: "Read(/tmp/only.rs)".to_string(),
                 command: "cat /tmp/only.rs".to_string(),
                 multiline: false,
             },
-            Event::ToolResult {
-                exit_code: 0,
-                output: "Read 8 lines".to_string(),
-            },
+            AgentEvent::ToolResult(ToolResult::new(0, "Read 8 lines")),
         ];
 
         let lines = collapsed_task_event_lines(&events).join("\n");
@@ -1188,17 +1191,16 @@ mod tests {
     #[test]
     fn collapsed_update_shows_target_and_line_counts() {
         let events = vec![
-            Event::ToolCall {
+            AgentEvent::ToolCall {
+                name: "update".into(),
                 label: "Update(README.md)".to_string(),
                 command: "README.md".to_string(),
                 multiline: false,
             },
-            Event::ToolResult {
-                exit_code: 0,
-                output:
-                    "Added 1 line, removed 4 lines\nDiff README.md:\n  @@ -1,4 +1,1 @@\n  -a\n  +b"
-                        .to_string(),
-            },
+            AgentEvent::ToolResult(ToolResult::new(
+                0,
+                "Added 1 line, removed 4 lines\nDiff README.md:\n  @@ -1,4 +1,1 @@\n  -a\n  +b",
+            )),
         ];
 
         let lines = collapsed_task_event_lines(&events).join("\n");
@@ -1210,18 +1212,16 @@ mod tests {
     #[test]
     fn collapsed_keeps_thinking_before_tool_call() {
         let events = vec![
-            Event::Thinking {
+            AgentEvent::Thinking {
                 text: "先确认 README 的当前结构".to_string(),
             },
-            Event::ToolCall {
+            AgentEvent::ToolCall {
+                name: "read".into(),
                 label: "Read(README.md)".to_string(),
                 command: "cat README.md".to_string(),
                 multiline: false,
             },
-            Event::ToolResult {
-                exit_code: 0,
-                output: "Read 8 lines".to_string(),
-            },
+            AgentEvent::ToolResult(ToolResult::new(0, "Read 8 lines")),
         ];
 
         let lines = collapsed_task_event_lines(&events).join("\n");

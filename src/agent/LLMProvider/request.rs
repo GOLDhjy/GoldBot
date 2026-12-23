@@ -3,7 +3,9 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{LlmBackend, Message, Provider, Role, deepseek, glm, kimi, mimo, minimax};
+use super::{
+    IMAGE_LABEL, LlmBackend, Message, Provider, Role, ToolCall, deepseek, glm, kimi, mimo, minimax,
+};
 
 #[derive(Serialize)]
 pub(super) struct ThinkingParam {
@@ -41,9 +43,61 @@ pub(super) struct GenerationParams {
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum Content<'a> {
+    Text(&'a str),
+    Parts(Vec<Part<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Part<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: DataUrl },
+}
+
+#[derive(Serialize)]
+struct DataUrl {
+    url: String,
+}
+
+impl<'a> From<&'a Message> for Content<'a> {
+    fn from(message: &'a Message) -> Self {
+        if !message.has_images() {
+            return Self::Text(&message.content);
+        }
+        let mut parts = Vec::new();
+        let mut start = 0;
+        // 位置在请求入口和加载历史时校验。只发送图片数据，永远不取用客户端提供的 URI。
+        for item in &message.images {
+            if start < item.offset {
+                parts.push(Part::Text {
+                    text: &message.content[start..item.offset],
+                });
+            }
+            let url = format!("data:{};base64,{}", item.image.mime_type, item.image.data);
+            parts.push(Part::ImageUrl {
+                image_url: DataUrl { url },
+            });
+            start = item.offset + IMAGE_LABEL.len();
+        }
+        if start < message.content.len() {
+            parts.push(Part::Text {
+                text: &message.content[start..],
+            });
+        }
+        Self::Parts(parts)
+    }
+}
+
+#[derive(Serialize)]
 struct ApiMessage<'a> {
-    #[serde(flatten)]
-    message: &'a Message,
+    role: &'a Role,
+    content: Content<'a>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_calls: &'a Vec<ToolCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,6 +118,7 @@ pub(super) struct ApiRequest<'a> {
 pub(crate) struct ChatOptions<'a> {
     pub show_thinking: bool,
     pub retry_instruction: Option<&'a Message>,
+    pub step_instruction: Option<&'a Message>,
     pub non_streaming: bool,
 }
 
@@ -89,6 +144,7 @@ impl<'a> ApiRequest<'a> {
         let messages = messages
             .iter()
             .chain(options.retry_instruction)
+            .chain(options.step_instruction)
             .map(|message| {
                 let assistant = replay && message.role == Role::Assistant;
                 let reasoning = &message.reasoning;
@@ -102,7 +158,10 @@ impl<'a> ApiRequest<'a> {
                     None
                 };
                 ApiMessage {
-                    message,
+                    role: &message.role,
+                    content: Content::from(message),
+                    tool_calls: &message.tool_calls,
+                    tool_call_id: message.tool_call_id.as_deref(),
                     reasoning_content,
                     reasoning_details: (same_provider && !reasoning.details.is_empty())
                         .then_some(reasoning.details.as_slice()),

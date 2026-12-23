@@ -2,7 +2,9 @@ use crossterm::style::Stylize;
 
 use crate::agent::credentials::normalize_api_key_value;
 use crate::agent::provider::{BACKEND_PRESETS, LlmBackend};
-use crate::tools::command::{BuiltinCommand, CommandAction, all_commands, filter_commands};
+use crate::tools::command::{
+    BuiltinCommand, Command, CommandAction, all_commands, filter_commands,
+};
 use crate::ui::screen::Screen;
 use crate::ui::session;
 use crate::{App, AtFileChunk};
@@ -234,9 +236,31 @@ pub(super) fn cancel_command_mode(app: &mut App, screen: &mut Screen) {
     screen.command_sel = 0;
 }
 
+fn templates(app: &App) -> &[Command] {
+    // 收起待答问题后仍可通过内置命令切换模型或会话。此时文本提交只会作为回答。
+    if app.pending_question.is_some() {
+        &[]
+    } else {
+        &app.user_commands
+    }
+}
+
+pub(super) fn exact_template(app: &App) -> bool {
+    app.cmd_picker.query.as_deref().is_some_and(|query| {
+        templates(app)
+            .iter()
+            .any(|cmd| cmd.name.eq_ignore_ascii_case(query))
+    })
+}
+
 pub(super) fn update_command_candidates(app: &mut App, screen: &mut Screen, query: &str) {
-    let all = all_commands(&app.user_commands);
+    let all = all_commands(templates(app));
     let filtered = filter_commands(&all, query);
+    // 收起问题后仍可输入以斜杠开头的答案，不能在没有匹配项时让回车清空回答。
+    if app.pending_question.is_some() && filtered.is_empty() {
+        cancel_command_mode(app, screen);
+        return;
+    }
     app.cmd_picker.candidates = filtered.iter().map(|c| c.name.clone()).collect();
     screen.command_labels = filtered
         .iter()
@@ -253,23 +277,22 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
         return;
     };
 
-    let all = all_commands(&app.user_commands);
+    let all = all_commands(templates(app));
     let Some(cmd) = all.into_iter().find(|c| c.name == name) else {
         cancel_command_mode(app, screen);
         return;
     };
 
-    cancel_command_mode(app, screen);
     clear_input_buffer(app, screen);
 
     match cmd.action {
         CommandAction::Builtin(builtin) => {
             dispatch_builtin_command(app, screen, builtin);
         }
-        CommandAction::Template(content) => {
-            let placeholder = format!("/{}", cmd.name);
-            screen.input = placeholder.clone();
-            app.cmd_picker.pending_template = Some((placeholder, content));
+        CommandAction::Template(_) => {
+            // 只填入命令名，用户可编辑参数；提交时统一展开并按原输入保留历史。
+            screen.input = format!("/{} ", cmd.name);
+            screen.input_cursor = screen.input.len();
             screen.refresh();
         }
     }
@@ -281,7 +304,6 @@ fn preview_undo(app: &mut App, screen: &mut Screen) {
         || app.llm_calling
         || app.shell_task_running
         || app.subagents.busy()
-        || app.mode != crate::types::Mode::Normal
     {
         screen.emit(&["  请等待当前任务结束后再撤销。".to_string()]);
         return;
@@ -337,7 +359,6 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 "    Esc            中断 LLM / 取消输入焦点".to_string(),
                 "    @              搜索并附加文件".to_string(),
                 "    /              打开命令选择器".to_string(),
-                "    GE <目标>       进入 Golden Experience 督导模式".to_string(),
                 String::new(),
                 "  内置命令：/help  /Session  /new  /clear  /delete-session  /compact  /undo  /memory  /nomemory  /model  /thinking  /skills  /mcp  /status"
                     .to_string(),
@@ -472,8 +493,7 @@ pub(super) fn toggle_thinking(app: &mut App, screen: &mut Screen) -> crate::sess
         }
     }
     // 切换预览来源时，不把已缓存的思考内容拼到正文中。
-    app.llm_stream_preview.clear();
-    app.llm_preview_shown.clear();
+    screen.clear_preview();
     app.show_thinking = enabled;
     Ok(())
 }

@@ -9,15 +9,20 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::context::TokenMeter;
-use super::provider::{ChatOptions, LlmBackend, Message, Usage, incomplete_reason};
+use super::provider::{ChatOptions, LlmBackend, Message, ThinkingDelta, Usage, incomplete_reason};
 use super::react::{parse_llm_response, reply_to_tool};
 use crate::tools::mcp::McpRegistry;
 use crate::types::LlmAction;
 
 const LLM_MAX_RETRIES: usize = 5;
 const LLM_RETRY_BASE_DELAY_MS: u64 = 500;
-pub(super) const MAX_INVALID_RESPONSE_RETRIES: usize = 2;
-pub(super) const RETRY_INSTRUCTION: &str = "上一条回复不完整或格式无效，未执行其中的操作。请使用原生工具调用并提供完整的 JSON 对象参数。每次只发一个需要等待结果的调用，放在最后。完成后直接用正文答复。本轮首次修改已有文件前先 read，版本冲突或行号不确定时重新 read。write 需要 content，update 需要 new_string。长文件请分段 update，不要用 Shell 绕过文件检查。";
+pub(crate) const MAX_INVALID_RESPONSE_RETRIES: usize = 2;
+pub(super) const RETRY_INSTRUCTION: &str = "\
+上一条回复未通过校验，未执行其中的操作。请使用原生工具调用并提供完整的 JSON 对象参数。\
+read/search/glob 可同批并行，write/update 可同批按序执行。读写分批，等结果返回后再继续。\
+不确定时一次只发一个调用。完成后直接用正文答复。\
+本轮首次修改已有文件前先 read，版本冲突或行号不确定时重新 read。\
+write 需要 content，update 需要 new_string。长文件请分段 update，不要用 Shell 绕过文件检查。";
 
 #[derive(Default)]
 pub(crate) struct ReactEngine {
@@ -58,6 +63,8 @@ pub(super) enum Policy<'a> {
     Worker {
         accept_final: &'a mut dyn FnMut() -> bool,
     },
+    /// 子代理已停止收信，这一步只接受总结正文。
+    Summary,
 }
 
 pub(super) enum Step {
@@ -95,42 +102,36 @@ impl ReactEngine {
         };
         self.meter.observe_prompt(messages, usage.prompt_tokens);
         self.meter.observe_completion(usage.completion_tokens);
-        let actions = match parse_llm_response(&mut response) {
+        let registry = match &policy {
+            Policy::Main { mcp, .. } => Some(*mcp),
+            // 即使后端在没有工具定义时仍返回调用，也不能执行或写进恢复历史。
+            Policy::Summary if !response.tool_calls.is_empty() => {
+                return Ok(Step::Failed("最后一步只允许总结，已拒绝工具调用".into()));
+            }
+            Policy::Worker { .. } | Policy::Summary => None,
+        };
+        let actions = match parse_llm_response(&mut response, registry) {
             Ok(actions) => actions,
-            // 参数校验只返回预设字段名和原因，不能回传原始调用或底层错误链。
+            // 只回传已校验的工具名、序号和预设原因，不能回传原始调用或底层错误链。
             Err(error) => return Ok(self.retry(policy, error.to_string(), false)),
         };
-        match policy {
-            Policy::Main {
-                sent,
-                unclaimed,
-                mcp,
-            } => {
-                if unclaimed
-                    && matches!(
-                        actions.last(),
-                        Some(LlmAction::Final { .. } | LlmAction::Question { .. })
-                    )
-                {
-                    self.retry = None;
-                    return Ok(Step::Defer);
-                }
-                // 流式正文只能补发后缀，MCP 名称必须精确命中注册表。
-                if !response.content.starts_with(sent) {
-                    return Ok(self.retry(policy, "流式正文与最终回复不一致".into(), false));
-                }
-                for action in &actions {
-                    if let LlmAction::Mcp { tool, .. } = action
-                        && !mcp.model_tools().any(|spec| spec.action_name == *tool)
-                    {
-                        return Ok(self.retry(policy, "MCP 工具未注册".into(), false));
-                    }
-                }
+        if let Policy::Main {
+            sent, unclaimed, ..
+        } = policy
+        {
+            if unclaimed
+                && matches!(
+                    actions.last(),
+                    Some(LlmAction::Final { .. } | LlmAction::Question(_))
+                )
+            {
+                self.retry = None;
+                return Ok(Step::Defer);
             }
-            Policy::Worker { .. } if actions.len() != 1 => {
-                return Ok(self.retry(policy, "子代理每次只能调用一个工具".into(), false));
+            // 流式正文只能补发后缀。
+            if !response.content.starts_with(sent) {
+                return Ok(self.retry(policy, "流式正文与最终回复不一致".into(), false));
             }
-            Policy::Worker { .. } => {}
         }
         self.retry = None;
         if let Policy::Worker { accept_final } = policy
@@ -145,6 +146,9 @@ impl ReactEngine {
 
     fn retry(&mut self, policy: Policy<'_>, reason: String, incomplete: bool) -> Step {
         let previous = self.retry.take();
+        if matches!(policy, Policy::Summary) {
+            return Step::Failed(format!("最后一步未收到有效的总结正文，{reason}"));
+        }
         if matches!(policy, Policy::Main { sent, .. } if !sent.is_empty()) {
             return Step::Failed(format!(
                 "{reason}。已发送部分正文，停止本轮，未执行后续操作。"
@@ -181,6 +185,7 @@ pub(super) struct ModelRequest<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [Value],
     pub retry: Option<&'a Retry>,
+    pub step_instruction: Option<&'a Message>,
 }
 
 impl ModelRequest<'_> {
@@ -188,12 +193,15 @@ impl ModelRequest<'_> {
         &self,
         show_thinking: bool,
         mut text: impl FnMut(&str),
-        mut thinking: impl FnMut(&str),
+        mut thinking: impl FnMut(ThinkingDelta<'_>),
     ) -> Result<(Message, Usage)> {
         let mut retries = 0;
         let streamed = AtomicBool::new(false);
-        // 纠错信息只随当前请求发送，避免在会话里累积伪装成用户输入的重试提示。
-        let instruction = self.retry.map(Retry::instruction);
+        // 仅在允许调用工具时发送工具纠错提示，避免与最后一步的总结要求冲突。
+        let instruction = self
+            .retry
+            .filter(|_| !self.tools.is_empty())
+            .map(Retry::instruction);
         loop {
             let result = self
                 .backend
@@ -204,6 +212,7 @@ impl ModelRequest<'_> {
                     ChatOptions {
                         show_thinking,
                         retry_instruction: instruction.as_ref(),
+                        step_instruction: self.step_instruction,
                         // 连续两次未能解析完整回复时尝试一次普通响应，仍须经过整批校验。
                         non_streaming: self.retry.is_some_and(|r| r.incomplete >= 2),
                     },
@@ -281,6 +290,28 @@ mod tests {
     use crate::agent::provider::ToolCall;
 
     #[test]
+    fn summary_rejects_empty_text_and_tool_calls_without_retry_or_history() {
+        let mut call = Message::assistant("这只是进度");
+        call.tool_calls.push(ToolCall::new(
+            "w",
+            "write",
+            r#"{"path":"a","content":"private-data"}"#,
+        ));
+        for response in [Message::assistant("  "), call] {
+            let mut engine = ReactEngine::default();
+            let mut messages = vec![Message::user("请总结")];
+            let result = Ok((response, Usage::default()));
+            let step = engine
+                .advance(&mut messages, result, Policy::Summary)
+                .unwrap();
+            assert!(matches!(step, Step::Failed(reason) if !reason.contains("private-data")));
+            assert_eq!(messages.len(), 1);
+            assert_eq!(engine.steps, 1);
+            assert!(engine.retry.is_none());
+        }
+    }
+
+    #[test]
     fn worker_rejects_a_spawn_batch_without_recording_any_calls() {
         let mut engine = ReactEngine::default();
         let mut messages = vec![Message::user("检查模块")];
@@ -301,12 +332,52 @@ mod tests {
         assert!(matches!(step, Step::Retry));
         assert_eq!(messages.len(), 1);
         let retry = engine.retry.as_ref().unwrap();
+        let hint = retry.instruction().content;
         assert!(
-            retry
-                .instruction()
-                .content
-                .contains("子代理每次只能调用一个工具")
+            hint.contains("第 1 个调用 spawn_agent") && hint.contains("第 2 个调用 spawn_agent")
         );
+        assert!(hint.contains("拆分") && !hint.contains("继续检查"));
+    }
+
+    #[test]
+    fn worker_accepts_file_batches_but_retries_a_prefixed_or_invalid_batch() {
+        let read = ToolCall::new("r", "read", r#"{"path":"a"}"#);
+        let glob = ToolCall::new("g", "glob", r#"{"pattern":"*.rs"}"#);
+        let write = ToolCall::new("w", "write", r#"{"path":"a","content":"hello"}"#);
+        let update = ToolCall::new(
+            "u",
+            "update",
+            r#"{"path":"a","line_start":1,"line_end":1,"new_string":"b"}"#,
+        );
+        let invalid = ToolCall::new("x", "write", r#"{"path":"private-file"}"#);
+        let todo = ToolCall::new("t", "todo", r#"{"items":[]}"#);
+        for (calls, accepted) in [
+            (vec![read.clone(), glob], true),
+            (vec![write.clone(), update], true),
+            (vec![todo, read.clone()], false),
+            (vec![read, write.clone()], false),
+            (vec![write, invalid], false),
+        ] {
+            let mut engine = ReactEngine::default();
+            let mut messages = vec![Message::user("检查模块")];
+            let mut response = Message::assistant("");
+            response.tool_calls = calls;
+            let policy = Policy::Worker {
+                accept_final: &mut || true,
+            };
+            let step = engine
+                .advance(&mut messages, Ok((response, Usage::default())), policy)
+                .unwrap();
+            if accepted {
+                assert!(matches!(step, Step::Actions(actions) if actions.len() == 2));
+                assert_eq!(messages[1].tool_calls.len(), 2);
+            } else {
+                assert!(matches!(step, Step::Retry));
+                assert_eq!(messages.len(), 1);
+                let hint = engine.retry.unwrap().instruction().content;
+                assert!(hint.contains("读写分批") && !hint.contains("private-file"));
+            }
+        }
     }
 
     #[test]

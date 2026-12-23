@@ -2,19 +2,19 @@
 
 use chrono::{DateTime, Local};
 
-use super::{format::format_event, screen::Screen};
+use super::{
+    format::{format_event, safe_text},
+    screen::Screen,
+};
 use crate::{
     App,
-    agent::executor::sync_context_budget,
-    session::{HistoryEvent, Result, Session, SessionError, SessionInfo, SessionManager},
-    types::{Event, Mode, SessionSettings},
+    agent::{executor::sync_context_budget, sub_agent::AgentView},
+    session::{
+        ActivityState, HistoryEvent, Result, Session, SessionError, SessionInfo, SessionManager,
+    },
+    tools::skills::discover_terminal_skills,
+    types::{AgentEvent, SessionSettings, ToolResult},
 };
-
-fn safe_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
-}
 
 fn label(info: &SessionInfo) -> String {
     let time = DateTime::parse_from_rfc3339(&info.updated_at)
@@ -66,8 +66,7 @@ pub(crate) fn picker(app: &mut App, screen: &mut Screen) {
 }
 
 fn ready(app: &App) -> Result<()> {
-    if app.mode != Mode::Normal
-        || app.session.is_active()
+    if app.session.is_active()
         || app.running
         || app.llm_calling
         || app.subagents.busy()
@@ -86,15 +85,15 @@ pub(crate) fn open(app: &mut App, id: &str) -> Result<()> {
 }
 
 fn install(app: &mut App, session: Session) -> Result<()> {
-    let mut next = App::for_session(session, app.skills.clone(), app.mcp_registry.clone(), false)?;
+    let skills = discover_terminal_skills(session.cwd());
+    let mut next = App::for_session(session, skills, app.mcp_registry.clone())?;
     if !next.session.same_handle(&app.session) {
         app.session.close()?;
     }
     next.http_client = app.http_client.clone();
-    next.headless = app.headless;
+    next.non_interactive = app.non_interactive;
     next.use_memory = app.use_memory;
     next.explicit_yes = app.explicit_yes;
-    next.user_commands = std::mem::take(&mut app.user_commands);
     next.at_file_index = std::mem::take(&mut app.at_file_index);
     next.at_file_index_rx = app.at_file_index_rx.take();
     if next.backend.backend_label() != app.backend.backend_label() {
@@ -108,12 +107,10 @@ fn install(app: &mut App, session: Session) -> Result<()> {
 
 pub(crate) fn new_session(app: &mut App, screen: &mut Screen) -> Result<()> {
     ready(app)?;
-    let mut settings = SessionSettings::defaults();
-    settings.mode = app.assist_mode;
     let session = app
         .session
         .manager
-        .create(app.workspace.clone(), settings)?;
+        .create(app.workspace.clone(), SessionSettings::defaults())?;
     install(app, session)?;
     reset_screen(app, screen);
     screen.emit(&[format!("  新会话 {}", app.session.id())]);
@@ -182,7 +179,11 @@ pub(crate) fn replay(app: &App, screen: &mut Screen) -> Result<()> {
         app.session.id(),
         app.backend.model_name()
     )]);
-    for turn in app.session.history()? {
+    let history = app.session.history()?;
+    let agents = history
+        .last()
+        .map(|turn| AgentView::from_history(&turn.events));
+    for turn in history {
         for event in turn.events {
             if let Some(display) = display(event) {
                 screen.emit(&format_event(&display));
@@ -192,6 +193,9 @@ pub(crate) fn replay(app: &App, screen: &mut Screen) -> Result<()> {
             screen.emit(&[format!("  [{reason}]")]);
         }
     }
+    if let Some(agents) = agents {
+        screen.set_agents(agents);
+    }
     if let Some((_, options)) = &app.pending_question {
         screen.question_labels = question_labels(options);
         screen.confirm_selected = Some(0);
@@ -200,6 +204,8 @@ pub(crate) fn replay(app: &App, screen: &mut Screen) -> Result<()> {
     if let Err(error) = app.session.settings().check_ready() {
         screen.emit(&[format!("  {error}")]);
     }
+    // 答复恢复的待答问题时会直接续推，折叠当前任务不能擦除已回放的历史。
+    screen.reset_task_lines();
     screen.refresh();
     Ok(())
 }
@@ -220,17 +226,20 @@ pub(crate) fn question_labels(options: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn display(event: HistoryEvent) -> Option<Event> {
+fn display(event: HistoryEvent) -> Option<AgentEvent> {
     if let Some(text) = event.user_text() {
-        return Some(Event::UserTask {
-            text: safe_text(&text),
-        });
+        return Some(AgentEvent::UserTask { text });
     }
     match event {
-        HistoryEvent::Assistant { text } => Some(Event::Final {
+        HistoryEvent::Assistant { text } => Some(AgentEvent::Final {
             summary: safe_text(&text),
         }),
-        HistoryEvent::Tool { title, .. } => Some(Event::ToolCall {
+        HistoryEvent::Tool { title, extra, .. } => Some(AgentEvent::ToolCall {
+            name: extra
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .into(),
             label: safe_text(&title),
             command: String::new(),
             multiline: false,
@@ -238,12 +247,41 @@ fn display(event: HistoryEvent) -> Option<Event> {
         HistoryEvent::ToolUpdate { fields, .. } => {
             let output = HistoryEvent::tool_text(&fields);
             let failed = fields.get("status").and_then(|v| v.as_str()) == Some("failed");
-            (!output.is_empty() || failed).then(|| Event::ToolResult {
-                exit_code: if failed { -1 } else { 0 },
-                output: safe_text(&output),
+            (!output.is_empty() || failed).then(|| {
+                let raw = fields.get("rawOutput");
+                let exit_code = raw
+                    .and_then(|v| v["exitCode"].as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(if failed { -1 } else { 0 });
+                AgentEvent::ToolResult(ToolResult {
+                    exit_code,
+                    output: safe_text(&output),
+                    timing: raw.and_then(|v| serde_json::from_value(v.clone()).ok()),
+                })
             })
         }
-        HistoryEvent::Plan { entries } => Some(Event::PhaseSummary {
+        // 回放只显示终态，避免把已经结束的任务显示为正在运行。
+        HistoryEvent::Worker { title, state, .. } => {
+            let status = match state {
+                ActivityState::Running => return None,
+                ActivityState::Completed => "已完成",
+                ActivityState::Failed => "失败",
+                ActivityState::Cancelled => "已取消",
+            };
+            Some(AgentEvent::PhaseSummary {
+                text: format!("子任务 {} {status}", safe_text(&title)),
+            })
+        }
+        HistoryEvent::Compaction { state, dropped, .. } => {
+            let text = match state {
+                ActivityState::Running => return None,
+                ActivityState::Completed => format!("上下文已压缩，合并了 {dropped} 条消息"),
+                ActivityState::Failed => "上下文压缩失败".into(),
+                ActivityState::Cancelled => "上下文压缩已取消".into(),
+            };
+            Some(AgentEvent::PhaseSummary { text })
+        }
+        HistoryEvent::Plan { entries } => Some(AgentEvent::PhaseSummary {
             text: entries
                 .iter()
                 .filter_map(|entry| entry["content"].as_str())
@@ -268,7 +306,7 @@ mod tests {
             executor::perform_manual_compact,
             provider::{LlmBackend, Message},
         },
-        session::{SessionContext, TurnStatus, workspace},
+        session::{SessionContext, TurnStatus, WorkerEvent, workspace},
         types::AssistMode,
         ui::input::handle_key,
     };
@@ -292,7 +330,7 @@ mod tests {
                 backend,
             };
             let session = manager.create(cwd, settings).unwrap();
-            let app = App::for_session(session, vec![], Default::default(), false).unwrap();
+            let app = App::for_session(session, vec![], Default::default()).unwrap();
             Self {
                 app,
                 screen: Screen::new_headless().unwrap(),
@@ -338,6 +376,213 @@ mod tests {
     }
 
     #[test]
+    fn session_picker_restores_only_the_last_worker_panel_without_starting_jobs() {
+        let mut t = Terminal::new();
+        let worker = |state| HistoryEvent::Worker {
+            id: "child".into(),
+            title: "检查草稿".into(),
+            state,
+        };
+        let detail = |detail| HistoryEvent::WorkerDetail {
+            id: "child".into(),
+            detail,
+        };
+        t.app
+            .session
+            .begin_edit(vec![
+                HistoryEvent::user("检查"),
+                worker(ActivityState::Running),
+                detail(WorkerEvent::Usage {
+                    used: 1,
+                    size: 8000,
+                }),
+                detail(WorkerEvent::ToolStarted {
+                    call_id: "read".into(),
+                    name: "read".into(),
+                    target: Some("draft.txt".into()),
+                }),
+                detail(WorkerEvent::ToolFinished {
+                    call_id: "read".into(),
+                    exit_code: 0,
+                    summary: "工具成功".into(),
+                }),
+                detail(WorkerEvent::Usage {
+                    used: 32,
+                    size: 8000,
+                }),
+                detail(WorkerEvent::Message {
+                    text: "子代理答复".into(),
+                }),
+                worker(ActivityState::Completed),
+            ])
+            .unwrap();
+        t.app.messages.push(Message::user("检查"));
+        t.app.finish_turn(TurnStatus::Completed).unwrap();
+        t.command("/session");
+        t.key(KeyCode::Enter);
+        assert!(!t.app.subagents.busy() && !t.app.running);
+        assert_eq!(t.app.messages.len(), 2);
+        assert_eq!(t.app.messages[1].content, "检查");
+        assert!(
+            t.screen
+                .agents
+                .handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL)
+        );
+        let panel = t.screen.agents.lines(120, 12).join("\n");
+        for label in ["检查草稿", "已完成", "读取文件 draft.txt", "上下文 32/8000"] {
+            assert!(panel.contains(label), "{panel}");
+        }
+        assert!(!panel.contains("子代理答复"));
+        t.seed("单独处理");
+        replay(&t.app, &mut t.screen).unwrap();
+        assert!(t.screen.agents.lines(120, 12).is_empty());
+    }
+
+    #[test]
+    fn replay_shows_worker_and_compaction_outcomes_without_live_progress() {
+        let worker = |state| HistoryEvent::Worker {
+            id: "worker".into(),
+            title: "检查\x1b文件".into(),
+            state,
+        };
+        assert!(display(worker(ActivityState::Running)).is_none());
+        assert!(matches!(
+            display(worker(ActivityState::Cancelled)),
+            Some(AgentEvent::PhaseSummary { text }) if text == "子任务 检查文件 已取消"
+        ));
+        let compacted = HistoryEvent::Compaction {
+            id: "summary".into(),
+            state: ActivityState::Completed,
+            dropped: 12,
+        };
+        assert!(matches!(
+            display(compacted), Some(AgentEvent::PhaseSummary { text }) if text.contains("12 条")
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_cancel_and_quit_both_save_one_interrupted_command() {
+        use crate::agent::{executor::ShellExecResult, runtime::AgentRuntime};
+        use crate::tools::shell::CommandResult;
+
+        for quit in [false, true] {
+            let mut t = Terminal::new();
+            let mut runtime = AgentRuntime::new();
+            t.app.turn_cancel = t
+                .app
+                .session
+                .begin_edit(vec![HistoryEvent::named_tool("shell", "检查".into())])
+                .unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            t.app.shell_task_running = true;
+            t.app.shell_exec_rx = Some(rx);
+            tx.send(ShellExecResult::Command {
+                result: Ok(CommandResult {
+                    exit_code: -1,
+                    duration_ms: 31,
+                    timed_out: false,
+                    output: "中止前的预览".into(),
+                    changed_paths: vec![],
+                }),
+            })
+            .unwrap();
+            if quit {
+                runtime.shutdown(&mut t.app, &mut t.screen).await;
+            } else {
+                runtime.interrupt(&mut t.app, &mut t.screen);
+                runtime.poll(&mut t.app, &mut t.screen);
+            }
+            let history = t.reload().history().unwrap();
+            let events = &history[0].events;
+            assert_eq!(events.len(), 2);
+            let HistoryEvent::ToolUpdate { fields, .. } = &events[1] else {
+                panic!()
+            };
+            assert_eq!(fields["rawOutput"]["interrupted"], true);
+            assert_eq!(fields["rawOutput"]["durationMs"], 31);
+            assert!(fields["rawOutput"]["exitCode"].is_null());
+            assert!(!HistoryEvent::tool_text(fields).contains("预览"));
+        }
+    }
+
+    #[test]
+    fn replay_recovers_shell_metadata_and_accepts_legacy_results() {
+        let mut update = HistoryEvent::result("id".into(), false, "failed");
+        let Some(AgentEvent::ToolResult(legacy)) = display(update.clone()) else {
+            panic!()
+        };
+        assert_eq!(legacy.exit_code, -1);
+        assert!(legacy.timing.is_none());
+        let HistoryEvent::ToolUpdate { fields, .. } = &mut update else {
+            panic!()
+        };
+        fields.insert(
+            "rawOutput".into(),
+            serde_json::json!({
+                "exitCode":37, "durationMs":48, "timedOut":false
+            }),
+        );
+        let Some(AgentEvent::ToolResult(command)) = display(update) else {
+            panic!()
+        };
+        assert_eq!(command.exit_code, 37);
+        assert_eq!(command.timing.unwrap().duration_ms, 48);
+    }
+
+    #[test]
+    fn interjection_keeps_command_like_text_in_the_current_turn() {
+        let mut t = Terminal::new();
+        t.app.turn_cancel = t
+            .app
+            .session
+            .begin_edit(vec![HistoryEvent::user("检查")])
+            .unwrap();
+        t.app.interjection_mode = true;
+        let prompt = "GE exit";
+        t.command(prompt);
+        assert!(t.app.running && t.app.needs_agent_executor && !t.app.interjection_mode);
+        assert!(t.app.messages.last().unwrap().content.ends_with(prompt));
+        t.app.finish_turn(TurnStatus::Completed).unwrap();
+        let history = t.reload().history().unwrap();
+        assert_eq!(history[0].events[1].user_text().as_deref(), Some(prompt));
+    }
+
+    #[test]
+    fn template_completion_and_manual_arguments_keep_the_input_editable() {
+        for select in [KeyCode::Tab, KeyCode::Enter, KeyCode::Char(' ')] {
+            let mut t = Terminal::new();
+            for c in "/commit".chars() {
+                t.key(KeyCode::Char(c));
+            }
+            assert_eq!(t.app.cmd_picker.candidates[0], "commit");
+            t.key(select);
+            assert!(t.app.cmd_picker.query.is_none());
+            assert!(t.app.show_thinking);
+            assert!(!t.app.running);
+            assert_eq!(t.screen.input, "/commit ");
+            t.key(KeyCode::Char('测'));
+            assert_eq!(t.screen.input, "/commit 测");
+            assert_eq!(t.screen.input_cursor, t.screen.input.len());
+        }
+    }
+
+    #[test]
+    fn session_switch_refreshes_workspace_skill_commands() {
+        let mut t = Terminal::new();
+        let id = t.app.session.id().to_owned();
+        let name = format!("test-{}", Uuid::new_v4());
+        let directory = t.base.join(".codex/skills").join(&name);
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("SKILL.md");
+        fs::write(&file, format!("---\nname: {name}\n---\n演示技能")).unwrap();
+        t.command("/new");
+        assert!(t.app.user_commands.iter().any(|cmd| cmd.name == name));
+        fs::remove_file(file).unwrap();
+        open(&mut t.app, &id).unwrap();
+        assert!(!t.app.user_commands.iter().any(|cmd| cmd.name == name));
+    }
+
+    #[test]
     fn keyboard_settings_follow_the_committed_session_and_conflicts_leave_the_ui_alone() {
         let mut t = Terminal::new();
         t.key(KeyCode::Tab);
@@ -368,6 +613,7 @@ mod tests {
         assert_eq!(t.reload().settings().backend.thought_level(), Some("off"));
         t.command("/new");
         assert_ne!(t.app.session.id(), original);
+        assert_eq!(t.app.assist_mode, AssistMode::Yolo);
         assert_eq!(t.app.messages.len(), 1);
         assert_eq!(t.app.session.manager.list(None).len(), 2);
         t.command("/Session");
@@ -386,7 +632,9 @@ mod tests {
         assert_eq!(t.app.session.id(), original);
         assert_eq!(t.app.messages[1].content, "旧任务");
         assert_eq!(t.app.backend.thought_level(), Some("off"));
+        assert_eq!(t.app.assist_mode, AssistMode::Off);
         t.command("/clear");
+        assert_eq!(t.app.assist_mode, AssistMode::Off);
         assert_eq!(t.app.session.id(), original);
         assert_eq!(t.app.messages.len(), 1);
         let after = t.reload();
@@ -407,8 +655,31 @@ mod tests {
         t.key(KeyCode::Down);
         t.key(KeyCode::Enter);
         assert_ne!(t.app.session.id(), original);
+        assert_eq!(t.app.assist_mode, AssistMode::Yolo);
         assert!(matches!(after.check_idle(), Err(SessionError::NotFound)));
         assert_eq!(t.app.session.manager.list(None).len(), 1);
+    }
+
+    #[test]
+    fn embedded_user_input_is_safe_in_replay_and_collapsed_views() {
+        let mut t = Terminal::new();
+        let event: HistoryEvent = serde_json::from_value(serde_json::json!({
+            "event":"embedded_resource",
+            "resource":{"uri":"untitled:data", "text":"a\u{1b}[2Jb\n\tc\u{7}"}
+        }))
+        .unwrap();
+        t.app.task = event.user_text().unwrap();
+        let replay = format_event(&display(event).unwrap());
+        for lines in [
+            replay,
+            crate::ui::format::collapsed_lines(&t.app),
+            crate::ui::format::expanded_lines(&t.app),
+        ] {
+            let text = lines.join("\n");
+            assert!(!text.contains("\u{1b}[2J") && !text.contains('\u{7}'));
+            assert!(text.contains("a[2Jb") && text.contains("\tc"));
+        }
+        assert!(t.app.task.contains("\u{1b}[2J"));
     }
 
     #[test]
@@ -471,5 +742,13 @@ mod tests {
         assert_eq!(turns.len(), 16);
         assert_eq!(turns[0].events[0].user_text().unwrap(), "任务-0");
         assert_eq!(turns[15].events[0].user_text().unwrap(), "任务-15");
+        let events = &turns[15].events;
+        assert!(matches!(
+            &events[events.len()-2..],
+            [
+                HistoryEvent::Compaction { state: crate::session::ActivityState::Running, id: first, .. },
+                HistoryEvent::Compaction { state: crate::session::ActivityState::Completed, id: last, dropped: count },
+            ] if first == last && *count == dropped
+        ));
     }
 }

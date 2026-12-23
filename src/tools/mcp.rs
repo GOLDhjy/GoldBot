@@ -9,7 +9,7 @@ mod types;
 mod util;
 
 pub use self::config::create_mcp_server;
-pub(crate) use self::types::LocalServerSpec;
+pub(crate) use self::types::{LocalServerSpec, RemoteServerSpec, ServerSpec};
 #[allow(unused_imports)]
 pub use self::types::{McpCallResult, McpRegistry, McpStartupStatus, McpToolSpec};
 

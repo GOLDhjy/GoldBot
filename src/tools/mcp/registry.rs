@@ -18,7 +18,7 @@ use super::{
         parse_server_entries, parse_toml_mcp_servers, walk_to_git_root_mcp,
     },
     discovery::list_tools_for_server,
-    executor::{call_tool_once, call_tool_remote},
+    executor::{call_tool_once, call_tool_remote, tool_timeout},
     types::{
         DiscoveredTool, LocalServerSpec, McpCallResult, McpRegistry, McpStartupStatus, McpToolSpec,
         RemoteServerSpec, ServerSpec,
@@ -30,71 +30,57 @@ use super::{
 };
 
 impl McpRegistry {
-    /// 编辑器只授权了本会话传入的进程，不在这里扫描项目内可执行的 MCP 配置。
-    pub(crate) async fn for_client(servers: BTreeMap<String, LocalServerSpec>) -> Self {
-        use super::{discovery::parse_discovered_tools_response, protocol::StdioMcpSession};
+    /// 编辑器只授权了本会话传入的服务，不在这里扫描项目或环境中的 MCP 配置。
+    pub(crate) async fn for_client(servers: BTreeMap<String, ServerSpec>) -> (Self, usize) {
+        use super::discovery::parse_discovered_tools_response;
         let mut registry = Self::default();
         let mut workers = tokio::task::JoinSet::new();
-        for (name, spec) in servers {
+        for (name, mut spec) in servers {
             workers.spawn(async move {
-                let result = StdioMcpSession::client_request(
-                    &spec,
-                    "tools/list",
-                    serde_json::json!({}),
-                    mcp_discovery_timeout(),
-                )
-                .await
-                .and_then(|value| parse_discovered_tools_response(&value));
+                let result = spec
+                    .client_request("tools/list", serde_json::json!({}), mcp_discovery_timeout())
+                    .await
+                    .and_then(|value| parse_discovered_tools_response(&value));
                 (name, spec, result)
             });
         }
         let mut found = BTreeMap::new();
+        let mut failed = 0;
         while let Some(result) = workers.join_next().await {
             if let Ok((name, spec, Ok(tools))) = result {
-                registry
-                    .servers
-                    .insert(name.clone(), ServerSpec::Local(spec));
+                registry.servers.insert(name.clone(), spec);
                 found.insert(name, tools);
             } else {
-                eprintln!("[mcp] 客户端提供的服务发现失败，已跳过");
+                // 错误可能包含命令行参数或环境信息，只向调用方返回失败数。
+                failed += 1;
             }
         }
         let mut names = BTreeSet::new();
         for (server, tools) in found {
             registry.register_discovered_tools(&server, tools, &mut names);
         }
-        registry
+        (registry, failed)
     }
 
-    pub(crate) fn client_tool(&self, name: &str) -> Option<(&LocalServerSpec, &McpToolSpec)> {
-        let tool = self.resolve_tool_spec(name)?;
-        let ServerSpec::Local(spec) = self.servers.get(&tool.server_name)? else {
-            return None;
-        };
-        Some((spec, tool))
-    }
-
+    /// 审批展示的是 prepare_call 返回的参数，执行时不能再次改写。
     pub(crate) async fn call_client_tool(
-        &self,
+        &mut self,
         name: &str,
         arguments: Value,
     ) -> Result<McpCallResult> {
-        use super::{executor::parse_tool_call_response, protocol::StdioMcpSession};
-        let (spec, tool) = self
-            .client_tool(name)
+        use super::executor::parse_tool_call_response;
+        let tool = self
+            .resolve_tool_spec(name)
             .ok_or_else(|| anyhow::anyhow!("未知的 MCP 工具"))?;
         let params = serde_json::json!({"name":tool.tool_name, "arguments":arguments});
-        let timeout = std::env::var("API_TIMEOUT_MS")
-            .ok()
-            .and_then(|ms| ms.parse().ok())
-            .unwrap_or(30_000);
-        let value = StdioMcpSession::client_request(
-            spec,
-            "tools/call",
-            params,
-            Duration::from_millis(timeout),
-        )
-        .await?;
+        let server = tool.server_name.clone();
+        let spec = self
+            .servers
+            .get_mut(&server)
+            .ok_or_else(|| anyhow::anyhow!("未知的 MCP 服务"))?;
+        let value = spec
+            .client_request("tools/call", params, tool_timeout())
+            .await?;
         parse_tool_call_response(&value)
     }
 
@@ -250,7 +236,7 @@ impl McpRegistry {
                             .collect();
                         registry
                             .servers
-                            .insert(server_name, ServerSpec::Remote(RemoteServerSpec { url, headers }));
+                            .insert(server_name, ServerSpec::Remote(RemoteServerSpec::new(url, headers)));
                         continue;
                     } else if ty != "local" {
                         warnings.push(format!(
@@ -337,17 +323,17 @@ impl McpRegistry {
                 }
                 self.servers.insert(
                     "builtin_web_search_prime".to_string(),
-                    ServerSpec::Remote(RemoteServerSpec {
-                        url: "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp".to_string(),
-                        headers: headers.clone(),
-                    }),
+                    ServerSpec::Remote(RemoteServerSpec::new(
+                        "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp".to_string(),
+                        headers.clone(),
+                    )),
                 );
                 self.servers.insert(
                     "builtin_zread".to_string(),
-                    ServerSpec::Remote(RemoteServerSpec {
-                        url: "https://open.bigmodel.cn/api/mcp/zread/mcp".to_string(),
+                    ServerSpec::Remote(RemoteServerSpec::new(
+                        "https://open.bigmodel.cn/api/mcp/zread/mcp".to_string(),
                         headers,
-                    }),
+                    )),
                 );
             }
             _ => {}
@@ -385,7 +371,11 @@ impl McpRegistry {
         self.tools.values().take(MAX_MCP_TOOLS)
     }
 
-    pub fn execute_tool(&self, action_name: &str, arguments: &Value) -> Result<McpCallResult> {
+    pub(crate) fn prepare_call(
+        &self,
+        action_name: &str,
+        arguments: &Value,
+    ) -> Result<(&McpToolSpec, Value)> {
         let Some(tool) = self.resolve_tool_spec(action_name) else {
             let suggestions = self.suggest_tool_names(action_name, 5);
             if suggestions.is_empty() {
@@ -401,29 +391,25 @@ impl McpRegistry {
             bail!("MCP arguments must be a JSON object");
         }
 
-        let normalized_arguments = normalize_arguments_for_tool(tool, arguments);
-        let tool_name = tool.tool_name.clone();
-        let server_name = tool.server_name.clone();
-
-        if let Some(server) = self.servers.get(&server_name) {
-            return match server {
-                ServerSpec::Local(server) => {
-                    call_tool_once(server, &tool_name, &normalized_arguments)
-                }
-                ServerSpec::Remote(server) => {
-                    call_tool_remote(server, &tool_name, &normalized_arguments)
-                }
-            };
+        if !self.servers.contains_key(&tool.server_name) {
+            bail!(
+                "MCP server `{}` is not available for tool `{}`",
+                tool.server_name,
+                action_name
+            );
         }
-
-        bail!(
-            "MCP server `{}` is not available for tool `{}`",
-            server_name,
-            action_name
-        );
+        Ok((tool, normalize_arguments_for_tool(tool, arguments)))
     }
 
-    fn resolve_tool_spec(&self, action_name: &str) -> Option<&McpToolSpec> {
+    pub fn execute_tool(&self, action_name: &str, arguments: &Value) -> Result<McpCallResult> {
+        let (tool, args) = self.prepare_call(action_name, arguments)?;
+        match &self.servers[&tool.server_name] {
+            ServerSpec::Local(server) => call_tool_once(server, &tool.tool_name, &args),
+            ServerSpec::Remote(server) => call_tool_remote(server, &tool.tool_name, &args),
+        }
+    }
+
+    pub(crate) fn resolve_tool_spec(&self, action_name: &str) -> Option<&McpToolSpec> {
         if let Some(spec) = self.tools.get(action_name) {
             return Some(spec);
         }
@@ -472,6 +458,7 @@ impl McpRegistry {
                     tool_name: tool.tool_name,
                     description: tool.description,
                     read_only_hint: tool.read_only_hint,
+                    destructive_hint: tool.destructive_hint,
                     input_schema: tool.input_schema,
                 },
             );

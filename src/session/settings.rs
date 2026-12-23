@@ -41,16 +41,19 @@ impl SessionSettings {
             backend = first;
         }
         Self {
-            mode: AssistMode::Off,
+            mode: AssistMode::default(),
             backend,
         }
     }
 
     pub(super) fn restore(history: &SessionInfo) -> Result<Self> {
         let mut settings = Self::defaults();
-        if history.mode == "plan" {
-            settings.mode = AssistMode::Plan;
-        }
+        // 新会话的默认授权不适用于历史会话，也不信任历史中的自动授权标记。
+        settings.mode = if history.mode == "plan" {
+            AssistMode::Plan
+        } else {
+            AssistMode::Off
+        };
         if let Some(saved) = &history.model {
             // 本机移除自定义模型后仍允许查看历史。发起请求前再校验，避免静默换用其他模型。
             let (provider, model) = saved
@@ -126,7 +129,7 @@ impl SessionSettings {
             | LlmAction::Agent(_)
             | LlmAction::SetMode { .. }
             | LlmAction::Plan { .. }
-            | LlmAction::Question { .. }
+            | LlmAction::Question(_)
             | LlmAction::Todo { .. }
             | LlmAction::Final { .. } => None,
         }
@@ -145,6 +148,7 @@ impl SessionSettings {
             "mode" => {
                 self.mode = match value {
                     "agent" => AssistMode::Off,
+                    "yolo" => AssistMode::Yolo,
                     "plan" => AssistMode::Plan,
                     _ => return Err(SessionError::Invalid("未知的会话模式")),
                 }

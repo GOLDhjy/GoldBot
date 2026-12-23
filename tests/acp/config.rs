@@ -28,6 +28,17 @@ fn current(result: &Value, id: &str) -> String {
         .to_owned()
 }
 
+fn assert_mode(result: &Value, mode: &str) {
+    assert_eq!(result["modes"]["currentModeId"], mode);
+    assert_eq!(current(result, "mode"), mode);
+    let modes = result["modes"]["availableModes"].as_array().unwrap();
+    let choices = option(result, "mode")["options"].as_array().unwrap();
+    for id in ["yolo", "agent", "plan"] {
+        assert!(modes.iter().any(|m| m["id"] == id));
+        assert!(choices.iter().any(|m| m["value"] == id));
+    }
+}
+
 impl Client {
     fn select(&mut self, session: &str, key: &str, value: &str) -> Value {
         self.request(
@@ -60,6 +71,7 @@ fn options_are_read_only_and_session_setup_applies_initial_values_in_order() {
     let mut c = Client::new();
     let cwd = c.root.clone();
     let defaults = c.options(&cwd, None);
+    assert_mode(&defaults, "yolo");
     assert_eq!(current(&defaults, "model"), FLASH);
     assert_eq!(current(&defaults, "thought_level"), "high");
     assert_eq!(
@@ -91,7 +103,7 @@ fn options_are_read_only_and_session_setup_applies_initial_values_in_order() {
     let id = session["sessionId"].as_str().unwrap();
     assert_eq!(current(&session, "model"), MIMO);
     assert_eq!(current(&session, "thought_level"), "on");
-    assert_eq!(session["modes"]["currentModeId"], "plan");
+    assert_mode(&session, "plan");
     let file = c.root.join(format!("home/sessions/{id}.json"));
     let saved = fs::read(&file).unwrap();
     let snapshot = c.options(&cwd, Some(id));
@@ -115,6 +127,66 @@ fn options_are_read_only_and_session_setup_applies_initial_values_in_order() {
 }
 
 #[test]
+fn new_sessions_default_to_yolo_and_both_mode_apis_select_all_three_modes() {
+    let mut c = Client::new();
+    let cwd = c.root.clone();
+    c.request(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}));
+    let session = c.result(2);
+    let id = session["sessionId"].as_str().unwrap();
+    assert_mode(&session, "yolo");
+    for mode in ["plan", "agent", "yolo"] {
+        c.request(3, "session/set_mode", json!({"sessionId":id,"modeId":mode}));
+        assert_eq!(c.update("current_mode_update")["currentModeId"], mode);
+        c.result(3);
+        // 无关的模型配置更新必须保留当前活动权限。
+        assert_eq!(current(&c.select(id, "model", FLASH), "mode"), mode);
+    }
+    for mode in ["agent", "plan", "yolo"] {
+        assert_eq!(current(&c.select(id, "mode", mode), "mode"), mode);
+        assert_mode(&c.options(&cwd, Some(id)), mode);
+        let request = c.ask_and_capture(id);
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            system
+                .to_ascii_lowercase()
+                .contains(&format!("{mode} mode is enabled"))
+        );
+    }
+    let other = cwd.join("other");
+    fs::create_dir_all(&other).unwrap();
+    c.request(4, "session/options", json!({"cwd":other,"sessionId":id}));
+    assert!(c.recv()["error"].is_object());
+    let (loaded, _) = c.reload(id, &cwd);
+    assert_mode(&loaded, "agent");
+}
+
+#[test]
+fn initial_mode_is_explicit_and_resume_never_inherits_yolo() {
+    let mut c = Client::new();
+    let cwd = c.root.clone();
+    for (mode, restored) in [("yolo", "agent"), ("agent", "agent"), ("plan", "plan")] {
+        c.request(
+            2,
+            "session/new",
+            json!({"cwd":c.root,"mcpServers":[],"configOptions":[{"configId":"mode","value":mode}]}),
+        );
+        let session = c.result(2);
+        assert_mode(&session, mode);
+        let id = &session["sessionId"];
+        c.request(3, "session/close", json!({"sessionId":id}));
+        c.result(3);
+        let options = c.options(&cwd, id.as_str());
+        assert_mode(&options, restored);
+        c.request(
+            4,
+            "session/resume",
+            json!({"cwd":c.root,"sessionId":id,"mcpServers":[]}),
+        );
+        assert_mode(&c.result(4), restored);
+    }
+}
+
+#[test]
 fn live_switch_takes_effect_on_next_request_and_leaves_parallel_sessions_alone() {
     let mut c = Client::new();
     let a = c.session("a");
@@ -126,7 +198,7 @@ fn live_switch_takes_effect_on_next_request_and_leaves_parallel_sessions_alone()
     assert_eq!(original["reasoning_effort"], "high");
     c.select(&a, "model", PRO);
     let after = c.select(&a, "thought_level", "max");
-    assert_eq!(current(&after, "mode"), "agent");
+    assert_eq!(current(&after, "mode"), "yolo");
     assert_eq!(current(&after, "model"), PRO);
     assert_eq!(current(&after, "thought_level"), "max");
     let other = c.ask_and_capture(&b);
@@ -201,7 +273,7 @@ fn invalid_or_unconfigured_choices_do_not_modify_session_configuration() {
         ("thought_level", "high"),
         ("model", "kimi/kimi-k2.5"),
         ("model", "missing"),
-        ("mode", "yolo"),
+        ("mode", "unknown-mode"),
         ("api_key", "private-key"),
         ("base_url", "private-url"),
     ] {
@@ -416,7 +488,7 @@ fn custom_kimi_model_uses_the_session_thinking_switch() {
 #[test]
 fn switching_to_plan_while_waiting_for_permission_prevents_the_write() {
     let mut c = Client::new();
-    let id = c.session("work");
+    let id = c.agent_session("work");
     c.prompt(3, &id, "write");
     c.tool("write", json!({"path":"no.txt","content":"blocked"}));
     let call = c.update("tool_call");

@@ -3,33 +3,52 @@
 use agent_client_protocol::{
     Error, Result,
     v1::schema::{
-        ContentBlock, ContentChunk, ListSessionsRequest, ListSessionsResponse, SessionId,
-        SessionInfo, SessionNotification, SessionUpdate, TextContent,
+        CompactionStatus, CompactionUpdate, ContentBlock, ContentChunk, EmbeddedResourceResource,
+        ErrorStopReason, IdleStateUpdate, IdleStopReason, ListSessionsRequest,
+        ListSessionsResponse, RunningStateUpdate, SessionId, SessionInfo, SessionUpdate,
+        StateUpdate, SubagentUpdate, TextContent,
     },
 };
 use serde_json::{Value, json};
 
-use super::{Connection, invalid, protocol_path};
-use crate::session::{HistoryEvent, Session, SessionManager, workspace};
+use super::{capabilities::Client, invalid, protocol_path};
+use crate::session::{
+    ActivityState, HistoryEvent, Session, SessionManager, TurnInput, WorkerEvent, workspace,
+};
 
-pub(super) fn prompt(blocks: Vec<ContentBlock>) -> Result<(String, Vec<HistoryEvent>)> {
-    let mut events = Vec::new();
-    let mut parts = Vec::new();
+pub(super) async fn parse_prompt(blocks: Vec<ContentBlock>) -> Result<TurnInput> {
+    if blocks
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Image(_)))
+    {
+        return tokio::task::spawn_blocking(move || prompt(blocks))
+            .await
+            .map_err(|_| Error::internal_error())?;
+    }
+    prompt(blocks)
+}
+
+fn prompt(blocks: Vec<ContentBlock>) -> Result<TurnInput> {
+    let mut events = Vec::with_capacity(blocks.len());
     for block in blocks {
         let event = match block {
             ContentBlock::Text(text) => HistoryEvent::user(text.text),
+            ContentBlock::Image(mut image) => {
+                image.mime_type.make_ascii_lowercase();
+                structured_event("image", &image)?
+            }
             ContentBlock::ResourceLink(link) => structured_event("resource", &link)?,
-            _ => return Err(invalid("当前支持文本及资源链接")),
+            ContentBlock::Resource(embedded) => {
+                let EmbeddedResourceResource::TextResourceContents(_) = &embedded.resource else {
+                    return Err(invalid("不支持内嵌二进制资源，请改用文本或资源链接"));
+                };
+                structured_event("embedded_resource", &embedded)?
+            }
+            _ => return Err(invalid("当前支持文本、图片、资源链接及内嵌文本资源")),
         };
-        // 链接只作为用户引用，不隐式下载内容。
-        parts.push(event.user_text().ok_or_else(Error::internal_error)?);
         events.push(event);
     }
-    let text = parts.join("\n");
-    if text.trim().is_empty() {
-        return Err(invalid("请输入任务内容"));
-    }
-    Ok((text, events))
+    Ok(TurnInput::new(events)?)
 }
 
 // 在适配器边界保留结构化附加字段，核心只识别自己的事件类型。
@@ -42,18 +61,21 @@ fn structured_event(kind: &str, data: &impl serde::Serialize) -> Result<HistoryE
     serde_json::from_value(value).map_err(|_| Error::internal_error())
 }
 
-pub(super) fn event_for(update: &SessionUpdate) -> Result<HistoryEvent> {
-    match update {
-        SessionUpdate::ToolCall(call) => structured_event("tool", call),
-        SessionUpdate::ToolCallUpdate(update) => structured_event("tool_update", update),
-        _ => Err(Error::internal_error()),
-    }
-}
-
 pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
     let content = |text| ContentChunk::new(ContentBlock::Text(TextContent::new(text)));
     let value = match event {
         HistoryEvent::User { text } => return Ok(SessionUpdate::UserMessageChunk(content(text))),
+        HistoryEvent::Image { image, mut extra } => {
+            let Value::Object(fields) = json!(image) else {
+                return Err(Error::internal_error());
+            };
+            extra.extend(fields);
+            extra.insert("type".into(), json!("image"));
+            // 图片体积远大于文字，直接移动到内容块，避免再复制一份完整 Base64。
+            let block = serde_json::from_value(Value::Object(extra))
+                .map_err(|_| Error::internal_error())?;
+            return Ok(SessionUpdate::UserMessageChunk(ContentChunk::new(block)));
+        }
         HistoryEvent::Assistant { text } => {
             return Ok(SessionUpdate::AgentMessageChunk(content(text)));
         }
@@ -65,6 +87,14 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
             extra.insert("type".into(), json!("resource_link"));
             extra.insert("name".into(), json!(name));
             extra.insert("uri".into(), json!(uri));
+            json!({"sessionUpdate":"user_message_chunk", "content":extra})
+        }
+        HistoryEvent::EmbeddedResource {
+            resource,
+            mut extra,
+        } => {
+            extra.insert("type".into(), json!("resource"));
+            extra.insert("resource".into(), json!(resource));
             json!({"sessionUpdate":"user_message_chunk", "content":extra})
         }
         HistoryEvent::Tool {
@@ -83,20 +113,97 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
             Value::Object(fields)
         }
         HistoryEvent::Plan { entries } => json!({"sessionUpdate":"plan", "entries":entries}),
+        HistoryEvent::Compaction { id, state, dropped } => {
+            let status = match state {
+                ActivityState::Running => CompactionStatus::InProgress,
+                ActivityState::Completed => CompactionStatus::Completed,
+                ActivityState::Cancelled => CompactionStatus::Cancelled,
+                ActivityState::Failed => CompactionStatus::Failed,
+            };
+            let mut update = CompactionUpdate::new(id, status);
+            if matches!(state, ActivityState::Completed) {
+                let text = format!("已压缩 {dropped} 条历史消息，原始记录可在会话中查看。");
+                update = update.summary(vec![ContentBlock::Text(TextContent::new(text))]);
+            }
+            return Ok(SessionUpdate::CompactionUpdate(update));
+        }
+        HistoryEvent::WorkerDetail { detail, .. } => match detail {
+            WorkerEvent::ToolStarted {
+                call_id,
+                name,
+                target,
+            } => {
+                let kind = match name.as_str() {
+                    "read" | "skill" => "read",
+                    "search" | "glob" => "search",
+                    "write" | "update" => "edit",
+                    "web_search" => "fetch",
+                    "shell" => "execute",
+                    _ => "other",
+                };
+                let title =
+                    target.map_or_else(|| name.clone(), |target| format!("{name} {target}"));
+                json!({"sessionUpdate":"tool_call","toolCallId":call_id,"title":title,
+                    "name":name,"kind":kind,"status":"in_progress"})
+            }
+            WorkerEvent::ToolFinished {
+                call_id,
+                exit_code,
+                summary,
+            } => {
+                let status = if exit_code == 0 {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                json!({"sessionUpdate":"tool_call_update","toolCallId":call_id,
+                    "status":status,"rawOutput":{"exitCode":exit_code},
+                    "content":[{"type":"content","content":{"type":"text","text":summary}}]})
+            }
+            WorkerEvent::Message { text } => {
+                return Ok(SessionUpdate::AgentMessageChunk(content(text)));
+            }
+            WorkerEvent::Usage { used, size } => {
+                json!({"sessionUpdate":"usage_update","used":used,"size":size})
+            }
+        },
+        HistoryEvent::Worker { id, title, state } => {
+            let idle = |why| StateUpdate::Idle(IdleStateUpdate::new().stop_reason(why));
+            let state = match state {
+                ActivityState::Running => StateUpdate::Running(RunningStateUpdate::new()),
+                ActivityState::Completed => idle(IdleStopReason::EndTurn),
+                ActivityState::Cancelled => idle(IdleStopReason::Cancelled),
+                ActivityState::Failed => idle(IdleStopReason::Error(ErrorStopReason::new())),
+            };
+            return Ok(SessionUpdate::SubagentUpdate(
+                SubagentUpdate::new(id).title(title).state(state),
+            ));
+        }
     };
     serde_json::from_value(value).map_err(|_| Error::internal_error())
 }
 
-pub(super) fn replay(session: &Session, cx: &Connection) -> Result<()> {
+/// 子会话的登记与终态在父会话发送，工具、结果和预算沿用子会话自身的标识。
+pub(super) fn send_event(parent: &SessionId, client: &Client, event: HistoryEvent) -> Result<()> {
+    if let HistoryEvent::WorkerDetail { id, .. } = &event {
+        if client.capabilities.subagents.is_none() {
+            return Ok(());
+        }
+        return client.send(&SessionId::new(id.clone()), update_for(event)?);
+    }
+    client.send(parent, update_for(event)?)
+}
+
+pub(super) fn replay(session: &Session, client: &Client) -> Result<()> {
     let id = SessionId::new(session.id().to_owned());
     for turn in session.history()? {
         for event in turn.events {
-            cx.send_notification(SessionNotification::new(id.clone(), update_for(event)?))?;
+            send_event(&id, client, event)?;
         }
         // 重新加载时客户端收不到原 prompt 的停止原因，补充标记以区分部分输出和完整答复。
         if let Some(reason) = turn.status.interruption() {
             let status = HistoryEvent::assistant(format!("\n\n[{reason}]"));
-            cx.send_notification(SessionNotification::new(id.clone(), update_for(status)?))?;
+            client.send(&id, update_for(status)?)?;
         }
     }
     Ok(())
@@ -120,4 +227,25 @@ pub(super) fn list(
         })
         .collect::<Vec<_>>();
     Ok(ListSessionsResponse::new(sessions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_limit_counts_utf8_bytes_across_the_prompt() {
+        let uri = "untitled:例";
+        let mime = "text/plain";
+        let size = 128 * 1024 - uri.len() - mime.len();
+        let resource = |n| {
+            serde_json::from_value(json!({
+                "type":"resource",
+                "resource":{"uri":uri,"mimeType":mime,"text":"a".repeat(n)}
+            }))
+            .unwrap()
+        };
+        assert!(prompt(vec![resource(size), resource(size)]).is_ok());
+        assert!(prompt(vec![resource(size), resource(size + 1)]).is_err());
+    }
 }

@@ -8,11 +8,65 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    agent::provider::{Message, Role},
+    agent::provider::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits, Message, Role},
     types::{SessionSettings, TodoItem, TodoStatus},
 };
 
 pub(super) const FORMAT_VERSION: u32 = 1;
+const MAX_EMBEDDED_BYTES: usize = 256 * 1024;
+
+impl From<ImageError> for super::SessionError {
+    fn from(error: ImageError) -> Self {
+        match error {
+            ImageError::Invalid(reason) => Self::Invalid(reason),
+            ImageError::Corrupt => Self::Corrupt,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActivityState {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// 仅正文和资源标识参与模型输入，前端附带的元数据只用于回放。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EmbeddedText {
+    uri: String,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+/// 子任务拥有独立时间线。仅保留公开结果、工具摘要和预算，不保存子代理的提示、原始思考或文件内容。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum WorkerEvent {
+    ToolStarted {
+        call_id: String,
+        name: String,
+        target: Option<String>,
+    },
+    ToolFinished {
+        call_id: String,
+        exit_code: i32,
+        summary: String,
+    },
+    Message {
+        text: String,
+    },
+    Usage {
+        used: u32,
+        size: u32,
+    },
+}
 
 /// 保留资源和工具的结构化附加字段，供支持富文本、文件差异等能力的前端使用。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,12 +75,23 @@ pub(crate) enum HistoryEvent {
     User {
         text: String,
     },
+    Image {
+        #[serde(flatten)]
+        image: ImageInput,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
     Assistant {
         text: String,
     },
     Resource {
         name: String,
         uri: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    EmbeddedResource {
+        resource: EmbeddedText,
         #[serde(flatten)]
         extra: Map<String, Value>,
     },
@@ -46,6 +111,67 @@ pub(crate) enum HistoryEvent {
     Plan {
         entries: Vec<Value>,
     },
+    Compaction {
+        id: String,
+        state: ActivityState,
+        dropped: usize,
+    },
+    WorkerDetail {
+        id: String,
+        detail: WorkerEvent,
+    },
+    Worker {
+        id: String,
+        title: String,
+        state: ActivityState,
+    },
+}
+
+/// 所有入口在获取会话锁前校验整轮输入。模型消息与可见历史从同一组块生成。
+pub(crate) struct TurnInput {
+    events: Vec<HistoryEvent>,
+    message: Message,
+}
+
+impl TurnInput {
+    /// 文本块沿用换行分隔，图片作为相邻的独立内容块，不改写原文。
+    pub(crate) fn new(events: Vec<HistoryEvent>) -> super::Result<Self> {
+        let mut images = ImageLimits::default();
+        let mut embedded_bytes = 0;
+        let mut message = Message::user("");
+        let mut previous_text = false;
+        for event in &events {
+            if let HistoryEvent::EmbeddedResource { resource, .. } = event {
+                embedded_bytes += resource.uri.len()
+                    + resource.text.len()
+                    + resource.mime_type.as_ref().map_or(0, String::len);
+                if embedded_bytes > MAX_EMBEDDED_BYTES {
+                    return Err(super::SessionError::Invalid(
+                        "单次请求的内嵌文本资源合计不能超过 256 KiB",
+                    ));
+                }
+            }
+            if let HistoryEvent::Image { image, .. } = event {
+                images.check(image)?;
+                message.push_image(image.clone());
+                previous_text = false;
+            } else {
+                let text = event
+                    .user_text()
+                    .ok_or(super::SessionError::Invalid("无效的用户输入"))?;
+                if previous_text {
+                    message.content.push('\n');
+                }
+                message.content.push_str(&text);
+                previous_text = true;
+            }
+        }
+        Ok(Self { events, message })
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<HistoryEvent>, Message) {
+        (self.events, self.message)
+    }
 }
 
 impl HistoryEvent {
@@ -73,10 +199,53 @@ impl HistoryEvent {
     }
 
     pub fn tool(title: String) -> Self {
+        Self::named_tool("", title)
+    }
+
+    pub fn pending_tool(name: &str, category: crate::types::ToolCategory, title: String) -> Self {
+        let mut call = Self::named_tool(name, title);
+        if let Self::Tool { extra, .. } = &mut call {
+            extra.insert("status".into(), json!("pending"));
+            extra.insert("kind".into(), json!(category));
+        }
+        call
+    }
+
+    pub fn with_input(mut self, input: Value) -> Self {
+        if let Self::Tool { extra, .. } = &mut self {
+            extra.insert("rawInput".into(), input);
+        }
+        self
+    }
+
+    pub fn with_target(
+        mut self,
+        path: &std::path::Path,
+        change: Option<&crate::tools::file_edits::Change>,
+    ) -> Self {
+        if let Self::Tool { extra, .. } = &mut self {
+            let path = crate::paths::display_path(path);
+            extra.insert("locations".into(), json!([{"path":path}]));
+            if let Some(change) = change {
+                let mut diff = json!({"type":"diff","path":path,"newText":change.after.as_ref()});
+                if let Some(previous) = change.before.as_deref() {
+                    diff["oldText"] = json!(previous);
+                }
+                extra.insert("content".into(), Value::Array(vec![diff]));
+            }
+        }
+        self
+    }
+
+    pub fn named_tool(name: &str, title: String) -> Self {
+        let mut extra = Map::from_iter([("status".into(), json!("in_progress"))]);
+        if !name.is_empty() {
+            extra.insert("name".into(), json!(name));
+        }
         Self::Tool {
             id: Uuid::new_v4().to_string(),
             title,
-            extra: Map::from_iter([("status".into(), json!("in_progress"))]),
+            extra,
         }
     }
 
@@ -95,7 +264,15 @@ impl HistoryEvent {
     pub fn user_text(&self) -> Option<String> {
         match self {
             Self::User { text } => Some(text.clone()),
+            Self::Image { .. } => Some(IMAGE_LABEL.into()),
             Self::Resource { name, uri, .. } => Some(format!("[资源引用] {name} ({uri})")),
+            Self::EmbeddedResource { resource, .. } => {
+                let mime = resource.mime_type.as_deref().unwrap_or("text/plain");
+                Some(format!(
+                    "[用户引用的文本资源] {} ({mime})\n{}\n[资源引用结束]",
+                    resource.uri, resource.text
+                ))
+            }
             _ => None,
         }
     }
@@ -159,11 +336,31 @@ pub(crate) struct SessionContext {
 }
 
 impl SessionContext {
+    /// 图片压缩后仍保留在回放中，只有待发送的模型消息和本轮输入会限制模型选择。
+    pub(super) fn check_images(
+        &self,
+        settings: &SessionSettings,
+        events: &[HistoryEvent],
+    ) -> super::Result<()> {
+        settings.backend.check_image_context(&self.messages)?;
+        if events
+            .iter()
+            .any(|event| matches!(event, HistoryEvent::Image { .. }))
+            && !settings.backend.supports_images()
+        {
+            return Err(super::SessionError::Invalid(
+                "本轮包含图片，请选择支持图片的模型",
+            ));
+        }
+        Ok(())
+    }
+
     /// 每批调用的结果必须在下一条用户或助手消息之前返回，恢复时不能重试历史动作。
     pub(super) fn validate(&self) -> super::Result<()> {
         use super::SessionError;
         let mut pending = HashSet::new();
         for message in &self.messages {
+            message.validate_images()?;
             if message.role == Role::Tool {
                 let id = message
                     .tool_call_id
@@ -247,7 +444,7 @@ pub(crate) struct SessionInfo {
 
 impl SessionInfo {
     pub fn update(&mut self, settings: &SessionSettings) {
-        // Yolo 是终端本次运行的授权，永远不随会话转移。
+        // Yolo 授权仅在本次打开期间有效，不能随会话转移。
         self.mode = settings.persisted_mode().into();
         self.model = Some(settings.model_id());
         self.thought_level = settings.backend.thought_level().map(str::to_owned);
@@ -285,16 +482,25 @@ impl Record {
 
     pub fn append(&mut self, turn: Turn) {
         if self.info.title.is_none() {
-            self.info.title = turn
-                .events
-                .iter()
-                .filter_map(HistoryEvent::user_text)
-                .find_map(|text| {
-                    text.trim()
-                        .lines()
-                        .next()
-                        .map(|line| line.chars().take(72).collect())
-                });
+            // 编辑器可能把附件排在问题之前，标题优先使用问题，避免带出附件正文。
+            let first_line = |text: &str| {
+                text.trim()
+                    .lines()
+                    .next()
+                    .map(|line| line.chars().take(72).collect())
+            };
+            let question = turn.events.iter().find_map(|event| match event {
+                HistoryEvent::User { text } => first_line(text),
+                _ => None,
+            });
+            self.info.title = question.or_else(|| {
+                turn.events.iter().find_map(|event| match event {
+                    HistoryEvent::Image { .. } => Some("图片附件".into()),
+                    HistoryEvent::EmbeddedResource { .. } => Some("内嵌文本资源".into()),
+                    HistoryEvent::Resource { .. } => first_line(&event.user_text()?),
+                    _ => None,
+                })
+            });
         }
         self.history.push(turn);
     }

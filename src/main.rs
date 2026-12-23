@@ -1,7 +1,6 @@
 mod acp;
 mod agent;
 mod cli;
-mod consensus;
 mod memory;
 mod paths;
 mod session;
@@ -12,19 +11,15 @@ mod update;
 
 use std::{
     io::{self, IsTerminal},
-    sync::Arc,
     time::Duration,
 };
 
 use agent::{
-    executor::{
-        ShellExecResult, perform_manual_compact, refresh_llm_status,
-        should_run_pending_manual_compact, sync_context_budget,
-    },
-    provider::{LlmBackend, Message, build_http_client},
-    react::{build_system_prompt, build_workspace_context, find_nearest_agents_md},
-    runtime::{AgentRuntime, ClientRun},
-    sub_agent::SubAgents,
+    executor::{can_compact, perform_manual_compact, refresh_llm_status, sync_context_budget},
+    provider::build_http_client,
+    react::find_nearest_agents_md,
+    runtime::AgentRuntime,
+    state::AgentState,
 };
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
@@ -32,12 +27,9 @@ use crossterm::{
     style::Print,
     terminal::{disable_raw_mode, enable_raw_mode},
 };
-use memory::project::ProjectStore;
 use session::{Session, SessionManager};
-use tools::command::{Command as UserCommand, discover_commands};
-use tools::skills::{Skill, discover_skills, skills_system_prompt};
-use types::{AssistMode, Event, InputQueue, Mode, SessionSettings};
-use ui::ge::drain_ge_events;
+use tools::skills::{Skill, discover_skills};
+use types::{AssistMode, SessionSettings};
 use ui::input::handle_terminal_events;
 use ui::screen::{Screen, format_mcp_status_line, format_skills_status_line};
 
@@ -46,118 +38,29 @@ pub(crate) const MAX_COMPACTION_SUMMARY_ITEMS: usize = 8;
 
 // ── App ───────────────────────────────────────────────────────────────────────
 pub(crate) struct App {
-    /// 当前工作区会话。不同入口只持有各自的运行时和展示状态。
-    pub session: Session,
-    pub project: ProjectStore,
-    pub external: bool,
-    /// 外部客户端使用独立事件流和取消信号，不读写终端。
-    pub client_run: Option<ClientRun>,
-    /// 发给 LLM 的协议级对话轨迹。
-    /// 这里保存用户/assistant 原始消息，以及 synthetic 的 tool result 回灌消息。
-    pub messages: Vec<Message>,
-    pub task: String,
-    pub(crate) engine: agent::engine::ReactEngine,
-    pub file_edits: tools::file_edits::FileEdits,
-    pub verification: agent::verification::Verification,
-    /// 只有用户显式传入 -y 才允许无交互执行项目自定义验证命令。
-    pub explicit_yes: bool,
-    pub verification_failed: bool,
-    pub llm_calling: bool,
-    /// Start time of the current in-flight LLM request (for status elapsed display).
-    pub llm_call_started_at: Option<std::time::Instant>,
-    /// Start time of the current task (persists across multiple LLM/tool rounds until final).
-    pub task_started_at: Option<std::time::Instant>,
-    /// Total elapsed time of the last finished task, for post-final UI display.
-    pub last_task_elapsed: Option<std::time::Duration>,
-    pub llm_stream_preview: String,
-    pub llm_preview_shown: String,
-    pub needs_agent_executor: bool,
-    pub shell_task_running: bool,
-    pub shell_exec_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ShellExecResult>>,
-    pub web_search_pending: bool,
-    pub subagents: SubAgents,
-    /// 当前轮次的工具和子任务只观察该会话的取消信号。
-    pub turn_cancel: session::TurnCancel,
-    /// User pressed Esc to stop the active LLM loop; run_loop should abort the in-flight worker.
-    pub interrupt_llm_loop_requested: bool,
-    /// Next normal user input should be sent as an in-conversation interjection, not a new task.
-    pub interjection_mode: bool,
-    pub running: bool,
+    pub core: AgentState,
     pub quit: bool,
-    pub pending_confirm: Option<String>,
-    /// 等待本地用户批准的 MCP 启动配置，仅保存在内存中。
-    pub pending_mcp: Option<serde_json::Value>,
+    pub pending_manual_compact: bool,
+    pub interjection_mode: bool,
     pub pending_confirm_note: bool,
-    /// 当前阶段摘要，由运行时根据模型随工具调用附带的文字自动生成，仅用于中间进度展示。
-    pub current_phase_summary: Option<String>,
-    /// 当前任务的展示事件日志，仅供 TUI 渲染。
-    /// 这里允许折叠、美化、压缩，绝不能作为 LLM 上下文来源。
-    pub task_events: Vec<Event>,
-    pub final_summary: Option<String>,
-    pub task_collapsed: bool,
-    pub show_thinking: bool,
+    pub answering_question: bool,
     pub paste_counter: usize,
     pub paste_chunks: Vec<PasteChunk>,
-    /// Pending question from LLM: (question text, raw options vec).
-    pub pending_question: Option<(String, Vec<String>)>,
-    /// True when user is typing a free-text answer to a question/plan supplement.
-    pub answering_question: bool,
     /// When Some, input is treated as an API key value for this env var name.
     pub pending_api_key_name: Option<String>,
-    pub message_queue: InputQueue,
-    pub mcp_registry: crate::tools::mcp::McpRegistry,
-    pub mcp_discovery_rx:
-        Option<std::sync::mpsc::Receiver<(crate::tools::mcp::McpRegistry, Vec<String>)>>,
-    pub skills: Vec<Skill>,
-    /// 工具定义独立于提示词，在工作区或后端变化时刷新。
-    pub llm_tools: Arc<[serde_json::Value]>,
-    /// 基础提示词包含当前可用的技能列表。
-    pub base_prompt: String,
-    pub mode: Mode,
-    pub assist_mode: AssistMode,
-    pub workspace: std::path::PathBuf,
-    pub backend: LlmBackend,
-    pub ge_agent: Option<crate::consensus::subagent::GeSubagent>,
-    pub todo_items: Vec<crate::types::TodoItem>,
-    /// True when launched with -p: auto-quit after task finishes, print final_summary to stdout.
-    pub headless: bool,
-    pub headless_error: Option<String>,
-    /// True when memory injection is enabled (-M/--memory flag or /memory command toggle).
-    pub use_memory: bool,
-
-    /// 覆盖 UserTask 事件的 TUI 显示文本（命令展开时显示占位符而非完整内容）。
-    pub task_display_override: Option<String>,
-
-    // ── @ file picker ──────────────────────────────────────────────────────────
     pub at_file: AtFilePickerState,
     /// 全量文件路径索引（后台扫描一次，之后内存过滤）
     pub at_file_index: Vec<std::path::PathBuf>,
     /// 后台扫描线程的结果接收端
     pub at_file_index_rx: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
 
-    // ── / command picker ───────────────────────────────────────────────────────
-    /// 用户通过 COMMAND.md 自定义的命令列表（启动时加载一次）。
-    pub user_commands: Vec<UserCommand>,
     pub cmd_picker: CmdPickerState,
 
-    // ── /model picker ──────────────────────────────────────────────────────────
     pub model_picker: ModelPickerState,
 
-    // ── /Session picker ────────────────────────────────────────────────────────
     /// Session IDs shown in the /Session picker (None = picker not active).
     pub pending_session_list: Option<Vec<String>>,
     pub pending_session_delete: bool,
-    pub previous_effort: Option<&'static str>,
-
-    pub total_usage: crate::agent::provider::Usage,
-    /// 主代理和所有子代理共享 HTTP 连接池。
-    pub http_client: Option<reqwest::Client>,
-    /// 用户通过 /compact 命令请求手动压缩
-    pub pending_manual_compact: bool,
-    /// 当前任务内已加载的 skill 完整内容列表。
-    /// 新任务开始时清空，每次成功加载技能时追加，
-    /// 派发 Sub-Agent 时注入到子代理初始上下文，确保 skill 上下文不丢失。
-    pub active_skill_contents: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -208,8 +111,6 @@ pub(crate) struct CmdPickerState {
     pub candidates: Vec<String>,
     /// 当前选中的索引。
     pub sel: usize,
-    /// 用户选中模板命令后暂存的 (占位符, 模板内容)，提交时把占位符替换成内容。
-    pub pending_template: Option<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -232,6 +133,18 @@ fn terminal_workspace() -> anyhow::Result<std::path::PathBuf> {
     Ok(session::workspace(&root)?)
 }
 
+impl std::ops::Deref for App {
+    type Target = AgentState;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+impl std::ops::DerefMut for App {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
+
 impl App {
     #[cfg(test)]
     fn new() -> Self {
@@ -239,8 +152,7 @@ impl App {
     }
 
     fn terminal(workspace: std::path::PathBuf, manager: SessionManager) -> session::Result<Self> {
-        let mut settings = SessionSettings::defaults();
-        settings.mode = AssistMode::default();
+        let settings = SessionSettings::defaults();
         let (mut mcp_registry, mcp_warnings) = crate::tools::mcp::McpRegistry::from_env();
         mcp_registry.inject_builtin_for_backend(settings.backend.backend_label());
         for warning in mcp_warnings {
@@ -248,141 +160,33 @@ impl App {
         }
         let skills = discover_skills();
         let session = manager.draft(workspace, settings)?;
-        Self::for_session(session, skills, mcp_registry, false)
+        Self::for_session(session, skills, mcp_registry)
     }
 
     fn for_session(
         session: Session,
         skills: Vec<Skill>,
         mcp_registry: tools::mcp::McpRegistry,
-        external: bool,
     ) -> session::Result<Self> {
-        let workspace = session.cwd().to_owned();
-        let project = ProjectStore::new(session.manager.data_dir(), &workspace);
-        let SessionSettings { backend, mode } = session.settings();
-        let thinking = backend.thought_level() != Some("off");
-        let skills_section = skills_system_prompt(&skills);
-        let mut base_prompt = if external {
-            agent::react::build_client_system_prompt()
-        } else {
-            build_system_prompt()
-        };
-        base_prompt.push_str(&skills_section);
-
-        let mut app = Self {
-            session,
-            project,
-            external,
-            client_run: None,
-            // 先预留系统消息，入口确定工作区的读取范围后再加载项目指令。
-            messages: vec![Message::system(String::new())],
-
-            task: String::new(),
-            engine: Default::default(),
-            file_edits: Default::default(),
-            verification: Default::default(),
-            explicit_yes: false,
-            verification_failed: false,
-            llm_calling: false,
-            llm_call_started_at: None,
-            task_started_at: None,
-            last_task_elapsed: None,
-            llm_stream_preview: String::new(),
-            llm_preview_shown: String::new(),
-            needs_agent_executor: false,
-            shell_task_running: false,
-            shell_exec_rx: None,
-            web_search_pending: false,
-            subagents: SubAgents::default(),
-            turn_cancel: session::TurnCancel::default(),
-            interrupt_llm_loop_requested: false,
-            interjection_mode: false,
-            running: false,
+        Ok(Self {
+            core: AgentState::for_session(session, skills, mcp_registry, false)?,
             quit: false,
-            pending_confirm: None,
-            pending_mcp: None,
-
+            pending_manual_compact: false,
+            interjection_mode: false,
             pending_confirm_note: false,
-            current_phase_summary: None,
-            task_events: Vec::new(),
-            final_summary: None,
-            task_collapsed: false,
-            show_thinking: thinking,
+            answering_question: false,
             paste_counter: 0,
             paste_chunks: Vec::new(),
-            pending_question: None,
-            answering_question: false,
             pending_api_key_name: None,
-            message_queue: InputQueue::default(),
-            mcp_registry,
-            mcp_discovery_rx: None,
-            skills,
-            base_prompt,
-            llm_tools: Arc::default(),
-            mode: Mode::Normal,
-            assist_mode: mode,
-            workspace,
-            ge_agent: None,
-            todo_items: Vec::new(),
-            backend,
-            headless: false,
-            headless_error: None,
-            use_memory: false,
-            task_display_override: None,
             at_file: AtFilePickerState::default(),
             at_file_index: Vec::new(),
             at_file_index_rx: None,
-            user_commands: Vec::new(),
             cmd_picker: CmdPickerState::default(),
             model_picker: ModelPickerState::default(),
             pending_session_list: None,
             pending_session_delete: false,
-            previous_effort: None,
-            total_usage: Default::default(),
-            http_client: None,
-            pending_manual_compact: false,
-            active_skill_contents: Vec::new(),
-        };
-        app.restore_context()?;
-        Ok(app)
+        })
     }
-    pub(crate) fn refresh_model_tools(&mut self) {
-        self.mcp_registry
-            .inject_builtin_for_backend(self.backend.backend_label());
-        self.rebuild_system_message();
-        self.mcp_discovery_rx = None;
-        if self.http_client.is_some() {
-            self.discover_model_tools();
-        }
-    }
-
-    fn discover_model_tools(&mut self) {
-        if self.mcp_registry.has_servers() {
-            let registry = self.mcp_registry.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(registry.run_discovery());
-            });
-            self.mcp_discovery_rx = Some(rx);
-        }
-    }
-
-    /// 同步模型可用的工具和工作区上下文。
-    pub(crate) fn rebuild_system_message(&mut self) {
-        let tools = agent::react::model_tools(self.external, &self.mcp_registry);
-        self.engine.set_tools(&tools);
-        self.llm_tools = tools.into();
-        let system = &self.base_prompt;
-        let context = if self.external {
-            agent::react::build_client_context(&self.workspace, self.assist_mode)
-        } else {
-            build_workspace_context(&self.workspace, self.assist_mode, &self.project)
-        };
-        if let Some(msg) = self.messages.first_mut() {
-            msg.content = format!("{system}\n\n{context}");
-        }
-    }
-
     pub(crate) fn sync_message_queue_labels(&self, screen: &mut Screen) {
         screen.message_queue_labels = self.message_queue.labels();
     }
@@ -397,11 +201,6 @@ impl App {
         let item = self.message_queue.pop().map(|queued| queued.text);
         self.sync_message_queue_labels(screen);
         item
-    }
-
-    pub(crate) fn clear_message_queue(&mut self, screen: &mut Screen) {
-        self.message_queue.clear();
-        self.sync_message_queue_labels(screen);
     }
 }
 
@@ -492,9 +291,6 @@ async fn main() -> anyhow::Result<()> {
         screen.emit(&[line]);
     }
 
-    // Discover user-defined slash commands.
-    app.user_commands = discover_commands();
-
     // Start MCP discovery in background; results arrive via channel in run_loop.
     app.discover_model_tools();
 
@@ -514,12 +310,12 @@ async fn main() -> anyhow::Result<()> {
         let _ = execute!(io::stdout(), crossterm::cursor::Show, Print("\r\n"));
     }
     // headless 模式：直接把最终答案打印到 stdout
-    if app.headless {
-        if let Some(error) = app.headless_error {
+    if app.non_interactive {
+        if let Some(error) = screen.task_error.take() {
             anyhow::bail!(error);
         }
         if let Some(summary) = &app.final_summary {
-            println!("{summary}");
+            println!("{}", ui::events::display_summary(&app, summary));
         }
         if app.verification_failed {
             anyhow::bail!("自动验证未通过");
@@ -545,7 +341,7 @@ async fn run_loop(
         })?;
     }
     if let Some(task) = startup_task {
-        app.headless = true;
+        app.non_interactive = true;
         app.submit_text(screen, task)?;
     }
 
@@ -589,9 +385,7 @@ async fn run_loop(
 
         runtime.poll(app, screen);
 
-        drain_ge_events(app, screen);
-
-        if should_run_pending_manual_compact(app) {
+        if app.pending_manual_compact && can_compact(app) {
             perform_manual_compact(app, screen).await;
             app.pending_manual_compact = false;
         }
@@ -626,11 +420,13 @@ async fn run_loop(
             last_spinner_refresh = std::time::Instant::now();
         }
 
-        if !app.headless || io::stdin().is_terminal() {
+        if !app.non_interactive || io::stdin().is_terminal() {
             handle_terminal_events(app, screen).await?;
         }
 
-        if app.quit {
+        if app.quit
+            || (app.non_interactive && (app.final_summary.is_some() || screen.task_error.is_some()))
+        {
             runtime.shutdown(app, screen).await;
             // 退出时删除 debug 日志（仅在开启了 GOLDBOT_DEBUG_LOG 时才有该文件）。
             if !std::env::var("GOLDBOT_DEBUG_LOG")

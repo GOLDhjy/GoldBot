@@ -26,6 +26,7 @@ pub(crate) struct AgentView {
     pub status: &'static str,
     pub active: bool,
     pub current: String,
+    pub context_usage: Option<(u32, u32)>,
     pub tools: usize,
     pub commands: usize,
     pub history: Vec<String>,
@@ -66,6 +67,7 @@ pub(super) struct WorkerRequest {
 }
 
 pub(super) enum Activity {
+    Detail(crate::session::WorkerEvent),
     Thinking,
     Tool(&'static str, Option<String>),
     Message,
@@ -79,6 +81,7 @@ pub(super) struct SubAgentResult {
 
 pub(super) enum SubAgentStatus {
     Completed,
+    Incomplete(String),
     Failed(String),
     Timeout,
     Cancelled,
@@ -89,6 +92,7 @@ impl SubAgentStatus {
     fn label(&self) -> &'static str {
         match self {
             Self::Completed => "已完成",
+            Self::Incomplete(_) => "未完成",
             Self::Failed(_) => "失败",
             Self::Timeout => "已超时",
             Self::Cancelled => "已取消",

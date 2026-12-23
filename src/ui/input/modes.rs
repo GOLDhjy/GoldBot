@@ -5,7 +5,7 @@ use crate::agent::executor::{execute_command, push_tool_result_to_llm, sync_cont
 use crate::agent::provider::Message;
 use crate::agent::verification;
 use crate::session::{HistoryEvent, TurnStatus};
-use crate::types::Event;
+use crate::types::{AgentEvent, ToolResult};
 use crate::ui::format::emit_live_event;
 use crate::ui::screen::Screen;
 use crate::ui::session;
@@ -13,9 +13,9 @@ use crate::ui::session;
 use super::insert_char_with_trigger;
 use super::pickers::{
     attach_files_to_task, cancel_at_file_mode, cancel_command_mode, cancel_model_picker,
-    enter_model_picker_backend_stage, enter_model_picker_model_stage, select_at_file,
-    select_command, select_model_item, submit_api_key_input, update_at_file_candidates,
-    update_command_candidates,
+    enter_model_picker_backend_stage, enter_model_picker_model_stage, exact_template,
+    select_at_file, select_command, select_model_item, submit_api_key_input,
+    update_at_file_candidates, update_command_candidates,
 };
 use super::submit::{
     clear_input_buffer, expand_input_text, pop_input_at_cursor, submit_question_answer,
@@ -210,12 +210,9 @@ pub(super) fn handle_confirm_mode(
                         return;
                     }
                     let msg = format!("User chose to skip this command: {cmd}");
-                    app.record_terminal(HistoryEvent::tool(cmd));
+                    app.record_terminal(HistoryEvent::named_tool("shell", cmd));
                     push_tool_result_to_llm(app, "Tool result:", &msg);
-                    let ev = Event::ToolResult {
-                        exit_code: -1,
-                        output: msg,
-                    };
+                    let ev = AgentEvent::ToolResult(ToolResult::new(-1, msg));
                     emit_live_event(screen, &ev);
                     app.push_task_event(ev);
                     app.needs_agent_executor = true;
@@ -263,7 +260,7 @@ pub(super) fn handle_note_mode(
                 "User rejected the pending risky command and added instruction:\n{note}\nPending command was:\n{pending_cmd}"
             )));
             sync_context_budget(app, screen);
-            let ev = Event::Thinking {
+            let ev = AgentEvent::Thinking {
                 text: format!("User note: {note}"),
             };
             emit_live_event(screen, &ev);
@@ -481,7 +478,6 @@ pub(super) fn handle_idle_mode(
                 }
                 KeyCode::Enter | KeyCode::Tab => {
                     if app.cmd_picker.candidates.is_empty() {
-                        cancel_command_mode(app, screen);
                         clear_input_buffer(app, screen);
                     } else {
                         select_command(app, screen);
@@ -490,7 +486,6 @@ pub(super) fn handle_idle_mode(
                     return;
                 }
                 KeyCode::Esc if modifiers.is_empty() => {
-                    cancel_command_mode(app, screen);
                     clear_input_buffer(app, screen);
                     screen.refresh();
                     return;
@@ -510,6 +505,13 @@ pub(super) fn handle_idle_mode(
                     return;
                 }
                 KeyCode::Char(c) if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT => {
+                    // 完整模板名后可直接输入参数，不把空格和参数当作菜单过滤词。
+                    if c.is_whitespace() && exact_template(app) {
+                        cancel_command_mode(app, screen);
+                        screen.insert_char_at_cursor(c);
+                        screen.refresh();
+                        return;
+                    }
                     let query = app.cmd_picker.query.as_mut().unwrap();
                     query.push(c);
                     screen.insert_char_at_cursor(c);
@@ -536,16 +538,11 @@ pub(super) fn handle_idle_mode(
             }
             KeyCode::Enter => {
                 let raw = expand_input_text(app, &screen.input);
-                let task = if let Some((ph, content)) = app.cmd_picker.pending_template.take() {
-                    app.task_display_override = Some(raw.trim().to_string());
-                    raw.replace(&ph, &content).trim().to_string()
-                } else {
-                    raw.trim().to_string()
-                };
+                let task = raw.trim();
                 if !task.is_empty() {
                     let at_file_chunks = std::mem::take(&mut app.at_file.chunks);
                     cancel_at_file_mode(app, screen);
-                    let final_task = attach_files_to_task(&at_file_chunks, &task);
+                    let final_task = attach_files_to_task(&at_file_chunks, task);
                     clear_input_buffer(app, screen);
                     if app.answering_question {
                         app.answering_question = false;

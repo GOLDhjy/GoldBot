@@ -58,7 +58,12 @@ pub fn create_skill_assist_prompt_appendix() -> String {
 /// First occurrence of each name wins.
 pub fn discover_skills() -> Vec<Skill> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    discover_skills_under(&walk_to_git_root(&cwd), None)
+    discover_terminal_skills(&cwd)
+}
+
+/// 终端切换会话也从对应的工作区重新查找技能，保留向上搜索到 Git 根目录的规则。
+pub(crate) fn discover_terminal_skills(cwd: &Path) -> Vec<Skill> {
+    discover_skills_under(&walk_to_git_root(cwd), None)
 }
 
 /// 客户端指定的工作区是项目技能的边界，用户自己安装的全局技能仍可使用。
@@ -119,13 +124,13 @@ pub fn skill_tool_result(skills: &[Skill], name: &str) -> String {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Strip surrounding single or double quotes from a YAML scalar value.
+/// 命令和技能共用简单的头部字段解析，孤立的引号保留原样。
 fn strip_yaml_quotes(s: &str) -> String {
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'')?.strip_suffix('\''))
+        .unwrap_or(s)
+        .to_owned()
 }
 
 fn walk_to_git_root(start: &Path) -> Vec<PathBuf> {
@@ -201,7 +206,7 @@ fn parse_skill(file: &Path, dir: &Path) -> Option<Skill> {
     })
 }
 
-fn parse_frontmatter(content: &str) -> Option<(HashMap<String, String>, String)> {
+pub(super) fn parse_frontmatter(content: &str) -> Option<(HashMap<String, String>, String)> {
     let mut lines = content.lines();
     let first = lines.next()?;
     let first = first.strip_prefix('\u{feff}').unwrap_or(first);

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Message, Reasoning, ToolCall, ToolType, Usage, Utf8StreamDecoder};
+use super::{Message, Reasoning, ThinkingDelta, ToolCall, ToolType, Usage, Utf8StreamDecoder};
 
 /// 回复不完整时不能把已显示的片段交给工具执行器。
 #[derive(Debug)]
@@ -71,6 +71,7 @@ struct Content {
     content: Option<String>,
     reasoning_content: Option<String>,
     reasoning: Option<String>,
+    reasoning_summary: Option<Value>,
     reasoning_details: Option<Vec<Value>>,
     tool_calls: Option<Vec<ToolDelta>>,
     function_call: Option<Value>,
@@ -158,7 +159,10 @@ impl Response {
         }
     }
 
-    fn into_message(self) -> Result<(Message, Usage)> {
+    fn into_message(
+        self,
+        on_thinking: &mut impl FnMut(ThinkingDelta<'_>),
+    ) -> Result<(Message, Usage)> {
         self.validate()?;
         let choice = self
             .choices
@@ -171,9 +175,48 @@ impl Response {
             expects_calls: choice.finish_reason.as_deref() == Some("tool_calls"),
             ..Default::default()
         };
-        let message = choice.message.context(IncompleteResponse("缺少消息"))?;
+        let mut message = choice.message.context(IncompleteResponse("缺少消息"))?;
+        let summary = message.reasoning_summary.take();
         stream.append(message, false, &mut |_| {}, &mut |_| {})?;
-        stream.finish()
+        // 非流式回复须先完成整批校验，且不向终端新增私有思考事件。
+        let (message, usage) = stream.finish()?;
+        emit_summaries(summary, &message.reasoning.details, &[], on_thinking);
+        Ok((message, usage))
+    }
+}
+
+/// 只识别明确标注的摘要，绝不从原始思考或详情的 text 字段推断。
+fn emit_summaries(
+    summary: Option<Value>,
+    details: &[Value],
+    previous: &[Value],
+    on_thinking: &mut impl FnMut(ThinkingDelta<'_>),
+) {
+    if let Some(Value::String(text)) = summary
+        && !text.is_empty()
+    {
+        on_thinking(ThinkingDelta::Summary(&text));
+        return;
+    }
+    for (index, detail) in details.iter().enumerate() {
+        if detail["type"] != "reasoning.summary" {
+            continue;
+        }
+        let Some(mut text) = detail["summary"].as_str() else {
+            continue;
+        };
+        // 同一标识的详情可能重复携带累计摘要。没有标识的普通增量原样转发。
+        if let Some(old) = previous.get(index)
+            && detail["id"].is_string()
+            && old["id"] == detail["id"]
+            && old["type"] == detail["type"]
+            && let Some(prefix) = old["summary"].as_str()
+        {
+            text = text.strip_prefix(prefix).unwrap_or(text);
+        }
+        if !text.is_empty() {
+            on_thinking(ThinkingDelta::Summary(text));
+        }
     }
 }
 
@@ -193,7 +236,7 @@ impl Stream {
         delta: Content,
         streaming: bool,
         on_delta: &mut impl FnMut(&str),
-        on_thinking: &mut impl FnMut(&str),
+        on_thinking: &mut impl FnMut(ThinkingDelta<'_>),
     ) -> Result<()> {
         if delta
             .role
@@ -218,6 +261,14 @@ impl Stream {
             };
             self.calls.entry(index).or_default().append(call)?;
         }
+        if streaming {
+            emit_summaries(
+                delta.reasoning_summary,
+                delta.reasoning_details.as_deref().unwrap_or_default(),
+                &self.reasoning.details,
+                on_thinking,
+            );
+        }
         if let Some(text) = delta.content.filter(|s| !s.is_empty()) {
             self.merged.push_str(&text);
             on_delta(&text);
@@ -228,7 +279,7 @@ impl Stream {
             .filter(|s| !s.is_empty())
         {
             self.reasoning.content.push_str(&thinking);
-            on_thinking(&thinking);
+            on_thinking(ThinkingDelta::Private(&thinking));
         }
         // MiniMax 按累计值发送思考，界面只显示新增文字，回传则保留原始详情。
         if let Some(details) = delta.reasoning_details.filter(|d| !d.is_empty()) {
@@ -242,7 +293,7 @@ impl Stream {
                 if let Some(part) = detail["text"].as_str().and_then(|s| s.get(seen..))
                     && !part.is_empty()
                 {
-                    on_thinking(part);
+                    on_thinking(ThinkingDelta::Private(part));
                 }
             }
             self.reasoning.details = details;
@@ -254,7 +305,7 @@ impl Stream {
         &mut self,
         lines: &str,
         on_delta: &mut impl FnMut(&str),
-        on_thinking: &mut impl FnMut(&str),
+        on_thinking: &mut impl FnMut(ThinkingDelta<'_>),
     ) -> Result<()> {
         for line in lines.lines().map(str::trim) {
             if line.is_empty()
@@ -335,7 +386,7 @@ impl Stream {
 pub(super) async fn read_response(
     mut resp: reqwest::Response,
     mut on_delta: impl FnMut(&str),
-    mut on_thinking: impl FnMut(&str),
+    mut on_thinking: impl FnMut(ThinkingDelta<'_>),
 ) -> Result<(Message, Usage)> {
     if !resp.status().is_success() {
         return Err(anyhow!("API error {}", resp.status()));
@@ -350,7 +401,7 @@ pub(super) async fn read_response(
             .json::<Response>()
             .await
             .map_err(|_| IncompleteResponse("无法解析接口回复"))?
-            .into_message();
+            .into_message(&mut on_thinking);
     }
 
     let mut stream = Stream::default();
@@ -400,7 +451,14 @@ mod tests {
     fn message_reply(input: &str) -> Result<(Message, Usage)> {
         serde_json::from_str::<Response>(input)
             .map_err(|_| IncompleteResponse("无法解析接口回复"))?
-            .into_message()
+            .into_message(&mut |_| {})
+    }
+
+    fn private_text(delta: ThinkingDelta<'_>) -> &str {
+        let ThinkingDelta::Private(text) = delta else {
+            panic!("私有思考不应被当成公开摘要");
+        };
+        text
     }
 
     #[test]
@@ -476,7 +534,7 @@ mod tests {
                 .consume(
                     &format!("{frame}\n\n{answer}"),
                     &mut |s| content.push_str(s),
-                    &mut |s| thinking.push_str(s),
+                    &mut |s| thinking.push_str(private_text(s)),
                 )
                 .unwrap();
             assert_eq!(content, "答案");
@@ -495,11 +553,100 @@ mod tests {
             .consume(
                 &format!("{first}\n\n{second}\n\ndata: [DONE]"),
                 &mut |_| {},
-                &mut |s| thinking.push(s.to_string()),
+                &mut |s| thinking.push(private_text(s).to_owned()),
             )
             .unwrap();
         assert_eq!(thinking, ["甲", "乙"]);
         assert_eq!(stream.finish().unwrap().0.content, "答");
+    }
+
+    #[test]
+    fn streaming_summaries_require_explicit_fields_and_stay_out_of_content() {
+        let mut stream = Stream::default();
+        let mut public = Vec::new();
+        let mut content = String::new();
+        for delta in [
+            json!({"reasoning_summary":"甲","reasoning_content":"私有",
+                "reasoning_details":[{"type":"reasoning.summary","summary":"重复"}]}),
+            json!({"reasoning":"私有","reasoning_details":[
+                {"type":"reasoning.summary","summary":"乙","text":"私有"},
+                {"type":"reasoning.text","summary":"私有","text":"私有"},
+                {"summary":"私有"},{"type":"reasoning.summary","text":"私有"},
+                {"type":"reasoning.summary","summary":"丙"}
+            ]}),
+            json!({"reasoning_summary":{"text":"私有"},"content":"答",
+                "reasoning_details":[{"type":"reasoning.summary","summary":["私有"]}]}),
+        ] {
+            let frame = json!({"choices":[{"delta":delta}]});
+            stream
+                .consume(
+                    &format!("data: {frame}\n"),
+                    &mut |part| content.push_str(part),
+                    &mut |part| {
+                        if let ThinkingDelta::Summary(text) = part {
+                            public.push(text.to_owned());
+                        }
+                    },
+                )
+                .unwrap();
+        }
+        stream
+            .consume("data: [DONE]", &mut |_| {}, &mut |_| {})
+            .unwrap();
+        assert_eq!(public, ["甲", "乙", "丙"]);
+        assert_eq!(content, "答");
+        assert_eq!(stream.finish().unwrap().0.content, "答");
+    }
+
+    #[test]
+    fn identified_summary_snapshots_only_emit_the_new_suffix() {
+        let mut stream = Stream::default();
+        let mut public = Vec::new();
+        for (id, summary) in [("a", "甲"), ("a", "甲乙"), ("a", "甲乙"), ("b", "甲乙")] {
+            let detail = json!({"type":"reasoning.summary","id":id,"summary":summary});
+            let frame = json!({"choices":[{"delta":{"reasoning_details":[detail]}}]});
+            stream
+                .consume(&format!("data: {frame}\n"), &mut |_| {}, &mut |delta| {
+                    if let ThinkingDelta::Summary(text) = delta {
+                        public.push(text.to_owned());
+                    }
+                })
+                .unwrap();
+        }
+        assert_eq!(public, ["甲", "乙", "甲乙"]);
+    }
+
+    #[test]
+    fn non_stream_only_emits_summaries_after_reply_validation() {
+        for mut message in [
+            json!({"reasoning_summary":"公开","reasoning":"私有"}),
+            json!({"reasoning_content":"私有","reasoning_details":[
+                {"type":"reasoning.summary","summary":"公开","text":"私有"}
+            ]}),
+        ] {
+            let response = |message: &Value| {
+                serde_json::from_value::<Response>(json!({"choices":[{"message":message}]}))
+                    .unwrap()
+            };
+            assert!(
+                response(&message)
+                    .into_message(&mut |_| panic!("无效回复不应输出摘要"))
+                    .is_err()
+            );
+            message["content"] = json!("答");
+            let mut public = String::new();
+            let (reply, _) = response(&message)
+                .into_message(&mut |delta| {
+                    let ThinkingDelta::Summary(text) = delta else {
+                        panic!("非流式回复不应新增私有思考事件");
+                    };
+                    public.push_str(text);
+                })
+                .unwrap();
+            assert_eq!(public, "公开");
+            assert_eq!(reply.content, "答");
+            assert!(!serde_json::to_string(&reply).unwrap().contains("公开"));
+        }
     }
 
     #[test]
@@ -560,7 +707,7 @@ mod tests {
                 .consume(
                     &format!("data: {event}\n\n"),
                     &mut |s| text.push_str(s),
-                    &mut |s| thinking.push_str(s),
+                    &mut |s| thinking.push_str(private_text(s)),
                 )
                 .unwrap();
         }

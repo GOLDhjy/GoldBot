@@ -7,16 +7,15 @@ mod tests;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::App;
 use crate::agent::executor::{
-    emit_tool_result_event, execute_command, finish, sync_context_budget, tail_chars,
+    emit_shell_result, emit_tool_result_event, execute_command, finish, report_context_budget,
+    tail_chars,
 };
 use crate::agent::provider::Message;
+use crate::agent::{events::EventSink, state::AgentState};
 use crate::tools::safety::{RiskLevel, assess_command};
 use crate::tools::shell::{CommandResult, WorkspaceSnapshot};
-use crate::types::{AssistMode, Event, Mode};
-use crate::ui::format::emit_live_event;
-use crate::ui::screen::Screen;
+use crate::types::{AgentEvent, AssistMode};
 
 use self::config::Config;
 
@@ -119,6 +118,14 @@ impl Verification {
         self.run.is_some()
     }
 
+    pub(super) fn requires_confirmation(&self, risk: RiskLevel) -> bool {
+        risk != RiskLevel::Safe
+            || self
+                .config
+                .as_ref()
+                .is_none_or(|config| config.custom_commands)
+    }
+
     pub(super) fn can_stream_answer(&self) -> bool {
         self.files.is_empty() && self.run.is_none() && self.last_failure.is_none()
     }
@@ -190,16 +197,21 @@ fn paths_text(paths: &BTreeSet<PathBuf>) -> String {
     text
 }
 
-pub(super) fn before_finish(app: &mut App, screen: &mut Screen, summary: String) {
+pub(super) fn before_finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
     let state = &mut app.verification;
     if !state.files.is_empty()
         && let Some(reason) = &state.skipped
     {
         let report = format!("自动验证未完成，{reason}");
-        return report_and_finish(app, screen, summary, report, false);
+        return report_and_finish(app, out, summary, report, false);
     }
     if !state.needs_checks(&app.workspace) {
-        return finish(app, screen, summary);
+        return finish(app, out, summary);
+    }
+    // 只在项目确实要执行磁盘验证时复核，允许编辑器在写入确认后自行保存。
+    if app.file_edits.has_unverified_editor_writes(&app.workspace) {
+        let report = "自动验证未完成，编辑器修改尚未保存或无法确认磁盘版本。请保存后重新验证。";
+        return report_and_finish(app, out, summary, report.into(), false);
     }
     state.run = Some(Run {
         draft: summary,
@@ -207,108 +219,107 @@ pub(super) fn before_finish(app: &mut App, screen: &mut Screen, summary: String)
         interrupted: false,
     });
     app.needs_agent_executor = false;
-    schedule(app, screen);
+    schedule(app, out);
 }
 
-fn schedule(app: &mut App, screen: &mut Screen) {
+fn schedule(app: &mut AgentState, out: &mut dyn EventSink) {
     let state = &app.verification;
     let (Some(run), Some(config)) = (&state.run, &state.config) else {
         return;
     };
-    if app.mode != Mode::Normal || app.assist_mode == AssistMode::Plan {
-        return skip(app, screen, "当前模式不执行检查");
+    if app.assist_mode == AssistMode::Plan {
+        return skip(app, out, "当前模式不执行检查");
     }
     let command = config.commands[run.index].clone();
     let (risk, reason) = assess_command(&command);
     if risk == RiskLevel::Block {
         return skip(
             app,
-            screen,
+            out,
             &format!("第 {} 条命令被安全策略拦截，{reason}", run.index + 1),
         );
     }
-    // 默认模式和模型的 set_mode 都可能是 Yolo，只有显式 -y 代表用户授权。
+    // 默认 Yolo 不代表用户已审核项目提供的验证命令。
     let auto_approve = app.explicit_yes && app.assist_mode == AssistMode::Yolo;
-    if app.client_run.is_some()
-        || ((config.custom_commands || risk == RiskLevel::Confirm) && !auto_approve)
-    {
-        if app.headless {
+    if app.client_run.is_some() || (state.requires_confirmation(risk) && !auto_approve) {
+        if app.non_interactive {
             return skip(
                 app,
-                screen,
+                out,
                 "项目命令需要确认，请审核后在交互模式运行或显式使用 -y",
             );
         }
-        let ev = Event::NeedsConfirmation {
+        let ev = AgentEvent::NeedsConfirmation {
             command: command.clone(),
             reason: state.label().unwrap_or_default(),
         };
-        emit_live_event(screen, &ev);
-        app.task_events.push(ev);
+        app.task_event(out, ev);
         app.pending_confirm = Some(command);
-        app.pending_confirm_note = false;
-        screen.confirm_selected = Some(0);
-        screen.input_focused = false;
-        screen.refresh();
+
         return;
     }
-    execute_command(app, screen, &command);
+    execute_command(app, out, &command);
 }
 
-pub(crate) fn skip(app: &mut App, screen: &mut Screen, reason: &str) {
+pub(crate) fn skip(app: &mut AgentState, out: &mut dyn EventSink, reason: &str) {
     if let Some(run) = app.verification.run.take() {
         let report = format!("自动验证未完成，{reason}");
-        report_and_finish(app, screen, run.draft, report, false);
+        report_and_finish(app, out, run.draft, report, false);
     }
 }
 
-pub(crate) fn decline_with_note(app: &mut App) {
+pub(crate) fn decline_with_note(app: &mut AgentState) {
     if app.verification.run.take().is_some() {
         app.verification.skipped = Some("用户拒绝了验证命令".into());
     }
 }
 
 /// 修复期间模型请求失败时保留最后一条诊断，避免无交互任务一直等待输入。
-pub(super) fn repair_failed(app: &mut App, screen: &mut Screen, reason: &str) -> bool {
+pub(super) fn repair_failed(app: &mut AgentState, out: &mut dyn EventSink, reason: &str) -> bool {
     let Some(failure) = app.verification.last_failure.take() else {
         return false;
     };
     let report = format!("{failure}\n自动修复中断，{reason}");
-    report_and_finish(app, screen, String::new(), report, false);
+    report_and_finish(app, out, String::new(), report, false);
     true
 }
 
-pub(super) fn on_result(app: &mut App, screen: &mut Screen, result: Result<CommandResult, String>) {
-    screen.status.clear();
+pub(super) fn on_result(
+    app: &mut AgentState,
+    out: &mut dyn EventSink,
+    result: Result<CommandResult, String>,
+) {
+    app.emit(out, AgentEvent::Status(String::new()));
     let Some(run) = app.verification.run.take() else {
         return;
     };
-    if run.interrupted || !app.running || app.quit {
+    if run.interrupted || !app.running || app.turn_cancel.is_cancelled() {
         return;
     }
     let (code, output) = match result {
-        Ok(out) => {
-            app.verification.check_changes.extend(out.changed_paths);
-            (out.exit_code, out.output)
+        Ok(receipt) => {
+            emit_shell_result(app, out, &receipt);
+            app.verification.check_changes.extend(receipt.changed_paths);
+            (receipt.exit_code, receipt.output)
         }
-        Err(e) => (-1, e),
+        Err(e) => {
+            emit_tool_result_event(app, out, -1, &e);
+            (-1, e)
+        }
     };
-    emit_tool_result_event(app, screen, code, &output);
     match advance(&mut app.verification, run, code, &output) {
-        Next::Check => schedule(app, screen),
+        Next::Check => schedule(app, out),
         Next::Finish {
             draft,
             report,
             passed,
-        } => report_and_finish(app, screen, draft, report, passed),
+        } => report_and_finish(app, out, draft, report, passed),
         Next::Repair { status, feedback } => {
             app.messages.push(Message::user(feedback));
             app.needs_agent_executor = true;
-            let ev = Event::PhaseSummary { text: status };
-            emit_live_event(screen, &ev);
-            app.task_events.push(ev);
-            sync_context_budget(app, screen);
-            screen.refresh();
+            let ev = AgentEvent::PhaseSummary { text: status };
+            app.emit(out, ev);
+            report_context_budget(app, out);
         }
     }
 }
@@ -384,8 +395,8 @@ fn advance(state: &mut Verification, mut run: Run, code: i32, output: &str) -> N
 }
 
 fn report_and_finish(
-    app: &mut App,
-    screen: &mut Screen,
+    app: &mut AgentState,
+    out: &mut dyn EventSink,
     draft: String,
     report: String,
     passed: bool,
@@ -401,5 +412,5 @@ fn report_and_finish(
     } else {
         format!("{report}\n\n以下为未通过完整验证的模型说明\n{draft}")
     };
-    finish(app, screen, summary);
+    finish(app, out, summary);
 }

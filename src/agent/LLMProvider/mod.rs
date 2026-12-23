@@ -9,10 +9,12 @@ mod mimo;
 mod minimax;
 mod request;
 mod response;
+mod vision;
 
 use request::ApiRequest;
 pub(super) use request::ChatOptions;
 pub(crate) use response::incomplete_reason;
+pub(crate) use vision::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits};
 
 // ── Debug context logger ──────────────────────────────────────────────────────
 /// 若 `GOLDBOT_DEBUG_LOG` 非空，则将每次 LLM 调用前的完整消息列表追加写入
@@ -63,6 +65,12 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+}
+
+/// 只允许把模型明确提供的公开摘要转发给外部客户端。
+pub(super) enum ThinkingDelta<'a> {
+    Private(&'a str),
+    Summary(&'a str),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +129,8 @@ pub struct Message {
     pub role: Role,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<vision::InlineImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
@@ -133,6 +143,7 @@ impl Message {
         Self {
             role,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             reasoning: Reasoning::default(),
@@ -163,6 +174,7 @@ impl Message {
         Self {
             role: self.role.clone(),
             content: self.content.clone(),
+            images: self.images.clone(),
             tool_calls: self.tool_calls.clone(),
             tool_call_id: self.tool_call_id.clone(),
             reasoning: Reasoning::default(),
@@ -620,8 +632,10 @@ impl LlmBackend {
     ) -> Result<(Message, Usage)>
     where
         F: FnMut(&str),
-        G: FnMut(&str),
+        G: FnMut(ThinkingDelta<'_>),
     {
+        // 会话可在同一轮中切换模型，实际发出请求时也必须校验。
+        self.check_image_context(messages)?;
         maybe_write_debug_log(messages);
         let key = self.required_key_name();
         let api_key = std::env::var(key).with_context(|| format!("{key} env var not set"))?;

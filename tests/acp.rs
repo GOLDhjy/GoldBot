@@ -15,10 +15,34 @@ use std::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "acp/activity.rs"]
+mod activity;
+#[path = "acp/commands.rs"]
+mod commands;
 #[path = "acp/config.rs"]
 mod config;
+#[path = "acp/content.rs"]
+mod content;
+#[path = "acp/elicitation.rs"]
+mod elicitation;
+#[path = "acp/events.rs"]
+mod events;
+#[path = "acp/filesystem.rs"]
+mod filesystem;
+#[path = "acp/lifecycle.rs"]
+mod lifecycle;
+#[path = "acp/mcp.rs"]
+mod mcp;
+#[path = "acp/permissions.rs"]
+mod permissions;
 #[path = "acp/session.rs"]
 mod session;
+#[path = "acp/streaming.rs"]
+mod streaming;
+#[path = "acp/terminal.rs"]
+mod terminal;
+#[path = "acp/workspaces.rs"]
+mod workspaces;
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -65,6 +89,7 @@ fn assert_tool_pairs(messages: &[Value]) {
 }
 
 struct Client {
+    image_capable: bool,
     root: PathBuf,
     child: Child,
     rx: Receiver<String>,
@@ -90,6 +115,14 @@ impl Client {
     }
 
     fn configured(shared: Option<PathBuf>, overrides: &[(&str, &str)]) -> Self {
+        Self::start(shared, overrides, json!({}))
+    }
+
+    fn new_with_capabilities(capabilities: Value) -> Self {
+        Self::start(None, &[], capabilities)
+    }
+
+    fn start(shared: Option<PathBuf>, overrides: &[(&str, &str)], capabilities: Value) -> Self {
         let root = std::env::temp_dir().join(format!("goldbot-acp-{}", Uuid::new_v4()));
         fs::create_dir_all(root.join("home")).unwrap();
         fs::write(root.join("home/.env"), "").unwrap();
@@ -124,6 +157,8 @@ impl Client {
             .env("KIMI_API_KEY", "your_kimi_api_key_here")
             .env("KIMI_BASE_URL", &url)
             .env("KIMI_MODEL", "kimi-k2.5")
+            .env_remove("GOLDBOT_MAX_PARALLEL_AGENTS")
+            .env_remove("GOLDBOT_IMAGE_MODELS")
             .envs(overrides.iter().copied())
             .env_remove("HTTP_PROXY")
             .env("NO_PROXY", "127.0.0.1")
@@ -142,6 +177,7 @@ impl Client {
             }
         });
         let mut client = Self {
+            image_capable: false,
             root,
             child,
             rx,
@@ -150,12 +186,21 @@ impl Client {
         client.request(
             1,
             "initialize",
-            json!({"protocolVersion":1, "clientCapabilities":{}}),
+            json!({"protocolVersion":1, "clientCapabilities":capabilities}),
         );
         let hello = client.result(1);
         assert_eq!(hello["protocolVersion"], 1);
         assert_eq!(hello["agentInfo"]["name"], "goldbot");
         assert_eq!(hello["agentCapabilities"]["loadSession"], true);
+        let caps = &hello["agentCapabilities"];
+        assert_eq!(caps["promptCapabilities"]["embeddedContext"], true);
+        client.image_capable = caps["promptCapabilities"]["image"] == true;
+        assert_ne!(caps["promptCapabilities"]["audio"], true);
+        assert_eq!(caps["mcpCapabilities"]["http"], true);
+        assert_ne!(caps["mcpCapabilities"]["sse"], true);
+        for key in ["resume", "title", "additionalDirectories", "systemPrompt"] {
+            assert_eq!(caps["sessionCapabilities"][key], json!({}));
+        }
         assert_eq!(
             hello["agentCapabilities"]["sessionCapabilities"]["delete"],
             json!({})
@@ -178,6 +223,18 @@ impl Client {
     }
 
     fn recv(&self) -> Value {
+        loop {
+            let msg = self.recv_raw();
+            if !matches!(
+                msg["params"]["update"]["sessionUpdate"].as_str(),
+                Some("available_commands_update" | "usage_update")
+            ) {
+                return msg;
+            }
+        }
+    }
+
+    fn recv_raw(&self) -> Value {
         let line = self.rx.recv_timeout(WAIT).expect("ACP 无应答");
         let msg: Value = serde_json::from_str(&line).expect("stdout 混入协议外的内容");
         assert_eq!(msg["jsonrpc"], "2.0");
@@ -192,9 +249,21 @@ impl Client {
     }
 
     fn session(&mut self, folder: &str) -> String {
+        self.session_with_mode(folder, None)
+    }
+
+    fn agent_session(&mut self, folder: &str) -> String {
+        self.session_with_mode(folder, Some("agent"))
+    }
+
+    fn session_with_mode(&mut self, folder: &str, mode: Option<&str>) -> String {
         let cwd = self.root.join(folder);
         fs::create_dir_all(&cwd).unwrap();
-        self.request(2, "session/new", json!({"cwd":cwd, "mcpServers":[]}));
+        let mut params = json!({"cwd":cwd, "mcpServers":[]});
+        if let Some(mode) = mode {
+            params["configOptions"] = json!([{"configId":"mode","value":mode}]);
+        }
+        self.request(2, "session/new", params);
         self.result(2)["sessionId"].as_str().unwrap().to_owned()
     }
 
@@ -229,10 +298,18 @@ impl Client {
     }
 
     fn status(&self, call: &Value, expected: &str) -> Value {
-        let update = self.update("tool_call_update");
-        assert_eq!(update["toolCallId"], call["toolCallId"]);
-        assert_eq!(update["status"], expected, "{update}");
-        update
+        loop {
+            let update = self.update("tool_call_update");
+            assert_eq!(update["toolCallId"], call["toolCallId"]);
+            if expected != "in_progress"
+                && update["status"] == "in_progress"
+                && update["content"].is_array()
+            {
+                continue;
+            }
+            assert_eq!(update["status"], expected, "{update}");
+            return update;
+        }
     }
 
     fn finished(&self, id: u64, text: &str) {
@@ -377,7 +454,7 @@ fn conversational_history_replays_only_visible_content() {
 #[test]
 fn permissions_are_scoped_to_the_exact_file_version() {
     let mut c = Client::new();
-    let id = c.session("work");
+    let id = c.agent_session("work");
     let file = c.root.join("work/a.txt");
     fs::write(&file, "original\n").unwrap();
     for (i, decision) in ["unrecognized", "allow", "allow"].into_iter().enumerate() {
@@ -418,7 +495,7 @@ fn permissions_are_scoped_to_the_exact_file_version() {
 #[test]
 fn consecutive_updates_preview_each_new_version_after_one_read() {
     let mut c = Client::new();
-    let id = c.session("work");
+    let id = c.agent_session("work");
     let file = c.root.join("work/a.txt");
     fs::write(&file, "a\nb\n").unwrap();
     c.prompt(3, &id, "连续修改");
@@ -493,7 +570,7 @@ fn invalid_requests_do_not_poison_the_connection() {
     c.request(
         7,
         "session/set_mode",
-        json!({"sessionId":id,"modeId":"yolo"}),
+        json!({"sessionId":id,"modeId":"unknown"}),
     );
     assert_eq!(c.recv()["error"]["code"], -32602);
     c.prompt(8, &id, "continue");
@@ -547,7 +624,7 @@ fn plan_mode_rejects_model_escalation_and_continues_questions() {
 #[test]
 fn cancel_during_permission_never_executes_the_command() {
     let mut c = Client::new();
-    let id = c.session("work");
+    let id = c.agent_session("work");
     c.prompt(3, &id, "cancel");
     c.tool("shell", json!({"command":"echo unsafe > ignored"}));
     let call = c.update("tool_call");
@@ -569,7 +646,7 @@ fn cancel_during_permission_never_executes_the_command() {
 #[test]
 fn verification_gets_a_separate_permission_after_edit() {
     let mut c = Client::new();
-    let id = c.session("project");
+    let id = c.agent_session("project");
     fs::create_dir_all(c.root.join("project/.goldbot")).unwrap();
     fs::write(
         c.root.join("project/.goldbot/verify.toml"),
@@ -577,6 +654,12 @@ fn verification_gets_a_separate_permission_after_edit() {
     )
     .unwrap();
     c.prompt(3, &id, "write");
+    // 相同的命令来自模型或项目验证配置时，用户的授权范围不同。
+    c.tool("shell", json!({"command":"echo verified"}));
+    let shell = c.update("tool_call");
+    c.permission(&shell, "allow_always");
+    c.status(&shell, "in_progress");
+    c.status(&shell, "completed");
     c.tool("write", json!({"path":"note.txt","content":"OK"}));
     let edit = c.update("tool_call");
     c.permission(&edit, "allow");
@@ -610,7 +693,7 @@ fn subprocess_mcp_is_scoped_and_exposes_no_launch_secrets() {
     c.request(
         2,
         "session/new",
-        json!({"cwd":cwd,"mcpServers":[{
+        json!({"cwd":cwd,"configOptions":[{"configId":"mode","value":"agent"}],"mcpServers":[{
             "name":"fixture","command":std::env::current_exe().unwrap(),
             "args":["--ignored","--exact","local_mcp_fixture","--nocapture"],
             "env":[{"name":"GOLDBOT_TEST_TOKEN","value":"private-value"}]
@@ -721,7 +804,7 @@ fn streams_clean_text_before_provider_eof_and_fills_in_buffered_tail() {
 #[test]
 fn approved_shell_uses_only_the_selected_workspace_and_can_be_cancelled() {
     let mut c = Client::new();
-    let id = c.session("shell");
+    let id = c.agent_session("shell");
     c.prompt(3, &id, "run");
     c.tool("shell", json!({"command":"echo hello > result.txt"}));
     let call = c.update("tool_call");
@@ -861,7 +944,7 @@ fn file_tools_reject_external_links_and_edits_through_links() {
 #[test]
 fn other_process_must_reload_before_acting_on_a_stale_session() {
     let mut first = Client::new();
-    let id = first.session("shared");
+    let id = first.agent_session("shared");
     let mut second = Client::with_memory(Some(first.root.join("home")));
     let load = json!({"cwd":first.root.join("shared"),"sessionId":id,"mcpServers":[]});
     second.request(2, "session/load", load.clone());
@@ -962,7 +1045,7 @@ fn streamed_text_before_a_call_is_progress_and_is_delivered_once() {
 #[test]
 fn streamed_memory_requires_permission_and_only_the_next_answer_finishes() {
     let mut c = Client::new();
-    let id = c.session("notes");
+    let id = c.agent_session("notes");
     let memories = c.root.join("home/memory");
     for (turn, choice) in [(3, "reject"), (4, "allow")] {
         c.prompt(turn, &id, "save");

@@ -76,7 +76,10 @@ impl AgentPanel {
         let total = self.agents.len();
         if let Some(index) = self.selected {
             let agent = &self.agents[index];
-            let title = format!("子代理  {}/{total}", index + 1);
+            let mut title = format!("子代理  {}/{total}", index + 1);
+            if let Some((used, size)) = agent.context_usage {
+                title.push_str(&format!("  上下文 {used}/{size}"));
+            }
             let mut lines = vec![header(&title, true, cols)];
             if rows > 1 {
                 lines.push(agent_line(agent, cols));
@@ -206,6 +209,7 @@ mod tests {
             title: format!("审查模块 {id}"),
             status: "运行中",
             active: true,
+            context_usage: None,
             tools: 12,
             commands: 8,
             current: "读取文件".into(),

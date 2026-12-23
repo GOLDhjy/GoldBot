@@ -91,27 +91,27 @@ pub(super) fn call_tool_once(
     parse_tool_call_response(&response)
 }
 
+pub(super) fn tool_timeout() -> Duration {
+    std::env::var("API_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(30))
+}
+
 pub(super) fn call_tool_remote(
     spec: &RemoteServerSpec,
     tool_name: &str,
     arguments: &Value,
 ) -> Result<McpCallResult> {
-    // Tool calls may take longer than discovery; use a generous timeout.
-    let timeout = std::env::var("API_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or_else(|| Duration::from_secs(30));
-
-    let mut session = RemoteMcpSession::new(spec, timeout)?;
-    let _ = session.initialize();
-
-    let response = session.request(
+    let response = RemoteMcpSession::blocking_request(
+        spec,
         "tools/call",
         json!({
             "name": tool_name,
             "arguments": arguments
         }),
+        tool_timeout(),
     )?;
 
     parse_tool_call_response(&response)

@@ -11,16 +11,21 @@ mod store;
 mod tests;
 
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use tokio::sync::watch;
 
-use crate::types::SessionSettings;
+use crate::types::{SessionSettings, ToolResult};
 pub(crate) use cancel::TurnCancel;
 use history::Record;
-pub(crate) use history::{HistoryEvent, SessionContext, SessionInfo, Turn, TurnStatus};
+pub(crate) use history::{
+    ActivityState, HistoryEvent, SessionContext, SessionInfo, Turn, TurnInput, TurnStatus,
+    WorkerEvent,
+};
 use store::{Lease, Revision, SessionStore};
 
 pub(crate) type Result<T> = std::result::Result<T, SessionError>;
@@ -96,9 +101,15 @@ impl SessionManager {
 
     /// 预览和异步加载阶段只读取，确认接管时再验证版本并提交初始选项。
     pub fn inspect(&self, cwd: &Path, id: &str) -> Result<Session> {
-        let (record, revision) = self.store.load(&workspace(cwd)?, id)?;
+        let (record, revision) = self.store.load(Some(&workspace(cwd)?), id)?;
         let settings = SessionSettings::restore(&record.info)?;
         Ok(Session::new(self.clone(), record, revision, settings))
+    }
+
+    /// 从列表直接改名时不激活会话，也不依赖原模型或工作区仍然可用。
+    pub fn set_title(&self, id: &str, title: &str) -> Result<String> {
+        let (record, revision) = self.store.load(None, id)?;
+        State::new(record, revision).set_title(&self.store, title)
     }
 
     pub fn open(&self, cwd: &Path, id: &str) -> Result<Session> {
@@ -137,6 +148,49 @@ struct State {
     runtime: SessionRuntime,
 }
 
+impl State {
+    fn new(record: Record, revision: Revision) -> Self {
+        Self {
+            record,
+            revision,
+            runtime: SessionRuntime::Idle,
+        }
+    }
+
+    fn set_title(&mut self, store: &SessionStore, title: &str) -> Result<String> {
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() || title.chars().any(char::is_control) {
+            return Err(SessionError::Invalid("会话标题不能为空或含有控制字符"));
+        }
+        let mut info = self.record.info.clone();
+        info.title = Some(title.clone());
+        info.updated_at = chrono::Utc::now().to_rfc3339();
+        self.write_info(store, Some(info))?;
+        Ok(title)
+    }
+
+    /// 配置和标题可在轮次中修改，复用同一把文件锁。仅激活时也必须校验版本。
+    fn write_info(&mut self, store: &SessionStore, next: Option<SessionInfo>) -> Result<()> {
+        let idle;
+        let lease = match &self.runtime {
+            SessionRuntime::Running(turn) => &turn.lease,
+            SessionRuntime::Idle => {
+                idle = store.checkout(&self.record.info.id, &self.revision)?;
+                &idle
+            }
+            SessionRuntime::Closed => return Err(SessionError::NotFound),
+        };
+        if let Some(next) = next {
+            let old = std::mem::replace(&mut self.record.info, next);
+            if let Err(error) = store.save(lease, &mut self.revision, &self.record) {
+                self.record.info = old;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 等待用户回答时没有执行中的轮次，问题保存在上下文里，可关闭后继续。
 enum SessionRuntime {
     Idle,
@@ -162,30 +216,65 @@ impl SessionRuntime {
     }
 }
 
+struct PendingTool {
+    index: usize,
+    started: Option<Instant>,
+}
+
 struct ActiveTurn {
+    tools: VecDeque<PendingTool>,
     lease: Lease,
     events: Vec<HistoryEvent>,
     cancel: TurnCancel,
 }
 
 impl ActiveTurn {
-    /// 执行器按顺序处理工具。进度和文本可能穿插在开始和结束事件之间。
-    fn pending_tool(&self) -> Option<&str> {
-        for event in self.events.iter().rev() {
-            match event {
-                HistoryEvent::Tool { id, .. } => return Some(id),
-                HistoryEvent::ToolUpdate { fields, .. }
-                    if matches!(
-                        fields.get("status").and_then(|s| s.as_str()),
-                        Some("completed" | "failed")
-                    ) =>
-                {
-                    return None;
-                }
-                _ => {}
+    fn push(&mut self, event: HistoryEvent) {
+        if let HistoryEvent::Tool { extra, .. } = &event {
+            let started = (extra.get("name").and_then(|v| v.as_str()) == Some("shell")
+                && extra.get("status").and_then(|v| v.as_str()) == Some("in_progress"))
+            .then(Instant::now);
+            self.tools.push_back(PendingTool {
+                index: self.events.len(),
+                started,
+            });
+        }
+        self.events.push(event);
+    }
+
+    /// 并行读取按照请求顺序回执，穿插的文本、子任务和预览不影响配对。
+    fn complete(&mut self, result: &ToolResult) -> HistoryEvent {
+        if self.tools.is_empty() {
+            self.push(HistoryEvent::tool("工具".into()));
+        }
+        let pending = self.tools.pop_front().expect("已登记工具调用");
+        let HistoryEvent::Tool { id, extra, .. } = &self.events[pending.index] else {
+            unreachable!()
+        };
+        let mut update = HistoryEvent::result(id.clone(), result.exit_code == 0, &result.output);
+        if let HistoryEvent::ToolUpdate { fields, .. } = &mut update {
+            if let Some(metadata) = result.metadata() {
+                fields.insert("rawOutput".into(), metadata);
+            }
+            // 成功的文件修改沿用审批时展示的结构化差异，失败只展示错误正文。
+            if result.exit_code == 0
+                && let Some(preview) = extra.get("content")
+                && preview.as_array().is_some_and(|items| !items.is_empty())
+            {
+                fields.insert("content".into(), preview.clone());
             }
         }
-        None
+        self.events.push(update.clone());
+        update
+    }
+
+    fn interrupt_tools(&mut self, reason: &str) -> Vec<HistoryEvent> {
+        let mut updates = Vec::new();
+        while let Some(call) = self.tools.front() {
+            let duration = call.started.map(|t| t.elapsed().as_millis() as u64);
+            updates.push(self.complete(&ToolResult::interrupted(reason, duration)));
+        }
+        updates
     }
 }
 
@@ -206,11 +295,7 @@ impl Session {
             manager,
             id: record.info.id.clone(),
             cwd: record.info.cwd.clone(),
-            inner: Arc::new(Mutex::new(State {
-                record,
-                revision,
-                runtime: SessionRuntime::Idle,
-            })),
+            inner: Arc::new(Mutex::new(State::new(record, revision))),
             settings: watch::channel(settings).0,
         }
     }
@@ -253,6 +338,10 @@ impl Session {
         self.change_locked(&mut state, settings)
     }
 
+    pub fn set_title(&self, title: &str) -> Result<String> {
+        self.state()?.set_title(&self.manager.store, title)
+    }
+
     pub fn change(
         &self,
         edit: impl FnOnce(&mut SessionSettings) -> Result<()>,
@@ -268,23 +357,21 @@ impl Session {
     }
 
     fn change_locked(&self, state: &mut State, next: SessionSettings) -> Result<()> {
-        let store = &self.manager.store;
-        let idle;
-        let lease = if let SessionRuntime::Running(turn) = &state.runtime {
-            &turn.lease
-        } else {
-            idle = store.checkout(&self.id, &state.revision)?;
-            &idle
-        };
-        if next != self.settings() || !matches!(state.revision, Revision::Saved(_)) {
-            let old = state.record.info.clone();
-            state.record.info.update(&next);
-            if let Err(error) = store.save(lease, &mut state.revision, &state.record) {
-                state.record.info = old;
-                return Err(error);
-            }
-            self.settings.send_replace(next);
+        if next.backend != self.settings().backend {
+            let events = match &state.runtime {
+                SessionRuntime::Running(turn) => turn.events.as_slice(),
+                _ => &[],
+            };
+            state.record.context.check_images(&next, events)?;
         }
+        let store = &self.manager.store;
+        if next == self.settings() && matches!(state.revision, Revision::Saved(_)) {
+            return state.write_info(store, None);
+        }
+        let mut info = state.record.info.clone();
+        info.update(&next);
+        state.write_info(store, Some(info))?;
+        self.settings.send_replace(next);
         Ok(())
     }
 
@@ -309,15 +396,23 @@ impl Session {
         let mut state = self.state()?;
         state.runtime.ensure_idle()?;
         if needs_model {
-            self.settings().check_ready()?;
+            // 开始轮次与切换模型共享状态锁，避免图片通过校验后、轮次登记前切入纯文本模型。
+            let settings = self.settings();
+            state.record.context.check_images(&settings, &events)?;
+            settings.check_ready()?;
         }
         let lease = self.manager.store.checkout(&self.id, &state.revision)?;
         let cancel = TurnCancel::default();
-        state.runtime = SessionRuntime::Running(ActiveTurn {
+        let mut turn = ActiveTurn {
             lease,
-            events,
+            events: Vec::with_capacity(events.len()),
+            tools: VecDeque::new(),
             cancel: cancel.clone(),
-        });
+        };
+        for event in events {
+            turn.push(event);
+        }
+        state.runtime = SessionRuntime::Running(turn);
         Ok(cancel)
     }
 
@@ -329,7 +424,7 @@ impl Session {
     pub fn record(&self, event: HistoryEvent) -> Result<()> {
         let mut state = self.state()?;
         let active = state.runtime.current()?;
-        active.events.push(event);
+        active.push(event);
         Ok(())
     }
 
@@ -341,30 +436,46 @@ impl Session {
         {
             previous.push_str(text);
         } else {
-            active.events.push(event);
+            active.push(event);
         }
         Ok(())
     }
 
-    pub fn tool_result(&self, exit_code: i32, text: &str) -> Result<()> {
+    pub fn tool_result(&self, result: &ToolResult) -> Result<HistoryEvent> {
+        Ok(self.state()?.runtime.current()?.complete(result))
+    }
+
+    pub fn start_tool(&self) -> Result<HistoryEvent> {
         let mut state = self.state()?;
         let active = state.runtime.current()?;
-        let id = match active.pending_tool() {
-            Some(id) => id.to_owned(),
-            _ => {
-                let call = HistoryEvent::tool("工具".into());
-                let HistoryEvent::Tool { id, .. } = &call else {
-                    unreachable!()
-                };
-                let id = id.clone();
-                active.events.push(call);
-                id
-            }
+        let pending = active.tools.back_mut().ok_or(SessionError::Corrupt)?;
+        let HistoryEvent::Tool { id, extra, .. } = &active.events[pending.index] else {
+            return Err(SessionError::Corrupt);
         };
-        active
-            .events
-            .push(HistoryEvent::result(id, exit_code == 0, text));
-        Ok(())
+        if extra.get("name").and_then(|v| v.as_str()) == Some("shell") {
+            pending.started = Some(Instant::now());
+        }
+        let update = HistoryEvent::ToolUpdate {
+            id: id.clone(),
+            fields: serde_json::Map::from_iter([("status".into(), "in_progress".into())]),
+        };
+        active.events.push(update.clone());
+        Ok(update)
+    }
+
+    pub fn active_shell(&self) -> Option<String> {
+        let mut state = self.state().ok()?;
+        let active = state.runtime.current().ok()?;
+        let pending = active.tools.front()?;
+        pending.started?;
+        let HistoryEvent::Tool { id, .. } = &active.events[pending.index] else {
+            return None;
+        };
+        Some(id.clone())
+    }
+
+    pub fn interrupt_tools(&self, reason: &str) -> Result<Vec<HistoryEvent>> {
+        Ok(self.state()?.runtime.current()?.interrupt_tools(reason))
     }
 
     pub fn finish(&self, status: TurnStatus, context: SessionContext) -> Result<()> {
@@ -375,15 +486,24 @@ impl Session {
             runtime,
         } = &mut *state;
         let turn = runtime.current()?;
-        if let Some(id) = turn.pending_tool().map(str::to_owned) {
-            let reason = status.interruption().unwrap_or("未获得工具结果");
-            turn.events.push(HistoryEvent::result(id, false, reason));
-        }
+        turn.interrupt_tools(status.interruption().unwrap_or("未获得工具结果"));
         let old_context = std::mem::replace(&mut record.context, context);
         let old_info = record.info.clone();
         record.info.update(&self.settings());
         let count = record.history.len();
-        if !turn.events.is_empty() || status != TurnStatus::Completed {
+        // 手动压缩只是维护上下文，保留它的时间线事件，不新增一次用户对话。
+        let mut previous_len = None;
+        if status == TurnStatus::Completed
+            && !turn.events.is_empty()
+            && turn
+                .events
+                .iter()
+                .all(|e| matches!(e, HistoryEvent::Compaction { .. }))
+            && let Some(last) = record.history.last_mut()
+        {
+            previous_len = Some(last.events.len());
+            last.events.append(&mut turn.events);
+        } else if !turn.events.is_empty() || status != TurnStatus::Completed {
             record.append(Turn {
                 status,
                 events: std::mem::take(&mut turn.events),
@@ -393,6 +513,11 @@ impl Session {
         *runtime = SessionRuntime::Idle;
         if result.is_err() {
             record.history.truncate(count);
+            if let Some(len) = previous_len
+                && let Some(last) = record.history.last_mut()
+            {
+                last.events.truncate(len);
+            }
             record.context = old_context;
             record.info = old_info;
         }

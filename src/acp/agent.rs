@@ -1,36 +1,37 @@
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::HashMap, sync::Arc};
 
 use agent_client_protocol::{
     Agent, Error, Result, Stdio, on_receive_notification, on_receive_request,
-    schema::ProtocolVersion,
+    v1::Responder,
     v1::schema::{
-        AgentCapabilities, AuthenticateRequest, CancelNotification, CloseSessionRequest,
-        CloseSessionResponse, CurrentModeUpdate, DeleteSessionRequest, DeleteSessionResponse,
-        Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-        LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
-        PromptRequest, PromptResponse, SessionCapabilities, SessionCloseCapabilities,
-        SessionDeleteCapabilities, SessionId, SessionListCapabilities, SessionNotification,
-        SessionOptionsCapabilities, SessionOptionsRequest, SessionOptionsResponse, SessionUpdate,
+        AuthenticateRequest, CancelNotification, CloseSessionRequest, CloseSessionResponse,
+        CurrentModeUpdate, DeleteSessionRequest, DeleteSessionResponse, InitializeRequest,
+        ListSessionsRequest, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+        NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
+        ResumeSessionResponse, SessionId, SessionInfoUpdate, SessionNotification,
+        SessionOptionsRequest, SessionOptionsResponse, SessionUpdate,
         SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-        SetSessionModeResponse,
+        SetSessionModeResponse, SetSessionTitleRequest, SetSessionTitleResponse,
     },
 };
 use tokio::sync::{Mutex, watch};
 
-use super::{Connection, history, invalid, missing_session, session::Conversation, session_error};
+use super::{
+    Connection,
+    capabilities::{Client, Handshake},
+    history, invalid, missing_session,
+    session::{Conversation, Ready},
+    session_error,
+};
 use crate::{
     session::{Session, SessionManager, workspace},
+    tools::AdditionalDirectories,
     types::SessionSettings as Settings,
 };
 
 // 这里只管理本连接的任务、取消通知和路由。持久化与写入互斥统一交给会话核心。
 struct Slot {
+    additional_directories: AdditionalDirectories,
     conversation: Arc<Mutex<Conversation>>,
     session: Session,
     cancel: watch::Sender<()>,
@@ -47,15 +48,15 @@ impl Routes {
         &mut self,
         conversation: Conversation,
         settings: Settings,
-        replay: Option<&Connection>,
+        replay: Option<&Client>,
     ) -> Result<SessionId> {
         let session = conversation.session().clone();
         let id = SessionId::new(session.id().to_owned());
         session
             .activate(settings)
             .map_err(|error| session_error(&id, error))?;
-        if let Some(cx) = replay {
-            history::replay(&session, cx)?;
+        if let Some(client) = replay {
+            history::replay(&session, client)?;
         }
         if let Some(previous) = self.open.get(&id) {
             previous.session.close()?;
@@ -63,6 +64,7 @@ impl Routes {
         self.open.insert(
             id.clone(),
             Slot {
+                additional_directories: conversation.additional_directories().clone(),
                 session,
                 conversation: Arc::new(Mutex::new(conversation)),
                 cancel: watch::channel(()).0,
@@ -93,52 +95,140 @@ impl Routes {
 
 #[derive(Default)]
 struct Sessions {
-    initialized: AtomicBool,
+    handshake: Handshake,
     manager: SessionManager,
     routes: Mutex<Routes>,
 }
 
-impl Sessions {
-    fn ready(&self) -> Result<()> {
-        if self.initialized.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            Err(Error::new(-32600, "请先调用 initialize"))
+// 两种恢复请求共用接管和取消流程，仅 load 向客户端回放历史。
+enum RestoreReply {
+    Load(Responder<LoadSessionResponse>),
+    Resume(Responder<ResumeSessionResponse>),
+}
+
+impl RestoreReply {
+    fn respond(self, result: Result<Settings>) -> Result<()> {
+        match self {
+            Self::Load(reply) => reply.respond_with_result(result.map(|settings| {
+                LoadSessionResponse::new()
+                    .modes(settings.modes())
+                    .config_options(settings.options())
+            })),
+            Self::Resume(reply) => reply.respond_with_result(result.map(|settings| {
+                ResumeSessionResponse::new()
+                    .modes(settings.modes())
+                    .config_options(settings.options())
+            })),
         }
     }
+}
 
-    async fn load(
+impl Sessions {
+    async fn new_session(
         &self,
-        req: LoadSessionRequest,
+        req: NewSessionRequest,
         http: reqwest::Client,
+    ) -> Result<(NewSessionResponse, Ready)> {
+        let (conversation, settings, ready) =
+            Conversation::open(&self.manager, req, None, http).await?;
+        let id = self
+            .routes
+            .lock()
+            .await
+            .insert(conversation, settings.clone(), None)?;
+        let response = NewSessionResponse::new(id)
+            .modes(settings.modes())
+            .config_options(settings.options());
+        Ok((response, ready))
+    }
+
+    async fn start_restore(
+        self: &Arc<Self>,
+        id: SessionId,
+        setup: NewSessionRequest,
+        reply: RestoreReply,
         cx: &Connection,
+        http: &reqwest::Client,
+    ) -> Result<()> {
+        let client = match self.handshake.client(cx) {
+            Ok(client) => client,
+            Err(error) => return reply.respond(Err(error)),
+        };
+        if let Err(error) = self.handshake.require_root(&id) {
+            return reply.respond(Err(error));
+        }
+        // 在启动任何 MCP 进程前占用会话，确保后到的 close 可以取消并等待本次加载。
+        let cancel = match self.routes.lock().await.reserve(&id) {
+            Ok(cancel) => cancel,
+            Err(error) => return reply.respond(Err(error)),
+        };
+        let sessions = self.clone();
+        let http = http.clone();
+        cx.spawn(async move {
+            let replay = matches!(reply, RestoreReply::Load(_)).then_some(&client);
+            match sessions.restore(&id, setup, http, replay, cancel).await {
+                Ok((settings, ready)) => {
+                    reply.respond(Ok(settings))?;
+                    ready.send(&client, &id)
+                }
+                Err(error) => reply.respond(Err(error)),
+            }
+        })
+    }
+
+    async fn restore(
+        &self,
+        id: &SessionId,
+        setup: NewSessionRequest,
+        http: reqwest::Client,
+        replay: Option<&Client>,
         mut cancel: watch::Receiver<()>,
-    ) -> Result<LoadSessionResponse> {
-        let id = req.session_id;
-        let setup = NewSessionRequest::new(req.cwd)
-            .config_options(req.config_options)
-            .mcp_servers(req.mcp_servers)
-            .additional_directories(req.additional_directories)
-            .system_prompt(req.system_prompt);
+    ) -> Result<(Settings, Ready)> {
         let result = tokio::select! {
             biased;
-            _ = cancel.changed() => return Err(missing_session(&id)),
+            _ = cancel.changed() => return Err(missing_session(id)),
             opened = Conversation::open(&self.manager, setup, Some(id.clone()), http) => opened,
         };
         // close 与异步初始化同时完成时，只有最初预留的加载任务仍有效才可回放、写盘或注册。
         let mut routes = self.routes.lock().await;
         if cancel.has_changed().unwrap_or(true) {
-            return Err(missing_session(&id));
+            return Err(missing_session(id));
         }
-        routes.loading.remove(&id);
-        let (conversation, settings) = result?;
-        routes.insert(conversation, settings.clone(), Some(cx))?;
-        Ok(LoadSessionResponse::new()
-            .modes(settings.modes())
-            .config_options(settings.options()))
+        routes.loading.remove(id);
+        let (conversation, settings, ready) = result?;
+        routes.insert(conversation, settings.clone(), replay)?;
+        Ok((settings, ready))
+    }
+
+    async fn set_title(
+        &self,
+        req: SetSessionTitleRequest,
+        cx: &Connection,
+    ) -> Result<SetSessionTitleResponse> {
+        self.handshake.ready()?;
+        let id = req.session_id;
+        self.handshake.require_root(&id)?;
+        let routes = self.routes.lock().await;
+        if routes.loading.contains_key(&id) {
+            return Err(busy());
+        }
+        let active = routes.open.get(&id);
+        let title = match active {
+            Some(slot) => slot.session.set_title(&req.title),
+            None => self.manager.set_title(&id.0, &req.title),
+        }
+        .map_err(|error| session_error(&id, error))?;
+        if active.is_some() {
+            cx.send_notification(SessionNotification::new(
+                id,
+                SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(title.clone())),
+            ))?;
+        }
+        Ok(SetSessionTitleResponse::new(title))
     }
 
     async fn change(&self, id: &SessionId, key: &str, value: &str) -> Result<Settings> {
+        self.handshake.require_root(id)?;
         let routes = self.routes.lock().await;
         if routes.loading.contains_key(id) {
             return Err(busy());
@@ -150,7 +240,8 @@ impl Sessions {
     }
 
     async fn delete(&self, id: &SessionId) -> Result<DeleteSessionResponse> {
-        self.ready()?;
+        self.handshake.ready()?;
+        self.handshake.require_root(id)?;
         let mut routes = self.routes.lock().await;
         routes.idle(id)?;
         let result = match routes.open.get(id) {
@@ -166,19 +257,34 @@ impl Sessions {
         }
     }
 
-    fn options(&self, req: SessionOptionsRequest) -> Result<SessionOptionsResponse> {
-        self.ready()?;
-        if !req.additional_directories.is_empty() {
-            return Err(invalid("不支持额外目录"));
+    async fn options(&self, req: SessionOptionsRequest) -> Result<SessionOptionsResponse> {
+        self.handshake.ready()?;
+        if let Some(id) = &req.session_id {
+            self.handshake.require_root(id)?;
         }
         let cwd = workspace(&req.cwd)?;
+        AdditionalDirectories::new(&cwd, &req.additional_directories)?;
         // 查询不创建会话、不启动 MCP，也不向客户端回放任何消息。
         let settings = match req.session_id {
-            Some(id) => self
-                .manager
-                .inspect(&cwd, &id.0)
-                .map_err(|error| session_error(&id, error))?
-                .settings(),
+            Some(id) => {
+                // 运行中的模式可能包含不落盘的 Yolo 授权。
+                let active = self
+                    .routes
+                    .lock()
+                    .await
+                    .open
+                    .get(&id)
+                    .map(|slot| slot.session.clone());
+                match active {
+                    Some(session) if session.cwd() == cwd => session.settings(),
+                    Some(_) => return Err(missing_session(&id)),
+                    None => self
+                        .manager
+                        .inspect(&cwd, &id.0)
+                        .map_err(|error| session_error(&id, error))?
+                        .settings(),
+                }
+            }
             None => Settings::defaults(),
         };
         Ok(SessionOptionsResponse::new()
@@ -224,22 +330,8 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
         .v1()
         .name("goldbot")
         .on_receive_request(
-            async |_req: InitializeRequest, reply, _| {
-                sessions.initialized.store(true, Ordering::Release);
-                let capabilities = AgentCapabilities::new()
-                    .load_session(true)
-                    .session_capabilities(
-                        SessionCapabilities::new()
-                            .options(SessionOptionsCapabilities::new())
-                            .close(SessionCloseCapabilities::new())
-                            .delete(SessionDeleteCapabilities::new())
-                            .list(SessionListCapabilities::new()),
-                    );
-                reply.respond(
-                    InitializeResponse::new(ProtocolVersion::V1)
-                        .agent_info(Implementation::new("goldbot", env!("CARGO_PKG_VERSION")))
-                        .agent_capabilities(capabilities),
-                )
+            async |req: InitializeRequest, reply, _| {
+                reply.respond_with_result(sessions.handshake.initialize(req))
             },
             on_receive_request!(),
         )
@@ -251,64 +343,93 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
         )
         .on_receive_request(
             async |req: SessionOptionsRequest, reply, _| {
-                reply.respond_with_result(sessions.options(req))
+                reply.respond_with_result(sessions.options(req).await)
             },
             on_receive_request!(),
         )
         .on_receive_request(
             async |req: NewSessionRequest, reply, cx| {
-                if let Err(e) = sessions.ready() {
-                    return reply.respond_with_error(e);
-                }
+                let client = match sessions.handshake.client(&cx) {
+                    Ok(client) => client,
+                    Err(e) => return reply.respond_with_error(e),
+                };
                 let sessions = sessions.clone();
                 let http = http.clone();
                 cx.spawn(async move {
-                    let result = async {
-                        let (conversation, settings) =
-                            Conversation::open(&sessions.manager, req, None, http).await?;
-                        let id = sessions.routes.lock().await.insert(
-                            conversation,
-                            settings.clone(),
-                            None,
-                        )?;
-                        Ok(NewSessionResponse::new(id)
-                            .modes(settings.modes())
-                            .config_options(settings.options()))
-                    }
-                    .await;
-                    reply.respond_with_result(result)
+                    let (response, ready) = match sessions.new_session(req, http).await {
+                        Ok(opened) => opened,
+                        Err(error) => return reply.respond_with_error(error),
+                    };
+                    let id = response.session_id.clone();
+                    reply.respond(response)?;
+                    ready.send(&client, &id)
                 })
             },
             on_receive_request!(),
         )
         .on_receive_request(
             async |req: LoadSessionRequest, reply, cx| {
-                if let Err(e) = sessions.ready() {
-                    return reply.respond_with_error(e);
-                }
-                // 在启动任何 MCP 进程前占用会话，确保后到的 close 可以取消并等待本次加载。
-                let cancel = match sessions.routes.lock().await.reserve(&req.session_id) {
-                    Ok(cancel) => cancel,
-                    Err(error) => return reply.respond_with_error(error),
-                };
-                let sessions = sessions.clone();
-                let http = http.clone();
-                cx.clone().spawn(async move {
-                    reply.respond_with_result(sessions.load(req, http, &cx, cancel).await)
-                })
+                let setup = NewSessionRequest::new(req.cwd)
+                    .config_options(req.config_options)
+                    .mcp_servers(req.mcp_servers)
+                    .additional_directories(req.additional_directories)
+                    .system_prompt(req.system_prompt);
+                sessions
+                    .start_restore(req.session_id, setup, RestoreReply::Load(reply), &cx, &http)
+                    .await
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async |req: ResumeSessionRequest, reply, cx| {
+                let setup = NewSessionRequest::new(req.cwd)
+                    .config_options(req.config_options)
+                    .mcp_servers(req.mcp_servers)
+                    .additional_directories(req.additional_directories)
+                    .system_prompt(req.system_prompt);
+                sessions
+                    .start_restore(
+                        req.session_id,
+                        setup,
+                        RestoreReply::Resume(reply),
+                        &cx,
+                        &http,
+                    )
+                    .await
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async |req: SetSessionTitleRequest, reply, cx| {
+                reply.respond_with_result(sessions.set_title(req, &cx).await)
             },
             on_receive_request!(),
         )
         .on_receive_request(
             async |req: ListSessionsRequest, reply, cx| {
-                if let Err(e) = sessions.ready() {
+                if let Err(e) = sessions.handshake.ready() {
                     return reply.respond_with_error(e);
                 }
                 let manager = sessions.manager.clone();
+                let sessions = sessions.clone();
                 cx.spawn(async move {
-                    let result = tokio::task::spawn_blocking(move || history::list(&manager, req))
-                        .await
-                        .unwrap_or_else(|_| Err(Error::internal_error()));
+                    let mut result =
+                        tokio::task::spawn_blocking(move || history::list(&manager, req))
+                            .await
+                            .unwrap_or_else(|_| Err(Error::internal_error()));
+                    if let Ok(list) = &mut result {
+                        let routes = sessions.routes.lock().await;
+                        for info in &mut list.sessions {
+                            if let Some(slot) = routes.open.get(&info.session_id) {
+                                info.additional_directories = slot
+                                    .additional_directories
+                                    .paths()
+                                    .iter()
+                                    .map(|path| super::protocol_path(path))
+                                    .collect();
+                            }
+                        }
+                    }
                     reply.respond_with_result(result)
                 })
             },
@@ -328,6 +449,13 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
         )
         .on_receive_request(
             async |req: PromptRequest, reply, cx| {
+                let client = match sessions.handshake.client(&cx) {
+                    Ok(client) => client,
+                    Err(e) => return reply.respond_with_error(e),
+                };
+                if let Err(error) = sessions.handshake.require_root(&req.session_id) {
+                    return reply.respond_with_error(error);
+                }
                 let routes = sessions.routes.lock().await;
                 if routes.loading.contains_key(&req.session_id) {
                     return reply.respond_with_error(busy());
@@ -340,8 +468,8 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                 };
                 // 接收循环必须立即返回，否则等待审批时无法处理取消和客户端应答。
                 let cancel = slot.cancel.subscribe();
-                cx.clone().spawn(async move {
-                    let result = session.prompt(req.prompt, cx, cancel).await;
+                cx.spawn(async move {
+                    let result = session.prompt(req.prompt, client, cancel).await;
                     drop(session);
                     reply.respond_with_result(result.map(PromptResponse::new))
                 })
@@ -350,6 +478,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
         )
         .on_receive_notification(
             async |req: CancelNotification, _| {
+                // 目前子会话不声明独立取消能力，通知只匹配已打开的根会话。
                 if let Some(slot) = sessions.routes.lock().await.open.get(&req.session_id) {
                     slot.cancel.send_replace(());
                 }
@@ -365,6 +494,9 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
         )
         .on_receive_request(
             async |req: CloseSessionRequest, reply, cx| {
+                if let Err(error) = sessions.handshake.require_root(&req.session_id) {
+                    return reply.respond_with_error(error);
+                }
                 let mut routes = sessions.routes.lock().await;
                 let slot = routes.open.remove(&req.session_id);
                 let loading = routes.loading.remove(&req.session_id);

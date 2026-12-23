@@ -1,9 +1,10 @@
 //! 会话文件的唯一写入入口。固定锁文件覆盖整个执行轮次，原子替换保护旧内容。
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use uuid::Uuid;
@@ -18,6 +19,8 @@ use crate::tools::atomic_file;
 #[derive(Clone)]
 pub(super) struct SessionStore {
     base: PathBuf,
+    // 旧 Markdown 没有绝对路径。只记住已列出的工作区，供仅带 ID 的改名请求导入。
+    markdown_roots: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 pub(super) struct Lease {
@@ -59,7 +62,10 @@ impl SessionStore {
     pub fn new(base: PathBuf) -> Self {
         // 终端进入项目目录前固定存储位置，避免相对路径随 chdir 指向另一个项目。
         let base = std::path::absolute(&base).unwrap_or(base);
-        Self { base }
+        Self {
+            base,
+            markdown_roots: Arc::default(),
+        }
     }
 
     fn directory(&self) -> PathBuf {
@@ -148,7 +154,7 @@ impl SessionStore {
         Ok(())
     }
 
-    pub fn load(&self, cwd: &Path, id: &str) -> Result<(Record, Revision)> {
+    pub fn load(&self, cwd: Option<&Path>, id: &str) -> Result<(Record, Revision)> {
         let path = self.path(id)?;
         if path.with_extension("deleted").exists() {
             return Err(SessionError::NotFound);
@@ -168,7 +174,17 @@ impl SessionStore {
                 let record = legacy::acp(&data)?;
                 (record, Revision::Imported(old, data))
             } else {
-                let (info, file) = legacy::markdown_files(&self.base, cwd)
+                let root = match cwd {
+                    Some(cwd) => cwd.to_owned(),
+                    None => self
+                        .markdown_roots
+                        .lock()
+                        .map_err(|_| SessionError::Storage)?
+                        .get(id)
+                        .cloned()
+                        .ok_or(SessionError::NotFound)?,
+                };
+                let (info, file) = legacy::markdown_files(&self.base, &root)
                     .into_iter()
                     .find(|(info, _)| info.id == id)
                     .ok_or(SessionError::NotFound)?;
@@ -179,7 +195,7 @@ impl SessionStore {
                 )
             }
         };
-        if record.info.id != id || record.info.cwd != cwd {
+        if record.info.id != id || cwd.is_some_and(|root| record.info.cwd != root) {
             return Err(SessionError::NotFound);
         }
         Ok((record, revision))
@@ -219,6 +235,9 @@ impl SessionStore {
         if let Some(cwd) = cwd {
             for (info, _) in legacy::markdown_files(&self.base, cwd) {
                 if seen.insert(info.id.clone()) && !self.deleted(&info.id) {
+                    if let Ok(mut roots) = self.markdown_roots.lock() {
+                        roots.insert(info.id.clone(), info.cwd.clone());
+                    }
                     sessions.push(info);
                 }
             }

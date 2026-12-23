@@ -63,14 +63,6 @@ impl InputQueue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    Normal,
-    GeInterview,
-    GeRun,
-    GeIdle,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AssistMode {
     Off,
@@ -88,11 +80,18 @@ impl AssistMode {
         }
     }
 
-    pub fn display_name(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Off => "agent",
-            Self::Yolo => "Yolo",
+            Self::Yolo => "yolo",
             Self::Plan => "plan",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Yolo => "Yolo",
+            _ => self.id(),
         }
     }
 
@@ -107,106 +106,110 @@ impl AssistMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GeQuestionStep {
-    Purpose,
-    Rules,
-    Scope,
-    Clarify,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsensusTrigger {
-    Manual,
-    TaskDone,
-    Periodic,
-    FileChanged,
-}
-
-impl ConsensusTrigger {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Manual => "manual",
-            Self::TaskDone => "task_done",
-            Self::Periodic => "periodic",
-            Self::FileChanged => "file_changed",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutorOutcome {
-    Success,
-    Failed,
-    BlockedConfirm,
-    BlockedSafety,
-}
-
-impl ExecutorOutcome {
-    pub fn as_status(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Failed => "failed",
-            Self::BlockedConfirm => "blocked_confirm",
-            Self::BlockedSafety => "blocked_safety",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuditEventKind {
-    GeEntered,
-    GeExited,
-    GeInput,
-    GeQuestionAsked,
-    GeQuestionAnswered,
-    ConsensusLoaded,
-    ConsensusGenerated,
-    TodoPlanGenerated,
-    ClarifyGenerated,
-    Preflight,
-    Trigger,
-    TodoSelected,
-    ClaudeExec,
-    CodexExec,
-    SelfReview,
-    GitCommit,
-    Validation,
-    TodoChecked,
-    TodoDeferred,
-    Error,
-}
-
-impl AuditEventKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::GeEntered => "ge_entered",
-            Self::GeExited => "ge_exited",
-            Self::GeInput => "ge_input",
-            Self::GeQuestionAsked => "ge_question_asked",
-            Self::GeQuestionAnswered => "ge_question_answered",
-            Self::ConsensusLoaded => "consensus_loaded",
-            Self::ConsensusGenerated => "consensus_generated",
-            Self::TodoPlanGenerated => "todo_plan_generated",
-            Self::ClarifyGenerated => "clarify_generated",
-            Self::Preflight => "preflight",
-            Self::Trigger => "trigger",
-            Self::TodoSelected => "todo_selected",
-            Self::ClaudeExec => "claude_exec",
-            Self::CodexExec => "codex_exec",
-            Self::SelfReview => "self_review",
-            Self::GitCommit => "git_commit",
-            Self::Validation => "validation",
-            Self::TodoChecked => "todo_checked",
-            Self::TodoDeferred => "todo_deferred",
-            Self::Error => "error",
-        }
-    }
+/// 只有启动后的命令有计时数据。中断和超时分别记录。
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandTiming {
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub interrupted: bool,
 }
 
 #[derive(Debug, Clone)]
-pub enum Event {
-    /// User's task/question — shown as "❯ ..." in the log.
+pub struct ToolResult {
+    pub exit_code: i32,
+    pub output: String,
+    pub timing: Option<CommandTiming>,
+}
+
+impl ToolResult {
+    pub(crate) fn new(exit_code: i32, output: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            output: output.into(),
+            timing: None,
+        }
+    }
+
+    pub(crate) fn interrupted(reason: &str, duration_ms: Option<u64>) -> Self {
+        Self {
+            exit_code: -1,
+            output: reason.into(),
+            timing: duration_ms.map(|duration_ms| CommandTiming {
+                duration_ms,
+                timed_out: false,
+                interrupted: true,
+            }),
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> Option<Value> {
+        let timing = self.timing?;
+        Some(if timing.interrupted {
+            serde_json::json!({"exitCode":null, "durationMs":timing.duration_ms, "interrupted":true})
+        } else {
+            serde_json::json!({
+                "exitCode": self.exit_code,
+                "durationMs": timing.duration_ms,
+                "timedOut": timing.timed_out
+            })
+        })
+    }
+}
+
+/// 工具展示类别不参与授权判定。
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolCategory {
+    Read,
+    Edit,
+    Search,
+    Execute,
+    Fetch,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum AgentEvent {
+    /// 核心产生的可回放事件，实时交付与重新加载使用同一份数据。
+    History(crate::session::HistoryEvent),
+    TaskStarted,
+    Stopped,
+    Status(String),
+    Notice(String),
+    ModeChanged(AssistMode),
+    ModelStarted,
+    /// 仅在本地交互时使用，不写入历史，也不交给远程宿主。
+    LocalPreview(String),
+    ModelProgress(Option<String>),
+    Agents(Vec<crate::agent::sub_agent::AgentView>),
+    PlanText(String),
+
+    TextDelta(String),
+    /// 模型明确给出的可展示摘要，不包含原始推理。
+    ThoughtSummary(String),
+    Question(Question),
+    Plan(crate::session::HistoryEvent),
+    Usage {
+        used: u32,
+        size: u32,
+        left: u32,
+        compact: bool,
+    },
+    ShellOutput {
+        id: String,
+        text: String,
+    },
+
+    /// 供只能显示文本的宿主使用，不属于对话正文。
+    WorkerProgress(String),
+
+    Cancelled,
+    Failed(String),
+
+    /// 用户输入与模型收到的展开文本分开保存。
     UserTask {
         text: String,
     },
@@ -217,16 +220,14 @@ pub enum Event {
         text: String,
     },
     ToolCall {
+        name: String,
         label: String,
         command: String,
         /// Show all lines of `command` in the live view (e.g. Explorer tree).
         /// When false only the first line is shown.
         multiline: bool,
     },
-    ToolResult {
-        exit_code: i32,
-        output: String,
-    },
+    ToolResult(ToolResult),
     NeedsConfirmation {
         command: String,
         #[allow(dead_code)]
@@ -242,14 +243,31 @@ pub enum Event {
     },
 }
 
-/// 面向外部交互端的执行事件，保留原始动作和结果，不混入终端展示内容。
-pub(crate) enum AgentEvent {
-    TextDelta(String),
-    Actions(Vec<LlmAction>),
-    ToolResult { exit_code: i32, output: String },
-    Progress(String),
-    Finished(String),
-    Failed(String),
+#[derive(Debug, Clone)]
+pub struct Question {
+    pub text: String,
+    pub options: Vec<String>,
+    pub allow_custom: bool,
+}
+
+impl Question {
+    pub(crate) const MAX_ANSWER_CHARS: u32 = 8192;
+
+    pub(crate) fn valid_answer(s: &str) -> bool {
+        !s.trim().is_empty()
+            && s.trim() != "<user_input>"
+            && s.chars().count() <= Self::MAX_ANSWER_CHARS as usize
+            && !s
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    }
+}
+
+pub(crate) enum QuestionReply {
+    Answer(String),
+    Declined,
+    Cancelled,
+    AwaitText,
 }
 
 /// 子代理的名称与工作指引，工具和权限仍由当前会话决定。
@@ -323,10 +341,7 @@ pub enum LlmAction {
     Plan {
         content: String,
     },
-    Question {
-        text: String,
-        options: Vec<String>,
-    },
+    Question(Question),
     SetMode {
         mode: AssistMode,
     },
@@ -378,6 +393,51 @@ pub enum LlmAction {
     Final {
         summary: String,
     },
+}
+
+impl LlmAction {
+    /// 跟随模型调用使用的函数名，供所有界面关联工具定义和执行事件。
+    pub(crate) fn tool_name(&self) -> &str {
+        match self {
+            Self::ReadFile { .. } => "read",
+            Self::WriteFile { .. } => "write",
+            Self::UpdateFile { .. } => "update",
+            Self::SearchFiles { .. } => "search",
+            Self::GlobFiles { .. } => "glob",
+            Self::Shell { .. } => "shell",
+            Self::WebSearch { .. } => "web_search",
+            Self::Memory { .. } => "memory",
+            Self::Skill { .. } => "skill",
+            Self::Mcp { tool, .. } => tool,
+            Self::CreateMcp { .. } => "create_mcp",
+            Self::SubAgent { .. } => "sub_agent",
+            Self::Agent(action) => match action {
+                AgentAction::Spawn { .. } => "spawn_agent",
+                AgentAction::Send { .. } => "send_message",
+                AgentAction::Resume { .. } => "resume_agent",
+                AgentAction::List => "list_agents",
+                AgentAction::Wait { .. } => "wait_agent",
+                AgentAction::Cancel { .. } => "cancel_agent",
+            },
+            Self::Plan { .. } => "plan",
+            Self::Todo { .. } => "todo",
+            Self::SetMode { .. } => "set_mode",
+            Self::Question(_) => "question",
+            Self::Final { .. } => "final",
+        }
+    }
+
+    /// 只并行执行本地只读操作。技能会改变上下文，外部工具另有审批和执行规则。
+    pub(crate) fn is_parallel_read(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadFile { .. } | Self::SearchFiles { .. } | Self::GlobFiles { .. }
+        )
+    }
+
+    pub(crate) fn is_file_edit(&self) -> bool {
+        matches!(self, Self::WriteFile { .. } | Self::UpdateFile { .. })
+    }
 }
 
 #[cfg(test)]

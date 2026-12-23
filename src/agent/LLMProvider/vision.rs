@@ -1,0 +1,276 @@
+//! 图片仅作为结构化输入传给模型。文本预览、日志和 token 估算只接触占位符。
+
+use std::{io::Cursor, sync::Arc};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use image::{ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
+
+use super::{LlmBackend, Message, Provider, Role};
+
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGES: usize = 4;
+const MAX_SIDE: u32 = 8192;
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const IMAGE_LABEL: &str = "[图片]";
+
+#[derive(Debug)]
+pub(crate) enum ImageError {
+    Invalid(&'static str),
+    Corrupt,
+}
+
+impl std::fmt::Display for ImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid(reason) => reason,
+            Self::Corrupt => "模型上下文中的图片位置或数据无效",
+        })
+    }
+}
+
+impl std::error::Error for ImageError {}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImageInput {
+    pub(super) mime_type: String,
+    pub(super) data: Arc<str>,
+}
+
+impl std::fmt::Debug for ImageInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ImageInput(..)")
+    }
+}
+
+/// 只在接收新内容时解码校验，后续请求和会话快照共享原始编码。
+#[derive(Default)]
+pub(crate) struct ImageLimits {
+    count: usize,
+    bytes: usize,
+}
+
+impl ImageLimits {
+    pub(crate) fn check(&mut self, image: &ImageInput) -> Result<(), ImageError> {
+        self.accept(&image.mime_type, &image.data)
+    }
+
+    fn accept(&mut self, mime: &str, data: &str) -> Result<(), ImageError> {
+        use ImageError::Invalid;
+        if self.count >= MAX_IMAGES {
+            return Err(Invalid("单次请求最多支持 4 张图片"));
+        }
+        let format = match mime {
+            "image/png" => ImageFormat::Png,
+            "image/jpeg" => ImageFormat::Jpeg,
+            "image/webp" => ImageFormat::WebP,
+            _ => return Err(Invalid("仅支持 PNG、JPEG 和 WebP 图片")),
+        };
+        if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err(Invalid("单张图片不能超过 4 MiB"));
+        }
+        let bytes = STANDARD
+            .decode(data)
+            .map_err(|_| Invalid("图片 Base64 无效"))?;
+        if bytes.len() > MAX_IMAGE_BYTES || self.bytes + bytes.len() > MAX_PROMPT_BYTES {
+            return Err(Invalid(
+                "单张图片不能超过 4 MiB，单次请求图片合计不能超过 8 MiB",
+            ));
+        }
+        let size = bytes.len();
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        limits.max_alloc = Some(MAX_DECODE_BYTES);
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        reader.limits(limits);
+        reader
+            .decode()
+            .map_err(|_| Invalid("图片损坏、格式与 MIME 不符或尺寸过大，请缩小图片后重试"))?;
+        self.count += 1;
+        self.bytes += size;
+        Ok(())
+    }
+}
+
+/// 偏移量只指向程序插入的占位符，用户正文中同样的字样始终保留为文本。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct InlineImage {
+    pub offset: usize,
+    #[serde(flatten)]
+    pub image: ImageInput,
+}
+
+impl Message {
+    pub(crate) fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    pub(crate) fn push_image(&mut self, image: ImageInput) {
+        self.images.push(InlineImage {
+            offset: self.content.len(),
+            image,
+        });
+        self.content.push_str(IMAGE_LABEL);
+    }
+
+    pub(crate) fn prepend(&mut self, prefix: &str) {
+        self.content.insert_str(0, prefix);
+        for image in &mut self.images {
+            image.offset += prefix.len();
+        }
+    }
+
+    pub(crate) fn validate_images(&self) -> Result<(), ImageError> {
+        let mut end = 0;
+        for item in &self.images {
+            if self.role != Role::User
+                || item.offset < end
+                || !self
+                    .content
+                    .get(item.offset..)
+                    .is_some_and(|s| s.starts_with(IMAGE_LABEL))
+                || !matches!(
+                    item.image.mime_type.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp"
+                )
+                || item.image.data.is_empty()
+                || item.image.data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4
+            {
+                return Err(ImageError::Corrupt);
+            }
+            end = item.offset + IMAGE_LABEL.len();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn image_count(&self) -> usize {
+        self.images.len()
+    }
+
+    pub(crate) fn encoded_image_bytes(&self) -> usize {
+        self.images.iter().map(|item| item.image.data.len()).sum()
+    }
+
+    /// 压缩用的文本记录去掉二进制字段，图片按原顺序单独交给视觉模型。
+    pub(crate) fn take_images(&mut self) -> impl Iterator<Item = ImageInput> + use<> {
+        std::mem::take(&mut self.images)
+            .into_iter()
+            .map(|i| i.image)
+    }
+}
+
+impl LlmBackend {
+    pub(crate) fn supports_images(&self) -> bool {
+        self.image_model_allowed(std::env::var("GOLDBOT_IMAGE_MODELS").ok().as_deref())
+    }
+
+    fn image_model_allowed(&self, configured: Option<&str>) -> bool {
+        // 网关可能改变模型别名的真实能力。显式配置时只按完整的供应商/模型标识匹配。
+        if let Some(list) = configured {
+            return list.split(',').any(|entry| {
+                entry.trim().split_once('/').is_some_and(|(label, name)| {
+                    label.eq_ignore_ascii_case(self.backend_label()) && name == self.model
+                })
+            });
+        }
+        matches!(
+            (self.provider, self.model.as_str()),
+            (Provider::DeepSeek, "deepseek-flash")
+                | (Provider::Glm, "glm-5.4")
+                | (Provider::Kimi, "kimi-k2.5" | "kimi-for-coding")
+        )
+    }
+
+    pub(crate) fn check_image_context(&self, messages: &[Message]) -> Result<(), ImageError> {
+        if messages.iter().any(Message::has_images) && !self.supports_images() {
+            return Err(ImageError::Invalid(
+                "当前模型不支持图片输入，请切换到支持图片的模型或新建纯文本会话",
+            ));
+        }
+        for message in messages {
+            message.validate_images()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_support_requires_an_exact_provider_and_model_match() {
+        for (provider, name, supported) in [
+            (Provider::DeepSeek, "deepseek-flash", true),
+            (Provider::DeepSeek, "deepseek-v4-pro", false),
+            (Provider::DeepSeek, "custom-flash", false),
+            (Provider::Glm, "glm-5.4", true),
+            (Provider::Glm, "deepseek-flash", false),
+            (Provider::Kimi, "kimi-k2.5", true),
+            (Provider::Kimi, "kimi-for-coding", true),
+            (Provider::Mimo, "mimo-v2-pro", false),
+        ] {
+            let backend = LlmBackend::new(provider, name.to_owned());
+            assert_eq!(backend.image_model_allowed(None), supported, "{name}");
+            assert!(!backend.image_model_allowed(Some("")));
+            assert_eq!(
+                backend.image_model_allowed(Some(" custom/model , mimo/mimo-v2-pro ")),
+                provider == Provider::Mimo,
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_bytes_and_dimensions_are_bounded_before_acceptance() {
+        let png = |width| {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(width, 1)
+                .write_to(&mut bytes, ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let bytes = png(1);
+        let encoded = STANDARD.encode(&bytes);
+        let mut limits = ImageLimits {
+            bytes: MAX_PROMPT_BYTES - bytes.len(),
+            ..Default::default()
+        };
+        assert!(limits.accept("image/png", &encoded).is_ok());
+        assert!(limits.accept("image/png", &encoded).is_err());
+        assert_eq!(limits.count, 1);
+        assert_eq!(limits.bytes, MAX_PROMPT_BYTES);
+        assert!(
+            ImageLimits::default()
+                .accept("image/png", &STANDARD.encode(png(MAX_SIDE + 1)))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn offsets_survive_prefixes_and_reject_invalid_snapshots_without_exposing_data() {
+        let mut msg = Message::user("原文[图片]");
+        let image = ImageInput {
+            mime_type: "image/png".to_owned(),
+            data: "sensitive-data".into(),
+        };
+        msg.push_image(image.clone());
+        msg.push_image(image);
+        msg.prepend("引用记忆：\n");
+        assert_eq!(msg.images[0].offset, "引用记忆：\n原文[图片]".len());
+        assert!(msg.validate_images().is_ok());
+        assert!(!format!("{msg:?}").contains("sensitive-data"));
+        for bad_offset in [0, 1, msg.images[0].offset, usize::MAX] {
+            let mut invalid = msg.session_snapshot();
+            invalid.images[1].offset = bad_offset;
+            assert!(matches!(
+                invalid.validate_images(),
+                Err(ImageError::Corrupt)
+            ));
+        }
+        msg.role = Role::Assistant;
+        assert!(msg.validate_images().is_err());
+    }
+}

@@ -46,20 +46,26 @@ pub(super) fn parse_discovered_tools_response(response: &Value) -> Result<Vec<Di
             .get("inputSchema")
             .cloned()
             .unwrap_or_else(|| json!({"type":"object"}));
-        let read_only_hint = item
-            .pointer("/annotations/readOnlyHint")
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                item.pointer("/annotations/read_only_hint")
-                    .and_then(Value::as_bool)
-            })
-            .unwrap_or(false);
+        let destructive_hint = item
+            .pointer("/annotations/destructiveHint")
+            .or_else(|| item.pointer("/annotations/destructive_hint"))
+            .and_then(Value::as_bool);
+        let read_only_hint = destructive_hint != Some(true)
+            && item
+                .pointer("/annotations/readOnlyHint")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    item.pointer("/annotations/read_only_hint")
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(false);
 
         discovered.push(DiscoveredTool {
             tool_name: name.to_string(),
             description,
             input_schema,
             read_only_hint,
+            destructive_hint,
         });
     }
 
@@ -102,10 +108,6 @@ pub(super) fn list_tools_remote(
     spec: &RemoteServerSpec,
     timeout: Duration,
 ) -> Result<Vec<DiscoveredTool>> {
-    let mut session = RemoteMcpSession::new(spec, timeout)?;
-    // Initialize: ignore errors - many remote servers are stateless and skip this step.
-    let _ = session.initialize();
-
-    let response = session.request("tools/list", json!({}))?;
+    let response = RemoteMcpSession::blocking_request(spec, "tools/list", json!({}), timeout)?;
     parse_discovered_tools_response(&response)
 }

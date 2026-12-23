@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use crossterm::{
-    cursor, execute,
+    cursor, queue,
     style::{Color, Print, Stylize},
     terminal::{Clear, ClearType},
 };
@@ -138,9 +138,14 @@ fn render_title_banner_lines(cols: usize, info_lines: &[String]) -> Vec<String> 
 }
 
 pub(crate) struct Screen {
-    stdout: io::Stdout,
+    // 把清除旧内容、绘制和光标归位一起提交，避免逐行刷新时露出空白。
+    stdout: io::BufWriter<io::Stdout>,
     /// When true, all TUI rendering is suppressed (used with -p headless mode).
     pub headless: bool,
+    pub(crate) task_error: Option<String>,
+    pub task_collapsed: bool,
+    pub(super) llm_stream_preview: String,
+    pub(super) llm_preview_shown: String,
     pub status: String,
     pub status_right: String,
     pub input: String,
@@ -164,7 +169,8 @@ pub(crate) struct Screen {
     pub input_cursor: usize,
     /// 光标在 hint 行上方几行（0=hint 行，1=单行旧行为，N=多行）
     cursor_rows_above_hint: usize,
-    /// 上次 draw_managed 渲染的状态行数，用于 refresh_status_only 定位
+    /// 上次绘制时的终端尺寸和状态栏高度，变化后需要重新布局。
+    last_size: (u16, u16),
     last_status_rows: usize,
     /// @ 文件选择器：待显示的候选文件路径（相对路径字符串）
     pub at_file_labels: Vec<String>,
@@ -187,8 +193,12 @@ pub(crate) struct Screen {
 impl Screen {
     pub(crate) fn new_headless() -> io::Result<Self> {
         Ok(Self {
-            stdout: io::stdout(),
+            stdout: io::BufWriter::new(io::stdout()),
             headless: true,
+            task_error: None,
+            task_collapsed: false,
+            llm_stream_preview: String::new(),
+            llm_preview_shown: String::new(),
             status: String::new(),
             status_right: String::new(),
             input: String::new(),
@@ -205,6 +215,7 @@ impl Screen {
             spinner_tick: 0,
             input_cursor: 0,
             cursor_rows_above_hint: 0,
+            last_size: (0, 0),
             last_status_rows: 1,
             at_file_labels: Vec::new(),
             at_file_sel: 0,
@@ -224,9 +235,9 @@ impl Screen {
             .map(|(c, _)| c.max(1) as usize)
             .unwrap_or(80);
         let subtitle_lines = startup_subtitle_lines(session);
-        execute!(s.stdout, cursor::MoveToColumn(0), Print("\r\n"))?;
+        queue!(s.stdout, cursor::MoveToColumn(0), Print("\r\n"))?;
         for line in render_title_banner_lines(cols, &subtitle_lines) {
-            execute!(
+            queue!(
                 s.stdout,
                 cursor::MoveToColumn(0),
                 Clear(ClearType::CurrentLine),
@@ -234,30 +245,30 @@ impl Screen {
             )?;
         }
 
-        execute!(
+        queue!(
             s.stdout,
             cursor::MoveToColumn(0),
             Clear(ClearType::CurrentLine),
             Print("\r\n"),
             Print(format!("{} ", Symbols::current().prompt))
         )?;
-        let _ = execute!(s.stdout, cursor::Hide);
+        let _ = queue!(s.stdout, cursor::Hide);
         s.stdout.flush()?;
         Ok(s)
     }
 
-    pub(crate) fn clear_managed(&mut self) {
+    fn clear_managed(&mut self) {
         if self.headless {
             return;
         }
         // 如果光标在 hint 行上方，先移回 hint 行（managed 区底部）
         if self.cursor_rows_above_hint > 0 {
             let down = self.cursor_rows_above_hint.min(u16::MAX as usize) as u16;
-            let _ = execute!(self.stdout, cursor::MoveDown(down));
+            let _ = queue!(self.stdout, cursor::MoveDown(down));
             self.cursor_rows_above_hint = 0;
         }
         let up = self.managed_lines.saturating_sub(1).min(u16::MAX as usize) as u16;
-        let _ = execute!(
+        let _ = queue!(
             self.stdout,
             cursor::MoveToColumn(0),
             cursor::MoveUp(up),
@@ -273,12 +284,15 @@ impl Screen {
         self.agents = AgentPanel::default();
     }
 
-    pub(crate) fn draw_managed(&mut self) {
+    fn draw_managed(&mut self) {
         if self.headless {
             return;
         }
-        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        self.last_size = crossterm::terminal::size().unwrap_or((80, 24));
+        let (cols, rows) = self.last_size;
         let cols = cols.max(1) as usize;
+
+        let _ = queue!(self.stdout, cursor::Hide);
 
         // ── Todo panel (topmost in managed area) ──
         let todo_rows = self.draw_todo_panel(cols);
@@ -294,9 +308,6 @@ impl Screen {
 
         // ── /model picker panel ──
         let model_picker_rows = self.draw_model_picker_panel(cols);
-
-        // 进入渲染前先隐藏光标，避免渲染过程中闪烁
-        let _ = execute!(self.stdout, cursor::Hide);
 
         if let Some(selected) = self.confirm_selected {
             let sym = Symbols::current();
@@ -339,10 +350,10 @@ impl Screen {
                 } else {
                     format!("    {} {}\r\n", num, label).grey().to_string()
                 };
-                let _ = execute!(self.stdout, Print(line));
+                let _ = queue!(self.stdout, Print(line));
             }
             let hint = fit_single_line_tail(&hint, cols);
-            let _ = execute!(self.stdout, Print(hint.dark_yellow().to_string()));
+            let _ = queue!(self.stdout, Print(hint.dark_yellow().to_string()));
             self.managed_lines = todo_rows
                 + queue_rows
                 + at_file_rows
@@ -352,31 +363,8 @@ impl Screen {
                 + 1;
         } else {
             let sym = Symbols::current();
-            let spinner_frame =
-                sym.spinner_frames[self.spinner_tick as usize % sym.spinner_frames.len()];
-            let status_display = if self.is_running {
-                let label = if self.status.is_empty() {
-                    "Working...".to_string()
-                } else {
-                    self.status.clone()
-                };
-                format!("{} {}", spinner_frame.cyan().bold(), label)
-            } else {
-                self.status.clone()
-            };
-            let max_status_lines = if self.is_running { 3 } else { 1 };
-            let status_budget = cols.saturating_sub(rendered_text_width("  "));
-            let status_lines = compose_status_lines(
-                &status_display,
-                &self.status_right,
-                status_budget,
-                max_status_lines,
-            );
-            let status_rows = if status_lines.is_empty() {
-                1
-            } else {
-                status_lines.len()
-            };
+            let status_lines = self.status_lines(cols);
+            let status_rows = status_lines.len().max(1);
             self.last_status_rows = status_rows;
             // 给输入、状态和提示行留足空间，避免面板挤出终端后无法原地刷新。
             let input_lines: Vec<&str> = self.input.split('\n').collect();
@@ -392,13 +380,13 @@ impl Screen {
             let available = (rows as usize).saturating_sub(other_rows);
             let agent_lines = self.agents.lines(cols.saturating_sub(3), available);
             for line in &agent_lines {
-                let _ = execute!(self.stdout, Print(format!("  {line}\r\n")));
+                let _ = queue!(self.stdout, Print(format!("  {line}\r\n")));
             }
             if status_lines.is_empty() {
-                let _ = execute!(self.stdout, Print("\r\n"));
+                let _ = queue!(self.stdout, Print("\r\n"));
             } else {
                 for line in status_lines {
-                    let _ = execute!(self.stdout, Print(format!("  {}\r\n", line)));
+                    let _ = queue!(self.stdout, Print(format!("  {}\r\n", line)));
                 }
             }
 
@@ -421,7 +409,7 @@ impl Screen {
                 } else {
                     format!("{}{}", indent, shown).grey().to_string()
                 };
-                let _ = execute!(self.stdout, Print(format!("{}\r\n", rendered)));
+                let _ = queue!(self.stdout, Print(format!("{}\r\n", rendered)));
             }
 
             let mode_hint = match self.assist_mode {
@@ -450,21 +438,17 @@ impl Screen {
                     " (shift+tab to cycle)".grey(),
                 ),
             };
-            let _ = execute!(self.stdout, Print(mode_hint));
+            let _ = queue!(self.stdout, Print(mode_hint));
             self.managed_lines = other_rows + agent_lines.len();
 
             // 光标归位
             if self.input_focused {
                 let (cursor_row, cursor_col) = self.cursor_row_col();
-                let lines_below_cursor = (input_row_count - 1 - cursor_row) + 1; // +1 for hint line
-                let col_offset = if cursor_row == 0 {
-                    prompt_width + cursor_col
-                } else {
-                    prompt_width + cursor_col
-                };
+                let lines_below_cursor = input_row_count - cursor_row;
+                let col_offset = prompt_width + cursor_col;
                 let up = lines_below_cursor.min(u16::MAX as usize) as u16;
                 let col = col_offset.min(u16::MAX as usize) as u16;
-                let _ = execute!(
+                let _ = queue!(
                     self.stdout,
                     cursor::MoveUp(up),
                     cursor::MoveToColumn(col),
@@ -494,7 +478,7 @@ impl Screen {
             .filter(|t| t.status == TodoStatus::Done)
             .count();
         let header = format!("  {} Todos ({}/{})", sym.arrow_down.grey(), done, total);
-        let _ = execute!(self.stdout, Print(format!("{}\r\n", header.grey())));
+        let _ = queue!(self.stdout, Print(format!("{}\r\n", header.grey())));
 
         let budget = cols.saturating_sub(rendered_text_width("      "));
         let mut rows = 1; // header
@@ -519,7 +503,7 @@ impl Screen {
                 TodoStatus::Running => label.bold().white().to_string(),
                 TodoStatus::Pending => label.grey().to_string(),
             };
-            let _ = execute!(self.stdout, Print(format!("    {} {}\r\n", icon, styled)));
+            let _ = queue!(self.stdout, Print(format!("    {} {}\r\n", icon, styled)));
             rows += 1;
         }
         rows
@@ -535,7 +519,7 @@ impl Screen {
         let sym = Symbols::current();
         let count = self.message_queue_labels.len();
         let header = format!("  {} Queued ({count})", sym.arrow_down.grey());
-        let _ = execute!(self.stdout, Print(format!("{}\r\n", header.grey())));
+        let _ = queue!(self.stdout, Print(format!("{}\r\n", header.grey())));
 
         let max_visible = 3.min(count);
         let budget = cols.saturating_sub(rendered_text_width("      "));
@@ -556,13 +540,13 @@ impl Screen {
             } else {
                 format!("    {}\r\n", trimmed).grey().to_string()
             };
-            let _ = execute!(self.stdout, Print(line));
+            let _ = queue!(self.stdout, Print(line));
             rows += 1;
         }
 
         if count > max_visible {
             let remaining = count - max_visible;
-            let _ = execute!(
+            let _ = queue!(
                 self.stdout,
                 Print(format!("    {}\r\n", format!("+{remaining} more").grey()))
             );
@@ -582,7 +566,7 @@ impl Screen {
         let sym = Symbols::current();
         let count = self.at_file_labels.len();
         let header = format!("  {} 文件 ({count})", sym.arrow_down);
-        let _ = execute!(self.stdout, Print(format!("{}\r\n", header.grey())));
+        let _ = queue!(self.stdout, Print(format!("{}\r\n", header.grey())));
 
         let max_visible = 8.min(count);
         // Sliding window: keep selected item visible
@@ -608,7 +592,7 @@ impl Screen {
             } else {
                 format!("    {}\r\n", trimmed).grey().to_string()
             };
-            let _ = execute!(self.stdout, Print(line));
+            let _ = queue!(self.stdout, Print(line));
             rows += 1;
         }
         rows
@@ -645,7 +629,7 @@ impl Screen {
             } else {
                 format!("    {}\r\n", trimmed).grey().to_string()
             };
-            let _ = execute!(self.stdout, Print(line));
+            let _ = queue!(self.stdout, Print(line));
             rows += 1;
         }
         rows
@@ -680,7 +664,7 @@ impl Screen {
             } else {
                 format!("    {}\r\n", trimmed).grey().to_string()
             };
-            let _ = execute!(self.stdout, Print(line));
+            let _ = queue!(self.stdout, Print(line));
             rows += 1;
         }
         rows
@@ -694,7 +678,7 @@ impl Screen {
         self.task_rendered.extend(lines.iter().cloned());
         self.clear_managed();
         for line in lines {
-            let _ = execute!(self.stdout, Print(format!("{}\r\n", line)));
+            let _ = queue!(self.stdout, Print(format!("{}\r\n", line)));
         }
         self.draw_managed();
     }
@@ -723,7 +707,7 @@ impl Screen {
         let target_row = crossterm::terminal::size()
             .map(|(_, rows)| rows.saturating_sub(reserve_rows.min(u16::MAX as usize) as u16))
             .unwrap_or(0);
-        let _ = execute!(
+        let _ = queue!(
             self.stdout,
             crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
             cursor::MoveTo(0, target_row)
@@ -731,67 +715,68 @@ impl Screen {
         self.draw_managed();
     }
 
-    /// 只原地刷新状态行，不动输入栏和 hint 行，避免光标在两行之间跳动。
-    /// 仅适用于 spinner 跳帧和思考预览更新场景。
-    /// 若行数发生变化或处于确认/todo 界面，则回退到完整 refresh()。
-    pub(crate) fn refresh_status_only(&mut self) {
-        if self.headless {
-            return;
+    /// 只刷新末两行，不把中间快照追加到滚动区或会话历史。
+    pub(crate) fn show_shell_preview(&mut self, label: &str, output: &str) {
+        let plain = strip_ansi(output);
+        let mut tail = plain
+            .rsplit(['\r', '\n'])
+            .filter(|line| !line.trim().is_empty())
+            .take(2)
+            .map(|line| fit_single_line_tail(&super::format::safe_text(line), 120))
+            .collect::<Vec<_>>();
+        if !tail.is_empty() {
+            tail.reverse();
+            self.status = format!("{label} · {}", tail.join("\n"));
+            self.refresh_status_only();
         }
-        if self.confirm_selected.is_some()
-            || !self.todo_items.is_empty()
+    }
+
+    fn status_lines(&self, cols: usize) -> Vec<String> {
+        let budget = cols.saturating_sub(2);
+        if !self.is_running {
+            return compose_status_lines(&self.status, &self.status_right, budget, 1);
+        }
+        let frames = Symbols::current().spinner_frames;
+        let frame = frames[self.spinner_tick as usize % frames.len()];
+        let label = if self.status.is_empty() {
+            "Working..."
+        } else {
+            &self.status
+        };
+        let status = format!("{} {label}", frame.cyan().bold());
+        compose_status_lines(&status, &self.status_right, budget, 3)
+    }
+
+    /// 从输入行或提示行向上定位。待办和子代理都在状态栏上方，不影响偏移。
+    fn status_row_offset(&self, size: (u16, u16), rows: usize) -> Option<u16> {
+        if size != self.last_size
+            || rows != self.last_status_rows
+            || self.confirm_selected.is_some()
             || !self.message_queue_labels.is_empty()
             || !self.at_file_labels.is_empty()
             || !self.command_labels.is_empty()
             || !self.model_picker_labels.is_empty()
             || self.input.contains('\n')
         {
-            self.refresh();
+            return None;
+        }
+        Some((rows + usize::from(self.cursor_rows_above_hint == 0)) as u16)
+    }
+
+    /// 动画和流式预览只更新状态行，布局变化时重绘整个底部区域。
+    pub(crate) fn refresh_status_only(&mut self) {
+        if self.headless {
             return;
         }
 
-        let cols = crossterm::terminal::size()
-            .map(|(c, _)| c.max(1) as usize)
-            .unwrap_or(80);
-        let sym = Symbols::current();
-        let spinner_frame =
-            sym.spinner_frames[self.spinner_tick as usize % sym.spinner_frames.len()];
-
-        let status_display = if self.is_running {
-            let label = if self.status.is_empty() {
-                "Working...".to_string()
-            } else {
-                self.status.clone()
-            };
-            format!("{} {}", spinner_frame.cyan().bold(), label)
-        } else {
-            self.status.clone()
-        };
-
-        let status_budget = cols.saturating_sub(rendered_text_width("  "));
-        let max_status_lines = if self.is_running { 3 } else { 1 };
-        let new_lines = compose_status_lines(
-            &status_display,
-            &self.status_right,
-            status_budget,
-            max_status_lines,
-        );
-        let new_rows = new_lines.len().max(1);
-
-        // 行数变了需要全刷（否则会错位）
-        if new_rows != self.last_status_rows {
+        let size = crossterm::terminal::size().unwrap_or((80, 24));
+        let new_lines = self.status_lines(size.0.max(1) as usize);
+        let Some(up) = self.status_row_offset(size, new_lines.len().max(1)) else {
             self.refresh();
             return;
-        }
-
-        // 从当前光标位置向上定位到第一条状态行
-        let up = if self.cursor_rows_above_hint > 0 {
-            (new_rows + self.cursor_rows_above_hint - 1) as u16
-        } else {
-            (new_rows + 1) as u16
         };
 
-        let _ = execute!(
+        let _ = queue!(
             self.stdout,
             cursor::Hide,
             cursor::MoveToColumn(0),
@@ -799,10 +784,10 @@ impl Screen {
         );
 
         if new_lines.is_empty() {
-            let _ = execute!(self.stdout, Clear(ClearType::CurrentLine), Print("\r\n"));
+            let _ = queue!(self.stdout, Clear(ClearType::CurrentLine), Print("\r\n"));
         } else {
             for line in &new_lines {
-                let _ = execute!(
+                let _ = queue!(
                     self.stdout,
                     Clear(ClearType::CurrentLine),
                     Print(format!("  {}\r\n", line))
@@ -812,14 +797,14 @@ impl Screen {
 
         // 打印完状态行后，光标位于 prompt 行开头，恢复到原来位置
         if self.cursor_rows_above_hint > 0 {
-            let prompt_str = format!("{} ", sym.prompt);
+            let prompt_str = format!("{} ", Symbols::current().prompt);
             let prompt_width = rendered_text_width(&prompt_str);
             let (_, cursor_col) = self.cursor_row_col();
             let input_col = (prompt_width + cursor_col).min(u16::MAX as usize) as u16;
-            let _ = execute!(self.stdout, cursor::MoveToColumn(input_col), cursor::Show);
+            let _ = queue!(self.stdout, cursor::MoveToColumn(input_col), cursor::Show);
         } else {
             // 移回 hint 行（仅向下一行，不显示光标）
-            let _ = execute!(self.stdout, cursor::MoveDown(1));
+            let _ = queue!(self.stdout, cursor::MoveDown(1));
         }
 
         let _ = self.stdout.flush();
@@ -851,7 +836,7 @@ impl Screen {
         let up = rendered_rows
             .saturating_add(self.managed_lines.saturating_sub(1))
             .min(u16::MAX as usize) as u16;
-        let _ = execute!(
+        let _ = queue!(
             self.stdout,
             cursor::MoveToColumn(0),
             cursor::MoveUp(up),
@@ -860,7 +845,7 @@ impl Screen {
         self.task_lines = 0;
         self.task_rendered.clear();
         for line in kept {
-            let _ = execute!(self.stdout, Print(format!("{}\r\n", line)));
+            let _ = queue!(self.stdout, Print(format!("{}\r\n", line)));
             self.task_lines += self.rendered_rows(line);
             self.task_rendered.push(line.clone());
         }
@@ -1325,8 +1310,68 @@ pub(crate) fn format_mcp_status_line(ok: &[(String, usize)], failed: &[String]) 
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_host_from_url, render_title_banner_lines, startup_subtitle_lines, strip_ansi,
+        AgentView, Screen, TodoItem, TodoStatus, extract_host_from_url, render_title_banner_lines,
+        startup_subtitle_lines, strip_ansi,
     };
+
+    #[test]
+    fn shell_preview_shows_only_latest_lines_without_terminal_controls() {
+        let mut screen = Screen::new_headless().unwrap();
+        screen.show_shell_preview("Shell", "旧输出\n\x1b[2J编译中\x07\r\n最新进度\n");
+        assert_eq!(screen.status, "Shell · 编译中\n最新进度");
+        screen.show_shell_preview("自动验证", "20%\r30%\r40%");
+        assert_eq!(screen.status, "自动验证 · 30%\n40%");
+    }
+
+    #[test]
+    fn spinner_and_preview_update_in_place_with_todos_and_agents() {
+        let mut screen = Screen::new_headless().unwrap();
+        screen.is_running = true;
+        screen.todo_items.push(TodoItem {
+            label: "核对接口".into(),
+            status: TodoStatus::Running,
+        });
+        let agent = AgentView {
+            active: true,
+            status: "运行中",
+            ..Default::default()
+        };
+        screen.set_agents(vec![agent; 3]);
+        screen.status_right = "24k used / 976k left".into();
+        screen.cursor_rows_above_hint = 1;
+        let size = (120, 30);
+        screen.last_size = size;
+        let first = screen.status_lines(120);
+        screen.last_status_rows = first.len();
+
+        screen.spinner_tick += 1;
+        let next = screen.status_lines(120);
+        assert_ne!(first, next);
+        assert_eq!(screen.status_row_offset(size, next.len()), Some(1));
+
+        screen.status = "正在比对接口".into();
+        let preview = screen.status_lines(120);
+        assert_eq!(screen.status_row_offset(size, preview.len()), Some(1));
+        screen.cursor_rows_above_hint = 0;
+        assert_eq!(screen.status_row_offset(size, preview.len()), Some(2));
+        assert_eq!(screen.status_row_offset((80, 30), preview.len()), None);
+    }
+
+    #[test]
+    fn status_refresh_falls_back_when_preview_wraps_or_menu_opens() {
+        let mut screen = Screen::new_headless().unwrap();
+        screen.is_running = true;
+        let size = (40, 24);
+        screen.last_size = size;
+        screen.status = "正在比对接口".repeat(5);
+        let rows = screen.status_lines(40).len();
+        assert!(rows > 1);
+        assert_eq!(screen.status_row_offset(size, rows), None);
+
+        screen.last_status_rows = rows;
+        screen.confirm_selected = Some(0);
+        assert_eq!(screen.status_row_offset(size, rows), None);
+    }
 
     #[test]
     fn title_reads_the_session_model_effort_and_directory() {

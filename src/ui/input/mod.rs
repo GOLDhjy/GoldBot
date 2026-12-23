@@ -5,9 +5,7 @@ use crossterm::{
 use std::time::Duration;
 
 use crate::App;
-use crate::types::Mode;
 use crate::ui::format::toggle_collapse;
-use crate::ui::ge::is_ge_mode;
 use crate::ui::screen::Screen;
 
 mod modes;
@@ -53,56 +51,10 @@ pub(crate) fn handle_key(
         && app.at_file.query.is_none()
         && app.cmd_picker.query.is_none()
         && app.model_picker.labels.is_empty()
-        && !is_ge_mode(app.mode)
         && !(screen.input.contains('\n') && matches!(key, KeyCode::Up | KeyCode::Down))
         && screen.agents.handle_key(key, modifiers)
     {
         screen.refresh();
-        return false;
-    }
-    if is_ge_mode(app.mode) && screen.input.trim().is_empty() {
-        let expand_prompt_hotkey = matches!(key, KeyCode::Char('p') | KeyCode::Char('P'))
-            && modifiers.contains(KeyModifiers::CONTROL);
-        let expand_result_hotkey = matches!(key, KeyCode::Char('r') | KeyCode::Char('R'))
-            && modifiers.contains(KeyModifiers::CONTROL);
-        if expand_prompt_hotkey || expand_result_hotkey {
-            let cmd = if expand_prompt_hotkey {
-                crate::consensus::subagent::GeAgentCommand::ExpandLastPrompt
-            } else {
-                crate::consensus::subagent::GeAgentCommand::ExpandLastResult
-            };
-            if let Some(agent) = app.ge_agent.as_ref() {
-                if !agent.send(cmd) {
-                    app.ge_agent = None;
-                    app.mode = Mode::Normal;
-                    screen.emit(&["  GE channel disconnected.".to_string()]);
-                }
-            } else {
-                app.mode = Mode::Normal;
-                screen.emit(&["  GE is already disabled.".to_string()]);
-            }
-            return false;
-        }
-    }
-    if is_ge_mode(app.mode)
-        && modifiers.is_empty()
-        && screen.input.trim().is_empty()
-        && matches!(key, KeyCode::Char('q') | KeyCode::Char('Q'))
-    {
-        if let Some(agent) = app.ge_agent.as_ref() {
-            if agent.hard_exit() {
-                screen.emit(&[
-                    "  GE hard exit requested (q). Stopping current executor...".to_string()
-                ]);
-            } else {
-                app.ge_agent = None;
-                app.mode = Mode::Normal;
-                screen.emit(&["  GE channel disconnected.".to_string()]);
-            }
-        } else {
-            app.mode = Mode::Normal;
-            screen.emit(&["  GE is already disabled.".to_string()]);
-        }
         return false;
     }
     if key == KeyCode::Char('d')
@@ -117,6 +69,7 @@ pub(crate) fn handle_key(
     }
     if key == KeyCode::Tab
         && modifiers.is_empty()
+        && app.cmd_picker.query.is_none()
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
@@ -140,7 +93,8 @@ pub(crate) fn handle_key(
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
-        app.change_mode(screen, app.assist_mode.cycle());
+        let next = app.assist_mode.cycle();
+        app.change_mode(screen, next);
         screen.refresh();
         return false;
     }
@@ -162,7 +116,13 @@ pub(super) fn insert_char_with_trigger(app: &mut App, screen: &mut Screen, c: ch
     screen.insert_char_at_cursor(c);
     if c == '@' {
         enter_at_file_mode(app, screen);
-    } else if c == '/' && screen.input == "/" {
+    } else if c == '/'
+        && screen.input == "/"
+        && !app.running
+        && !app.interjection_mode
+        && !app.answering_question
+    {
+        // 排队、插话和自定义回答直接保留原文，不进入命令选择器。
         enter_command_mode(app, screen);
     }
 }

@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{Client, WAIT, function_call, tool_schema};
 
 impl Client {
-    fn terminal(&self, cwd: &Path) -> Command {
+    pub(super) fn terminal(&self, cwd: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_GoldBot"));
         command
             .current_dir(cwd)
@@ -32,7 +32,9 @@ impl Client {
             .env("DEEPSEEK_MODEL", "deepseek-flash")
             .env("DEEPSEEK_EFFORT", "low")
             .env_remove("GOLDBOT_TASK")
+            .env_remove("GOLDBOT_MAX_PARALLEL_AGENTS")
             .env_remove("GOLDBOT_DEBUG_LOG")
+            .env_remove("GOLDBOT_IMAGE_MODELS")
             .env_remove("HTTP_PROXY")
             .env("NO_PROXY", "127.0.0.1")
             .stdin(Stdio::null())
@@ -46,7 +48,7 @@ impl Client {
         self.result(60);
     }
 
-    fn reload(&mut self, id: &str, cwd: &Path) -> (Value, Vec<Value>) {
+    pub(super) fn reload(&mut self, id: &str, cwd: &Path) -> (Value, Vec<Value>) {
         self.request(
             61,
             "session/load",
@@ -65,7 +67,7 @@ impl Client {
         }
     }
 
-    fn history(&self, id: &str) -> Value {
+    pub(super) fn history(&self, id: &str) -> Value {
         let path = self.root.join(format!("home/sessions/{id}.json"));
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
@@ -170,7 +172,7 @@ fn terminal_output(mut child: Child) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
-fn terminal_done(child: Child, expected: &str) {
+pub(super) fn terminal_done(child: Child, expected: &str) {
     let out = terminal_output(child);
     assert!(
         out.status.success(),
@@ -179,6 +181,255 @@ fn terminal_done(child: Child, expected: &str) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
+}
+
+fn reply_batch(stream: TcpStream, calls: &[Value]) {
+    Client::reply_message(
+        stream,
+        json!({"role":"assistant","content":null,"tool_calls":calls}),
+    );
+}
+
+fn batch_replies<'a>(messages: &'a Value, calls: &[Value]) -> &'a [Value] {
+    let messages = messages.as_array().unwrap();
+    let (history, replies) = messages.split_at(messages.len() - calls.len());
+    assert_eq!(history.last().unwrap()["tool_calls"], json!(calls));
+    for (call, reply) in calls.iter().zip(replies) {
+        assert_eq!(reply["tool_call_id"], call["id"]);
+    }
+    replies
+}
+
+fn edit_batch(after: &str) -> [Value; 2] {
+    [
+        function_call("write", json!({"path":"item.txt","content":"first\n"})),
+        function_call(
+            "update",
+            json!({"path":"item.txt","line_start":1,"line_end":1,"new_string":after}),
+        ),
+    ]
+}
+
+#[test]
+fn acp_batch_reads_keep_each_result_and_edits_approve_each_version_in_order() {
+    let mut c = Client::new();
+    let id = c.agent_session("batch");
+    let file = c.root.join("batch/item.txt");
+    fs::write(&file, "needle\ntail\n").unwrap();
+    fs::write(c.root.join("secret.txt"), "outside-data").unwrap();
+    c.prompt(3, &id, "检查并修改");
+    let reads = [
+        function_call("search", json!({"pattern":"needle"})),
+        function_call("read", json!({"path":"../secret.txt"})),
+        function_call("glob", json!({"pattern":"*.txt"})),
+        function_call("read", json!({"path":"missing.txt"})),
+        function_call("read", json!({"path":"item.txt","offset":2})),
+    ];
+    reply_batch(c.accept().0, &reads);
+    // 所有允许的读取都应在第一条结果返回前启动。越界请求不能进入执行状态。
+    let mut active = Vec::new();
+    for index in 0..reads.len() {
+        let call = c.update("tool_call");
+        if index != 1 {
+            c.status(&call, "in_progress");
+        }
+        active.push(call);
+    }
+    let (stream, request) = c.accept();
+    let replies = batch_replies(&request["messages"], &reads);
+    assert!(!request.to_string().contains("outside-data"));
+    let expected = [
+        ("completed", "item.txt:1: needle"),
+        ("failed", "工作区"),
+        ("completed", "1 file matched"),
+        ("failed", "读取失败"),
+        ("completed", "2: tail"),
+    ];
+    for ((call, reply), (status, text)) in active.iter().zip(replies).zip(expected) {
+        let update = c.status(call, status);
+        let body = update["content"][0]["content"]["text"].as_str().unwrap();
+        assert!(body.contains(text), "{body}");
+        let code = if status == "completed" { 0 } else { -1 };
+        assert_eq!(
+            reply["content"],
+            format!("Tool result (exit={code}):\n{body}")
+        );
+    }
+
+    let edits = edit_batch("second");
+    reply_batch(stream, &edits);
+    for expected in ["first\n", "second\n"] {
+        let call = c.update("tool_call");
+        let diff = &call["content"][0];
+        assert_eq!(diff["oldText"], fs::read_to_string(&file).unwrap());
+        assert_eq!(diff["newText"], expected);
+        c.permission(&call, "allow");
+        c.status(&call, "in_progress");
+        assert_eq!(c.status(&call, "completed")["content"][0], *diff);
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    }
+    batch_replies(&c.answer("完成"), &edits);
+    c.finished(3, "完成");
+}
+
+#[test]
+fn rejecting_an_edit_stops_the_batch_and_closes_every_model_call() {
+    let mut c = Client::new();
+    let id = c.agent_session("reject-edits");
+    c.prompt(3, &id, "创建并修改");
+    let edits = edit_batch("second");
+    reply_batch(c.accept().0, &edits);
+    let call = c.update("tool_call");
+    c.permission(&call, "reject");
+    c.status(&call, "failed");
+    let messages = c.answer("已停止");
+    let replies = batch_replies(&messages, &edits);
+    assert!(
+        replies[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("未获得用户授权")
+    );
+    assert!(replies[1]["content"].as_str().unwrap().contains("已跳过"));
+    c.finished(3, "已停止");
+    assert!(!c.root.join("reject-edits/item.txt").exists());
+}
+
+#[test]
+fn terminal_and_worker_apply_serial_edits_after_parallel_reads() {
+    let c = Client::new();
+    let cwd = c.root.join("batch");
+    fs::create_dir_all(&cwd).unwrap();
+    let file = cwd.join("item.txt");
+    fs::write(&file, "start\n").unwrap();
+    let terminal = c.terminal(&cwd).args(["-p", "inspect"]).spawn().unwrap();
+    let edit = |stream, before: &str, after: &str| {
+        let reads = [
+            function_call("glob", json!({"pattern":"*.txt"})),
+            function_call("read", json!({"path":"item.txt"})),
+        ];
+        reply_batch(stream, &reads);
+        let (next, request) = c.accept();
+        let replies = batch_replies(&request["messages"], &reads);
+        assert!(replies[0]["content"].as_str().unwrap().contains("item.txt"));
+        assert!(replies[1]["content"].as_str().unwrap().contains(before));
+        let edits = edit_batch(after);
+        reply_batch(next, &edits);
+        let (next, request) = c.accept();
+        for reply in batch_replies(&request["messages"], &edits) {
+            assert!(reply["content"].as_str().unwrap().contains("exit=0"));
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), format!("{after}\n"));
+        next
+    };
+    let parent = edit(c.accept().0, "start", "main");
+    Client::reply_tool(
+        parent,
+        "spawn_agent",
+        json!({"description":"检查","prompt":"复核修改"}),
+    );
+    let [(parent, _), (worker, _)] = c.parent_and_worker();
+    Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
+    Client::reply(edit(worker, "main", "worker"), "checked");
+    assert_eq!(agent_result(&c.answer("done"))["output"], "checked");
+    terminal_done(terminal, "done");
+}
+
+#[test]
+fn mixed_batch_retry_names_both_calls_without_executing_or_echoing_arguments() {
+    let c = Client::new();
+    let cwd = c.root.join("batch");
+    fs::create_dir_all(&cwd).unwrap();
+    let terminal = c.terminal(&cwd).args(["-p", "inspect"]).spawn().unwrap();
+    let (stream, initial) = c.accept();
+    let calls = [
+        function_call(
+            "write",
+            json!({"path":"private.txt","content":"private-value"}),
+        ),
+        function_call("glob", json!({"pattern":"private*"})),
+    ];
+    reply_batch(stream, &calls);
+    let retry = c.answer("done");
+    let (hint, history) = retry.as_array().unwrap().split_last().unwrap();
+    assert_eq!(history, initial["messages"].as_array().unwrap().as_slice());
+    let text = hint["content"].as_str().unwrap();
+    assert!(text.contains("第 1 个调用 write") && text.contains("第 2 个调用 glob"));
+    assert!(!text.contains("private"));
+    terminal_done(terminal, "done");
+    assert!(!cwd.join("private.txt").exists());
+}
+
+#[test]
+fn embedded_context_survives_acp_to_terminal_and_back() {
+    let mut c = Client::new();
+    let id = c.session("shared-attachment");
+    let cwd = c.root.join("shared-attachment");
+    let attachment = json!({
+        "type":"resource", "resource":{"uri":"untitled:buffer", "text":"unsaved draft"},
+        "_meta":{"source":"editor-only"}
+    });
+    c.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[attachment]}),
+    );
+    let first = c.answer("read");
+    c.finished(3, "read");
+    c.close(&id);
+
+    let terminal = c
+        .terminal(&cwd)
+        .args(["--session", &id, "-p", "continue"])
+        .spawn()
+        .unwrap();
+    let messages = c.answer("continued");
+    assert_eq!(messages[1], first[1]);
+    assert!(
+        messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("unsaved draft")
+    );
+    assert!(!messages.to_string().contains("editor-only"));
+    terminal_done(terminal, "continued");
+    let (_, replay) = c.reload(&id, &cwd);
+    assert_eq!(replay.len(), 4);
+    assert_eq!(replay[0]["content"], attachment);
+    assert_eq!(replay[3]["content"]["text"], "continued");
+}
+
+#[test]
+fn default_terminal_yolo_runs_without_yes_and_replays_execution_metadata() {
+    let mut c = Client::new();
+    let cwd = c.root.join("terminal-shell");
+    fs::create_dir_all(&cwd).unwrap();
+    let terminal = c.terminal(&cwd).args(["-p", "ping"]).spawn().unwrap();
+    c.tool(
+        "shell",
+        json!({"command":"echo shell-receipt > receipt.txt; echo shell-receipt"}),
+    );
+    let messages = c.answer("done");
+    assert!(
+        messages.as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("shell-receipt")
+    );
+    terminal_done(terminal, "done");
+    assert!(cwd.join("receipt.txt").is_file());
+
+    c.request(3, "session/list", json!({"cwd":cwd}));
+    let list = c.result(3);
+    let id = list["sessions"][0]["sessionId"].as_str().unwrap();
+    let (_, replay) = c.reload(id, &cwd);
+    assert_eq!(replay[1]["name"], "shell");
+    assert_eq!(replay[2]["toolCallId"], replay[1]["toolCallId"]);
+    assert_eq!(replay[2]["status"], "completed");
+    let metadata = &replay[2]["rawOutput"];
+    assert_eq!(metadata["exitCode"], 0);
+    assert_eq!(metadata["timedOut"], false);
+    assert!(metadata["durationMs"].is_u64());
 }
 
 #[test]
@@ -214,6 +465,7 @@ fn tool_result_survives_terminal_to_acp_and_back_without_reexecution() {
     let id = entries[0]["sessionId"].as_str().unwrap();
     assert_eq!(entries[0]["title"], "inspect");
     let (session, replay) = c.reload(id, &cwd);
+    assert_eq!(replay[1]["name"], "read");
     assert_eq!(session["modes"]["currentModeId"], "agent");
     assert!(
         json!(replay)
@@ -412,7 +664,7 @@ fn close_cancels_loading_without_replay_or_late_registration() {
 #[test]
 fn close_during_approval_commits_cancellation_before_another_client_resumes() {
     let mut c = Client::new();
-    let id = c.session("close-approval");
+    let id = c.agent_session("close-approval");
     let cwd = c.root.join("close-approval");
     c.prompt(3, &id, "prepare an edit");
     c.tool(
@@ -861,6 +1113,108 @@ fn terminal_background_agent_receives_messages_and_resumes_with_its_history() {
     terminal_done(terminal, "done");
 }
 
+fn worker_at_summary(c: &Client, invalid_last_read: bool) -> (Child, TcpStream) {
+    let cwd = c.root.join("worker-budget");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(cwd.join("evidence.txt"), "worker-only-data").unwrap();
+    let terminal = c.terminal(&cwd).args(["-p", "delegate"]).spawn().unwrap();
+    c.tool(
+        "spawn_agent",
+        json!({"description":"inspect","prompt":"inspect the project"}),
+    );
+    let [(parent, _), (mut worker, mut request)] = c.parent_and_worker();
+    Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
+
+    for step in 1..100 {
+        assert!(tool_schema(&request, "read").is_some(), "第 {step} 步");
+        assert!(tool_schema(&request, "spawn_agent").is_none());
+        if matches!(step, 90..=92) {
+            let messages = request["messages"].to_string();
+            assert_eq!(messages.contains("剩余 10 步"), step == 91);
+        }
+        let args = if invalid_last_read && step == 99 {
+            json!({})
+        } else {
+            json!({"path":"evidence.txt"})
+        };
+        Client::reply_tool(worker, "read", args);
+        (worker, request) = c.accept();
+    }
+    assert!(request.get("tools").is_none());
+    let history = request["messages"].to_string();
+    assert!(history.contains("最后一步") && history.contains("worker-only-data"));
+    assert!(!history.contains("请使用原生工具调用"));
+    (terminal, worker)
+}
+
+#[test]
+fn terminal_worker_reserves_its_last_step_for_a_summary() {
+    let c = Client::new();
+    let (terminal, worker) = worker_at_summary(&c, false);
+    Client::reply(worker, "inspection summary");
+
+    let (parent, request) = c.accept();
+    assert!(tool_schema(&request, "spawn_agent").is_some());
+    assert_eq!(
+        agent_result(&request["messages"])["output"],
+        "inspection summary"
+    );
+    assert!(!request["messages"].to_string().contains("最后一步"));
+    Client::reply(parent, "done");
+    terminal_done(terminal, "done");
+}
+
+#[test]
+fn terminal_worker_preserves_partial_findings_without_reporting_success() {
+    let c = Client::new();
+    let (terminal, worker) = worker_at_summary(&c, false);
+    Client::reply(worker, "[未完成] 已找到入口，还需检查调用方");
+    let messages = c.answer("done");
+    let reply = messages.as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    let body = reply.strip_prefix("Tool result (exit=-1):\n").unwrap();
+    let result: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(result["status"], "未完成");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("已找到入口，还需检查调用方")
+    );
+    terminal_done(terminal, "done");
+}
+
+#[test]
+fn terminal_worker_blocks_tools_during_summary_and_resumes_with_a_fresh_budget() {
+    let c = Client::new();
+    let (terminal, worker) = worker_at_summary(&c, true);
+    Client::reply_tool(
+        worker,
+        "write",
+        json!({"path":"forbidden.txt","content":"bad"}),
+    );
+    let result = c.tool("resume_agent", json!({"agent_id":1,"message":"continue"}));
+    let reply = result.as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(reply.contains("未完成") && reply.contains("读取文件 evidence.txt"));
+    assert!(!reply.contains("worker-only-data"));
+    assert!(!c.root.join("worker-budget/forbidden.txt").exists());
+
+    let [(parent, _), (worker, resumed)] = c.parent_and_worker();
+    assert!(tool_schema(&resumed, "read").is_some());
+    let history = resumed["messages"].to_string();
+    assert!(history.contains("worker-only-data"));
+    for stale in ["最后一步", "剩余 10 步", "forbidden.txt"] {
+        assert!(!history.contains(stale));
+    }
+    Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
+    Client::reply(worker, "continued");
+    assert_eq!(agent_result(&c.answer("done"))["output"], "continued");
+    terminal_done(terminal, "done");
+}
+
 #[test]
 fn acp_worker_identity_shares_project_rules_without_parent_history_or_extra_permissions() {
     let mut c = Client::new();
@@ -1204,6 +1558,36 @@ fn acp_batch_spawn_reports_each_call_and_collects_agents_in_reverse_order() {
     }
     Client::reply(parent, "reviewed");
     c.finished(3, "reviewed");
+}
+
+#[test]
+fn terminal_respects_the_dotenv_worker_limit_and_starts_queued_work() {
+    let c = Client::new();
+    let cwd = c.root.join("worker-limit");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(c.root.join("home/.env"), "GOLDBOT_MAX_PARALLEL_AGENTS=1\n").unwrap();
+    let terminal = c.terminal(&cwd).args(["-p", "delegate"]).spawn().unwrap();
+    let calls = ["one", "two"]
+        .map(|task| function_call("spawn_agent", json!({"description":task,"prompt":task})));
+    reply_batch(c.accept().0, &calls);
+    let [(parent, _), (first, request)] = c.parent_and_worker();
+    assert_eq!(
+        request["messages"].as_array().unwrap().last().unwrap()["content"],
+        "one"
+    );
+
+    // 暂不回复第一个子代理，从主代理的查询结果检查队列，避免依赖定时等待。
+    Client::reply_tool(parent, "list_agents", json!({}));
+    let list = agent_result(&c.tool("wait_agent", json!({"agent_id":2})));
+    assert_eq!(list[0]["status"], "运行中");
+    assert_eq!(list[1]["status"], "排队中");
+    Client::reply(first, "first result");
+    let second = c.answer("second result");
+    assert_eq!(second.as_array().unwrap().last().unwrap()["content"], "two");
+    let result = c.tool("wait_agent", json!({"agent_id":1}));
+    assert_eq!(agent_result(&result)["output"], "second result");
+    assert_eq!(agent_result(&c.answer("done"))["output"], "first result");
+    terminal_done(terminal, "done");
 }
 
 #[test]

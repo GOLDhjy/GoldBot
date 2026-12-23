@@ -14,8 +14,16 @@ use std::{
 
 use anyhow::Result;
 use similar::{ChangeTag, TextDiff};
+use tokio::sync::watch;
+
+use super::terminal::{self, ShellExit, Terminal};
+use crate::session::TurnCancel;
 
 const MAX_OUTPUT_CHARS: usize = 10_000;
+// 额外保留一个完整 UTF-8 字符，便于在截断边界判断是否有更多内容。
+const PIPE_LIMIT: usize = MAX_OUTPUT_CHARS + 4;
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(160);
+const PROCESS_POLL: Duration = Duration::from_millis(25);
 /// Maximum time (in seconds) a shell command is allowed to run before being
 /// killed.  Can be overridden with the `GOLDBOT_CMD_TIMEOUT` environment
 /// variable.
@@ -61,6 +69,8 @@ impl CommandIntent {
 pub struct CommandResult {
     pub exit_code: i32,
     pub output: String,
+    pub duration_ms: u64,
+    pub timed_out: bool,
     /// 相对于命令工作目录的变更路径，不受预览条数和文本截断限制。
     pub changed_paths: Vec<PathBuf>,
 }
@@ -115,33 +125,15 @@ pub(super) fn terminate_child_process(child: &mut Child) {
     let _ = child.wait(); // reap zombie
 }
 
-pub fn run_command(cmd: &str) -> Result<CommandResult> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    run_in(&cwd, cmd, Capture::Head, None)
-}
-
 pub(crate) fn run_for_session(
     root: &Path,
     cmd: &str,
     verify: bool,
-    cancel: &AtomicBool,
+    cancel: &TurnCancel,
+    preview: Option<&watch::Sender<String>>,
+    terminal: Option<Terminal>,
 ) -> Result<CommandResult> {
     let capture = if verify { Capture::Tail } else { Capture::Head };
-    run_in(root, cmd, capture, Some(cancel))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Capture {
-    Head,
-    Tail,
-}
-
-fn run_in(
-    root: &Path,
-    cmd: &str,
-    capture: Capture,
-    cancel: Option<&AtomicBool>,
-) -> Result<CommandResult> {
     let before_compare = (capture == Capture::Head).then(|| capture_before_compare(root, cmd));
     let before = WorkspaceSnapshot::capture(root);
     let timeout_secs: u64 = std::env::var("GOLDBOT_CMD_TIMEOUT")
@@ -150,26 +142,42 @@ fn run_in(
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS);
     let timeout = Duration::from_secs(timeout_secs);
 
-    let (status, mut text) = execute_shell(root, cmd, timeout, capture, cancel)?;
+    // 计时不包含工作区快照与差异计算。
+    let start = Instant::now();
+    let hosted = terminal.is_some();
+    let (status, mut text) = if let Some(run) = terminal {
+        run(terminal::Command {
+            program: host_shell(),
+            args: shell_args(cmd),
+            cwd: root.to_owned(),
+            output_limit: MAX_OUTPUT_CHARS,
+            timeout,
+            cancel: cancel.clone(),
+        })?
+    } else {
+        execute_shell(root, cmd, timeout, capture, Some(cancel.flag()), preview)?
+    };
+    let duration_ms = start.elapsed().as_millis() as u64;
     let changes = before.changes(root);
     // 验证时只记录变更路径，避免生成的文件预览挤掉诊断信息。
-    if let Some(before_compare) = before_compare {
+    if let Some(before_compare) = before_compare
+        && text.len() < MAX_OUTPUT_CHARS
+    {
         let fs_summary = build_fs_summary(root, &changes, &before_compare);
         if !fs_summary.is_empty() {
             if !text.trim_end().is_empty() {
                 text.push('\n');
             }
             text.push_str(&fs_summary);
+            if text.len() > MAX_OUTPUT_CHARS {
+                text.truncate(text.floor_char_boundary(MAX_OUTPUT_CHARS));
+                text.push_str("\n...[truncated]");
+            }
         }
     }
 
     if matches!(status, ShellExit::Exited(_)) && text.trim().is_empty() {
         text = "(no output)".to_string();
-    }
-
-    if capture == Capture::Head && text.len() > MAX_OUTPUT_CHARS {
-        text.truncate(text.floor_char_boundary(MAX_OUTPUT_CHARS));
-        text.push_str("\n...[truncated]");
     }
 
     let exit_code = match status {
@@ -180,6 +188,8 @@ fn run_in(
             }
             if matches!(status, ShellExit::Canceled) {
                 text.push_str("[command canceled by user]");
+            } else if hosted {
+                text.push_str(&format!("[command timed out after {timeout_secs}s]"));
             } else {
                 text.push_str(&format!(
                     "[command timed out after {timeout_secs}s and was killed]"
@@ -192,30 +202,90 @@ fn run_in(
     Ok(CommandResult {
         exit_code,
         output: text,
+        duration_ms,
+        timed_out: status == ShellExit::TimedOut,
         changed_paths: changes.into_paths(),
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Capture {
+    Head,
+    Tail,
+}
+
+#[derive(Default)]
+struct PipeBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+}
+
+impl PipeBuffer {
+    fn append(&mut self, bytes: &[u8], capture: Capture, streaming: bool) {
+        if capture == Capture::Head {
+            let keep = bytes.len().min(PIPE_LIMIT - self.head.len());
+            self.head.extend_from_slice(&bytes[..keep]);
+        }
+        // 普通命令的最终回执保留开头，实时预览始终跟随最新输出。
+        if streaming || capture == Capture::Tail {
+            let bytes = &bytes[bytes.len().saturating_sub(PIPE_LIMIT)..];
+            let discard = (self.tail.len() + bytes.len()).saturating_sub(PIPE_LIMIT);
+            self.tail.drain(..discard);
+            self.tail.extend(bytes);
+        }
+    }
+
+    fn text(&mut self, capture: Capture, streaming: bool) -> String {
+        let mut bytes = match capture {
+            Capture::Head => self.head.as_slice(),
+            Capture::Tail => &*self.tail.make_contiguous(),
+        };
+        let clipped = bytes.len() == PIPE_LIMIT;
+        if clipped && capture == Capture::Tail {
+            // 环形缓冲区的开头可能落在多字节字符中间。
+            while bytes.first().is_some_and(|b| b & 0xc0 == 0x80) {
+                bytes = &bytes[1..];
+            }
+        }
+        if streaming || (clipped && capture == Capture::Head) {
+            // 分次写入的字符留待下一次预览，真正非法的字节仍按有损解码处理。
+            let start = bytes.len().saturating_sub(3);
+            if let Some(i) = bytes[start..].iter().rposition(|b| b & 0xc0 != 0x80)
+                && std::str::from_utf8(&bytes[start + i..]).is_err_and(|e| e.error_len().is_none())
+            {
+                bytes = &bytes[..start + i];
+            }
+        }
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 struct PipeOutput {
-    bytes: Arc<Mutex<VecDeque<u8>>>,
+    bytes: Arc<Mutex<PipeBuffer>>,
     done: mpsc::Receiver<()>,
 }
 
 impl PipeOutput {
-    fn read_until(self, deadline: Instant) -> String {
+    fn preview(&self) -> String {
+        self.bytes.lock().unwrap().text(Capture::Tail, true)
+    }
+
+    fn read_until(self, deadline: Instant, capture: Capture) -> String {
         let _ = self
             .done
             .recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        let mut bytes = self.bytes.lock().unwrap();
-        String::from_utf8_lossy(bytes.make_contiguous()).into_owned()
+        self.bytes.lock().unwrap().text(capture, false)
     }
 }
 
-// 每个管道独立排空，保留上限外的一个字节以判断是否截断。
-fn drain_pipe(mut pipe: impl Read + Send + 'static, capture: Capture) -> PipeOutput {
-    const LIMIT: usize = MAX_OUTPUT_CHARS + 1;
+// 管道独立排空，预览消费速度不影响子进程。
+fn drain_pipe(
+    mut pipe: impl Read + Send + 'static,
+    capture: Capture,
+    streaming: bool,
+) -> PipeOutput {
     let (tx, done) = mpsc::channel();
-    let bytes = Arc::new(Mutex::new(VecDeque::with_capacity(LIMIT)));
+    let bytes = Arc::new(Mutex::new(PipeBuffer::default()));
     let shared = Arc::downgrade(&bytes);
     std::thread::spawn(move || {
         let mut buf = [0; 8192];
@@ -229,30 +299,15 @@ fn drain_pipe(mut pipe: impl Read + Send + 'static, capture: Capture) -> PipeOut
             let Some(output) = shared.upgrade() else {
                 break;
             };
-            let mut bytes = output.lock().unwrap();
-            if capture == Capture::Head {
-                let keep = n.min(LIMIT - bytes.len());
-                bytes.extend(&buf[..keep]);
-                if bytes.len() == LIMIT {
-                    drop(bytes);
-                    drop(output);
-                    drop(tx);
-                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-                    return;
-                }
-            } else {
-                let discard = (bytes.len() + n).saturating_sub(LIMIT);
-                bytes.drain(..discard);
-                bytes.extend(&buf[..n]);
-            }
+            output.lock().unwrap().append(&buf[..n], capture, streaming);
         }
         drop(tx);
     });
     PipeOutput { bytes, done }
 }
 
-// 测试失败详情常在 stdout 末尾，编译诊断常在 stderr 末尾。各保留一半，余量可复用。
-fn verification_log(stdout: &str, stderr: &str) -> String {
+// 两个管道各保留一半，余量可复用，避免大量 stdout 掩盖 stderr 中的诊断。
+fn command_log(stdout: &str, stderr: &str, capture: Capture) -> String {
     if stdout.len() + stderr.len() <= MAX_OUTPUT_CHARS {
         return format!("{stdout}{stderr}");
     }
@@ -260,17 +315,15 @@ fn verification_log(stdout: &str, stderr: &str) -> String {
         .len()
         .min(MAX_OUTPUT_CHARS - stdout.len().min(MAX_OUTPUT_CHARS / 2));
     let out_limit = MAX_OUTPUT_CHARS - err_limit;
+    if capture == Capture::Head {
+        let out = &stdout[..stdout.floor_char_boundary(out_limit)];
+        let err = &stderr[..stderr.floor_char_boundary(err_limit)];
+        return format!("{out}{err}\n...[truncated]");
+    }
     let tail = |s: &str, limit| s.ceil_char_boundary(s.len().saturating_sub(limit));
     let out = &stdout[tail(stdout, out_limit)..];
     let err = &stderr[tail(stderr, err_limit)..];
     format!("...[truncated]\n{out}{err}")
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ShellExit {
-    Exited(i32),
-    Canceled,
-    TimedOut,
 }
 
 // Windows PowerShell 5.1 会把 2>&1 捕获的原生进度输出也计为错误。
@@ -291,7 +344,37 @@ if (-not $?) {
     exit 1
 }"#;
 
+fn shell_args(cmd: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![
+            "-NoProfile".into(),
+            "-Command".into(),
+            format!("{cmd}{POWERSHELL_EXIT}"),
+        ]
+    }
+    #[cfg(not(windows))]
+    vec!["-lc".into(), cmd.into()]
+}
+
+// 客户端启动失败时无法判断命令是否执行过，在发出唯一一次请求前选好解释器。
+fn host_shell() -> &'static str {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|p| p.is_absolute() && p.join("pwsh.exe").is_file())
+        }) {
+            "pwsh"
+        } else {
+            "powershell"
+        }
+    }
+    #[cfg(not(windows))]
+    "bash"
+}
+
 fn spawn_shell(root: &Path, cmd: &str) -> std::io::Result<Child> {
+    let args = shell_args(cmd);
     let spawn = |command: &mut Command| {
         command
             .current_dir(root)
@@ -303,16 +386,14 @@ fn spawn_shell(root: &Path, cmd: &str) -> std::io::Result<Child> {
     #[cfg(windows)]
     {
         // 优先使用能正确处理原生 stderr 的 PowerShell 7，仅在程序不存在时回退，绝不重放命令。
-        let script = format!("{cmd}{POWERSHELL_EXIT}");
-        let run =
-            |shell: &str| spawn(Command::new(shell).args(["-NoProfile", "-Command", &script]));
+        let run = |shell: &str| spawn(Command::new(shell).args(&args));
         match run("pwsh") {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => run("powershell"),
             result => result,
         }
     }
     #[cfg(not(windows))]
-    spawn(Command::new("bash").args(["-lc", cmd]))
+    spawn(Command::new("bash").args(args))
 }
 
 fn execute_shell(
@@ -321,19 +402,25 @@ fn execute_shell(
     timeout: Duration,
     capture: Capture,
     cancel: Option<&AtomicBool>,
+    preview: Option<&watch::Sender<String>>,
 ) -> Result<(ShellExit, String)> {
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
         return Ok((ShellExit::Canceled, String::new()));
     }
     let mut child = spawn_shell(root, cmd)?;
 
-    let stdout = drain_pipe(child.stdout.take().unwrap(), capture);
-    let stderr = drain_pipe(child.stderr.take().unwrap(), capture);
+    let stdout = drain_pipe(child.stdout.take().unwrap(), capture, preview.is_some());
+    let stderr = drain_pipe(child.stderr.take().unwrap(), capture, preview.is_some());
     let start = Instant::now();
-    let poll_interval = Duration::from_millis(200);
+    let mut last_preview = start;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break ShellExit::Exited(status.code().unwrap_or(-1));
+        match child.try_wait() {
+            Ok(Some(status)) => break ShellExit::Exited(status.code().unwrap_or(-1)),
+            Err(error) => {
+                terminate_child_process(&mut child);
+                return Err(error.into());
+            }
+            Ok(None) => {}
         }
         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             terminate_child_process(&mut child);
@@ -343,17 +430,23 @@ fn execute_shell(
             terminate_child_process(&mut child);
             break ShellExit::TimedOut;
         }
-        std::thread::sleep(poll_interval);
+        if let Some(tx) = preview
+            && last_preview.elapsed() >= PREVIEW_INTERVAL
+        {
+            last_preview = Instant::now();
+            let snapshot = command_log(&stdout.preview(), &stderr.preview(), Capture::Tail);
+            if !snapshot.is_empty() && *tx.borrow() != snapshot {
+                let _ = tx.send(snapshot);
+            }
+        }
+        std::thread::sleep(PROCESS_POLL.min(timeout.saturating_sub(start.elapsed())));
     };
 
     // 后台进程可能继承管道，主进程退出后只短暂等待剩余输出。
     let deadline = Instant::now() + Duration::from_millis(500);
-    let stdout = stdout.read_until(deadline);
-    let stderr = stderr.read_until(deadline);
-    let text = match capture {
-        Capture::Head => stdout + &stderr,
-        Capture::Tail => verification_log(&stdout, &stderr),
-    };
+    let stdout = stdout.read_until(deadline, capture);
+    let stderr = stderr.read_until(deadline, capture);
+    let text = command_log(&stdout, &stderr, capture);
     Ok((status, text))
 }
 
@@ -936,8 +1029,8 @@ mod tests {
     };
 
     use super::{
-        Capture, MAX_OUTPUT_CHARS, OperationKind, WorkspaceSnapshot, classify_command,
-        run_for_session,
+        Capture, MAX_OUTPUT_CHARS, OperationKind, PIPE_LIMIT, PipeBuffer, WorkspaceSnapshot,
+        classify_command, run_for_session,
     };
 
     fn temp_workspace(name: &str) -> std::path::PathBuf {
@@ -979,10 +1072,12 @@ mod tests {
         } else {
             "printf new > new.rs; head -c 1048576 /dev/zero; printf FAILED; head -c 1048576 /dev/zero >&2; printf DIAGNOSTIC >&2; exit 37"
         };
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let result = run_for_session(&root, cmd, true, &cancel).unwrap();
+        let cancel = crate::session::TurnCancel::default();
+        let result = run_for_session(&root, cmd, true, &cancel, None, None).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(result.exit_code, 37);
+        assert!(!result.timed_out);
+        assert!(result.duration_ms > 0);
         assert_eq!(result.changed_paths, [Path::new("new.rs")]);
         assert!(result.output.contains("FAILED"));
         assert!(result.output.contains("DIAGNOSTIC"));
@@ -999,6 +1094,7 @@ mod tests {
             command,
             Duration::from_secs(10),
             Capture::Head,
+            None,
             None,
         )
         .unwrap();
@@ -1046,10 +1142,14 @@ mod tests {
             Duration::from_secs(10),
             Capture::Head,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(code, super::ShellExit::Exited(0));
-        assert_eq!(output.len(), 2 * (super::MAX_OUTPUT_CHARS + 1));
+        assert_eq!(output.len(), MAX_OUTPUT_CHARS + "\n...[truncated]".len());
+        if cfg!(windows) {
+            assert!(output.contains('o') && output.contains('e'));
+        }
     }
 
     #[test]
@@ -1065,10 +1165,40 @@ mod tests {
             Duration::from_secs(2),
             Capture::Head,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(status, super::ShellExit::TimedOut);
         assert!(output.contains("ready"));
+    }
+
+    #[test]
+    fn live_preview_delays_split_utf8_and_preserves_invalid_bytes() {
+        let mut log = PipeBuffer::default();
+        log.append(b"\xffok", Capture::Head, true);
+        let symbol = "🦀".as_bytes();
+        for b in &symbol[..3] {
+            log.append(&[*b], Capture::Head, true);
+            assert_eq!(log.text(Capture::Tail, true), "�ok");
+        }
+        log.append(&symbol[3..], Capture::Head, true);
+        assert_eq!(log.text(Capture::Tail, true), "�ok🦀");
+        assert_eq!(log.text(Capture::Head, false), "�ok🦀");
+    }
+
+    #[test]
+    fn live_preview_rolls_forward_after_the_final_head_is_full() {
+        let mut log = PipeBuffer::default();
+        log.append(b"start", Capture::Head, true);
+        log.append("好".repeat(PIPE_LIMIT).as_bytes(), Capture::Head, true);
+        log.append(b"end", Capture::Head, true);
+        assert_eq!(log.head.len(), PIPE_LIMIT);
+        assert_eq!(log.tail.len(), PIPE_LIMIT);
+        let live = log.text(Capture::Tail, true);
+        let final_text = log.text(Capture::Head, false);
+        assert!(live.ends_with("end") && !live.contains('�'));
+        assert!(final_text.starts_with("start") && !final_text.contains('�'));
+        assert!(!final_text.contains("end"));
     }
 
     #[test]

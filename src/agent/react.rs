@@ -1,25 +1,28 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 
 use super::{
     protocol,
     provider::{Message, Role, ToolCall},
 };
+use crate::tools::mcp::McpRegistry;
 use crate::types::{AgentAction, LlmAction};
 
 mod prompt;
 
 pub(crate) use prompt::{
-    build_client_context, build_client_system_prompt, find_nearest_agents_md, sync_worker_access,
-    worker_prompt,
+    build_client_context, build_client_system_prompt, find_nearest_agents_md, session_context,
+    sync_worker_access, worker_prompt,
 };
 pub use prompt::{build_system_prompt, build_workspace_context};
 
 /// 内置工具与 MCP 工具走同一个原生接口。保留 MCP 的嵌套参数和必填项。
-pub(crate) fn model_tools(client: bool, registry: &crate::tools::mcp::McpRegistry) -> Vec<Value> {
+pub(crate) fn model_tools(client: bool, registry: &McpRegistry) -> Vec<Value> {
     let mut tools = protocol::tools(client, false);
     for tool in registry.model_tools() {
-        let access = if tool.read_only_hint {
+        let access = if tool.destructive_hint == Some(true) {
+            "potentially destructive"
+        } else if tool.read_only_hint {
             "read-only"
         } else {
             "read/write"
@@ -51,8 +54,34 @@ pub fn build_interjection_user_message(task: &str) -> String {
     )
 }
 
-/// 只有独立的原生调用能触发动作。整批校验通过后，执行器才会接触这些动作。
-pub(super) fn parse_llm_response(response: &mut Message) -> Result<Vec<LlmAction>> {
+/// 只允许主代理在批次开头追加计划等操作。后面的相邻调用必须属于同一类。
+fn can_follow(previous: &LlmAction, next: &LlmAction, worker: bool) -> bool {
+    if previous.is_parallel_read() {
+        return next.is_parallel_read();
+    }
+    if previous.is_file_edit() {
+        return next.is_file_edit();
+    }
+    if worker {
+        return false;
+    }
+    match previous {
+        LlmAction::Plan { .. }
+        | LlmAction::Todo { .. }
+        | LlmAction::SetMode { .. }
+        | LlmAction::Memory { .. } => true,
+        LlmAction::Agent(AgentAction::Spawn { .. }) => {
+            matches!(next, LlmAction::Agent(AgentAction::Spawn { .. }))
+        }
+        _ => false,
+    }
+}
+
+/// 只有主代理持有工具注册表。整批校验通过后，执行器才会接触这些动作。
+pub(super) fn parse_llm_response(
+    response: &mut Message,
+    main: Option<&McpRegistry>,
+) -> Result<Vec<LlmAction>> {
     if response.tool_calls.is_empty() {
         ensure!(
             !response.content.trim().is_empty(),
@@ -63,32 +92,44 @@ pub(super) fn parse_llm_response(response: &mut Message) -> Result<Vec<LlmAction
         }]);
     }
 
-    let count = response.tool_calls.len();
-    let mut actions = Vec::with_capacity(count);
-    let mut spawning = false;
-    for (index, call) in response.tool_calls.iter_mut().enumerate() {
+    let mut actions = Vec::with_capacity(response.tool_calls.len());
+    for (i, call) in response.tool_calls.iter_mut().enumerate() {
         let function = &mut call.function;
-        let action = protocol::parse_call(&function.name, &function.arguments)?;
-        // 计划、待办等无需等待结果的前缀之后，可连续启动多个子代理。首个启动调用之后不允许夹入其他工具。
-        match action {
-            LlmAction::Agent(AgentAction::Spawn { .. }) => spawning = true,
-            _ if spawning => bail!("同一批中 spawn_agent 之后只能继续调用 spawn_agent"),
-            LlmAction::Plan { .. }
-            | LlmAction::Todo { .. }
-            | LlmAction::SetMode { .. }
-            | LlmAction::Memory { .. } => {}
-            _ => ensure!(index + 1 == count, "等待结果的调用必须放在最后"),
-        }
+        let action = protocol::parse_call(&function.name, &function.arguments)
+            .map_err(|error| anyhow!("第 {} 个调用校验失败，{error}", i + 1))?;
         if matches!(action, LlmAction::CreateMcp { .. }) {
             // 只在执行动作中保留配置，避免环境变量、命令行密钥进入历史和后续请求。
             function.arguments = "{}".into();
         }
         actions.push(action);
     }
+    let registered =
+        |tool: &str| main.is_some_and(|mcp| mcp.model_tools().any(|spec| spec.action_name == tool));
+    for (i, pair) in actions.windows(2).enumerate() {
+        if !can_follow(&pair[0], &pair[1], main.is_none()) {
+            // 只回显已匹配的内置工具名和注册表中存在的 MCP 工具名。
+            let name = |index: usize| match &actions[index] {
+                LlmAction::Mcp { tool, .. } if !registered(tool) => "MCP",
+                _ => response.tool_calls[index].function.name.as_str(),
+            };
+            bail!(
+                "第 {} 个调用 {} 与第 {} 个调用 {} 不能同批执行，请在此处拆分，等前一批返回后再继续",
+                i + 1,
+                name(i),
+                i + 2,
+                name(i + 1)
+            );
+        }
+    }
+    for (i, action) in actions.iter().enumerate() {
+        if let LlmAction::Mcp { tool, .. } = action {
+            ensure!(registered(tool), "第 {} 个调用的 MCP 工具未注册", i + 1);
+        }
+    }
     Ok(actions)
 }
 
-/// 执行器按原顺序串行处理调用，已返回的结果总是紧跟在本批助手消息之后。
+/// 工具结果按调用顺序回填，紧跟在本批助手消息之后。
 fn pending_calls(messages: &[Message]) -> &[ToolCall] {
     let Some((answered, request)) = messages
         .iter()
@@ -116,9 +157,21 @@ pub(crate) fn close_pending_calls(messages: &mut Vec<Message>, reason: &str) {
     messages.extend(replies);
 }
 
+/// 后续编辑的行号可能依赖前一次写入，失败后等待模型根据实际结果重新决定。
+pub(crate) fn skip_remaining_edits(messages: &mut Vec<Message>) {
+    close_pending_calls(
+        messages,
+        "Tool result (exit=-1):\n同批前一项编辑失败或被拒绝，已跳过本次编辑。请核对文件版本和行号，不要重复被拒绝的操作。",
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_main(response: &mut Message) -> Result<Vec<LlmAction>> {
+        parse_llm_response(response, Some(&McpRegistry::default()))
+    }
 
     #[test]
     fn tool_examples_in_content_are_only_text() {
@@ -128,20 +181,94 @@ mod tests {
             "Vec<String> 以及 a < b",
         ] {
             let mut response = Message::assistant(sample);
-            let actions = parse_llm_response(&mut response).unwrap();
+            let actions = parse_main(&mut response).unwrap();
             assert!(matches!(&actions[..], [LlmAction::Final { summary }] if summary == sample));
         }
-        assert!(parse_llm_response(&mut Message::assistant("   ")).is_err());
+        assert!(parse_main(&mut Message::assistant("   ")).is_err());
     }
 
     #[test]
-    fn reject_multiple_blocking_calls_before_execution() {
+    fn file_batches_keep_their_prefix_and_call_order() {
         let mut response = Message::assistant("");
         response.tool_calls = vec![
+            ToolCall::new("p", "plan", r#"{"content":"先读后写"}"#),
             ToolCall::new("r", "read", r#"{"path":"a"}"#),
-            ToolCall::new("w", "write", r#"{"path":"a","content":"new"}"#),
+            ToolCall::new("g", "glob", r#"{"pattern":"*.rs"}"#),
+            ToolCall::new("s", "search", r#"{"pattern":"a"}"#),
+            ToolCall::new("r2", "read", r#"{"path":"b"}"#),
         ];
-        assert!(parse_llm_response(&mut response).is_err());
+        let actions = parse_main(&mut response).unwrap();
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                LlmAction::Plan { .. },
+                LlmAction::ReadFile { .. },
+                LlmAction::GlobFiles { .. },
+                LlmAction::SearchFiles { .. },
+                LlmAction::ReadFile { .. },
+            ]
+        ));
+        response.tool_calls = vec![
+            ToolCall::new("t", "todo", r#"{"items":[]}"#),
+            ToolCall::new("w", "write", r#"{"path":"a","content":"new"}"#),
+            ToolCall::new(
+                "u",
+                "update",
+                r#"{"path":"a","line_start":1,"line_end":1,"new_string":"updated"}"#,
+            ),
+        ];
+        let actions = parse_main(&mut response).unwrap();
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                LlmAction::Todo { .. },
+                LlmAction::WriteFile { .. },
+                LlmAction::UpdateFile { .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn batch_errors_identify_the_conflict_without_revealing_model_input() {
+        let mut response = Message::assistant("");
+        response.tool_calls = vec![
+            ToolCall::new("t", "todo", r#"{"items":[]}"#),
+            ToolCall::new("g", "glob", r#"{"pattern":"*.rs"}"#),
+            ToolCall::new("r", "read", r#"{"path":"private-file"}"#),
+            ToolCall::new("w", "write", r#"{"path":"a","content":"private-data"}"#),
+        ];
+        let error = parse_main(&mut response).unwrap_err().to_string();
+        assert!(error.contains("第 3 个调用 read") && error.contains("第 4 个调用 write"));
+        assert!(error.contains("拆分") && !error.contains("private"));
+
+        let mcp = ToolCall::new("m", "mcp_private-name", r#"{"token":"private-key"}"#);
+        let read = response.tool_calls[2].clone();
+        for calls in [vec![mcp.clone(), read.clone()], vec![read, mcp]] {
+            response.tool_calls = calls;
+            let error = parse_main(&mut response).unwrap_err().to_string();
+            assert!(error.contains("MCP") && error.contains("read") && !error.contains("private"));
+        }
+    }
+
+    #[test]
+    fn file_batches_cannot_include_late_prefixes_or_other_tools() {
+        let read = ToolCall::new("r", "read", r#"{"path":"a"}"#);
+        let write = ToolCall::new("w", "write", r#"{"path":"a","content":"b"}"#);
+        let plan = ToolCall::new("p", "plan", r#"{"content":"确认"}"#);
+        let shell = ToolCall::new("s", "shell", r#"{"command":"pwd"}"#);
+        let mut response = Message::assistant("");
+        for calls in [
+            vec![read.clone(), plan.clone()],
+            vec![write.clone(), plan],
+            vec![read.clone(), shell.clone()],
+            vec![shell.clone(), shell.clone()],
+            vec![shell, write.clone()],
+            vec![write, read],
+        ] {
+            response.tool_calls = calls;
+            assert!(parse_main(&mut response).is_err());
+            assert!(parse_llm_response(&mut response, None).is_err());
+        }
     }
 
     fn spawn(id: &str) -> ToolCall {
@@ -156,7 +283,7 @@ mod tests {
     fn one_or_more_spawns_can_follow_the_existing_prefix_in_order() {
         let mut response = Message::assistant("");
         response.tool_calls = vec![spawn("a"), spawn("b")];
-        let actions = parse_llm_response(&mut response).unwrap();
+        let actions = parse_main(&mut response).unwrap();
         assert!(matches!(
             &actions[..],
             [
@@ -171,9 +298,9 @@ mod tests {
             ToolCall::new("m", "memory", r#"{"note":"项目规则"}"#),
             spawn("a"),
         ];
-        assert_eq!(parse_llm_response(&mut response).unwrap().len(), 5);
+        assert_eq!(parse_main(&mut response).unwrap().len(), 5);
         response.tool_calls.extend([spawn("b"), spawn("c")]);
-        assert_eq!(parse_llm_response(&mut response).unwrap().len(), 7);
+        assert_eq!(parse_main(&mut response).unwrap().len(), 7);
     }
 
     #[test]
@@ -196,7 +323,7 @@ mod tests {
             ],
         ] {
             response.tool_calls = calls;
-            assert!(parse_llm_response(&mut response).is_err());
+            assert!(parse_main(&mut response).is_err());
         }
     }
 
@@ -207,7 +334,7 @@ mod tests {
             ToolCall::new("w", "wait_agent", "{}"),
             ToolCall::new("l", "list_agents", "{}"),
         ];
-        assert!(parse_llm_response(&mut response).is_err());
+        assert!(parse_main(&mut response).is_err());
     }
 
     #[test]
@@ -222,13 +349,13 @@ mod tests {
                 r#"{"text":"继续吗","options":["是","否"]}"#,
             ),
         ];
-        let actions = parse_llm_response(&mut response).unwrap();
+        let actions = parse_main(&mut response).unwrap();
         assert!(matches!(
             &actions[..],
             [
                 LlmAction::Todo { .. },
                 LlmAction::Plan { .. },
-                LlmAction::Question { .. }
+                LlmAction::Question(_)
             ]
         ));
         let mut messages = vec![response];
@@ -253,7 +380,7 @@ mod tests {
             "create_mcp",
             r#"{"name":"example","command":["test"],"env":{"token":"private"}}"#,
         ));
-        let actions = parse_llm_response(&mut response).unwrap();
+        let actions = parse_main(&mut response).unwrap();
         assert!(
             matches!(&actions[..], [LlmAction::CreateMcp {config}] if config["env"]["token"] == "private")
         );

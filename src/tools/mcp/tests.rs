@@ -1,13 +1,21 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
 use super::{
     config::{RawServerEntry, extract_local_command_and_args, parse_server_entries},
-    types::McpToolSpec,
+    types::{McpRegistry, McpToolSpec, RemoteServerSpec, ServerSpec},
     util::{
         normalize_action_name_for_lookup, normalize_arguments_for_tool, sanitize_token,
         unique_action_name,
     },
 };
-use serde_json::json;
-use std::collections::BTreeSet;
 
 #[test]
 fn sanitize_token_collapses_symbols() {
@@ -51,6 +59,7 @@ fn model_tools_preserve_nested_schemas() {
             tool_name: "lookup".into(),
             description: "Test lookup".into(),
             read_only_hint: true,
+            destructive_hint: None,
             input_schema: schema.clone(),
         },
     );
@@ -107,9 +116,95 @@ fn context7_resolve_library_id_autofills_query() {
         tool_name: "resolve-library-id".to_string(),
         description: String::new(),
         read_only_hint: true,
+        destructive_hint: None,
         input_schema: json!({}),
     };
     let args = json!({ "libraryName": "tokio" });
     let normalized = normalize_arguments_for_tool(&spec, &args);
     assert_eq!(normalized, json!({"libraryName":"tokio","query":"tokio"}));
+}
+
+// 终端每次发现和调用都独立握手。仅监听本机临时端口，不读取实际 MCP 配置。
+fn serve_terminal_mcp(listener: TcpListener) {
+    let limit = Duration::from_secs(5);
+    listener.set_nonblocking(true).unwrap();
+    for action in ["tools/list", "tools/call"] {
+        for method in ["initialize", "notifications/initialized", action] {
+            let start = Instant::now();
+            let mut socket = loop {
+                if let Ok((socket, _)) = listener.accept() {
+                    break socket;
+                }
+                assert!(start.elapsed() < limit, "未收到 {method}");
+                thread::sleep(Duration::from_millis(5));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(limit)).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut lines = reader.by_ref().lines().map(Result::unwrap);
+            assert_eq!(lines.next().unwrap(), "POST /mcp HTTP/1.1");
+            let mut headers = HashMap::new();
+            for line in lines.take_while(|line| !line.is_empty()) {
+                let (name, value) = line.split_once(':').unwrap();
+                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+            }
+            assert_eq!(headers["x-test"], "terminal");
+            if method != "initialize" {
+                assert_eq!(headers["mcp-session-id"], action);
+                assert_eq!(headers["mcp-protocol-version"], "2025-06-18");
+            }
+            let mut body = vec![0; headers["content-length"].parse().unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["method"], method);
+            let result = match method {
+                "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+                "notifications/initialized" => {
+                    write!(
+                        socket,
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
+                "tools/list" => json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}),
+                "tools/call" => {
+                    assert_eq!(
+                        request["params"],
+                        json!({"name":"echo","arguments":{"q":"你好"}})
+                    );
+                    json!({"content":[{"type":"text","text":"收到"}]})
+                }
+                _ => unreachable!(),
+            };
+            let body = json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMCP-Session-Id: {action}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_http_discovers_and_calls_tools_from_a_blocking_context() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = thread::spawn(move || serve_terminal_mcp(listener));
+    let mut registry = McpRegistry::default();
+    let headers = HashMap::from([("X-Test".into(), "terminal".into())]);
+    let spec = RemoteServerSpec::new(url, headers);
+    registry
+        .servers
+        .insert("test".into(), ServerSpec::Remote(spec));
+
+    // 与终端相同，发现走后台线程，执行走现有多线程运行时的阻塞区。
+    let (registry, warnings) = tokio::task::spawn_blocking(move || registry.run_discovery())
+        .await
+        .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let result = tokio::task::block_in_place(|| {
+        registry.execute_tool("mcp_test_echo", &json!({"q":"你好"}))
+    })
+    .unwrap();
+    server.join().unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.output, "收到");
 }

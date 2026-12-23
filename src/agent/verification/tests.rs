@@ -1,5 +1,9 @@
 use super::*;
 use crate::agent::executor::{ShellExecResult, handle_shell_exec_result, process_llm_result};
+use crate::agent::{
+    events::EventSink,
+    state::{AgentState, test_state},
+};
 
 fn configured(custom: bool, max_repairs: usize) -> Verification {
     Verification {
@@ -141,8 +145,8 @@ fn retry_budget_stops_after_initial_check_plus_repairs() {
 
 #[test]
 fn custom_checks_require_confirmation_and_restart_at_first_command_after_repair() {
-    let mut app = App::new();
-    let mut screen = Screen::new_headless().unwrap();
+    let mut app = test_state();
+    let mut events = std::collections::VecDeque::new();
     app.running = true;
     app.assist_mode = AssistMode::Yolo;
     app.verification = configured(true, 2);
@@ -150,32 +154,34 @@ fn custom_checks_require_confirmation_and_restart_at_first_command_after_repair(
         result: Ok(CommandResult {
             exit_code,
             output: "test diagnostic".into(),
+            duration_ms: 1,
+            timed_out: false,
             changed_paths,
         }),
     };
     // 即使命令失败，只要写过文件也要检查。
-    handle_shell_exec_result(&mut app, &mut screen, result(1, vec!["app.py".into()]));
-    let respond = |app: &mut App, screen: &mut Screen| {
+    handle_shell_exec_result(&mut app, &mut events, result(1, vec!["app.py".into()]));
+    let respond = |app: &mut AgentState, events: &mut dyn EventSink| {
         process_llm_result(
             app,
-            screen,
+            events,
             Ok((Message::assistant("draft"), Default::default())),
         );
     };
-    respond(&mut app, &mut screen);
+    respond(&mut app, &mut events);
     assert_eq!(app.pending_confirm.take().as_deref(), Some("cargo check"));
     assert!(!app.shell_task_running && !app.needs_agent_executor);
-    handle_shell_exec_result(&mut app, &mut screen, result(0, vec![]));
+    handle_shell_exec_result(&mut app, &mut events, result(0, vec![]));
     assert_eq!(app.pending_confirm.take().as_deref(), Some("cargo test"));
     handle_shell_exec_result(
         &mut app,
-        &mut screen,
+        &mut events,
         result(1, vec!["generated.lock".into()]),
     );
     assert!(app.needs_agent_executor && app.final_summary.is_none());
     let feedback = &app.messages.last().unwrap().content;
     assert!(feedback.contains("test diagnostic") && feedback.contains("generated.lock"));
-    respond(&mut app, &mut screen);
+    respond(&mut app, &mut events);
     assert_eq!(app.pending_confirm.as_deref(), Some("cargo check"));
     decline_with_note(&mut app);
     assert!(!app.verification.is_running());
@@ -184,13 +190,13 @@ fn custom_checks_require_confirmation_and_restart_at_first_command_after_repair(
 
 #[test]
 fn interrupted_command_does_not_launch_checks_or_repair_after_resume() {
-    let mut app = App::new();
-    let mut screen = Screen::new_headless().unwrap();
+    let mut app = test_state();
+    let mut events = std::collections::VecDeque::new();
     app.verification = configured(false, 2);
     app.verification.run = Some(draft("stale"));
     app.verification.interrupt();
     app.running = true;
-    on_result(&mut app, &mut screen, Err("cancelled".into()));
+    on_result(&mut app, &mut events, Err("cancelled".into()));
     assert!(!app.verification.is_running());
     assert!(!app.needs_agent_executor && !app.shell_task_running);
     assert!(app.final_summary.is_none());

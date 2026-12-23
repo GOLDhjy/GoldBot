@@ -13,16 +13,19 @@ use agent_client_protocol::{
 use super::invalid;
 use crate::{
     session::settings::{available_models, configured, model_id},
-    types::SessionSettings,
+    types::{AssistMode, SessionSettings},
 };
 
 impl SessionSettings {
     pub fn modes(&self) -> SessionModeState {
         SessionModeState::new(
-            self.mode.display_name(),
+            self.mode.id(),
             vec![
-                SessionMode::new("agent", "Agent").description("修改文件和执行命令前请求确认"),
-                SessionMode::new("plan", "Plan").description("只读分析并制定计划"),
+                SessionMode::new(AssistMode::Yolo.id(), "Yolo")
+                    .description("自动批准常规工具，自定义项目验证仍需确认"),
+                SessionMode::new(AssistMode::Off.id(), "Agent")
+                    .description("修改文件和执行命令前请求确认"),
+                SessionMode::new(AssistMode::Plan.id(), "Plan").description("只读分析并制定计划"),
             ],
         )
     }
@@ -57,7 +60,7 @@ impl SessionSettings {
             ));
         }
         let mut options = vec![
-            SessionConfigOption::select("mode", "工作模式", self.mode.display_name(), modes)
+            SessionConfigOption::select("mode", "工作模式", self.mode.id(), modes)
                 .category(Category::Mode),
             SessionConfigOption::select("model", "模型", current, models).category(Category::Model),
         ];

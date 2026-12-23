@@ -303,15 +303,52 @@ fn abandoning_a_turn_drops_the_lease_without_saving_partial_data() {
 #[test]
 fn permissions_stay_local_but_plan_mode_persists() {
     let s = Sandbox::new();
-    let mut initial = settings();
-    initial.mode = AssistMode::Yolo;
-    let session = s.manager.create(s.cwd.clone(), initial).unwrap();
+    let session = s
+        .manager
+        .create(s.cwd.clone(), SessionSettings::defaults())
+        .unwrap();
     assert_eq!(session.settings().mode, AssistMode::Yolo);
     assert_eq!(s.open(session.id()).settings().mode, AssistMode::Off);
     session.change(|opt| opt.set("mode", "plan")).unwrap();
     assert_eq!(s.open(session.id()).settings().mode, AssistMode::Plan);
-    assert!(session.change(|opt| opt.set("mode", "yolo")).is_err());
+    assert!(session.change(|opt| opt.set("mode", "unknown")).is_err());
     assert_eq!(session.settings().mode, AssistMode::Plan);
+    session.change(|opt| opt.set("mode", "yolo")).unwrap();
+    assert_eq!(session.settings().mode, AssistMode::Yolo);
+    assert_eq!(s.open(session.id()).settings().mode, AssistMode::Off);
+}
+
+#[test]
+fn renaming_a_listed_markdown_session_imports_it_without_modifying_the_source() {
+    let s = Sandbox::new();
+    let (id, path) = s.markdown("原始记录");
+    let manager = s.manager.clone();
+    assert_eq!(manager.set_title(&id, "  新标题  ").unwrap(), "新标题");
+    assert_eq!(fs::read_to_string(path).unwrap(), "原始记录");
+    let list = s.manager.list(Some(&s.cwd));
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title.as_deref(), Some("新标题"));
+    assert_eq!(s.open(&id).history().unwrap().len(), 1);
+}
+
+#[test]
+fn failed_title_change_does_not_leak_into_the_next_turn_commit() {
+    let s = Sandbox::new();
+    let session = s.create();
+    answer(&session, "原始标题");
+    let path = s.file(session.id());
+    let original = fs::read(&path).unwrap();
+    session.begin_edit(vec![]).unwrap();
+    fs::write(&path, "其他进程写入").unwrap();
+    assert!(matches!(
+        session.set_title("过期"),
+        Err(SessionError::Storage)
+    ));
+    fs::write(&path, original).unwrap();
+    session
+        .finish(TurnStatus::Completed, SessionContext::default())
+        .unwrap();
+    assert_eq!(s.manager.list(None)[0].title.as_deref(), Some("原始标题"));
 }
 
 #[test]
@@ -555,4 +592,53 @@ async fn turn_cancellation_is_idempotent_and_cannot_affect_the_next_turn() {
     session
         .finish(TurnStatus::Completed, SessionContext::default())
         .unwrap();
+}
+
+#[test]
+fn parallel_calls_keep_their_identity_across_chunks_and_interruption() {
+    let sandbox = Sandbox::new();
+    let session = sandbox.create();
+    session
+        .begin_edit(vec![HistoryEvent::user("读取")])
+        .unwrap();
+    let mut ids = Vec::new();
+    for name in ["a", "b", "c"] {
+        let call =
+            HistoryEvent::pending_tool("read", crate::types::ToolCategory::Read, name.into());
+        let HistoryEvent::Tool { id, .. } = &call else {
+            unreachable!()
+        };
+        ids.push(id.clone());
+        session.record(call).unwrap();
+        session.start_tool().unwrap();
+        session
+            .record_chunk(HistoryEvent::assistant("进度"))
+            .unwrap();
+    }
+    let result = session.tool_result(&ToolResult::new(0, "成功")).unwrap();
+    assert!(
+        matches!(result,HistoryEvent::ToolUpdate{id,fields} if id==ids[0] && fields["status"]=="completed")
+    );
+    let stopped = session.interrupt_tools("取消").unwrap();
+    assert_eq!(stopped.len(), 2);
+    for (update, expected) in stopped.iter().zip(&ids[1..]) {
+        assert!(
+            matches!(update,HistoryEvent::ToolUpdate{id,fields} if id==expected && fields["status"]=="failed")
+        );
+    }
+    assert!(session.interrupt_tools("取消").unwrap().is_empty());
+    session
+        .finish(TurnStatus::Cancelled, Default::default())
+        .unwrap();
+    let saved = sandbox.open(session.id()).history().unwrap();
+    let closed = saved[0]
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,HistoryEvent::ToolUpdate{fields,..} if fields["status"]!="in_progress"
+            )
+        })
+        .count();
+    assert_eq!(closed, 3);
 }

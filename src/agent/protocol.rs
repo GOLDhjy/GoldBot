@@ -5,6 +5,7 @@ use std::{
     fmt,
     num::NonZeroU64,
     path::Path,
+    sync::LazyLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -15,9 +16,19 @@ use serde::{
 use serde_json::{Map, Value, json};
 
 use super::dag::{TaskGraph, validate_graph};
-use crate::types::{AgentAction, AgentIdentity, AssistMode, LlmAction, TodoItem};
+use crate::types::{AgentAction, AgentIdentity, AssistMode, LlmAction, Question, TodoItem};
 
 const MODES: &[&str] = &["agent", "yolo", "plan"];
+
+// 问答会进入模型上下文和明文历史。拦截常见的直接索取凭据的提问，保留普通配置选择。
+static SECRET_REQUEST: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)(?:\b(?:enter|provide|paste|send|type|share|what is)\s+(?:(?:your|the|a)\s+)?",
+        r"(?:api[ _-]?key|password|passphrase|private key|(?:access |auth )?token|verification code|credit card number)\b",
+        r"|(?:输入|填写|粘贴|提供|发送|告诉我)(?:你[的]?|您的)?(?:登录|账户|账号)?\s*",
+        r"(?:密码|口令|密钥|私钥|验证码|令牌|银行卡号|信用卡号|api[ _-]?key|token))"
+    )).expect("凭据请求的固定正则表达式应有效")
+});
 
 pub(crate) fn function(name: &str, description: &str, parameters: Value) -> Value {
     json!({
@@ -178,7 +189,7 @@ pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
         ),
         tool(
             "question",
-            "Ask one question with preset choices. Set allow_custom to offer free text.",
+            "Ask one question with preset choices. Set allow_custom to offer free text. Never request passwords, secrets, authentication codes or payment details.",
             json!({
                 "text":string(),"options":{"type":"array","items":string(),"minItems":1},
                 "allow_custom":{"type":"boolean","default":false}
@@ -385,19 +396,24 @@ impl Arguments {
 
     fn question(&mut self) -> Result<LlmAction> {
         let text = self.text("text")?;
-        let mut options: Vec<String> = self.required("options")?;
+        let options: Vec<String> = self.required("options")?;
         ensure!(
-            !options.is_empty()
-                && options
-                    .iter()
-                    .all(|s| !s.trim().is_empty() && s.trim() != "<user_input>"),
+            !options.is_empty() && options.iter().all(|s| Question::valid_answer(s)),
             "问题选项无效"
         );
-        if self.optional("allow_custom")?.unwrap_or(false) {
-            // 仅在界面内部使用旧的自由输入标记。
-            options.push("<user_input>".into());
+        let allow_custom = self.optional("allow_custom")?.unwrap_or(false);
+        if allow_custom {
+            ensure!(
+                !SECRET_REQUEST.is_match(&text)
+                    && !options.iter().any(|s| SECRET_REQUEST.is_match(s)),
+                "请勿通过问答收集凭据或支付信息"
+            );
         }
-        Ok(LlmAction::Question { text, options })
+        Ok(LlmAction::Question(Question {
+            text,
+            options,
+            allow_custom,
+        }))
     }
 
     fn create_mcp(&mut self) -> Result<LlmAction> {
@@ -799,6 +815,23 @@ mod tests {
     }
 
     #[test]
+    fn free_text_questions_cannot_directly_solicit_credentials() {
+        for prompt in [
+            "请提供你的密码",
+            "请粘贴 API_KEY",
+            "Enter your access token",
+            "Paste the private key",
+        ] {
+            let result = call(
+                "question",
+                json!({"text":prompt,"options":["跳过"],"allow_custom":true}),
+            );
+            assert!(result.is_err());
+        }
+        assert!(call("question",json!({"text":"使用哪种身份验证？","options":["API key","OAuth"],"allow_custom":true})).is_ok());
+    }
+
+    #[test]
     fn questions_and_progress_use_typed_arguments() {
         let question = call(
             "question",
@@ -806,9 +839,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(question, LlmAction::Question {text,options} if text == "a < b?" && options == ["yes","<user_input>"])
+            matches!(question, LlmAction::Question(Question {text,options,allow_custom:true}) if text == "a < b?" && options == ["yes"])
         );
         assert!(call("question", json!({"text":"Q","options":[]})).is_err());
+        for invalid in ["<user_input>", "bad\x1b", &"x".repeat(8193)] {
+            assert!(call("question", json!({"text":"Q","options":[invalid]})).is_err());
+        }
         let todo = call(
             "todo",
             json!({"items":[{"label":"读文件","status":"running"}]}),

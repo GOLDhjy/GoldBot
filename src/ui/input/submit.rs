@@ -1,19 +1,22 @@
 use crossterm::style::Stylize;
 
-use crate::types::{Event, Mode};
+use crate::types::AgentEvent;
 use crate::ui::format::emit_live_event;
-use crate::ui::ge::{drain_ge_events, parse_ge_command};
 use crate::ui::screen::Screen;
-use crate::{App, PasteChunk};
+use crate::{App, PasteChunk, session};
 
-use super::modes::begin_confirm_note_mode;
+use super::{
+    modes::begin_confirm_note_mode,
+    pickers::{cancel_command_mode, exact_template},
+};
 
 pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer: String) {
     if let Err(error) = app.submit_text(screen, answer.clone()) {
         app.report_session_error(screen, &error);
         return;
     }
-    let ev = Event::Thinking {
+    app.answering_question = false;
+    let ev = AgentEvent::Thinking {
         text: format!("用户回答：{answer}"),
     };
     emit_live_event(screen, &ev);
@@ -23,20 +26,14 @@ pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer:
 }
 
 pub(super) fn submit_user_input(app: &mut App, screen: &mut Screen, task: String) {
-    match try_submit_user_input(app, screen, &task) {
-        Ok(()) => {}
-        Err(e) => {
-            screen.emit(&[format!(
-                "  {}",
-                crossterm::style::Stylize::red(format!("无法提交任务，{e}"))
-            )]);
-        }
+    if let Err(e) = try_submit_user_input(app, screen, task) {
+        let message = format!("无法提交任务，{e}").red();
+        screen.emit(&[format!("  {message}")]);
     }
 }
 
 pub(super) fn should_interrupt_llm_chat_loop(app: &App) -> bool {
-    app.mode == Mode::Normal
-        && app.running
+    app.running
         && (app.llm_calling
             || app.needs_agent_executor
             || app.shell_task_running
@@ -55,8 +52,7 @@ pub(super) fn interrupt_llm_chat_loop(app: &mut App, screen: &mut Screen) {
     app.running = false;
     app.needs_agent_executor = false;
     app.llm_calling = false;
-    app.llm_stream_preview.clear();
-    app.llm_preview_shown.clear();
+    screen.clear_preview();
     screen.input_focused = true;
     screen.status = if canceling_shell {
         "Interrupt requested. Cancelling shell command..."
@@ -77,120 +73,16 @@ pub(super) fn interrupt_llm_chat_loop(app: &mut App, screen: &mut Screen) {
     screen.refresh();
 }
 
-fn try_submit_user_input(app: &mut App, screen: &mut Screen, task: &str) -> anyhow::Result<()> {
-    if let Some(rest) = parse_ge_command(task) {
-        let rest = rest.trim();
-        if rest == "退出" || rest.eq_ignore_ascii_case("exit") {
-            if let Some(agent) = app.ge_agent.as_ref() {
-                if agent.hard_exit() {
-                    screen.emit(&[
-                        "  GE hard exit requested. Stopping current executor...".to_string()
-                    ]);
-                } else {
-                    app.ge_agent = None;
-                    app.mode = Mode::Normal;
-                    screen.emit(&["  GE channel disconnected.".to_string()]);
-                }
-            } else {
-                app.mode = Mode::Normal;
-                screen.emit(&["  GE is already disabled.".to_string()]);
-            }
-            return Ok(());
-        }
-        if rest == "细化todo" || rest.eq_ignore_ascii_case("replan") {
-            if let Some(agent) = app.ge_agent.as_ref() {
-                if !agent.send(crate::consensus::subagent::GeAgentCommand::ReplanTodos) {
-                    app.ge_agent = None;
-                    app.mode = Mode::Normal;
-                    screen.emit(&["  GE channel disconnected.".to_string()]);
-                }
-            } else {
-                screen.emit(&["  GE is not active. Start with `GE <goal>` first.".to_string()]);
-            }
-            return Ok(());
-        }
-        if rest == "展开提示词"
-            || rest == "展开prompt"
-            || rest.eq_ignore_ascii_case("expand prompt")
-            || rest.eq_ignore_ascii_case("expand")
-        {
-            if let Some(agent) = app.ge_agent.as_ref() {
-                if !agent.send(crate::consensus::subagent::GeAgentCommand::ExpandLastPrompt) {
-                    app.ge_agent = None;
-                    app.mode = Mode::Normal;
-                    screen.emit(&["  GE channel disconnected.".to_string()]);
-                }
-            } else {
-                screen.emit(&["  GE is not active. Start with `GE <goal>` first.".to_string()]);
-            }
-            return Ok(());
-        }
-        if rest == "展开结果"
-            || rest == "展开输出"
-            || rest.eq_ignore_ascii_case("expand result")
-            || rest.eq_ignore_ascii_case("expand output")
-        {
-            if let Some(agent) = app.ge_agent.as_ref() {
-                if !agent.send(crate::consensus::subagent::GeAgentCommand::ExpandLastResult) {
-                    app.ge_agent = None;
-                    app.mode = Mode::Normal;
-                    screen.emit(&["  GE channel disconnected.".to_string()]);
-                }
-            } else {
-                screen.emit(&["  GE is not active. Start with `GE <goal>` first.".to_string()]);
-            }
-            return Ok(());
-        }
-
-        if app.running || app.session.is_active() || app.interrupt_llm_loop_requested {
-            return Err(crate::session::SessionError::Busy.into());
-        }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        if app.ge_agent.is_none() {
-            let agent = crate::consensus::subagent::GeSubagent::start(cwd, rest)?;
-            app.ge_agent = Some(agent);
-            drain_ge_events(app, screen);
-            screen.emit(&[String::from(
-                "  GE controls: `q` hard exit | Ctrl+P expand prompt | Ctrl+R expand result.",
-            )]);
-        } else {
-            screen.emit(&["  GE already active. Use `GE 退出` to leave this mode.".to_string()]);
-        }
-        return Ok(());
-    }
-
-    if app.mode == Mode::GeInterview {
-        if let Some(agent) = app.ge_agent.as_ref() {
-            screen.emit(&["  GE: input received.".to_string()]);
-            if !agent.send(crate::consensus::subagent::GeAgentCommand::InterviewReply(
-                task.to_string(),
-            )) {
-                app.ge_agent = None;
-                app.mode = Mode::Normal;
-                screen.emit(&["  GE channel disconnected.".to_string()]);
-            } else {
-                screen.status = "GE: processing interview input...".to_string();
-                screen.refresh();
-                drain_ge_events(app, screen);
-            }
-        } else {
-            app.mode = Mode::Normal;
-            screen.emit(&["  GE session not found. Start again with `GE`.".to_string()]);
-        }
-        return Ok(());
-    }
-
-    if app.mode == Mode::GeRun || app.mode == Mode::GeIdle {
-        screen.emit(&["  GE mode is active. Use `GE 退出` to return to normal mode.".to_string()]);
-        return Ok(());
-    }
-
+fn try_submit_user_input(app: &mut App, screen: &mut Screen, task: String) -> session::Result<()> {
     if app.interjection_mode {
-        app.submit_interjection(screen, task)?;
+        app.submit_interjection(screen, &task)?;
+        app.interjection_mode = false;
         return Ok(());
     }
 
-    app.submit_text(screen, task.to_string())?;
+    app.submit_text(screen, task)?;
+    app.answering_question = false;
+    app.pending_confirm_note = false;
     Ok(())
 }
 
@@ -208,6 +100,18 @@ pub(crate) fn handle_paste(app: &mut App, screen: &mut Screen, pasted: &str) {
 
     if !screen.input_focused {
         screen.input_focused = true;
+    }
+
+    // 粘贴后继续编辑正文，不能让回车按粘贴前的筛选结果覆盖输入。
+    if let Some(query) = app.cmd_picker.query.as_deref() {
+        if screen.input_cursor == screen.input.len()
+            && screen.input.strip_prefix('/') == Some(query)
+            && !pasted.starts_with(char::is_whitespace)
+            && exact_template(app)
+        {
+            screen.insert_char_at_cursor(' ');
+        }
+        cancel_command_mode(app, screen);
     }
 
     append_paste_input(app, screen, pasted);
@@ -273,6 +177,7 @@ pub(super) fn expand_input_text(app: &App, input: &str) -> String {
 }
 
 pub(super) fn clear_input_buffer(app: &mut App, screen: &mut Screen) {
+    cancel_command_mode(app, screen);
     screen.input.clear();
     screen.input_cursor = 0;
     app.paste_chunks.clear();
@@ -321,4 +226,104 @@ pub(super) fn pop_input_at_cursor(app: &mut App, screen: &mut Screen) {
     }
 
     screen.delete_char_before_cursor();
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    use super::*;
+    use crate::ui::input::handle_key;
+
+    fn type_text(app: &mut App, screen: &mut Screen, text: &str) {
+        for c in text.chars() {
+            handle_key(app, screen, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+    }
+
+    #[test]
+    fn queued_and_interjected_text_does_not_open_or_leave_a_command_picker() {
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().unwrap();
+        app.running = true;
+        type_text(&mut app, &mut screen, "/commit queued");
+        assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            app.dequeue_message(&mut screen).as_deref(),
+            Some("/commit queued")
+        );
+        assert!(app.cmd_picker.candidates.is_empty());
+
+        app.running = false;
+        app.interjection_mode = true;
+        type_text(&mut app, &mut screen, "/commit follow-up");
+        assert_eq!(screen.input, "/commit follow-up");
+        assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
+
+        clear_input_buffer(&mut app, &mut screen);
+        app.interjection_mode = false;
+        type_text(&mut app, &mut screen, "/commit");
+        assert_eq!(app.cmd_picker.candidates[0], "commit");
+        clear_input_buffer(&mut app, &mut screen);
+        assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
+    }
+
+    #[test]
+    fn question_input_is_literal_and_dismissing_options_keeps_only_local_commands() {
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().unwrap();
+        app.pending_question = Some(("问题".into(), Vec::new()));
+        screen.confirm_selected = Some(0);
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.answering_question);
+        type_text(&mut app, &mut screen, "/commit");
+        assert_eq!(screen.input, "/commit");
+        assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
+
+        clear_input_buffer(&mut app, &mut screen);
+        app.answering_question = false;
+        screen.confirm_selected = Some(0);
+        handle_key(&mut app, &mut screen, KeyCode::Esc, KeyModifiers::NONE);
+        type_text(&mut app, &mut screen, "/");
+        let options = &app.cmd_picker.candidates;
+        assert!(options.iter().any(|name| name == "model"));
+        assert!(options.iter().any(|name| name == "Session"));
+        assert!(
+            options
+                .iter()
+                .all(|name| crate::tools::command::is_builtin(name))
+        );
+        type_text(&mut app, &mut screen, "help");
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.pending_question.is_some() && !app.running);
+        assert!(app.cmd_picker.query.is_none() && screen.input.is_empty());
+        type_text(&mut app, &mut screen, "/commit 答案");
+        assert_eq!(screen.input, "/commit 答案");
+        assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
+    }
+
+    #[test]
+    fn pasting_into_a_command_preserves_arguments_and_dismisses_the_picker() {
+        let mut app = App::new();
+        // 用户目录可能还装有恰好名为 com 的命令，测试只保留本例所需的模板。
+        app.user_commands
+            .retain(|cmd| cmd.name.eq_ignore_ascii_case("commit"));
+        let mut screen = Screen::new_headless().unwrap();
+        for (typed, pasted, expected) in [
+            ("/commit", "--type=docs", "/commit --type=docs"),
+            ("/commit", " --type=docs", "/commit --type=docs"),
+            ("/commit", "说明\n详情", "/commit 说明\n详情"),
+            ("/com", "mit --style=full", "/commit --style=full"),
+            ("/clear", "er", "/clearer"),
+        ] {
+            clear_input_buffer(&mut app, &mut screen);
+            type_text(&mut app, &mut screen, typed);
+            assert!(app.cmd_picker.query.is_some());
+            handle_paste(&mut app, &mut screen, pasted);
+            assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
+            assert_eq!(expand_input_text(&app, &screen.input), expected);
+            assert_eq!(screen.input_cursor, screen.input.len());
+        }
+    }
 }

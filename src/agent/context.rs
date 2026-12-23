@@ -12,6 +12,8 @@ pub(super) const MIN_RECENT_MESSAGES_AFTER_COMPACTION: usize = 6;
 const MIN_COMPACT_RESERVE_TOKENS: u32 = 8_192;
 const MAX_COMPACT_RESERVE_TOKENS: u32 = 32_768;
 const COMPLETION_RESERVE_MULTIPLIER: u32 = 3;
+const MAX_CONTEXT_IMAGES: usize = 8;
+const MAX_ENCODED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 const COMPACTION_SYSTEM_PROMPT: &str = "\
 你是一个对话历史压缩助手。请将下面这段 AI Agent 与用户的对话历史压缩成一份简洁的结构化摘要，\
@@ -76,12 +78,14 @@ impl TokenMeter {
         let used = estimate_prompt_tokens(messages, self.tool_tokens, self.scale);
         let remaining = window.saturating_sub(used);
         let reserve = dynamic_compact_reserve_tokens(self.recent, window);
+        let image_tail_start = image_tail_start(messages);
         ContextBudget {
             meter: self,
+            image_tail_start,
             capacity: window.saturating_sub(reserve),
             used_prompt_tokens: used,
             hard_left_tokens: remaining,
-            should_compact: remaining <= reserve,
+            should_compact: remaining <= reserve || image_tail_start > 0,
         }
     }
 }
@@ -89,10 +93,29 @@ impl TokenMeter {
 #[derive(Clone, Copy)]
 pub(super) struct ContextBudget {
     meter: TokenMeter,
+    image_tail_start: usize,
     capacity: u32,
     pub used_prompt_tokens: u32,
     pub hard_left_tokens: u32,
     pub should_compact: bool,
+}
+
+/// 视觉 token 少不代表请求体小。图片累积超限时按整轮压缩旧消息，保留本轮所有原图。
+fn image_tail_start(messages: &[Message]) -> usize {
+    let mut next_user = 0;
+    let mut count = 0;
+    let mut bytes = 0;
+    for (i, message) in messages.iter().enumerate().rev() {
+        if message.role == Role::User {
+            count += message.image_count();
+            bytes += message.encoded_image_bytes();
+            if count > MAX_CONTEXT_IMAGES || bytes > MAX_ENCODED_IMAGE_BYTES {
+                return next_user;
+            }
+            next_user = i;
+        }
+    }
+    0
 }
 
 fn dynamic_compact_reserve_tokens(
@@ -118,6 +141,8 @@ fn estimate_prompt_tokens_raw(messages: &[Message]) -> u32 {
     for msg in messages {
         total = total
             .saturating_add(estimate_text_tokens(&msg.content))
+            // 图片按视觉 token 估算，不把 Base64 长度当作自然语言。实际用量仍由模型回执校准。
+            .saturating_add((msg.image_count() as u32).saturating_mul(1_024))
             .saturating_add(msg.reasoning_len().div_ceil(4) as u32)
             .saturating_add(8);
         for call in &msg.tool_calls {
@@ -170,13 +195,14 @@ impl ContextBudget {
         let max_split = batch_start(
             messages,
             total.saturating_sub(MIN_RECENT_MESSAGES_AFTER_COMPACTION),
-        );
+        )
+        .max(self.image_tail_start);
         if max_split <= prefix_end {
             return None;
         }
         let mut split = total
             .saturating_sub(KEEP_RECENT_MESSAGES_AFTER_COMPACTION)
-            .clamp(prefix_end + 1, max_split);
+            .clamp((prefix_end + 1).max(self.image_tail_start), max_split);
         let prefix = estimate_prompt_tokens(
             &messages[..prefix_end],
             self.meter.tool_tokens,
@@ -279,6 +305,26 @@ pub(super) async fn compact_worker(
     }
 }
 
+fn summary_input(messages: &[Message]) -> Message {
+    if !messages.iter().any(Message::has_images) {
+        return Message::user(serde_json::to_string(messages).unwrap_or_default());
+    }
+    // 把原图作为图片块交给摘要模型，避免以超长文本暴露编码或把图片信息全部丢弃。
+    let mut history = messages.to_vec();
+    let images = history
+        .iter_mut()
+        .flat_map(Message::take_images)
+        .collect::<Vec<_>>();
+    let mut input = Message::user(serde_json::to_string(&history).unwrap_or_default());
+    input
+        .content
+        .push_str("\n以下为历史中的图片，按出现顺序排列，请在摘要中保留与任务相关的视觉信息。\n");
+    for image in images {
+        input.push_image(image);
+    }
+    input
+}
+
 /// 调用 LLM 生成摘要；失败时降级到本地提取。
 async fn llm_summarize_for_compaction(
     messages: &[Message],
@@ -286,11 +332,9 @@ async fn llm_summarize_for_compaction(
     backend: &LlmBackend,
 ) -> String {
     // 会话序列化保留工具参数和回执，自动排除后端私有的思考内容。
-    let history = serde_json::to_string(messages).unwrap_or_default();
-
     let prompt_messages = vec![
         Message::system(COMPACTION_SYSTEM_PROMPT),
-        Message::user(history),
+        summary_input(messages),
     ];
 
     match backend
@@ -351,6 +395,9 @@ fn summarize_for_compaction_fallback(messages: &[Message]) -> String {
         }
     }
     items.reverse();
+    if messages.iter().any(Message::has_images) {
+        items.push("[历史图片未能生成视觉摘要，请查看原始会话或让用户重新附图]".into());
+    }
     items.join("\n")
 }
 
@@ -395,6 +442,38 @@ mod tests {
             Message::user("整理当前目录里的大文件"),
         ];
         assert!(estimate_prompt_tokens_raw(&messages) > 16);
+    }
+
+    #[test]
+    fn large_images_compact_earlier_turns_without_counting_encoded_text_as_tokens() {
+        let image =
+            serde_json::from_value::<crate::agent::provider::ImageInput>(serde_json::json!({
+                "mimeType":"image/png", "data":"A".repeat(MAX_ENCODED_IMAGE_BYTES / 4 + 4)
+            }))
+            .unwrap();
+        let mut input = Message::user("截图");
+        input.push_image(image.clone());
+        input.push_image(image);
+        let mut messages = vec![
+            Message::system("系统"),
+            input.clone(),
+            Message::assistant("已阅"),
+            input,
+        ];
+        let budget = TokenMeter::default().budget(&messages, 200_000);
+        assert!(budget.should_compact);
+        assert!(budget.used_prompt_tokens < 5_000);
+        let mut plan = budget.plan(&messages, 1).unwrap();
+        let summary = summarize_for_compaction_fallback(&messages[1..plan.split]);
+        assert!(summary.contains("历史图片"));
+        assert!(!summary.contains("AAAA"));
+        assert_eq!(plan.commit(&mut messages, &summary, budget), Some(2));
+        assert_eq!(messages[2].image_count(), 2);
+        assert!(
+            !TokenMeter::default()
+                .budget(&messages, 200_000)
+                .should_compact
+        );
     }
 
     #[test]

@@ -1,11 +1,17 @@
 //! ACP v1 的标准输入输出入口。所有客户端共享相同的协议处理逻辑。
 
 mod agent;
+mod capabilities;
+mod commands;
 mod config;
+mod elicitation;
 mod events;
+mod filesystem;
 mod history;
+mod mcp;
 mod permission;
 mod session;
+mod terminal;
 
 use agent_client_protocol::{
     Client, Error,
