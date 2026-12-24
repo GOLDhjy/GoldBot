@@ -11,20 +11,21 @@ GoldBot 是用 Rust 编写的跨平台编程助手。你可以在终端交互、
 ```mermaid
 flowchart TD
     T["终端 TUI / 单次任务 -p"] --> R
-    D["goldesk · GPUI 桌面端（规划）"] -.-> R
-    I["编辑器"] --> A["goldbot acp · 协议适配"]
+    D["goldesk · GPUI 桌面端（规划）"] -.-> C
     W["Web（规划）"] -.-> G["本地 Web 服务（规划）"]
-    G -.-> A
+    G -.->|"Rust 直连"| C
+    I["第三方编辑器"] --> A["goldbot acp · ACP v1 适配"]
     A --> R
-    subgraph Core["各进程复用同一套 GoldBot 核心"]
+    subgraph Core["goldbot-core · 零 UI / 零 ACP 依赖的核心库"]
+        C["CoreEngine / SessionHandle · CoreEvent / HistoryItem / SessionPolicy"] --> R
         P["HostProfile · 交互方式与执行策略"] --> R["AgentRuntime / AgentState"]
-        R --> E["模型、审批、工具、验证与子代理"]
+        R --> E["模型、审批、安全、工具、MCP、验证与子代理"]
         R -->|"开始轮次、记录回执、提交快照"| S["SessionManager / Session"]
     end
-    S --> F[("共享数据目录 · 按会话 ID 保存历史和上下文")]
+    S --> F[("共享数据目录 · 会话快照、元数据索引、锁与项目记忆")]
 ```
 
-实线表示已有接入，虚线表示规划。Web 服务和独立桌面客户端尚未实现。将来 GPUI 桌面客户端 `goldesk` 直接链接 [goldbot-core](crates/goldbot-core/)，第三方编辑器走 ACP，浏览器通过本地服务接入，沿用相同的会话和执行规则。
+实线表示已有接入，虚线表示规划。Web 服务和独立桌面客户端尚未实现。将来 GPUI 桌面客户端 `goldesk` 与 Rust 本地 Web 服务通过 [CoreEngine](crates/goldbot-core/src/core/) 直接链接 [goldbot-core](crates/goldbot-core/)，第三方编辑器走 ACP，沿用相同的会话和执行规则。
 
 - **续聊**需要相同的工作区和数据目录（默认 `~/.goldbot`，可用 `GOLDBOT_MEMORY_DIR` 指定）。[Session](crates/goldbot-core/src/session/) 分开保存界面回放历史和下一轮模型上下文。回放不会重跑工具。会话正在写入时需等待，旧版本已被其他进程更新时需重新打开。
 - **执行**由 [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs) 推进。[终端](src/ui/) 用 `poll` 和 `advance`，[ACP](src/acp/) 通过 `run_turn` 调用同一核心，桌面端 `goldesk` 可直接通过 [CoreEngine](crates/goldbot-core/src/core/) 接入。每次打开都按 [HostProfile](crates/goldbot-core/src/agent/profile.rs) / [SessionPolicy](crates/goldbot-core/src/core/policy.rs) 重建宿主能力和权限边界。审批选择、附加目录授权和后台任务不会随对话转移。

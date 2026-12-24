@@ -4,16 +4,19 @@
 
 ```mermaid
 flowchart TD
-    T["TUI / 单次任务"] --> R["AgentRuntime / AgentState"]
-    D["goldesk · GPUI 桌面端（规划）"] -.-> R
-    I["编辑器"] --> A["goldbot acp"]
+    T["TUI / 单次任务"] --> R
+    D["goldesk · GPUI 桌面端（规划）"] -.-> C
     W["Web（规划）"] -.-> G["本地 Web 服务（规划）"]
-    G -.-> A
+    G -.->|"Rust 直连"| C
+    I["第三方编辑器"] --> A["goldbot acp"]
     A --> R
-    P["HostProfile · 交互方式与执行策略"] --> R
-    R --> E["模型、审批、工具、验证与子代理"]
-    R -->|"开始轮次、记录回执、提交快照"| S["SessionManager / Session"]
-    S --> F[("共享会话存储")]
+    subgraph Core["crates/goldbot-core"]
+        C["CoreEngine / SessionHandle · SessionPolicy"] --> R
+        P["HostProfile · 交互方式与执行策略"] --> R["AgentRuntime / AgentState"]
+        R --> E["模型、审批、安全、工具、MCP、验证与子代理"]
+        R -->|"开始轮次、记录回执、提交快照"| S["SessionManager / Session"]
+    end
+    S --> F[("共享会话存储与项目记忆")]
 ```
 
 实线为现有实现，虚线为未来接入方向。各入口可独立启动。跨端续聊只依赖已提交的会话，无需常驻 Agent、跨进程共享内存或实时接管运行中的任务。
@@ -34,7 +37,7 @@ flowchart TD
 
 ## 架构约束
 
-- 执行规则改在核心，界面负责输入、展示与授权交互，ACP 只做协议适配。未来 GPUI 桌面客户端 `goldesk` 直接链接 `goldbot-core`，第三方编辑器走 `goldbot acp`，Web 通过本地服务接入。不要为新入口复制执行循环、拼接模型上下文或直接操作会话文件。
+- 执行规则改在核心，界面负责输入、展示与授权交互，ACP 只做协议适配。未来 GPUI 桌面客户端 `goldesk` 与 Rust 本地 Web 服务经 `CoreEngine / SessionHandle` 直接链接 `goldbot-core`，第三方编辑器走 `goldbot acp`。不要为新入口复制执行循环、拼接模型上下文或直接操作会话文件。
 - 换端时使用相同工作区、数据目录和会话 ID。由 `SessionManager` 打开已提交的版本，再创建新的 `AgentState`。写入忙时等待或返回占用，版本过期时重新打开，禁止覆盖新版本。
 - 入口通过 `HostProfile::local`、`headless`、`hosted` 选择预设。`ExecutionPolicy` 限制项目范围、模型选择和 MCP 配置。`ClientRun` 只存异步宿主的轮内数据，禁止根据它是否存在授予权限。
 - UI 可直接读取展示字段。思考等级通过 `toggle_thinking` 或 `change_settings` 修改，切换会话用 `replace_session`。清空当前上下文保留本次授权，重新打开时重建权限。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不得跨端恢复。

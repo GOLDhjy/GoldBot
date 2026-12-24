@@ -32,19 +32,20 @@
 ```mermaid
 flowchart TD
     T["终端与单次任务"] --> A["Agent 运行时"]
-    D1["goldesk · GPUI 桌面端（规划）"] -.-> A
-    C["编辑器"] --> P["ACP 适配器"]
+    D1["goldesk · GPUI 桌面端（规划）"] -.-> C["CoreEngine / SessionHandle"]
     W["Web（规划）"] -.-> G1["本地 Web 服务（规划）"]
-    G1 -.-> P
+    G1 -.->|"Rust 直连"| C
+    C --> A
+    C --> M["SessionManager"]
+    E["第三方编辑器"] --> P["ACP 适配器"]
     P --> A
-    G["同进程 GUI 宿主"] --> A
-    T --> M["SessionManager"]
+    T --> M
     P --> M
     M --> S["Session"]
     A -->|"开始、记录、提交轮次"| S
-    S --> D["SessionStore"]
+    S --> D["SessionStore（快照 + 元数据索引 + 锁）"]
     A -->|"按工作区读取和写入"| N["ProjectStore"]
-    A -->|"使用当前配置与取消信号"| R["模型、工具和子任务"]
+    A -->|"使用当前配置与取消信号"| R["模型、工具、MCP 与子任务"]
 ```
 
 ## 生命周期
