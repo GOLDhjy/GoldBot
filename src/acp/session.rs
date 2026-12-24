@@ -9,10 +9,11 @@ use tokio::sync::watch;
 
 use super::{capabilities::Client, elicitation, events::Turn, filesystem, history, invalid, mcp};
 use crate::{
+    agent::profile::HostProfile,
     agent::runtime::{AgentRuntime, Host},
     agent::state::AgentState,
     session::{Session, SessionManager, TurnStatus, workspace},
-    tools::{AdditionalDirectories, skills::discover_skills_in},
+    tools::AdditionalDirectories,
     types::SessionSettings as Settings,
 };
 
@@ -82,8 +83,11 @@ impl Conversation {
         let mut settings = session.settings();
         settings.apply_initial(&req.config_options)?;
         let (registry, warning) = mcp::connect(&cwd, req.mcp_servers).await?;
-        let skills = discover_skills_in(&cwd);
-        let mut app = AgentState::for_session(session, skills, registry, true)?;
+        let profile = HostProfile::hosted(
+            "This model accepts image blocks sent by the ACP client. Attachment controls depend on the client.",
+            "This model cannot accept images. Select a vision model in the ACP client before attaching images.",
+        );
+        let mut app = AgentState::for_session(session, registry, profile)?;
         app.additional_directories = additional_directories;
         app.system_prompt_append = system_prompt_append;
         app.rebuild_system_message();

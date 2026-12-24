@@ -46,8 +46,13 @@ impl Verification {
         Self::from_config(config::load(root))
     }
 
-    pub(super) fn for_client(root: &Path) -> Self {
-        Self::from_config(config::load_for_client(root))
+    pub(super) fn for_project(root: &Path, scope: super::profile::ProjectScope) -> Self {
+        match scope {
+            super::profile::ProjectScope::GitRoot => Self::new(root),
+            super::profile::ProjectScope::WorkspaceOnly => {
+                Self::from_config(config::load_for_client(root))
+            }
+        }
     }
 
     fn from_config(result: anyhow::Result<Config>) -> Self {
@@ -241,8 +246,8 @@ fn schedule(app: &mut AgentState, out: &mut dyn EventSink) {
     }
     // 默认 Yolo 不代表用户已审核项目提供的验证命令。
     let auto_approve = app.explicit_yes && app.assist_mode == AssistMode::Yolo;
-    if app.client_run.is_some() || (state.requires_confirmation(risk) && !auto_approve) {
-        if app.non_interactive {
+    if app.profile.is_hosted() || (state.requires_confirmation(risk) && !auto_approve) {
+        if app.profile.is_headless() {
             return skip(
                 app,
                 out,

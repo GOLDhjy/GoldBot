@@ -3,7 +3,7 @@ use crossterm::style::Stylize;
 use crate::agent::credentials::normalize_api_key_value;
 use crate::agent::provider::{BACKEND_PRESETS, LlmBackend};
 use crate::tools::command::{
-    BuiltinCommand, Command, CommandAction, all_commands, filter_commands,
+    BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
 };
 use crate::ui::screen::Screen;
 use crate::ui::session;
@@ -142,9 +142,15 @@ pub(super) fn select_at_file(app: &mut App, screen: &mut Screen) {
     let placeholder = format!("@{}", rel_str);
     let at_pos = app.at_file.at_pos;
     let replace_start = at_pos.saturating_sub(1);
-    screen.input.truncate(replace_start);
-    screen.input.push_str(&placeholder);
-    screen.input_cursor = screen.input.len();
+    let query = app.at_file.query.as_deref().unwrap_or_default();
+    let replace_end = at_pos + query.len();
+    if screen.input.get(replace_start..at_pos) != Some("@")
+        || screen.input.get(at_pos..replace_end) != Some(query)
+    {
+        cancel_at_file_mode(app, screen);
+        return;
+    }
+    screen.replace_input(replace_start..replace_end, &placeholder);
 
     let abs_path = app.workspace.join(&rel_path);
     app.at_file.chunks.push(AtFileChunk {
@@ -299,16 +305,11 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
 }
 
 fn preview_undo(app: &mut App, screen: &mut Screen) {
-    if app.session.is_active()
-        || app.running
-        || app.llm_calling
-        || app.shell_task_running
-        || app.subagents.busy()
-    {
-        screen.emit(&["  请等待当前任务结束后再撤销。".to_string()]);
-        return;
-    }
-    let files = match app.file_edits.undo_preview() {
+    let files = match app.undo_preview() {
+        Err(crate::session::SessionError::Busy) => {
+            screen.emit(&["  请等待当前任务结束后再撤销。".to_string()]);
+            return;
+        }
         Ok(files) if files.is_empty() => {
             screen.emit(&["  本轮没有可撤销的原生文件修改。".to_string()]);
             return;
@@ -352,12 +353,14 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 "    Ctrl+C         退出".to_string(),
                 "    Ctrl+D         展开/折叠任务详情".to_string(),
                 "    Ctrl+G         展开/收起子代理，↑/↓ 切换，PgUp/PgDn 翻阅活动".to_string(),
+                "    Ctrl+V         粘贴文本或截图，终端拦截时用 F4 粘贴图片".to_string(),
+                "    F4             从剪贴板附图，看到 [图片] 后按 Enter 发送".to_string(),
                 "    Tab            切换原生 Thinking ON/OFF".to_string(),
                 "    Shift+Tab      循环切换协助模式 (agent / Yolo / plan)".to_string(),
                 "    ↑ / ↓          导航菜单选项".to_string(),
                 "    Enter          确认选择 / 提交输入".to_string(),
                 "    Esc            中断 LLM / 取消输入焦点".to_string(),
-                "    @              搜索并附加文件".to_string(),
+                "    @              搜索并引用文件路径".to_string(),
                 "    /              打开命令选择器".to_string(),
                 String::new(),
                 "  内置命令：/help  /Session  /new  /clear  /delete-session  /compact  /undo  /memory  /nomemory  /model  /thinking  /skills  /mcp  /status"
@@ -376,19 +379,12 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
         }
         BuiltinCommand::Undo => preview_undo(app, screen),
         BuiltinCommand::Compact => {
-            if app.pending_manual_compact {
-                screen.emit(&["  /compact: 已在排队，等待当前步骤结束后执行。".to_string()]);
+            let notice = if app.request_compaction() {
+                "已加入压缩队列。"
             } else {
-                app.pending_manual_compact = true;
-                let busy = app.llm_calling || app.shell_task_running || app.subagents.busy();
-                if busy {
-                    screen.emit(&[
-                        "  /compact: 已加入队列，将在当前步骤结束后走 LLM 压缩摘要。".to_string(),
-                    ]);
-                } else {
-                    screen.emit(&["  /compact: 开始走 LLM 压缩摘要流程。".to_string()]);
-                }
-            }
+                "已在排队，等待当前步骤结束后执行。"
+            };
+            screen.emit(&[format!("  /compact: {notice}")]);
         }
         BuiltinCommand::Memory => match app.project.build_memory_message(None) {
             Some(mem) => {
@@ -422,7 +418,7 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
             if app.skills.is_empty() {
                 screen.emit(&["  未发现任何 Skill。".to_string()]);
             } else {
-                let names: Vec<String> = app.skills.iter().map(|s| s.name.clone()).collect();
+                let names: Vec<_> = app.skills.iter().map(|skill| skill.name.as_str()).collect();
                 screen.emit(&[format!("  Skills ({}): {}", names.len(), names.join(", "))]);
             }
         }
@@ -442,31 +438,32 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
             }
         }
         BuiltinCommand::Status => {
+            let settings = app.session.settings();
+            let backend = &settings.backend;
             let ws = crate::paths::display_path(&app.workspace)
                 .to_string_lossy()
                 .replace('\\', "/");
-            let mode_str = app.assist_mode.display_name();
-            let thinking = app
-                .backend
-                .thought_level()
-                .unwrap_or("fixed")
-                .to_uppercase();
+            let mode_str = settings.mode.display_name();
+            let thinking = backend.thought_level().unwrap_or("fixed").to_uppercase();
             let preview = if app.show_thinking { "ON" } else { "OFF" };
             let memory = if app.use_memory { "ON" } else { "OFF" };
+            let images = if backend.supports_images() {
+                "支持图片 (F4)"
+            } else {
+                "仅文本，使用 /model 切换模型"
+            };
             screen.emit(&[
                 format!("  Workspace:  {}", ws),
                 format!("  Session:    {}", app.session.id()),
-                format!("  Backend:    {}", app.backend.backend_label()),
-                format!("  Model:      {}", app.backend.model_name()),
+                format!("  Backend:    {}", backend.backend_label()),
+                format!("  Model:      {}", backend.model_name()),
+                format!("  Images:     {images}"),
                 format!("  Mode:       {}", mode_str),
                 format!("  Thinking:   {}", thinking),
                 format!("  Preview:    {}", preview),
                 format!("  Memory:     {}", memory),
                 format!("  Skills:     {}", app.skills.len()),
-                format!(
-                    "  Commands:   {} 可用",
-                    all_commands(&app.user_commands).len()
-                ),
+                format!("  Commands:   {} 可用", command_count(templates(app))),
                 format!("  Messages:   {}", app.messages.len()),
             ]);
         }
@@ -477,24 +474,9 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
 }
 
 pub(super) fn toggle_thinking(app: &mut App, screen: &mut Screen) -> crate::session::Result<()> {
-    let enabled = !app.show_thinking;
-    if app.backend.thought_levels().contains(&"off") {
-        let previous = app.backend.thought_level();
-        let level = if !enabled {
-            "off"
-        } else if app.backend.thought_levels().contains(&"on") {
-            "on"
-        } else {
-            app.previous_effort.unwrap_or("high")
-        };
-        app.change_settings(screen, |settings| settings.set("thought_level", level))?;
-        if !enabled {
-            app.previous_effort = previous;
-        }
-    }
+    app.toggle_thinking(screen)?;
     // 切换预览来源时，不把已缓存的思考内容拼到正文中。
     screen.clear_preview();
-    app.show_thinking = enabled;
     Ok(())
 }
 
@@ -691,7 +673,6 @@ fn apply_model_selection(
         app.report_session_error(screen, &error);
         return;
     }
-    app.show_thinking = app.backend.thought_level() != Some("off");
     cancel_model_picker(app, screen);
     clear_input_buffer(app, screen);
     let mut lines = vec![format!(
@@ -712,8 +693,6 @@ fn apply_model_selection(
     } else {
         let env_path = crate::paths::data_dir().join(".env");
         app.pending_api_key_name = Some(key_name.clone());
-        app.running = false;
-        app.needs_agent_executor = false;
         screen.input_focused = true;
         lines.push(format!(
             "  {} {} 未配置，请编辑: {}",

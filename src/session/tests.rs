@@ -595,6 +595,48 @@ async fn turn_cancellation_is_idempotent_and_cannot_affect_the_next_turn() {
 }
 
 #[test]
+fn replay_limits_only_text_and_keeps_command_metadata_and_edit_diffs() {
+    let sandbox = Sandbox::new();
+    let session = sandbox.create();
+    let exact = "测".repeat(4_000);
+    assert_eq!(replay_output(&exact), exact);
+    let long = format!("{exact}结尾");
+    let change = crate::tools::file_edits::Change {
+        before: Some(exact.clone().into()),
+        after: long.clone().into(),
+    };
+    let edit = HistoryEvent::named_tool("write", "修改".into())
+        .with_target(&sandbox.cwd.join("item.txt"), Some(&change));
+    session
+        .begin_edit(vec![HistoryEvent::named_tool("shell", "命令".into()), edit])
+        .unwrap();
+    let result = ToolResult::interrupted(&long, Some(42));
+    let HistoryEvent::ToolUpdate { fields, .. } = session.tool_result(&result).unwrap() else {
+        panic!("缺少命令回执")
+    };
+    assert_eq!(fields["status"], "failed");
+    assert_eq!(fields["rawOutput"], result.metadata().unwrap());
+    assert_eq!(
+        HistoryEvent::tool_text(&fields),
+        format!("{exact}\n…（输出已截断）")
+    );
+    assert_eq!(result.output, long);
+    session
+        .tool_result(&ToolResult::new(0, "写入成功"))
+        .unwrap();
+    session
+        .finish(TurnStatus::Completed, Default::default())
+        .unwrap();
+    let saved = sandbox.open(session.id()).history().unwrap();
+    let HistoryEvent::ToolUpdate { fields, .. } = saved[0].events.last().unwrap() else {
+        panic!("缺少编辑回执")
+    };
+    assert_eq!(fields["content"][0]["type"], "diff");
+    assert_eq!(fields["content"][0]["oldText"], exact);
+    assert_eq!(fields["content"][0]["newText"], long);
+}
+
+#[test]
 fn parallel_calls_keep_their_identity_across_chunks_and_interruption() {
     let sandbox = Sandbox::new();
     let session = sandbox.create();

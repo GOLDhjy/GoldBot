@@ -1,11 +1,12 @@
 //! 每个活动会话独占一份执行状态。宿主负责输入控件、渲染和传输。
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use crate::{
     agent::{
         self,
         executor::ShellExecResult,
+        profile::HostProfile,
         provider::{LlmBackend, Message},
         react::{build_system_prompt, build_workspace_context},
         runtime::ClientRun,
@@ -16,16 +17,16 @@ use crate::{
     tools::{
         self,
         command::{Command as UserCommand, discover_commands},
-        skills::{Skill, skills_system_prompt},
+        skills::{Skill, discover_skills_in, skills_system_prompt},
     },
-    types::{self, AgentEvent, AssistMode, InputQueue, SessionSettings},
+    types::{self, AgentEvent, AssistMode, SessionSettings},
 };
 
 pub(crate) struct AgentState {
     /// 当前工作区会话。不同入口只持有各自的运行时和展示状态。
     pub session: Session,
     pub project: ProjectStore,
-    pub external: bool,
+    pub profile: HostProfile,
     /// 外部客户端使用独立事件流和取消信号，不读写终端。
     pub client_run: Option<ClientRun>,
     /// 仅当前活动会话记住的工具授权，重新打开会话时重置。
@@ -72,9 +73,10 @@ pub(crate) struct AgentState {
     pub show_thinking: bool,
     /// 待回答的问题及其选项。
     pub pending_question: Option<(String, Vec<String>)>,
-    pub message_queue: InputQueue,
+    pub(super) message_queue: VecDeque<String>,
+    pub pending_manual_compact: bool,
     pub mcp_registry: crate::tools::mcp::McpRegistry,
-    pub mcp_discovery_rx:
+    pub(super) mcp_discovery_rx:
         Option<std::sync::mpsc::Receiver<(crate::tools::mcp::McpRegistry, Vec<String>)>>,
     pub skills: Vec<Skill>,
     /// 工具定义独立于提示词，在工作区或后端变化时刷新。
@@ -87,14 +89,12 @@ pub(crate) struct AgentState {
     pub(crate) system_prompt_append: String,
     pub backend: LlmBackend,
     pub todo_items: Vec<crate::types::TodoItem>,
-    /// 此类宿主无法在本轮处理二次确认，遇到需要授权的操作时保守拒绝。
-    pub non_interactive: bool,
     /// 是否在用户消息中注入项目记忆。
     pub use_memory: bool,
 
     /// 用户通过 COMMAND.md 自定义的命令列表（启动时加载一次）。
     pub user_commands: Vec<UserCommand>,
-    pub previous_effort: Option<&'static str>,
+    pub(super) previous_effort: Option<&'static str>,
 
     pub total_usage: crate::agent::provider::Usage,
     /// 主代理和所有子代理共享 HTTP 连接池。
@@ -107,27 +107,23 @@ pub(crate) struct AgentState {
 impl AgentState {
     pub(crate) fn for_session(
         session: Session,
-        skills: Vec<Skill>,
         mcp_registry: tools::mcp::McpRegistry,
-        external: bool,
+        profile: HostProfile,
     ) -> session::Result<Self> {
         let workspace = session.cwd().to_owned();
         let project = ProjectStore::new(session.manager.data_dir(), &workspace);
         let SessionSettings { backend, mode } = session.settings();
         let thinking = backend.thought_level() != Some("off");
+        let skills = discover_skills_in(&workspace, profile.policy().project_scope);
         let skills_section = skills_system_prompt(&skills);
         let user_commands = discover_commands(&skills);
-        let mut base_prompt = if external {
-            agent::react::build_client_system_prompt()
-        } else {
-            build_system_prompt()
-        };
+        let mut base_prompt = build_system_prompt(profile.policy());
         base_prompt.push_str(&skills_section);
 
         let mut app = Self {
             session,
             project,
-            external,
+            profile,
             client_run: None,
             approvals: Default::default(),
             // 先预留系统消息，入口确定工作区的读取范围后再加载项目指令。
@@ -161,7 +157,8 @@ impl AgentState {
             final_summary: None,
             show_thinking: thinking,
             pending_question: None,
-            message_queue: InputQueue::default(),
+            message_queue: VecDeque::new(),
+            pending_manual_compact: false,
             mcp_registry,
             mcp_discovery_rx: None,
             skills,
@@ -173,7 +170,6 @@ impl AgentState {
             system_prompt_append: String::new(),
             todo_items: Vec::new(),
             backend,
-            non_interactive: false,
             use_memory: false,
             user_commands,
             previous_effort: None,
@@ -184,9 +180,48 @@ impl AgentState {
         app.restore_context()?;
         Ok(app)
     }
+
+    /// 同一打开句柄清空上下文时保留授权。即使会话 ID 相同，重新打开也须隔离授权和宿主工具。
+    pub(crate) fn replace_session(&mut self, session: Session) -> session::Result<()> {
+        self.ensure_idle()?;
+        let same = self.session.same_handle(&session);
+        let reuse_mcp =
+            same || (self.profile.policy().uses_local_mcp() && self.workspace == session.cwd());
+        let registry = if reuse_mcp {
+            self.mcp_registry.clone()
+        } else {
+            Default::default()
+        };
+        let mut next = Self::for_session(session, registry, self.profile)?;
+        next.http_client = self.http_client.clone();
+        next.explicit_yes = self.explicit_yes;
+        next.use_memory = self.use_memory;
+        if same {
+            next.additional_directories = std::mem::take(&mut self.additional_directories);
+            next.system_prompt_append = std::mem::take(&mut self.system_prompt_append);
+            next.approvals = std::mem::take(&mut self.approvals);
+            if self.backend == next.backend {
+                next.previous_effort = self.previous_effort;
+                next.show_thinking = self.show_thinking;
+            }
+            next.rebuild_system_message();
+        } else {
+            self.session.close()?;
+        }
+        if !reuse_mcp || self.backend.backend_label() != next.backend.backend_label() {
+            next.refresh_model_tools();
+        } else {
+            next.mcp_discovery_rx = self.mcp_discovery_rx.take();
+        }
+        *self = next;
+        Ok(())
+    }
+
     pub(crate) fn refresh_model_tools(&mut self) {
-        self.mcp_registry
-            .inject_builtin_for_backend(self.backend.backend_label());
+        if self.profile.policy().uses_local_mcp() {
+            self.mcp_registry
+                .inject_builtin_for_backend(self.backend.backend_label());
+        }
         self.rebuild_system_message();
         self.mcp_discovery_rx = None;
         if self.http_client.is_some() {
@@ -195,7 +230,7 @@ impl AgentState {
     }
 
     pub(crate) fn discover_model_tools(&mut self) {
-        if self.mcp_registry.has_servers() {
+        if self.profile.policy().uses_local_mcp() && self.mcp_registry.has_servers() {
             let registry = self.mcp_registry.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -207,21 +242,23 @@ impl AgentState {
 
     /// 同步模型可用的工具和工作区上下文。
     pub(crate) fn rebuild_system_message(&mut self) {
-        let tools = agent::react::model_tools(self.external, &self.mcp_registry);
+        let tools = agent::react::model_tools(self.profile.policy(), &self.mcp_registry);
         self.engine.set_tools(&tools);
         self.llm_tools = tools.into();
         let system = &self.base_prompt;
-        let mut context = if self.external {
-            agent::react::build_client_context(&self.workspace, self.assist_mode)
-        } else {
-            build_workspace_context(&self.workspace, self.assist_mode, &self.project)
-        };
+        let images = self.profile.image_hint(self.backend.supports_images());
+        let mut context = build_workspace_context(
+            &self.workspace,
+            self.assist_mode,
+            &self.project,
+            self.profile.policy(),
+        );
         context.push_str(&agent::react::session_context(
             &self.additional_directories,
             &self.system_prompt_append,
         ));
         if let Some(msg) = self.messages.first_mut() {
-            msg.content = format!("{system}\n\n{context}");
+            msg.content = format!("{system}\n\n{images}\n\n{context}");
         }
     }
 }
@@ -232,5 +269,5 @@ pub(crate) fn test_state() -> AgentState {
     let session = session::SessionManager::default()
         .draft(workspace, SessionSettings::defaults())
         .unwrap();
-    AgentState::for_session(session, Vec::new(), Default::default(), false).unwrap()
+    AgentState::for_session(session, Default::default(), HostProfile::default()).unwrap()
 }

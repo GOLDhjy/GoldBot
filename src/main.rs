@@ -15,7 +15,8 @@ use std::{
 };
 
 use agent::{
-    executor::{can_compact, perform_manual_compact, refresh_llm_status, sync_context_budget},
+    executor::{refresh_llm_status, sync_context_budget},
+    profile::HostProfile,
     provider::build_http_client,
     react::find_nearest_agents_md,
     runtime::AgentRuntime,
@@ -28,7 +29,6 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode},
 };
 use session::{Session, SessionManager};
-use tools::skills::{Skill, discover_skills};
 use types::{AssistMode, SessionSettings};
 use ui::input::handle_terminal_events;
 use ui::screen::{Screen, format_mcp_status_line, format_skills_status_line};
@@ -40,7 +40,6 @@ pub(crate) const MAX_COMPACTION_SUMMARY_ITEMS: usize = 8;
 pub(crate) struct App {
     pub core: AgentState,
     pub quit: bool,
-    pub pending_manual_compact: bool,
     pub interjection_mode: bool,
     pub pending_confirm_note: bool,
     pub answering_question: bool,
@@ -145,33 +144,51 @@ impl std::ops::DerefMut for App {
     }
 }
 
+fn terminal_profile(headless: bool) -> HostProfile {
+    if headless {
+        HostProfile::headless("The -p option accepts only text for new input.")
+    } else {
+        HostProfile::local(
+            "This model accepts images. At an idle terminal prompt, paste a screenshot with Ctrl+V or F4 if the terminal intercepts Ctrl+V. Press Enter after the image marker appears.",
+            "This model cannot accept images. Use /model to select a vision model before pasting a screenshot.",
+        )
+    }
+}
+
 impl App {
     #[cfg(test)]
     fn new() -> Self {
-        Self::terminal(terminal_workspace().unwrap(), SessionManager::default()).unwrap()
+        Self::terminal(
+            terminal_workspace().unwrap(),
+            SessionManager::default(),
+            false,
+        )
+        .unwrap()
     }
 
-    fn terminal(workspace: std::path::PathBuf, manager: SessionManager) -> session::Result<Self> {
+    fn terminal(
+        workspace: std::path::PathBuf,
+        manager: SessionManager,
+        headless: bool,
+    ) -> session::Result<Self> {
         let settings = SessionSettings::defaults();
         let (mut mcp_registry, mcp_warnings) = crate::tools::mcp::McpRegistry::from_env();
         mcp_registry.inject_builtin_for_backend(settings.backend.backend_label());
         for warning in mcp_warnings {
             eprintln!("[mcp] {warning}");
         }
-        let skills = discover_skills();
         let session = manager.draft(workspace, settings)?;
-        Self::for_session(session, skills, mcp_registry)
+        Self::for_session(session, terminal_profile(headless), mcp_registry)
     }
 
     fn for_session(
         session: Session,
-        skills: Vec<Skill>,
+        profile: HostProfile,
         mcp_registry: tools::mcp::McpRegistry,
     ) -> session::Result<Self> {
         Ok(Self {
-            core: AgentState::for_session(session, skills, mcp_registry, false)?,
+            core: AgentState::for_session(session, mcp_registry, profile)?,
             quit: false,
-            pending_manual_compact: false,
             interjection_mode: false,
             pending_confirm_note: false,
             answering_question: false,
@@ -186,21 +203,6 @@ impl App {
             pending_session_list: None,
             pending_session_delete: false,
         })
-    }
-    pub(crate) fn sync_message_queue_labels(&self, screen: &mut Screen) {
-        screen.message_queue_labels = self.message_queue.labels();
-    }
-
-    pub(crate) fn enqueue_message(&mut self, screen: &mut Screen, text: String) -> usize {
-        let len = self.message_queue.push(text);
-        self.sync_message_queue_labels(screen);
-        len
-    }
-
-    pub(crate) fn dequeue_message(&mut self, screen: &mut Screen) -> Option<String> {
-        let item = self.message_queue.pop().map(|queued| queued.text);
-        self.sync_message_queue_labels(screen);
-        item
     }
 }
 
@@ -243,7 +245,6 @@ async fn main() -> anyhow::Result<()> {
     update::cleanup_stale_backup();
 
     let options = cli::parse_cli_args()?;
-    let headless = options.prompt.is_some() || std::env::var("GOLDBOT_TASK").is_ok();
 
     if options.list_sessions {
         // 查询不要求模型密钥，也不创建模板、启动 MCP 或切换进程目录。
@@ -252,10 +253,14 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let http_client = configured_http_client()?;
+    let startup_task = options
+        .prompt
+        .or_else(|| std::env::var("GOLDBOT_TASK").ok());
+    let headless = startup_task.is_some();
     let workspace = terminal_workspace()?;
     let manager = SessionManager::default();
     std::env::set_current_dir(&workspace)?;
-    let mut app = App::terminal(workspace, manager)?;
+    let mut app = App::terminal(workspace, manager, headless)?;
     if let Some(id) = &options.session {
         ui::session::open(&mut app, id)?;
     }
@@ -286,7 +291,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Display discovered skills below the banner.
-    let skill_names: Vec<String> = app.skills.iter().map(|s| s.name.clone()).collect();
+    let skill_names: Vec<_> = app.skills.iter().map(|skill| skill.name.clone()).collect();
     if let Some(line) = format_skills_status_line(&skill_names) {
         screen.emit(&[line]);
     }
@@ -299,7 +304,7 @@ async fn main() -> anyhow::Result<()> {
         &mut app,
         &mut screen,
         http_client,
-        options.prompt,
+        startup_task,
         options.yes,
     )
     .await;
@@ -310,7 +315,7 @@ async fn main() -> anyhow::Result<()> {
         let _ = execute!(io::stdout(), crossterm::cursor::Show, Print("\r\n"));
     }
     // headless 模式：直接把最终答案打印到 stdout
-    if app.non_interactive {
+    if app.profile.is_headless() {
         if let Some(error) = screen.task_error.take() {
             anyhow::bail!(error);
         }
@@ -331,7 +336,6 @@ async fn run_loop(
     initial_task: Option<String>,
     yolo_mode: bool,
 ) -> anyhow::Result<()> {
-    let startup_task = initial_task.or_else(|| std::env::var("GOLDBOT_TASK").ok());
     app.explicit_yes = yolo_mode;
     // -y / --yes 直接进入 Yolo 模式，自动执行非 Block 命令。
     if yolo_mode {
@@ -340,8 +344,7 @@ async fn run_loop(
             Ok(())
         })?;
     }
-    if let Some(task) = startup_task {
-        app.non_interactive = true;
+    if let Some(task) = initial_task {
         app.submit_text(screen, task)?;
     }
 
@@ -350,25 +353,16 @@ async fn run_loop(
 
     loop {
         // 更新模型可用的 MCP 函数并显示服务状态
-        let mcp_result = app
-            .mcp_discovery_rx
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok());
-        if let Some((registry, warnings)) = mcp_result {
+        if let Some((status, warnings)) = app.poll_model_tools() {
             for w in &warnings {
                 screen.emit(&[format!(
                     "  {}",
                     crossterm::style::Stylize::dark_yellow(w.as_str())
                 )]);
             }
-            app.mcp_registry = registry;
-            app.rebuild_system_message();
-            // Display result below the banner.
-            let status = app.mcp_registry.startup_status();
             if let Some(line) = format_mcp_status_line(&status.ok, &status.failed) {
                 screen.emit(&[line]);
             }
-            app.mcp_discovery_rx = None;
         }
 
         // 轮询 @ 文件索引后台扫描结果
@@ -384,28 +378,6 @@ async fn run_loop(
         }
 
         runtime.poll(app, screen);
-
-        if app.pending_manual_compact && can_compact(app) {
-            perform_manual_compact(app, screen).await;
-            app.pending_manual_compact = false;
-        }
-
-        // 只在没有工具等待回执时消费排队消息。版本冲突保留终端，用户可以重新打开会话。
-        if app.running
-            && app.pending_confirm.is_none()
-            && app.pending_mcp.is_none()
-            && !app.llm_calling
-            && !app.shell_task_running
-            && !app.subagents.busy()
-            && !app.needs_agent_executor
-            && let Some(msg) = app.dequeue_message(screen)
-            && let Err(error) = app.submit_interjection(screen, &msg)
-        {
-            app.running = false;
-            app.report_session_error(screen, &error);
-            screen.emit(&[format!("未发送的补充信息：{msg}")]);
-        }
-
         runtime.advance(app, screen, &http_client).await;
 
         // 同步运行状态，每 400ms 推进一次 spinner 帧，避免频繁刷屏闪烁
@@ -420,12 +392,13 @@ async fn run_loop(
             last_spinner_refresh = std::time::Instant::now();
         }
 
-        if !app.non_interactive || io::stdin().is_terminal() {
+        if !app.profile.is_headless() || io::stdin().is_terminal() {
             handle_terminal_events(app, screen).await?;
         }
 
         if app.quit
-            || (app.non_interactive && (app.final_summary.is_some() || screen.task_error.is_some()))
+            || (app.profile.is_headless()
+                && (app.final_summary.is_some() || screen.task_error.is_some()))
         {
             runtime.shutdown(app, screen).await;
             // 退出时删除 debug 日志（仅在开启了 GOLDBOT_DEBUG_LOG 时才有该文件）。

@@ -1,10 +1,13 @@
 //! 所有交互入口在此处启动、结束和恢复 Agent 轮次。网络传输和界面渲染不参与快照。
 
-use super::{executor, provider::Message, react::reply_to_tool, runtime::ClientRun};
+use super::{
+    executor, provider::Message, react::reply_to_tool, runtime::ClientRun,
+    verification::Verification,
+};
 use crate::{
     agent::{events::EventSink, state::AgentState},
     session::{HistoryEvent, Result, SessionContext, SessionError, TurnInput, TurnStatus},
-    types::{AgentEvent, Question, QuestionReply, TodoItem, ToolResult},
+    types::{AgentEvent, Question, QuestionReply, TodoItem},
 };
 
 impl AgentState {
@@ -22,6 +25,11 @@ impl AgentState {
         context.restore(&mut self.messages);
         self.pending_question = context.question;
         self.task = context.task;
+        // 跨端补答没有上一进程的验证状态。仅重新读取当前工作区的规则，不恢复旧任务。
+        if self.pending_question.is_some() {
+            self.verification =
+                Verification::for_project(&self.workspace, self.profile.policy().project_scope);
+        }
         self.rebuild_system_message();
         Ok(())
     }
@@ -48,7 +56,6 @@ impl AgentState {
 
     fn answer_question(&mut self, out: &mut dyn EventSink, mut input: Message) {
         self.pending_question = None;
-        self.rebuild_system_message();
         input.prepend("[回答]: ");
         self.messages.push(input);
         self.running = true;
@@ -109,30 +116,58 @@ impl AgentState {
         self.submit_turn(out, TurnInput::new(vec![HistoryEvent::user(text)])?)
     }
 
-    /// 排队的追问和中断后的补充使用同一入口。工具执行中不得插入用户消息。
+    /// 先取得本轮租约，再替换临时状态。补答属于原任务，保留此前的文件版本和待验证改动。
+    fn begin_turn(&mut self, out: &mut dyn EventSink, events: Vec<HistoryEvent>) -> Result<()> {
+        self.turn_cancel = self.session.begin(events)?;
+        self.client_run = self.profile.is_hosted().then(ClientRun::default);
+        self.subagents = Default::default();
+        self.emit(out, AgentEvent::Agents(Vec::new()));
+        self.engine.begin_turn();
+        self.task_started_at = Some(std::time::Instant::now());
+        self.last_task_elapsed = None;
+        self.final_summary = None;
+        self.current_phase_summary = None;
+        self.pending_edits = Default::default();
+        self.pending_confirm = None;
+        self.pending_mcp = None;
+        self.interrupt_llm_loop_requested = false;
+        self.running = true;
+        self.needs_agent_executor = true;
+        if self.pending_question.is_none() {
+            self.file_edits = Default::default();
+            self.verification_failed = false;
+            self.verification =
+                Verification::for_project(&self.workspace, self.profile.policy().project_scope);
+            self.active_skill_contents.clear();
+        }
+        self.sync_session_settings(out);
+        self.rebuild_system_message();
+        Ok(())
+    }
+
+    /// 轮询宿主可以在安全点插话。异步宿主通过 run_turn 绑定审批和文件接口。
     pub(crate) fn submit_interjection(
         &mut self,
         out: &mut dyn EventSink,
         text: &str,
     ) -> Result<()> {
-        if self.interrupt_llm_loop_requested
-            || self.shell_task_running
-            || self.subagents.busy()
-            || self.llm_calling
-            || self.pending_confirm.is_some()
-            || self.pending_mcp.is_some()
-        {
-            return Err(crate::session::SessionError::Busy);
+        if self.profile.is_hosted() {
+            return Err(SessionError::Invalid(
+                "外部宿主请通过 run_turn 提交下一轮输入",
+            ));
+        }
+        if !executor::can_update_context(self) || self.pending_question.is_some() {
+            return Err(SessionError::Busy);
+        }
+        if text.trim().is_empty() {
+            return Err(SessionError::Invalid("请输入补充信息"));
         }
         let input = HistoryEvent::user(text);
         if self.session.is_active() {
             self.session.record(input)?;
         } else {
-            self.turn_cancel = self.session.begin(vec![input])?;
-            self.subagents = Default::default();
-            self.emit(out, AgentEvent::Agents(Vec::new()));
-            self.engine.begin_turn();
-            self.task_started_at = Some(std::time::Instant::now());
+            let (events, _) = TurnInput::new(vec![input])?.into_parts();
+            self.begin_turn(out, events)?;
         }
         self.running = true;
         self.needs_agent_executor = true;
@@ -169,16 +204,8 @@ impl AgentState {
         } else {
             None
         };
-        self.turn_cancel = self.session.begin(events)?;
-        self.subagents = Default::default();
-        self.emit(out, AgentEvent::Agents(Vec::new()));
-        if self.external {
-            self.client_run = Some(ClientRun::default());
-        }
-        self.sync_session_settings(out);
+        self.begin_turn(out, events)?;
         if self.pending_question.is_some() {
-            self.engine.begin_turn();
-            self.task_started_at = Some(std::time::Instant::now());
             self.answer_question(out, input);
         } else {
             if let Some(expanded) = expanded {
@@ -189,18 +216,42 @@ impl AgentState {
         Ok(())
     }
 
-    pub(crate) fn finish_turn(&mut self, status: TurnStatus) -> Result<()> {
+    pub(crate) fn finish_turn(
+        &mut self,
+        out: &mut dyn EventSink,
+        status: TurnStatus,
+    ) -> Result<()> {
         let reason = status
             .interruption()
             .unwrap_or("任务已中止，未获得工具结果");
         super::react::close_pending_calls(&mut self.messages, reason);
         if let Some(reason) = status.interruption() {
+            for event in self.session.interrupt_tools(reason)? {
+                self.emit(out, AgentEvent::History(event));
+            }
             self.pending_question = None;
             self.messages.push(Message::user(format!("[{reason}]")));
         }
+        self.client_run = None;
+        self.running = false;
+        self.needs_agent_executor = false;
+        if status != TurnStatus::WaitingForAnswer {
+            self.verification = Verification::default();
+        }
+        let result = self.commit_context(status);
+        if result.is_err() || status.interruption().is_some() {
+            self.pending_manual_compact = false;
+        }
+        if result.is_err() || status != TurnStatus::Completed {
+            self.return_queued_messages(out);
+        }
+        result
+    }
+
+    /// 撤销和独立压缩只提交快照，不终止待答问题或修改执行进度。
+    pub(super) fn commit_context(&mut self, status: TurnStatus) -> Result<()> {
         let context =
             SessionContext::capture(&self.messages, self.pending_question.clone(), &self.task);
-        self.client_run = None;
         if let Err(error) = self.session.finish(status, context) {
             // 保存失败时恢复最近一次已提交的上下文，不能带着未保存的状态继续执行。
             self.restore_context()?;
@@ -209,72 +260,67 @@ impl AgentState {
         Ok(())
     }
 
-    pub(crate) fn finish_terminal_turn(&mut self, out: &mut dyn EventSink, status: TurnStatus) {
-        if self.external || !self.session.is_active() {
+    /// 本地驱动在后台工作退出后提交。只有成功写入的答复才允许触发下一条追问。
+    pub(super) fn finish_polled_turn(
+        &mut self,
+        out: &mut dyn EventSink,
+        status: TurnStatus,
+        reply: Option<String>,
+    ) {
+        if self.profile.is_hosted() || !self.session.is_active() {
             return;
         }
         // 主模型出错时，等后台文件操作真正退出再释放会话。
         if self.subagents.busy() {
             self.turn_cancel.cancel();
             self.subagents.cancel();
-            self.subagents.closing.get_or_insert(status);
+            self.subagents.closing.get_or_insert((status, reply));
+            self.running = false;
+            self.needs_agent_executor = false;
             return;
         }
-        let status = self.subagents.closing.take().unwrap_or(status);
-        if let Err(error) = self.finish_turn(status) {
+        let (status, reply) = self.subagents.closing.take().unwrap_or((status, reply));
+        if let Some(text) = &reply {
+            self.record_history(out, HistoryEvent::assistant(text));
+        }
+        if let Err(error) = self.finish_turn(out, status) {
+            self.final_summary = None;
+            self.emit(out, AgentEvent::Stopped);
+            if let Some(text) = reply {
+                self.emit(
+                    out,
+                    AgentEvent::Notice(format!("以下答复未保存，换端后不可见：\n{text}")),
+                );
+            }
             self.report_session_error(out, &error);
+            return;
+        }
+        if let Some(summary) = reply {
+            if status == TurnStatus::WaitingForAnswer {
+                if self.profile.is_headless() {
+                    self.final_summary = Some(summary);
+                }
+            } else if self.message_queue.is_empty() {
+                self.final_summary = Some(summary.clone());
+                executor::report_context_budget(self, out);
+                self.emit(out, AgentEvent::Final { summary });
+            } else {
+                self.running = true;
+                self.task_event(out, AgentEvent::Final { summary });
+            }
         }
     }
 
     pub(crate) fn report_session_error(
-        &mut self,
+        &self,
         out: &mut dyn EventSink,
         error: &crate::session::SessionError,
     ) {
         let message = format!("会话操作失败，{error}");
-        if self.non_interactive {
+        if self.profile.is_headless() || self.profile.is_hosted() {
             self.emit(out, AgentEvent::Failed(message));
         } else {
             self.emit(out, AgentEvent::Notice(message));
         }
-    }
-
-    pub(crate) fn record_terminal(&self, event: HistoryEvent) {
-        if !self.external && self.session.is_active() {
-            let _ = self.session.record(event);
-        }
-    }
-
-    pub(crate) fn record_terminal_result(&self, result: &ToolResult) {
-        if !self.external && self.session.is_active() {
-            let _ = self.session.tool_result(result);
-        }
-    }
-
-    /// 只收集可展示的语义事件，不把终端 ANSI、思考片段、审批选择写入历史。
-    pub(crate) fn push_task_event(&mut self, event: AgentEvent) {
-        if !self.external && self.session.is_active() {
-            match &event {
-                AgentEvent::ToolCall {
-                    name,
-                    label,
-                    command,
-                    ..
-                } => {
-                    let title = if label == "CreateMCP" || command.is_empty() {
-                        label.clone()
-                    } else {
-                        format!("{label} {command}")
-                    };
-                    self.record_terminal(HistoryEvent::named_tool(name, title));
-                }
-                AgentEvent::ToolResult(result) => self.record_terminal_result(result),
-                AgentEvent::PhaseSummary { text } => {
-                    self.record_terminal(HistoryEvent::assistant(text.clone()))
-                }
-                _ => {}
-            }
-        }
-        self.task_events.push(event);
     }
 }

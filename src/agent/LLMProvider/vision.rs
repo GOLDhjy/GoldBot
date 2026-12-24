@@ -3,7 +3,9 @@
 use std::{io::Cursor, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader, Limits};
+use image::{
+    ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits, codecs::png::PngEncoder,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{LlmBackend, Message, Provider, Role};
@@ -12,7 +14,6 @@ const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGES: usize = 4;
 const MAX_SIDE: u32 = 8192;
-const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const IMAGE_LABEL: &str = "[图片]";
 
 #[derive(Debug)]
@@ -45,6 +46,42 @@ impl std::fmt::Debug for ImageInput {
     }
 }
 
+impl ImageInput {
+    pub(crate) const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
+
+    pub(crate) fn rgba_len(width: usize, height: usize) -> Result<usize, ImageError> {
+        use ImageError::Invalid;
+        let side = 1..=MAX_SIDE as usize;
+        if !side.contains(&width) || !side.contains(&height) {
+            return Err(Invalid("图片宽高须在 1 到 8192 像素之间"));
+        }
+        let expected = width * height * 4;
+        if expected > Self::MAX_DECODE_BYTES {
+            return Err(Invalid("图片像素数据超过 64 MiB，请缩小图片后重试"));
+        }
+        Ok(expected)
+    }
+
+    pub(crate) fn from_rgba(width: usize, height: usize, bytes: &[u8]) -> Result<Self, ImageError> {
+        use ImageError::Invalid;
+        // 编码器会断言缓冲区长度与尺寸匹配，先在输入边界拒绝不完整的数据。
+        if bytes.len() != Self::rgba_len(width, height)? {
+            return Err(Invalid("图片像素数据与尺寸不符，请重新复制图片"));
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(bytes, width as u32, height as u32, ExtendedColorType::Rgba8)
+            .map_err(|_| Invalid("无法将图片编码为 PNG，请重新复制图片"))?;
+        if png.len() > MAX_IMAGE_BYTES {
+            return Err(Invalid("图片转为 PNG 后超过 4 MiB，请缩小图片后重试"));
+        }
+        Ok(Self {
+            mime_type: "image/png".into(),
+            data: STANDARD.encode(png).into(),
+        })
+    }
+}
+
 /// 只在接收新内容时解码校验，后续请求和会话快照共享原始编码。
 #[derive(Default)]
 pub(crate) struct ImageLimits {
@@ -57,40 +94,55 @@ impl ImageLimits {
         self.accept(&image.mime_type, &image.data)
     }
 
-    fn accept(&mut self, mime: &str, data: &str) -> Result<(), ImageError> {
+    /// 编辑草稿时只统计本地图片的数量和大小，提交时仍由 TurnInput 完整校验。
+    pub(crate) fn account(&mut self, image: &ImageInput) -> Result<(), ImageError> {
+        *self = self.including(&image.data)?;
+        Ok(())
+    }
+
+    fn including(&self, data: &str) -> Result<Self, ImageError> {
         use ImageError::Invalid;
         if self.count >= MAX_IMAGES {
             return Err(Invalid("单次请求最多支持 4 张图片"));
         }
+        if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+            return Err(Invalid("单张图片不能超过 4 MiB"));
+        }
+        // 标准 Base64 的每个非填充字符携带 6 位，向下取整即为原文件字节数。
+        let size = data.trim_end_matches('=').len() * 3 / 4;
+        if size > MAX_IMAGE_BYTES || self.bytes + size > MAX_PROMPT_BYTES {
+            return Err(Invalid(
+                "单张图片不能超过 4 MiB，单次请求图片合计不能超过 8 MiB",
+            ));
+        }
+        Ok(Self {
+            count: self.count + 1,
+            bytes: self.bytes + size,
+        })
+    }
+
+    fn accept(&mut self, mime: &str, data: &str) -> Result<(), ImageError> {
+        use ImageError::Invalid;
+        let next = self.including(data)?;
         let format = match mime {
             "image/png" => ImageFormat::Png,
             "image/jpeg" => ImageFormat::Jpeg,
             "image/webp" => ImageFormat::WebP,
             _ => return Err(Invalid("仅支持 PNG、JPEG 和 WebP 图片")),
         };
-        if data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
-            return Err(Invalid("单张图片不能超过 4 MiB"));
-        }
         let bytes = STANDARD
             .decode(data)
             .map_err(|_| Invalid("图片 Base64 无效"))?;
-        if bytes.len() > MAX_IMAGE_BYTES || self.bytes + bytes.len() > MAX_PROMPT_BYTES {
-            return Err(Invalid(
-                "单张图片不能超过 4 MiB，单次请求图片合计不能超过 8 MiB",
-            ));
-        }
-        let size = bytes.len();
         let mut limits = Limits::default();
         limits.max_image_width = Some(MAX_SIDE);
         limits.max_image_height = Some(MAX_SIDE);
-        limits.max_alloc = Some(MAX_DECODE_BYTES);
+        limits.max_alloc = Some(ImageInput::MAX_DECODE_BYTES as u64);
         let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
         reader.limits(limits);
         reader
             .decode()
             .map_err(|_| Invalid("图片损坏、格式与 MIME 不符或尺寸过大，请缩小图片后重试"))?;
-        self.count += 1;
-        self.bytes += size;
+        *self = next;
         Ok(())
     }
 }
@@ -200,6 +252,57 @@ impl LlmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgba_input_preserves_pixels_and_passes_submission_checks() {
+        let pixels = [255, 50, 90, 128, 28, 47, 123, 255];
+        let image = ImageInput::from_rgba(2, 1, &pixels).unwrap();
+        assert_eq!(image.mime_type, "image/png");
+        let png = STANDARD.decode(image.data.as_bytes()).unwrap();
+        let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.into_raw(), pixels);
+        ImageLimits::default().check(&image).unwrap();
+    }
+
+    #[test]
+    fn invalid_rgba_is_rejected_before_encoding() {
+        for (width, height) in [
+            (0, 1),
+            (1, 0),
+            (usize::MAX, 2),
+            (1, MAX_SIDE as usize + 1),
+            (MAX_SIDE as usize, MAX_SIDE as usize),
+        ] {
+            assert!(ImageInput::from_rgba(width, height, &[]).is_err());
+        }
+        assert!(ImageInput::from_rgba(1, 1, &[0; 3]).is_err());
+        assert!(ImageInput::from_rgba(1, 1, &[0; 5]).is_err());
+    }
+
+    #[test]
+    fn draft_limits_count_unpadded_bytes_and_do_not_commit_failed_additions() {
+        let image = |size| ImageInput {
+            mime_type: "image/png".into(),
+            data: STANDARD.encode(vec![0; size]).into(),
+        };
+        let mut limits = ImageLimits {
+            bytes: MAX_PROMPT_BYTES - 7,
+            ..Default::default()
+        };
+        for size in [1, 2, 3] {
+            limits.account(&image(size)).unwrap();
+        }
+        assert!(limits.account(&image(2)).is_err());
+        assert_eq!(limits.bytes, MAX_PROMPT_BYTES - 1);
+        limits.account(&image(1)).unwrap();
+        assert_eq!(limits.count, MAX_IMAGES);
+        assert_eq!(limits.bytes, MAX_PROMPT_BYTES);
+        limits.bytes = 0;
+        assert!(limits.account(&image(1)).is_err());
+    }
 
     #[test]
     fn image_support_requires_an_exact_provider_and_model_match() {

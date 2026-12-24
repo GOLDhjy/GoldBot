@@ -1,4 +1,7 @@
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    ops::Range,
+};
 
 use crossterm::{
     cursor, queue,
@@ -7,6 +10,7 @@ use crossterm::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::agent::provider::{IMAGE_LABEL, ImageInput};
 use crate::agent::sub_agent::AgentView;
 use crate::session::Session;
 use crate::types::{AssistMode, TodoItem, TodoStatus};
@@ -149,6 +153,8 @@ pub(crate) struct Screen {
     pub status: String,
     pub status_right: String,
     pub input: String,
+    /// 按输入顺序保存真实图片的字节位置，用户键入的同名文字不关联附件。
+    pub(super) input_images: Vec<(usize, ImageInput)>,
     pub task_lines: usize,
     pub task_rendered: Vec<String>,
     pub managed_lines: usize,
@@ -202,6 +208,7 @@ impl Screen {
             status: String::new(),
             status_right: String::new(),
             input: String::new(),
+            input_images: Vec::new(),
             task_lines: 0,
             task_rendered: Vec::new(),
             managed_lines: 2,
@@ -864,7 +871,7 @@ impl Screen {
         while pos > 0 && !self.input.is_char_boundary(pos) {
             pos -= 1;
         }
-        self.input_cursor = pos;
+        self.input_cursor = self.image_start_at(pos).unwrap_or(pos);
         true
     }
 
@@ -875,6 +882,9 @@ impl Screen {
         }
         let ch = self.input[self.input_cursor..].chars().next().unwrap();
         self.input_cursor += ch.len_utf8();
+        if let Some(start) = self.image_start_at(self.input_cursor) {
+            self.input_cursor = start + IMAGE_LABEL.len();
+        }
         true
     }
 
@@ -957,32 +967,47 @@ impl Screen {
         }
     }
 
-    /// Insert a char at cursor position.
+    // 图片标记是一个整体，光标不能停在标记内部。
+    fn image_start_at(&self, pos: usize) -> Option<usize> {
+        self.input_images.iter().find_map(|&(start, _)| {
+            (start < pos && pos < start + IMAGE_LABEL.len()).then_some(start)
+        })
+    }
+
+    /// 所有局部编辑都在此同步附件位置，删除标记时同时释放图片。
+    pub(super) fn replace_input(&mut self, range: Range<usize>, text: &str) {
+        self.input_images.retain_mut(|(offset, _)| {
+            if *offset >= range.end {
+                *offset = *offset - range.len() + text.len();
+                true
+            } else {
+                *offset + IMAGE_LABEL.len() <= range.start
+            }
+        });
+        self.input_cursor = range.start + text.len();
+        self.input.replace_range(range, text);
+    }
+
+    pub(super) fn clear_input(&mut self) {
+        self.input.clear();
+        self.input_images.clear();
+        self.input_cursor = 0;
+    }
+
     pub fn insert_char_at_cursor(&mut self, c: char) {
-        self.input.insert(self.input_cursor, c);
-        self.input_cursor += c.len_utf8();
+        self.insert_at_cursor(c.encode_utf8(&mut [0; 4]));
     }
 
     /// Insert a string at cursor position.
     pub fn insert_at_cursor(&mut self, s: &str) {
-        self.input.insert_str(self.input_cursor, s);
-        self.input_cursor += s.len();
+        self.replace_input(self.input_cursor..self.input_cursor, s);
     }
 
-    /// Delete the char before cursor. Returns the deleted char if any.
-    pub fn delete_char_before_cursor(&mut self) -> Option<char> {
-        if self.input_cursor == 0 {
-            return None;
+    pub fn delete_char_before_cursor(&mut self) {
+        let end = self.input_cursor;
+        if self.cursor_left() {
+            self.replace_input(self.input_cursor..end, "");
         }
-        // Find previous char boundary
-        let mut pos = self.input_cursor - 1;
-        while pos > 0 && !self.input.is_char_boundary(pos) {
-            pos -= 1;
-        }
-        let ch = self.input[pos..].chars().next().unwrap();
-        self.input.drain(pos..self.input_cursor);
-        self.input_cursor = pos;
-        Some(ch)
     }
 
     /// Calculate cursor row and column (display width).
@@ -1033,7 +1058,7 @@ impl Screen {
             let w = UnicodeWidthChar::width(ch).unwrap_or(0);
             if col + w > target_col {
                 pos = line_start + i;
-                self.input_cursor = pos;
+                self.input_cursor = self.image_start_at(pos).unwrap_or(pos);
                 return;
             }
             col += w;

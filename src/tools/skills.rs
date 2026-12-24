@@ -4,6 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::agent::profile::ProjectScope;
+
 #[derive(Debug, Clone)]
 pub struct Skill {
     pub name: String,
@@ -54,21 +56,12 @@ pub fn create_skill_assist_prompt_appendix() -> String {
         .replace("{SKILLS_DIR}", &skills_dir.to_string_lossy())
 }
 
-/// Discover all skills. Priority: project-local → GoldBot own → other global.
-/// First occurrence of each name wins.
-pub fn discover_skills() -> Vec<Skill> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    discover_terminal_skills(&cwd)
-}
-
-/// 终端切换会话也从对应的工作区重新查找技能，保留向上搜索到 Git 根目录的规则。
-pub(crate) fn discover_terminal_skills(cwd: &Path) -> Vec<Skill> {
-    discover_skills_under(&walk_to_git_root(cwd), None)
-}
-
-/// 客户端指定的工作区是项目技能的边界，用户自己安装的全局技能仍可使用。
-pub(crate) fn discover_skills_in(cwd: &Path) -> Vec<Skill> {
-    discover_skills_under(&[cwd.to_owned()], Some(cwd))
+/// 项目技能遵守与 AGENTS.md 相同的发现范围，全局技能始终可用。
+pub(crate) fn discover_skills_in(cwd: &Path, scope: ProjectScope) -> Vec<Skill> {
+    match scope {
+        ProjectScope::GitRoot => discover_skills_under(&walk_to_git_root(cwd), None),
+        ProjectScope::WorkspaceOnly => discover_skills_under(&[cwd.to_owned()], Some(cwd)),
+    }
 }
 
 fn discover_skills_under(roots: &[PathBuf], boundary: Option<&Path>) -> Vec<Skill> {

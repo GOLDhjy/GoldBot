@@ -10,7 +10,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::json;
 
 use crate::{
-    agent::plan,
+    agent::{
+        plan,
+        profile::{ExecutionPolicy, ProjectScope},
+    },
     memory::project::ProjectStore,
     tools::{
         AdditionalDirectories,
@@ -23,10 +26,11 @@ use crate::{
 const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
 
 const SYSTEM_PROMPT: &str = "\
-You are GoldBot, a terminal automation agent. Complete the user's task with the available functions.
+You are GoldBot, a coding agent. Complete the user's task with the available functions.
 如果询问你是什么大模型，请如实回答，不要编造。
 
 Use native tool calls for actions. Answer directly in the user's language when finished.
+Use each JSON key only once per object. Batch operations as separate tool calls. Reading two files takes two read calls, each with one path.
 Text alongside calls is visible progress. Never include private reasoning or encode calls in text.
 Start the final answer with the conclusion. Use Markdown when helpful and include changed paths. No emoji.
 On failure, use the result to diagnose the problem and try a different approach.";
@@ -42,6 +46,7 @@ Never use shell to bypass file checks.";
 const READ_ONLY_RULES: &str = "Read-only subagent. Use only read, search, glob and skill. Stay inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots. Do not execute commands, modify files or access the web.";
 
 const MAIN_RULES: &str = "\
+Only claim to see images supplied as image blocks. Typed paths and placeholders are plain text. The read tool reads text only.
 Start with optional todo, plan or memory calls. Then choose one group per response.
 You may batch independent read/search/glob calls in parallel, batch write/update calls in order, or send multiple consecutive spawn_agent calls for independent work.
 Keep these groups separate. Send any other tool alone after the optional prefix. Wait for all tool replies before the next action or final answer.
@@ -79,18 +84,17 @@ fn base_prompt() -> String {
     format!("{SYSTEM_PROMPT}\n{}", file_rules())
 }
 
-pub fn build_system_prompt() -> String {
-    format!(
-        "{}\n\n{MAIN_RULES}\nYou may also precede a call with set_mode. When asked to plan implementation, switch to plan mode first.",
-        base_prompt()
-    )
-}
-
-pub(crate) fn build_client_system_prompt() -> String {
-    format!(
-        "{}\n\n{MAIN_RULES}\nThe editor controls the session mode. All workers inherit the session model and thinking level.",
-        base_prompt()
-    )
+pub(crate) fn build_system_prompt(policy: ExecutionPolicy) -> String {
+    let mut prompt = format!("{}\n\n{MAIN_RULES}\n", base_prompt());
+    if policy.allow_model_mode_change {
+        prompt.push_str("You may also precede a call with set_mode. When asked to plan implementation, switch to plan mode first.");
+    } else {
+        prompt.push_str("Only the host can change the session mode.");
+    }
+    if !policy.allow_worker_model_override {
+        prompt.push_str(" All workers inherit the session model and thinking level.");
+    }
+    prompt
 }
 
 /// 主代理和子代理共用本次打开会话的目录和追加指令，重建提示时只注入一次。
@@ -114,13 +118,13 @@ pub(crate) fn session_context(roots: &AdditionalDirectories, append: &str) -> St
 /// 每次从会话范围构建独立提示，不复制主代理的对话、管理工具或记忆说明。
 pub(crate) fn worker_prompt(
     workspace: &Path,
-    client: bool,
+    policy: ExecutionPolicy,
     mode: AssistMode,
     skills: &[Skill],
     identity: &AgentIdentity,
     session_context: &str,
 ) -> Result<String> {
-    let read_only = client || mode == AssistMode::Plan;
+    let read_only = policy.worker_read_only_in(mode);
     let mut out = SYSTEM_PROMPT.to_owned();
     if identity.name.is_some() || identity.instructions.is_some() || identity.template.is_some() {
         let template = identity
@@ -139,7 +143,7 @@ pub(crate) fn worker_prompt(
     }
     out.push_str(&skills_system_prompt(skills));
     out.push_str("\n\n");
-    out.push_str(&workspace_context(workspace, client));
+    out.push_str(&workspace_context(workspace, policy.project_scope));
     out.push_str(session_context);
     out.push_str("\n\n");
     out.push_str(WORKER_RULES);
@@ -199,13 +203,14 @@ fn read_template(workspace: &Path, name: &str) -> Result<String> {
     Ok(content)
 }
 
-/// 终端在仓库内向上查找。编辑器可能只打开了一个子目录，不能继承其父目录指令。
-fn workspace_context(workspace: &Path, client: bool) -> String {
+/// 主代理和子代理按本次打开会话时约定的范围读取指令。
+fn workspace_context(workspace: &Path, scope: ProjectScope) -> String {
     let mut out = format!("Current workspace: `{}`", workspace.display());
-    let instructions = if client {
-        workspace_path(workspace, "AGENTS.md").filter(|p| p.is_file())
-    } else {
-        find_nearest_agents_md(workspace)
+    let instructions = match scope {
+        ProjectScope::WorkspaceOnly => {
+            workspace_path(workspace, "AGENTS.md").filter(|p| p.is_file())
+        }
+        ProjectScope::GitRoot => find_nearest_agents_md(workspace),
     };
     if let Some(path) = instructions {
         append_workspace_agents_md(&mut out, &path);
@@ -214,50 +219,55 @@ fn workspace_context(workspace: &Path, client: bool) -> String {
 }
 
 /// 工作区和计划模式规则附加到系统消息。
-pub fn build_workspace_context(
+pub(crate) fn build_workspace_context(
     workspace: &Path,
-    assist_mode: AssistMode,
+    mode: AssistMode,
     project_store: &ProjectStore,
+    policy: ExecutionPolicy,
 ) -> String {
-    let memory_path = project_store.memory_path_display();
-    let mut out = workspace_context(workspace, false);
-    out.push_str(&format!(
-        "\n\nAll shell commands run in this directory, and file paths are resolved relative to it.\n\
-         \n\
-         I maintain a project memory at `{memory_path}`.\n\
-         Use memory to save durable information for future tasks when requested.\n\
-         \n\
-         Previous tool results may contain file diffs. Check the current file before applying a change.\n\
-         \n\
-         Memory rules:\n\
-         - Do not mention memory files or paths unless the user explicitly asks.\n\
-         - If information comes from memory, answer naturally (e.g., \"I remember ...\") \
-         without saying you read a memory file.\n\
-         - When asked about past events, preferences, or prior agreements, check memory first \
-         using case-insensitive search (prefer `rg -n -i`)."
-    ));
-    if assist_mode == AssistMode::Plan {
+    let mut out = workspace_context(workspace, policy.project_scope);
+    if policy.restrict_files {
+        out.push_str("\n\nUse read, search and glob inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots.");
+    } else {
+        // 仅允许读取本机路径时，才向模型提供工作区以外的记忆路径。
+        let memory_path = project_store.memory_path_display();
+        out.push_str(&format!(
+            "\n\nAll shell commands run in this directory, and file paths are resolved relative to it.\n\
+             \n\
+             I maintain a project memory at `{memory_path}`.\n\
+             Use memory to save durable information for future tasks when requested.\n\
+             \n\
+             Previous tool results may contain file diffs. Check the current file before applying a change.\n\
+             \n\
+             Memory rules:\n\
+             - Do not mention memory files or paths unless the user explicitly asks.\n\
+             - If information comes from memory, answer naturally (e.g., \"I remember ...\") \
+             without saying you read a memory file.\n\
+             - When asked about past events, preferences, or prior agreements, check memory first \
+             using case-insensitive search (prefer `rg -n -i`)."
+        ));
+    }
+    if !policy.allows_mcp_setup() {
+        out.push_str(
+            "\nUse only the MCP tools listed for this session. Do not create MCP servers.",
+        );
+    }
+    if policy.worker_read_only_in(mode) {
+        out.push_str("\nSubagents may only read, search, glob and load skills.");
+        if mode != AssistMode::Plan {
+            out.push_str(" Make changes through the main agent.");
+        }
+    }
+    if mode == AssistMode::Plan {
         out.push_str("\n\n");
         out.push_str(plan::PLAN_MODE_ASSIST_CONTEXT_APPENDIX);
+    } else if !policy.allow_model_mode_change {
+        out.push_str(if mode == AssistMode::Yolo {
+            "\nYolo mode is enabled. Routine tool calls are automatically approved. Respect safety checks and previous refusals. Custom project verification requires separate approval."
+        } else {
+            "\nAgent mode is enabled. Shell, file edits, web, memory and MCP calls require approval. The user may remember a decision for this session. Never bypass a refusal."
+        });
     }
-    out
-}
-
-pub(crate) fn build_client_context(workspace: &Path, mode: AssistMode) -> String {
-    let mut out = workspace_context(workspace, true);
-    out.push_str(
-        "\n\n## ACP session
-Respond in the user's language. Only the editor can change modes. Never use set_mode.
-Use read, search and glob inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots.
-Use only the MCP tools listed for this session. Do not create MCP servers.
-Subagents may only read, search, glob and load skills. Make changes through the main agent.
-Text sent alongside tool calls is shown to the user as progress; reply directly when finished.\n",
-    );
-    out.push_str(match mode {
-        AssistMode::Plan => "Plan mode is enabled. Only perform read-only analysis. Use question to clarify and plan to describe the steps. Ask the user to switch modes in their editor before execution.",
-        AssistMode::Off => "Agent mode is enabled. Shell, file edits, web, memory and MCP calls require approval. The user may remember a decision for this session. Never bypass a refusal.",
-        AssistMode::Yolo => "Yolo mode is enabled. Routine tool calls are automatically approved. Respect safety checks and previous refusals. Custom project verification requires separate approval.",
-    });
     out
 }
 
@@ -309,15 +319,24 @@ mod tests {
     fn prompts_describe_behavior_without_xml_templates() {
         let root = workspace();
         let store = ProjectStore::new(&root, &root);
-        let plan = build_workspace_context(&root, AssistMode::Plan, &store);
+        let plan = build_workspace_context(&root, AssistMode::Plan, &store, ExecutionPolicy::LOCAL);
+        let hosted_plan =
+            build_workspace_context(&root, AssistMode::Plan, &store, ExecutionPolicy::HOSTED);
+        for context in [&plan, &hosted_plan] {
+            assert!(
+                context.contains("Plan Mode Rules")
+                    && context.contains("todo")
+                    && context.contains("question")
+            );
+            assert!(context.contains("Subagents may only read"));
+            assert!(!context.contains("Make changes through the main agent"));
+        }
         assert!(
-            plan.contains("Plan Mode Rules") && plan.contains("todo") && plan.contains("question")
+            !build_workspace_context(&root, AssistMode::Off, &store, ExecutionPolicy::LOCAL)
+                .contains("Plan Mode Rules")
         );
-        assert!(
-            !build_workspace_context(&root, AssistMode::Off, &store).contains("Plan Mode Rules")
-        );
-        let main = build_system_prompt();
-        let client = build_client_system_prompt();
+        let main = build_system_prompt(ExecutionPolicy::LOCAL);
+        let client = build_system_prompt(ExecutionPolicy::HOSTED);
         assert!(main.contains("Call memory"));
         assert!(!client.contains("set_mode"));
         for prompt in [&main, &client] {
@@ -336,7 +355,7 @@ mod tests {
         }
         let worker = worker_prompt(
             &root,
-            false,
+            ExecutionPolicy::LOCAL,
             AssistMode::Off,
             &[],
             &AgentIdentity::default(),
@@ -350,6 +369,7 @@ mod tests {
             assert!(!worker.contains(main_only));
         }
         for prompt in [&main, &client, &worker] {
+            assert!(prompt.contains("each JSON key only once per object"));
             assert!(prompt.contains("batch independent read/search/glob calls in parallel"));
             assert!(prompt.contains("batch write/update calls in order"));
             assert!(prompt.contains("Wait for all tool replies"));
@@ -371,7 +391,7 @@ mod tests {
         let rules = "# Repo Rules\n\n## Read local knowledge base first\nRead ./.AIDB/README.md before searching the whole repo.\n\n```md\nexample block\n```";
         fs::write(root.join("AGENTS.md"), rules).unwrap();
         let store = ProjectStore::new(&root, &root);
-        let ctx = build_workspace_context(&root, AssistMode::Off, &store);
+        let ctx = build_workspace_context(&root, AssistMode::Off, &store, ExecutionPolicy::LOCAL);
         assert!(ctx.contains("----- BEGIN AGENTS.md -----"));
         assert!(ctx.contains(rules));
         assert!(ctx.contains("Use memory to save durable information"));
@@ -384,10 +404,11 @@ mod tests {
         let child = root.join("child");
         fs::create_dir(&child).unwrap();
         fs::write(root.join("AGENTS.md"), "parent-policy").unwrap();
-        let worker = |client| {
+        let store = ProjectStore::new(&root, &child);
+        let worker = |policy| {
             worker_prompt(
                 &child,
-                client,
+                policy,
                 AssistMode::Off,
                 &[],
                 &AgentIdentity::default(),
@@ -395,16 +416,24 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(worker(false).contains("parent-policy"));
-        assert!(!worker(true).contains("parent-policy"));
-        assert!(!build_client_context(&child, AssistMode::Off).contains("parent-policy"));
+        assert!(worker(ExecutionPolicy::LOCAL).contains("parent-policy"));
+        assert!(!worker(ExecutionPolicy::HOSTED).contains("parent-policy"));
+        let read_only = worker(ExecutionPolicy {
+            worker_read_only: true,
+            ..ExecutionPolicy::LOCAL
+        });
+        assert!(read_only.contains("parent-policy") && read_only.ends_with(READ_ONLY_RULES));
+        assert!(
+            !build_workspace_context(&child, AssistMode::Off, &store, ExecutionPolicy::HOSTED)
+                .contains("parent-policy")
+        );
         fs::create_dir(child.join(".git")).unwrap();
-        assert!(!worker(false).contains("parent-policy"));
+        assert!(!worker(ExecutionPolicy::LOCAL).contains("parent-policy"));
         fs::write(child.join("AGENTS.md"), "child-policy").unwrap();
         for prompt in [
-            worker(false),
-            worker(true),
-            build_client_context(&child, AssistMode::Off),
+            worker(ExecutionPolicy::LOCAL),
+            worker(ExecutionPolicy::HOSTED),
+            build_workspace_context(&child, AssistMode::Off, &store, ExecutionPolicy::HOSTED),
         ] {
             assert_eq!(prompt.matches("child-policy").count(), 1);
             assert!(!prompt.contains("parent-policy"));
@@ -432,14 +461,25 @@ mod tests {
             description: "检查实现".into(),
             content: "skill-body".into(),
         }];
-        let plain = worker_prompt(&root, false, AssistMode::Off, &skills, &identity, "").unwrap();
+        let plain = worker_prompt(
+            &root,
+            ExecutionPolicy::LOCAL,
+            AssistMode::Off,
+            &skills,
+            &identity,
+            "",
+        )
+        .unwrap();
         assert!(plain.contains("流程审查") && plain.contains("检查循环依赖"));
         assert!(!plain.contains("Review edge cases"));
         assert!(!plain.contains("\n## Override"));
         assert!(plain.contains("review_skill") && !plain.contains("skill-body"));
         identity.template = Some("流程审查".into());
-        for (client, mode) in [(true, AssistMode::Off), (false, AssistMode::Plan)] {
-            let prompt = worker_prompt(&root, client, mode, &skills, &identity, "").unwrap();
+        for (policy, mode) in [
+            (ExecutionPolicy::HOSTED, AssistMode::Off),
+            (ExecutionPolicy::LOCAL, AssistMode::Plan),
+        ] {
+            let prompt = worker_prompt(&root, policy, mode, &skills, &identity, "").unwrap();
             assert!(prompt.contains("Review edge cases") && prompt.contains("检查循环依赖"));
             assert!(prompt.contains("Use only read, search, glob and skill"));
             assert!(!prompt.contains("Shell environment"));
@@ -461,7 +501,7 @@ mod tests {
         fs::write(root.join("AGENTS.md"), "project-rule").unwrap();
         let mut prompt = worker_prompt(
             &root,
-            false,
+            ExecutionPolicy::LOCAL,
             AssistMode::Plan,
             &[],
             &identity,
@@ -541,7 +581,7 @@ mod tests {
         assert!(read_template(&child, "inside").is_err());
         let prompt = worker_prompt(
             &child,
-            true,
+            ExecutionPolicy::HOSTED,
             AssistMode::Off,
             &[],
             &AgentIdentity::default(),

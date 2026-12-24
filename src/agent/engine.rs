@@ -1,6 +1,8 @@
 //! 主、子代理共用的 ReAct 状态机。宿主决定何时调度下一步、如何审批和展示工具结果。
 
 use std::{
+    io::Write,
+    path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -9,10 +11,11 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::context::TokenMeter;
+use super::protocol::ArgumentError;
 use super::provider::{ChatOptions, LlmBackend, Message, ThinkingDelta, Usage, incomplete_reason};
 use super::react::{parse_llm_response, reply_to_tool};
 use crate::tools::mcp::McpRegistry;
-use crate::types::LlmAction;
+use crate::types::{ArgumentIssue, LlmAction};
 
 const LLM_MAX_RETRIES: usize = 5;
 const LLM_RETRY_BASE_DELAY_MS: u64 = 500;
@@ -24,6 +27,11 @@ read/search/glob 可同批并行，write/update 可同批按序执行。读写�
 本轮首次修改已有文件前先 read，版本冲突或行号不确定时重新 read。\
 write 需要 content，update 需要 new_string。长文件请分段 update，不要用 Shell 绕过文件检查。";
 
+const DUPLICATE_ARGUMENT_INSTRUCTION: &str = "\
+上一批操作均未执行。本次只发一个原生工具调用，先完成第一项操作，等结果返回后再继续。\
+参数必须是一个完整的 JSON 对象，每个对象内同名字段只能出现一次。\
+多个文件或多处修改要拆成独立调用，不能在同一个对象里重复填写参数。";
+
 #[derive(Default)]
 pub(crate) struct ReactEngine {
     pub steps: usize,
@@ -32,16 +40,33 @@ pub(crate) struct ReactEngine {
 }
 
 #[derive(Clone)]
+enum RetryKind {
+    Incomplete,
+    Arguments(ArgumentError),
+    Invalid,
+}
+
+#[derive(Clone)]
 pub(super) struct Retry {
     pub attempt: usize,
     reason: String,
-    incomplete: usize,
+    step: usize,
+    kind: RetryKind,
+    non_streaming: bool,
 }
 
 impl Retry {
     fn instruction(&self) -> Message {
+        let instruction = match &self.kind {
+            RetryKind::Arguments(error)
+                if error.diagnostic.kind == ArgumentIssue::DuplicateField =>
+            {
+                DUPLICATE_ARGUMENT_INSTRUCTION
+            }
+            _ => RETRY_INSTRUCTION,
+        };
         Message::user(format!(
-            "第 {} 次回复校验失败，原因是{}。请只使用本次请求列出的工具。\n{RETRY_INSTRUCTION}",
+            "第 {} 次回复校验失败，原因是{}。请只使用本次请求列出的工具。\n{instruction}",
             self.attempt, self.reason
         ))
     }
@@ -51,6 +76,52 @@ impl Retry {
             "{}，正在重试 {}/{MAX_INVALID_RESPONSE_RETRIES}",
             self.reason, self.attempt
         )
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RetryLog {
+    path: PathBuf,
+    session_id: String,
+    turn: Option<usize>,
+}
+
+impl RetryLog {
+    pub fn new(session: &crate::session::Session) -> Self {
+        Self {
+            path: session.manager.data_dir().join("tool_retries.jsonl"),
+            session_id: session.id().to_owned(),
+            turn: session.active_turn_number(),
+        }
+    }
+
+    /// 只序列化白名单字段，不写入原始响应、错误链、请求参数或指纹。
+    async fn record(&self, retry: &Retry, worker: Option<u64>) {
+        let RetryKind::Arguments(error) = &retry.kind else {
+            return;
+        };
+        let mut row = serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339(),
+            "session_id": self.session_id,
+            "turn": self.turn,
+            "worker_id": worker,
+            "step": retry.step,
+            "retry": retry.attempt,
+            "retry_stream": !retry.non_streaming,
+            "error": error.diagnostic,
+        })
+        .to_string();
+        row.push('\n');
+        let path = self.path.clone();
+        // 日志目录只读或文件被占用时，不影响模型纠错。
+        let _ = tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(row.as_bytes())
+        })
+        .await;
     }
 }
 
@@ -95,8 +166,13 @@ impl ReactEngine {
         self.steps += 1;
         let (mut response, usage) = match result {
             Ok(pair) => pair,
+            Err(error) if error.downcast_ref::<ArgumentError>().is_some() => {
+                return Ok(self.retry_validation(policy, error));
+            }
             Err(error) => match incomplete_reason(&error) {
-                Some(reason) => return Ok(self.retry(policy, reason.into(), true)),
+                Some(reason) => {
+                    return Ok(self.retry(policy, reason.into(), RetryKind::Incomplete));
+                }
                 None => return Err(error),
             },
         };
@@ -113,7 +189,7 @@ impl ReactEngine {
         let actions = match parse_llm_response(&mut response, registry) {
             Ok(actions) => actions,
             // 只回传已校验的工具名、序号和预设原因，不能回传原始调用或底层错误链。
-            Err(error) => return Ok(self.retry(policy, error.to_string(), false)),
+            Err(error) => return Ok(self.retry_validation(policy, error)),
         };
         if let Policy::Main {
             sent, unclaimed, ..
@@ -130,7 +206,11 @@ impl ReactEngine {
             }
             // 流式正文只能补发后缀。
             if !response.content.starts_with(sent) {
-                return Ok(self.retry(policy, "流式正文与最终回复不一致".into(), false));
+                return Ok(self.retry(
+                    policy,
+                    "流式正文与最终回复不一致".into(),
+                    RetryKind::Invalid,
+                ));
             }
         }
         self.retry = None;
@@ -144,7 +224,15 @@ impl ReactEngine {
         Ok(Step::Actions(actions))
     }
 
-    fn retry(&mut self, policy: Policy<'_>, reason: String, incomplete: bool) -> Step {
+    fn retry_validation(&mut self, policy: Policy<'_>, error: anyhow::Error) -> Step {
+        let kind = error
+            .downcast_ref::<ArgumentError>()
+            .cloned()
+            .map_or(RetryKind::Invalid, RetryKind::Arguments);
+        self.retry(policy, error.to_string(), kind)
+    }
+
+    fn retry(&mut self, policy: Policy<'_>, reason: String, kind: RetryKind) -> Step {
         let previous = self.retry.take();
         if matches!(policy, Policy::Summary) {
             return Step::Failed(format!("最后一步未收到有效的总结正文，{reason}"));
@@ -155,19 +243,36 @@ impl ReactEngine {
             ));
         }
         let attempt = previous.as_ref().map_or(1, |r| r.attempt + 1);
+        // 首次 JSON 解析失败后已经请求普通响应。原样重发仍然失败时不再请求相同参数。
+        if let RetryKind::Arguments(current) = &kind
+            && current.diagnostic.kind != ArgumentIssue::InvalidParameters
+            && let Some(RetryKind::Arguments(last)) = previous.as_ref().map(|r| &r.kind)
+            && last.fingerprint == current.fingerprint
+        {
+            return Step::Failed(format!(
+                "{reason}。连续两次收到相同的无效工具参数，已停止重试。这两批操作均未执行。"
+            ));
+        }
         if attempt > MAX_INVALID_RESPONSE_RETRIES {
             return Step::Failed(format!(
                 "连续 {attempt} 次模型回复未通过校验，已停止重试。最后一次失败原因是{reason}。未执行这些回复中的操作。"
             ));
         }
+        let non_streaming = match &kind {
+            RetryKind::Arguments(error) => {
+                error.diagnostic.kind != ArgumentIssue::InvalidParameters
+            }
+            RetryKind::Incomplete => {
+                previous.is_some_and(|r| matches!(r.kind, RetryKind::Incomplete))
+            }
+            RetryKind::Invalid => false,
+        };
         self.retry = Some(Retry {
             attempt,
             reason,
-            incomplete: if incomplete {
-                previous.map_or(1, |r| r.incomplete + 1)
-            } else {
-                0
-            },
+            step: self.steps,
+            kind,
+            non_streaming,
         });
         Step::Retry
     }
@@ -185,6 +290,8 @@ pub(super) struct ModelRequest<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [Value],
     pub retry: Option<&'a Retry>,
+    pub retry_log: &'a RetryLog,
+    pub worker_id: Option<u64>,
     pub step_instruction: Option<&'a Message>,
 }
 
@@ -198,10 +305,12 @@ impl ModelRequest<'_> {
         let mut retries = 0;
         let streamed = AtomicBool::new(false);
         // 仅在允许调用工具时发送工具纠错提示，避免与最后一步的总结要求冲突。
-        let instruction = self
-            .retry
-            .filter(|_| !self.tools.is_empty())
-            .map(Retry::instruction);
+        let instruction = if let Some(retry) = self.retry.filter(|_| !self.tools.is_empty()) {
+            self.retry_log.record(retry, self.worker_id).await;
+            Some(retry.instruction())
+        } else {
+            None
+        };
         loop {
             let result = self
                 .backend
@@ -213,8 +322,7 @@ impl ModelRequest<'_> {
                         show_thinking,
                         retry_instruction: instruction.as_ref(),
                         step_instruction: self.step_instruction,
-                        // 连续两次未能解析完整回复时尝试一次普通响应，仍须经过整批校验。
-                        non_streaming: self.retry.is_some_and(|r| r.incomplete >= 2),
+                        non_streaming: self.retry.is_some_and(|r| r.non_streaming),
                     },
                     |part| {
                         streamed.store(true, Ordering::Relaxed);

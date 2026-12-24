@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Message, Reasoning, ThinkingDelta, ToolCall, ToolType, Usage, Utf8StreamDecoder};
+use crate::{agent::protocol::ArgumentError, types::ArgumentIssue};
 
 /// 回复不完整时不能把已显示的片段交给工具执行器。
 #[derive(Debug)]
@@ -122,15 +123,21 @@ impl PendingCall {
         Ok(())
     }
 
-    fn finish(self) -> Result<ToolCall> {
+    fn finish(self, call: usize) -> Result<ToolCall> {
         if self.id.is_empty() || self.kind.is_none() || self.name.trim().is_empty() {
             return Err(IncompleteResponse("工具调用缺少标识、类型或名称").into());
         }
         // 在整批交给执行器前校验外层 JSON，保留原文供业务层严格反序列化。
-        if !serde_json::from_str::<Value>(&self.arguments).is_ok_and(|args| args.is_object()) {
-            return Err(IncompleteResponse("工具参数不是完整的 JSON 对象").into());
-        }
-        Ok(ToolCall::new(self.id, self.name, self.arguments))
+        let kind = match serde_json::from_str::<Value>(&self.arguments) {
+            Ok(Value::Object(_)) => return Ok(ToolCall::new(self.id, self.name, self.arguments)),
+            Ok(_) => ArgumentIssue::NotObject,
+            Err(_) => ArgumentIssue::InvalidJson,
+        };
+        Err(
+            anyhow!(IncompleteResponse("工具参数不是完整的 JSON 对象")).context(
+                ArgumentError::new(call, &self.name, &self.arguments, kind, None),
+            ),
+        )
     }
 }
 
@@ -377,7 +384,7 @@ impl Stream {
             if index != message.tool_calls.len() || !ids.insert(call.id.clone()) {
                 return Err(IncompleteResponse("工具调用序号不连续或标识重复").into());
             }
-            message.tool_calls.push(call.finish()?);
+            message.tool_calls.push(call.finish(index + 1)?);
         }
         Ok((message, self.usage))
     }
@@ -729,6 +736,36 @@ mod tests {
             message.tool_calls[1].function.arguments,
             r#"{"pattern":"中文*.rs"}"#
         );
+    }
+
+    #[test]
+    fn valid_arguments_survive_every_stream_split_and_strict_validation() {
+        let command = r#"rg "中文" E:\GoldBot\src | Select-Object -First 15"#;
+        let args = json!({"command": command}).to_string();
+        let call = json!({"index":0,"id":"s","type":"function","function":{"name":"shell","arguments":args}});
+        let body =
+            json!({"choices":[{"message":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
+        let (plain, _) = message_reply(&body.to_string()).unwrap();
+        assert_eq!(plain.tool_calls[0].function.arguments, args);
+        // 逐个覆盖合法切点，包括空片段、转义符中间以及中文字符两侧。只解析，不运行命令。
+        for at in (0..=args.len()).filter(|i| args.is_char_boundary(*i)) {
+            let mut first = call.clone();
+            first["function"]["arguments"] = json!(&args[..at]);
+            let head = json!({"choices":[{"delta":{"tool_calls":[first]}}]});
+            let tail = json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":&args[at..]}}
+            ]},"finish_reason":"tool_calls"}]});
+            let (mut streamed, _) =
+                stream_reply(&format!("data: {head}\n\ndata: {tail}\n\n")).unwrap();
+            assert_eq!(
+                streamed.tool_calls[0].function.arguments,
+                plain.tool_calls[0].function.arguments
+            );
+            let actions = crate::agent::react::parse_llm_response(&mut streamed, None).unwrap();
+            assert!(
+                matches!(&actions[..], [crate::types::LlmAction::Shell { command: text }] if text == command)
+            );
+        }
     }
 
     #[test]

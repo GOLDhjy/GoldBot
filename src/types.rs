@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use serde_json::Value;
 
 use crate::agent::provider::LlmBackend;
@@ -9,6 +7,26 @@ use crate::agent::provider::LlmBackend;
 pub(crate) struct SessionSettings {
     pub mode: AssistMode,
     pub backend: LlmBackend,
+}
+
+/// 仅保留参数解析失败的位置和已声明的名称，不保存原始调用或比较用的指纹。
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct ArgumentDiagnostic {
+    pub call: usize,
+    pub kind: ArgumentIssue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ArgumentIssue {
+    InvalidJson,
+    NotObject,
+    DuplicateField,
+    InvalidParameters,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -24,43 +42,6 @@ pub enum TodoStatus {
 pub struct TodoItem {
     pub label: String,
     pub status: TodoStatus,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct QueuedInput {
-    pub(crate) text: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct InputQueue {
-    items: VecDeque<QueuedInput>,
-}
-
-impl InputQueue {
-    pub(crate) fn push(&mut self, text: String) -> usize {
-        self.items.push_back(QueuedInput { text });
-        self.items.len()
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<QueuedInput> {
-        self.items.pop_front()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub(crate) fn labels(&self) -> Vec<String> {
-        self.items.iter().map(|item| item.text.clone()).collect()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -176,6 +157,7 @@ pub(crate) enum AgentEvent {
     /// 核心产生的可回放事件，实时交付与重新加载使用同一份数据。
     History(crate::session::HistoryEvent),
     TaskStarted,
+    QueueChanged(Vec<String>),
     Stopped,
     Status(String),
     Notice(String),
@@ -241,6 +223,12 @@ pub(crate) enum AgentEvent {
         summary: String,
         messages_dropped: usize,
     },
+}
+
+pub(crate) enum CommandReply {
+    Run,
+    Skip,
+    Revise(String),
 }
 
 #[derive(Debug, Clone)]
@@ -442,7 +430,7 @@ impl LlmAction {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssistMode, InputQueue};
+    use super::AssistMode;
 
     #[test]
     fn assist_mode_default_is_yolo() {
@@ -471,33 +459,5 @@ mod tests {
         assert_eq!(AssistMode::parse_llm_name("yolo"), Some(AssistMode::Yolo));
         assert_eq!(AssistMode::parse_llm_name("plan"), Some(AssistMode::Plan));
         assert_eq!(AssistMode::parse_llm_name("unknown"), None);
-    }
-
-    #[test]
-    fn input_queue_preserves_fifo_order() {
-        let mut queue = InputQueue::default();
-        queue.push("first".to_string());
-        queue.push("second".to_string());
-
-        assert_eq!(queue.pop().map(|item| item.text), Some("first".to_string()));
-        assert_eq!(
-            queue.pop().map(|item| item.text),
-            Some("second".to_string())
-        );
-        assert!(queue.pop().is_none());
-    }
-
-    #[test]
-    fn input_queue_labels_reflect_pending_items() {
-        let mut queue = InputQueue::default();
-        queue.push("alpha".to_string());
-        queue.push("beta".to_string());
-
-        assert_eq!(
-            queue.labels(),
-            vec!["alpha".to_string(), "beta".to_string()]
-        );
-        assert_eq!(queue.len(), 2);
-        assert!(!queue.is_empty());
     }
 }

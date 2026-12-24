@@ -33,6 +33,8 @@ mod filesystem;
 mod lifecycle;
 #[path = "acp/mcp.rs"]
 mod mcp;
+#[path = "acp/parity.rs"]
+mod parity;
 #[path = "acp/permissions.rs"]
 mod permissions;
 #[path = "acp/session.rs"]

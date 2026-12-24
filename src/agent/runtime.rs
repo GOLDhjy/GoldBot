@@ -3,9 +3,9 @@ use std::collections::VecDeque;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::executor::{
-    LlmWorkerEvent, interrupt_active_llm_loop, maybe_spawn_llm_worker, poll_shell_exec_result,
-    poll_subagents, poll_terminal_edit, process_llm_result, report_context_budget,
-    shutdown_background_work,
+    LlmWorkerEvent, interrupt_active_llm_loop, poll_shell_exec_result, poll_subagents,
+    poll_terminal_edit, process_llm_result, report_context_budget, shutdown_background_work,
+    spawn_llm_worker,
 };
 use crate::{
     agent::{approval::Reviewer, events::EventSink, state::AgentState},
@@ -64,9 +64,7 @@ impl AgentState {
                 self.previous_effort = None;
                 self.engine.meter.scale = 1.0;
                 self.engine.meter.recent = 0;
-                if !self.external {
-                    self.refresh_model_tools();
-                }
+                self.refresh_model_tools();
                 report_context_budget(self, out);
             }
         }
@@ -100,7 +98,14 @@ where
     H::Error: Send,
 {
     fn on_event(&mut self, state: &AgentState, event: AgentEvent) {
-        if matches!(event, AgentEvent::History(_)) {
+        if matches!(
+            event,
+            AgentEvent::History(
+                session::HistoryEvent::Compaction { .. }
+                    | session::HistoryEvent::Worker { .. }
+                    | session::HistoryEvent::WorkerDetail { .. }
+            )
+        ) {
             if let Err(error) = self.host.present_event(event) {
                 state.turn_cancel.cancel();
                 self.error.get_or_insert(error);
@@ -130,7 +135,7 @@ impl AgentRuntime {
     where
         H::Error: Send,
     {
-        if !state.external {
+        if !state.profile.is_hosted() {
             return Err(session::SessionError::Invalid("异步轮次要求使用外部宿主").into());
         }
         let mut events = VecDeque::new();
@@ -151,32 +156,21 @@ impl AgentRuntime {
     where
         H::Error: Send,
     {
-        let mut result = tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = cancelled => Ok(TurnStatus::Cancelled),
             result = self.drive(state, &mut events, host, http) => result,
         };
         let status = result.as_ref().copied().unwrap_or(TurnStatus::Failed);
-        let mut output = HostOutput {
-            host,
-            pending: &mut events,
-            error: None,
-        };
-        self.settle_turn(state, &mut output, status).await;
-        if let Some(reason) = status.interruption() {
-            match state.session.interrupt_tools(reason) {
-                Ok(updates) => {
-                    for update in updates {
-                        output.on_event(state, AgentEvent::History(update));
-                    }
-                }
-                Err(error) => result = Err(error.into()),
+        // 丢弃中断前尚未展示的预览。即使宿主断开，也先回收任务并提交中断回执。
+        events.clear();
+        self.settle_turn(state, &mut events, status).await;
+        state.finish_turn(&mut events, status)?;
+        for event in events {
+            if matches!(event, AgentEvent::History(_)) {
+                host.present_event(event)?;
             }
         }
-        if let Some(error) = output.error {
-            result = Err(error);
-        }
-        state.finish_turn(status)?;
         result
     }
 
@@ -227,32 +221,20 @@ impl AgentRuntime {
                         Self::deliver(state, host, session::HistoryEvent::assistant(text))?
                     }
                     AgentEvent::Plan(plan) => Self::deliver(state, host, plan)?,
-                    AgentEvent::ToolResult(mut result) => {
-                        const MAX_OUTPUT: usize = 12_000;
-                        if result.output.len() > MAX_OUTPUT {
-                            result
-                                .output
-                                .truncate(result.output.floor_char_boundary(MAX_OUTPUT));
-                            result.output.push_str("\n…（输出已截断）");
-                        }
-                        let update = state.session.tool_result(&result)?;
-                        host.present_event(AgentEvent::History(update))?;
-                    }
                     event => host.present_event(event)?,
                 }
             }
             if self.review_tools(state, events, host).await? {
                 continue;
             }
-            if state.needs_agent_executor && state.engine.steps >= MAX_TURN_REQUESTS {
-                return Ok(TurnStatus::LimitReached);
-            }
             let mut output = HostOutput {
                 host,
                 pending: events,
                 error: None,
             };
-            self.advance(state, &mut output, http).await;
+            if let Some(status) = self.advance(state, &mut output, http).await {
+                return Ok(status);
+            }
             if let Some(error) = output.error {
                 return Err(error);
             }
@@ -296,12 +278,12 @@ impl AgentRuntime {
                     if let Some(run) = &mut app.client_run {
                         run.sent.push_str(&delta);
                         app.emit(out, AgentEvent::TextDelta(delta));
-                    } else if !app.external && !app.show_thinking && app.llm_calling {
+                    } else if !app.profile.is_hosted() && !app.show_thinking && app.llm_calling {
                         app.emit(out, AgentEvent::LocalPreview(delta));
                     }
                 }
                 LlmWorkerEvent::ThinkingDelta(chunk) => {
-                    if !app.external
+                    if !app.profile.is_hosted()
                         && app.show_thinking
                         && app.client_run.is_none()
                         && app.llm_calling
@@ -325,15 +307,39 @@ impl AgentRuntime {
         poll_subagents(app, out);
     }
 
+    /// 两种驱动在同一位置检查预算。最后一批工具必须全部收齐后才允许收尾。
     pub(crate) async fn advance(
         &mut self,
         app: &mut AgentState,
         out: &mut dyn EventSink,
         http: &reqwest::Client,
-    ) {
-        if let Some(handle) = maybe_spawn_llm_worker(app, out, &self.tx, http).await {
-            self.worker = Some(handle);
+    ) -> Option<TurnStatus> {
+        app.process_pending_operations(out).await;
+        if !app.running
+            || !app.needs_agent_executor
+            || !app.pending_edits.as_slice().is_empty()
+            || app.pending_confirm.is_some()
+            || app.pending_mcp.is_some()
+            || app.llm_calling
+            || app.shell_task_running
+            || app.subagents.blocking()
+        {
+            return None;
         }
+        if app.engine.steps >= MAX_TURN_REQUESTS {
+            let status = TurnStatus::LimitReached;
+            super::executor::stop_progress(app, out);
+            if !app.profile.is_hosted() {
+                app.finish_polled_turn(out, status, None);
+                app.emit(
+                    out,
+                    AgentEvent::Failed(status.interruption().unwrap().into()),
+                );
+            }
+            return Some(status);
+        }
+        self.worker = Some(spawn_llm_worker(app, out, &self.tx, http).await);
+        None
     }
 
     /// 宿主先送出已有事件，再恢复工具分派。命中授权记忆也要让取消和模式变更有机会生效。
@@ -407,8 +413,228 @@ impl Drop for AgentRuntime {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
-    use crate::agent::provider::{Message, ToolCall};
+    use crate::agent::{
+        executor::{ShellExecResult, emit_tool_result_event, handle_shell_exec_result},
+        profile::HostProfile,
+        provider::{Message, ToolCall},
+    };
+    use crate::session::{HistoryEvent, SessionManager};
+
+    // 模拟模型已收到输入，不需要密钥或网络。每个用例独立持有真实的会话文件和写锁。
+    fn polled_turn() -> AgentState {
+        let root = std::env::temp_dir().join(format!("goldbot-turn-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let session = SessionManager::new(root.clone())
+            .create(root, SessionSettings::defaults())
+            .unwrap();
+        let mut state =
+            AgentState::for_session(session, Default::default(), HostProfile::default()).unwrap();
+        state.turn_cancel = state
+            .session
+            .begin_edit(vec![HistoryEvent::user("检查")])
+            .unwrap();
+        state.messages.push(Message::user("检查"));
+        state.running = true;
+        state
+    }
+
+    #[test]
+    fn committed_answer_keeps_followups_in_order_until_the_next_turn() {
+        let mut app = polled_turn();
+        let mut events = VecDeque::new();
+        assert_eq!(
+            app.enqueue_message(&mut events, "第一条".into()).unwrap(),
+            1
+        );
+        assert_eq!(
+            app.enqueue_message(&mut events, "第二条".into()).unwrap(),
+            2
+        );
+        assert!(
+            matches!(events.back(), Some(AgentEvent::QueueChanged(labels)) if labels == &["第一条", "第二条"])
+        );
+        process_llm_result(
+            &mut app,
+            &mut events,
+            Ok((Message::assistant("本轮完成"), Default::default())),
+        );
+        assert!(
+            matches!(events.back(), Some(AgentEvent::Final { summary }) if summary == "本轮完成")
+        );
+        assert!(!app.session.is_active() && app.running && !app.needs_agent_executor);
+        assert_eq!(
+            app.session.history().unwrap()[0].status,
+            TurnStatus::Completed
+        );
+        assert_eq!(app.message_queue, ["第一条", "第二条"]);
+        fs::remove_dir_all(&app.workspace).unwrap();
+    }
+
+    #[test]
+    fn queued_text_cannot_answer_a_later_question() {
+        let mut app = polled_turn();
+        let mut events = VecDeque::new();
+        app.enqueue_message(&mut events, "未发送的追问".into())
+            .unwrap();
+        let mut call = Message::assistant("");
+        call.tool_calls.push(ToolCall::new(
+            "ask",
+            "question",
+            r#"{"text":"继续吗？","options":["是","否"]}"#,
+        ));
+        process_llm_result(&mut app, &mut events, Ok((call, Default::default())));
+        assert!(app.pending_question.is_some() && app.message_queue.is_empty());
+        assert!(events.iter().any(|event| matches!(event,
+            AgentEvent::Notice(text) if text.contains("未发送的追问"))));
+        let history = app.session.history().unwrap();
+        assert_eq!(history[0].status, TurnStatus::WaitingForAnswer);
+        assert!(
+            !serde_json::to_string(&history)
+                .unwrap()
+                .contains("未发送的追问")
+        );
+        fs::remove_dir_all(&app.workspace).unwrap();
+    }
+
+    #[test]
+    fn hosted_turns_require_the_driver_even_for_followups() {
+        let mut app = polled_turn();
+        app.profile = HostProfile::hosted("", "");
+        let mut events = VecDeque::new();
+        assert!(app.enqueue_message(&mut events, "排队".into()).is_err());
+        assert!(app.submit_interjection(&mut events, "插话").is_err());
+        app.finish_turn(&mut events, TurnStatus::Completed).unwrap();
+        assert!(app.submit_interjection(&mut events, "另开一轮").is_err());
+        assert!(!app.session.is_active() && app.message_queue.is_empty());
+        fs::remove_dir_all(&app.workspace).unwrap();
+    }
+
+    #[test]
+    fn failed_save_never_publishes_success_or_starts_the_queue() {
+        let mut app = polled_turn();
+        let mut events = VecDeque::new();
+        app.enqueue_message(&mut events, "未发送的追问".into())
+            .unwrap();
+        // 改动已取得租约时读到的版本，模拟提交时存储返回冲突。
+        let file = app
+            .workspace
+            .join("sessions")
+            .join(format!("{}.json", app.session.id()));
+        let original = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{original} ")).unwrap();
+        process_llm_result(
+            &mut app,
+            &mut events,
+            Ok((Message::assistant("未保存的答案"), Default::default())),
+        );
+        assert!(!app.running && !app.needs_agent_executor && app.final_summary.is_none());
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Final { .. })));
+        for expected in ["未保存的答案", "会话操作失败", "未发送的追问"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::Notice(text) if text.contains(expected)))
+            );
+        }
+        assert!(app.message_queue.is_empty() && !app.session.is_active());
+        assert!(app.session.history().unwrap().is_empty());
+        assert_eq!(app.messages.len(), 1);
+        fs::remove_dir_all(&app.workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn limit_returns_all_unsent_followups_without_recording_them() {
+        let mut app = polled_turn();
+        let mut events = VecDeque::new();
+        for text in ["追问一", "追问二"] {
+            app.enqueue_message(&mut events, text.into()).unwrap();
+        }
+        app.engine.steps = MAX_TURN_REQUESTS;
+        app.needs_agent_executor = true;
+        let status = AgentRuntime::new()
+            .advance(&mut app, &mut events, &reqwest::Client::new())
+            .await;
+        assert_eq!(status, Some(TurnStatus::LimitReached));
+        assert!(app.message_queue.is_empty() && !app.running && !app.needs_agent_executor);
+        let notices: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            ["未发送的补充信息：追问一", "未发送的补充信息：追问二"]
+        );
+        let history = app.session.history().unwrap();
+        assert_eq!(history[0].status, TurnStatus::LimitReached);
+        assert!(!serde_json::to_string(&history).unwrap().contains("追问"));
+        fs::remove_dir_all(&app.workspace).unwrap();
+    }
+
+    #[test]
+    fn interrupted_verification_does_not_consume_the_next_shell_result() {
+        use crate::agent::verification::Verification;
+        let mut app = polled_turn();
+        let mut events = VecDeque::new();
+        let mut runtime = AgentRuntime::new();
+        fs::create_dir(app.workspace.join(".goldbot")).unwrap();
+        fs::write(
+            app.workspace.join(".goldbot/verify.toml"),
+            "commands = ['cargo check']",
+        )
+        .unwrap();
+        app.verification = Verification::new(&app.workspace);
+        app.verification.record_paths(vec!["lib.rs".into()]);
+        process_llm_result(
+            &mut app,
+            &mut events,
+            Ok((Message::assistant("草稿"), Default::default())),
+        );
+        assert_eq!(app.pending_confirm.take().as_deref(), Some("cargo check"));
+        let (tx, rx) = mpsc::unbounded_channel();
+        app.shell_exec_rx = Some(rx);
+        app.shell_task_running = true;
+        app.enqueue_message(&mut events, "旧任务的追问".into())
+            .unwrap();
+        app.request_cancel();
+        runtime.poll(&mut app, &mut events);
+        assert!(app.session.is_active());
+        tx.send(ShellExecResult::Command {
+            result: Err("已中断".into()),
+        })
+        .unwrap();
+        runtime.poll(&mut app, &mut events);
+        assert!(!app.session.is_active() && !app.verification.is_running());
+        assert!(app.message_queue.is_empty());
+
+        app.turn_cancel = app.session.begin_edit(Vec::new()).unwrap();
+        app.submit_interjection(&mut events, "继续").unwrap();
+        let mut call = Message::assistant("");
+        call.tool_calls.push(ToolCall::new(
+            "ordinary",
+            "shell",
+            r#"{"command":"echo ok"}"#,
+        ));
+        app.messages.push(call);
+        app.needs_agent_executor = false;
+        handle_shell_exec_result(
+            &mut app,
+            &mut events,
+            ShellExecResult::Command {
+                result: Err("普通命令的回执".into()),
+            },
+        );
+        let receipt = app.messages.last().unwrap();
+        assert_eq!(receipt.tool_call_id.as_deref(), Some("ordinary"));
+        assert!(receipt.content.contains("普通命令的回执") && app.needs_agent_executor);
+        app.finish_turn(&mut events, TurnStatus::Completed).unwrap();
+        fs::remove_dir_all(&app.workspace).unwrap();
+    }
 
     #[derive(Default)]
     struct RecordingHost(Vec<session::HistoryEvent>);
@@ -438,6 +664,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn image_instructions_follow_the_input_channel_and_selected_model() {
+        let root = std::env::temp_dir().join(format!("goldbot-images-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let manager = session::SessionManager::new(root.clone());
+        for profile in [
+            HostProfile::local("local-images", "local-text"),
+            HostProfile::hosted("host-images", "host-text"),
+            HostProfile::headless("text-only"),
+        ] {
+            let session = manager
+                .draft(root.clone(), SessionSettings::defaults())
+                .unwrap();
+            let mut app = AgentState::for_session(session, Default::default(), profile).unwrap();
+            for model in ["deepseek-flash", "deepseek-v4-pro"] {
+                app.change_settings(&mut VecDeque::new(), |settings| {
+                    settings.backend =
+                        crate::agent::provider::LlmBackend::from_label("DeepSeek", model).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+                let prompt = &app.messages[0].content;
+                let images = app.backend.supports_images();
+                let hint = profile.image_hint(images);
+                assert!(prompt.contains(hint));
+                if !profile.is_headless() {
+                    assert!(!prompt.contains(profile.image_hint(!images)));
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn standalone_host_gets_the_same_turn_as_replay_without_a_frontend() {
         use session::HistoryEvent;
@@ -454,7 +713,8 @@ mod tests {
             )
             .unwrap();
         let mut state =
-            AgentState::for_session(session, Vec::new(), Default::default(), true).unwrap();
+            AgentState::for_session(session, Default::default(), HostProfile::hosted("", ""))
+                .unwrap();
         // 模拟模型已收到请求，无需真实凭证或网络连接。
         state.turn_cancel = state
             .session
@@ -473,9 +733,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let events = VecDeque::from([AgentEvent::ToolResult(crate::types::ToolResult::new(
-            -1, rejection,
-        ))]);
+        let mut events = VecDeque::new();
+        emit_tool_result_event(&mut state, &mut events, -1, rejection);
         runtime
             .tx
             .try_send(LlmWorkerEvent::Delta("答".into()))

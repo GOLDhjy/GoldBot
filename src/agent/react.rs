@@ -1,7 +1,8 @@
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 
 use super::{
+    profile::ExecutionPolicy,
     protocol,
     provider::{Message, Role, ToolCall},
 };
@@ -11,14 +12,13 @@ use crate::types::{AgentAction, LlmAction};
 mod prompt;
 
 pub(crate) use prompt::{
-    build_client_context, build_client_system_prompt, find_nearest_agents_md, session_context,
+    build_system_prompt, build_workspace_context, find_nearest_agents_md, session_context,
     sync_worker_access, worker_prompt,
 };
-pub use prompt::{build_system_prompt, build_workspace_context};
 
 /// 内置工具与 MCP 工具走同一个原生接口。保留 MCP 的嵌套参数和必填项。
-pub(crate) fn model_tools(client: bool, registry: &McpRegistry) -> Vec<Value> {
-    let mut tools = protocol::tools(client, false);
+pub(crate) fn model_tools(policy: ExecutionPolicy, registry: &McpRegistry) -> Vec<Value> {
+    let mut tools = protocol::tools(policy);
     for tool in registry.model_tools() {
         let access = if tool.destructive_hint == Some(true) {
             "potentially destructive"
@@ -95,8 +95,7 @@ pub(super) fn parse_llm_response(
     let mut actions = Vec::with_capacity(response.tool_calls.len());
     for (i, call) in response.tool_calls.iter_mut().enumerate() {
         let function = &mut call.function;
-        let action = protocol::parse_call(&function.name, &function.arguments)
-            .map_err(|error| anyhow!("第 {} 个调用校验失败，{error}", i + 1))?;
+        let action = protocol::parse_call(i + 1, &function.name, &function.arguments)?;
         if matches!(action, LlmAction::CreateMcp { .. }) {
             // 只在执行动作中保留配置，避免环境变量、命令行密钥进入历史和后续请求。
             function.arguments = "{}".into();

@@ -163,17 +163,23 @@ pub(crate) fn expand(commands: &[Command], text: &str) -> Option<String> {
     (!expanded.trim().is_empty()).then_some(expanded)
 }
 
+pub(crate) fn command_count(user_commands: &[Command]) -> usize {
+    BUILTIN_COMMANDS.len() + user_commands.len()
+}
+
 /// 返回内置命令 + 用户自定义命令的完整列表（内置命令优先）。
 pub fn all_commands(user_commands: &[Command]) -> Vec<Command> {
-    let mut out: Vec<Command> = BUILTIN_COMMANDS
-        .iter()
-        .map(|&(variant, name, desc)| Command {
-            name: name.to_string(),
-            description: desc.to_string(),
-            argument_hint: None,
-            action: CommandAction::Builtin(variant),
-        })
-        .collect();
+    let mut out = Vec::with_capacity(command_count(user_commands));
+    out.extend(
+        BUILTIN_COMMANDS
+            .iter()
+            .map(|&(variant, name, desc)| Command {
+                name: name.to_string(),
+                description: desc.to_string(),
+                argument_hint: None,
+                action: CommandAction::Builtin(variant),
+            }),
+    );
     out.extend_from_slice(user_commands);
     out
 }

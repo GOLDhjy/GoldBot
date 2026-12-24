@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::{sync::watch, task::JoinSet};
 
+use crate::agent::profile::ExecutionPolicy;
 use crate::session::TurnCancel;
 use crate::tools::{
     AdditionalDirectories,
@@ -21,8 +22,8 @@ const MAX_PARALLEL_READS: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
     Main,
-    ClientRead,
-    Worker { read_only: bool },
+    Workspace,
+    Worker(ExecutionPolicy),
 }
 
 pub(super) enum Tool<'a> {
@@ -60,8 +61,14 @@ pub(super) fn prepare<'a>(
     action: &'a LlmAction,
 ) -> Result<Tool<'a>> {
     let restricted = settings.mode == AssistMode::Plan
-        || matches!(scope, Scope::ClientRead | Scope::Worker { read_only: true });
-    if restricted && matches!(scope, Scope::Worker { .. }) {
+        || match scope {
+            Scope::Main => false,
+            Scope::Workspace => true,
+            Scope::Worker(policy) => policy.restrict_files || policy.worker_read_only,
+        };
+    if let Scope::Worker(policy) = scope
+        && policy.worker_read_only_in(settings.mode)
+    {
         ensure!(
             matches!(
                 action,
@@ -126,7 +133,7 @@ pub(super) fn prepare<'a>(
         LlmAction::WebSearch { query } => Tool::Web(query),
         LlmAction::Shell { command } => {
             let (risk, _) = assess_command(command);
-            if scope != Scope::Main {
+            if matches!(scope, Scope::Worker(_)) {
                 ensure!(
                     risk == RiskLevel::Safe
                         || (risk == RiskLevel::Confirm && settings.mode == AssistMode::Yolo),
@@ -135,7 +142,7 @@ pub(super) fn prepare<'a>(
             }
             Tool::Shell { command, risk }
         }
-        _ if scope == Scope::Main => Tool::MainOnly,
+        _ if !matches!(scope, Scope::Worker(_)) => Tool::MainOnly,
         _ => bail!("子代理不支持该工具"),
     })
 }
@@ -457,6 +464,39 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn workspace_limits_paths_without_taking_away_main_tools() {
+        let root = std::env::temp_dir().join(format!("goldbot-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let cwd = root.join("work").canonicalize().unwrap();
+        let dirs = AdditionalDirectories::default();
+        let settings = SessionSettings::defaults();
+        let allowed =
+            |scope, action: LlmAction| prepare(&cwd, &dirs, &settings, scope, &action).is_ok();
+        let write = |path: &str| LlmAction::WriteFile {
+            path: path.into(),
+            content: "data".into(),
+        };
+        let writable_worker = Scope::Worker(ExecutionPolicy {
+            restrict_files: true,
+            ..ExecutionPolicy::LOCAL
+        });
+        for scope in [Scope::Workspace, writable_worker] {
+            assert!(allowed(scope, write("inside.txt")));
+            assert!(!allowed(scope, write("../outside.txt")));
+        }
+        assert!(!allowed(
+            Scope::Worker(ExecutionPolicy::HOSTED),
+            write("inside.txt")
+        ));
+        let plan = || LlmAction::Plan {
+            content: "步骤".into(),
+        };
+        assert!(allowed(Scope::Workspace, plan()));
+        assert!(!allowed(writable_worker, plan()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn reads_overlap_but_keep_order_and_stop_scheduling_on_cancel() {
         let cancel = TurnCancel::default();
@@ -466,7 +506,7 @@ mod tests {
                 .unwrap(),
             additional_directories: AdditionalDirectories::default(),
             settings: watch::channel(SessionSettings::defaults()).1,
-            scope: Scope::Worker { read_only: true },
+            scope: Scope::Worker(ExecutionPolicy::HOSTED),
             cancel: cancel.clone(),
         };
         let reads = (1..=MAX_PARALLEL_READS + 2)

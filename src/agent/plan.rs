@@ -5,7 +5,7 @@ Plan mode is enabled. Understand the requirements and inspect relevant code befo
 - For complex tasks call plan with a complete step-by-step plan, then ask for confirmation with question.
 - If the user confirms the plan content only, reply with the full plan verbatim.
 - Only read files inside the workspace. Do not run commands, write files or invoke external tools.
-- To start execution, ask the user to switch to Agent mode with Shift+Tab. Do not change permissions yourself.
+- To start execution, ask the user to switch to Agent mode. Do not change permissions yourself.
 - For work with multiple steps, call todo at the start with one running step and the rest pending.
   Update the whole list after each step. Mark completed steps done and the next step running.
   Mark all finished steps done before sending the final answer.";

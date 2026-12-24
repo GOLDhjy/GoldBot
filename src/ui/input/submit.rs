@@ -1,5 +1,7 @@
 use crossterm::style::Stylize;
 
+use crate::agent::{executor::run_blocking_compat, provider::IMAGE_LABEL};
+use crate::session::{HistoryEvent, TurnInput};
 use crate::types::AgentEvent;
 use crate::ui::format::emit_live_event;
 use crate::ui::screen::Screen;
@@ -7,7 +9,7 @@ use crate::{App, PasteChunk, session};
 
 use super::{
     modes::begin_confirm_note_mode,
-    pickers::{cancel_command_mode, exact_template},
+    pickers::{attach_files_to_task, cancel_at_file_mode, cancel_command_mode, exact_template},
 };
 
 pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer: String) {
@@ -15,6 +17,10 @@ pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer:
         app.report_session_error(screen, &error);
         return;
     }
+    show_answer(app, screen, answer);
+}
+
+fn show_answer(app: &mut App, screen: &mut Screen, answer: String) {
     app.answering_question = false;
     let ev = AgentEvent::Thinking {
         text: format!("用户回答：{answer}"),
@@ -25,33 +31,17 @@ pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer:
     screen.refresh();
 }
 
-pub(super) fn submit_user_input(app: &mut App, screen: &mut Screen, task: String) {
-    if let Err(e) = try_submit_user_input(app, screen, task) {
+pub(super) fn submit_user_input(app: &mut App, screen: &mut Screen) {
+    if let Err(e) = try_submit_user_input(app, screen) {
         let message = format!("无法提交任务，{e}").red();
         screen.emit(&[format!("  {message}")]);
     }
 }
 
-pub(super) fn should_interrupt_llm_chat_loop(app: &App) -> bool {
-    app.running
-        && (app.llm_calling
-            || app.needs_agent_executor
-            || app.shell_task_running
-            || app.subagents.busy())
-        && app.pending_confirm.is_none()
-        && app.pending_mcp.is_none()
-        && app.pending_question.is_none()
-        && !app.pending_confirm_note
-}
-
 pub(super) fn interrupt_llm_chat_loop(app: &mut App, screen: &mut Screen) {
     let canceling_shell = app.shell_task_running && !app.web_search_pending;
-    app.turn_cancel.cancel();
-    app.interrupt_llm_loop_requested = true;
+    app.request_cancel();
     app.interjection_mode = true;
-    app.running = false;
-    app.needs_agent_executor = false;
-    app.llm_calling = false;
     screen.clear_preview();
     screen.input_focused = true;
     screen.status = if canceling_shell {
@@ -73,16 +63,72 @@ pub(super) fn interrupt_llm_chat_loop(app: &mut App, screen: &mut Screen) {
     screen.refresh();
 }
 
-fn try_submit_user_input(app: &mut App, screen: &mut Screen, task: String) -> session::Result<()> {
-    if app.interjection_mode {
-        app.submit_interjection(screen, &task)?;
-        app.interjection_mode = false;
+/// 先按真实附件位置切分，再展开各段粘贴文本。正文里的同名标记没有特殊含义。
+fn input_events(app: &App, screen: &Screen) -> Vec<HistoryEvent> {
+    let mut events = Vec::new();
+    let mut start = 0;
+    for (offset, image) in &screen.input_images {
+        let text = expand_input_text(app, &screen.input[start..*offset]);
+        let text = if start == 0 { text.trim_start() } else { &text };
+        if !text.is_empty() {
+            events.push(HistoryEvent::user(text));
+        }
+        events.push(HistoryEvent::Image {
+            image: image.clone(),
+            extra: Default::default(),
+        });
+        start = offset + IMAGE_LABEL.len();
+    }
+    let tail = expand_input_text(app, &screen.input[start..]);
+    let tail = if start == 0 {
+        tail.trim()
+    } else {
+        tail.trim_end()
+    };
+    if !tail.is_empty() || (start > 0 && !app.at_file.chunks.is_empty()) {
+        events.push(HistoryEvent::user(attach_files_to_task(
+            &app.at_file.chunks,
+            tail,
+        )));
+    }
+    events
+}
+
+fn try_submit_user_input(app: &mut App, screen: &mut Screen) -> session::Result<()> {
+    let events = input_events(app, screen);
+    if events.is_empty() {
         return Ok(());
     }
+    let answer = app.answering_question.then(|| {
+        events
+            .iter()
+            .filter_map(HistoryEvent::user_text)
+            .collect::<String>()
+    });
+    if app.interjection_mode {
+        let [HistoryEvent::User { text }] = events.as_slice() else {
+            return Err(session::SessionError::Invalid("插话只接收文字"));
+        };
+        app.submit_interjection(screen, text)?;
+        app.interjection_mode = false;
+    } else {
+        let input = if screen.input_images.is_empty() {
+            TurnInput::new(events)?
+        } else {
+            run_blocking_compat(|| TurnInput::new(events))?
+        };
+        app.submit_turn(screen, input)?;
+    }
 
-    app.submit_text(screen, task)?;
-    app.answering_question = false;
+    // 校验和会话提交成功后再清空，失败时允许用户继续编辑原草稿。
+    cancel_at_file_mode(app, screen);
+    clear_input_buffer(app, screen);
     app.pending_confirm_note = false;
+    if let Some(answer) = answer {
+        show_answer(app, screen, answer);
+    } else {
+        screen.refresh();
+    }
     Ok(())
 }
 
@@ -178,8 +224,7 @@ pub(super) fn expand_input_text(app: &App, input: &str) -> String {
 
 pub(super) fn clear_input_buffer(app: &mut App, screen: &mut Screen) {
     cancel_command_mode(app, screen);
-    screen.input.clear();
-    screen.input_cursor = 0;
+    screen.clear_input();
     app.paste_chunks.clear();
     app.at_file.chunks.clear();
 }
@@ -194,16 +239,8 @@ pub(super) fn pop_input_at_cursor(app: &mut App, screen: &mut Screen) {
     for (idx, chunk) in app.paste_chunks.iter().enumerate().rev() {
         if before.ends_with(&chunk.placeholder) {
             let ph_len = chunk.placeholder.len();
-            let start = screen.input_cursor - ph_len;
-            screen.input.drain(start..screen.input_cursor);
-            screen.input_cursor = start;
+            remove_placeholder(screen, ph_len);
             app.paste_chunks.remove(idx);
-            if screen.input_cursor > 0
-                && screen.input.as_bytes().get(screen.input_cursor - 1) == Some(&b' ')
-            {
-                screen.input_cursor -= 1;
-                screen.input.remove(screen.input_cursor);
-            }
             return;
         }
     }
@@ -211,16 +248,8 @@ pub(super) fn pop_input_at_cursor(app: &mut App, screen: &mut Screen) {
     for (idx, chunk) in app.at_file.chunks.iter().enumerate().rev() {
         if before.ends_with(&chunk.placeholder) {
             let ph_len = chunk.placeholder.len();
-            let start = screen.input_cursor - ph_len;
-            screen.input.drain(start..screen.input_cursor);
-            screen.input_cursor = start;
+            remove_placeholder(screen, ph_len);
             app.at_file.chunks.remove(idx);
-            if screen.input_cursor > 0
-                && screen.input.as_bytes().get(screen.input_cursor - 1) == Some(&b' ')
-            {
-                screen.input_cursor -= 1;
-                screen.input.remove(screen.input_cursor);
-            }
             return;
         }
     }
@@ -228,17 +257,88 @@ pub(super) fn pop_input_at_cursor(app: &mut App, screen: &mut Screen) {
     screen.delete_char_before_cursor();
 }
 
+fn remove_placeholder(screen: &mut Screen, len: usize) {
+    let mut start = screen.input_cursor - len;
+    if screen.input[..start].ends_with(' ') {
+        start -= 1;
+    }
+    screen.replace_input(start..screen.input_cursor, "");
+}
+
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
-    use crate::ui::input::handle_key;
+    use crate::agent::provider::ImageInput;
+    use crate::ui::input::{clipboard::attach_image, handle_key};
 
     fn type_text(app: &mut App, screen: &mut Screen, text: &str) {
         for c in text.chars() {
             handle_key(app, screen, KeyCode::Char(c), KeyModifiers::NONE);
         }
+    }
+
+    #[test]
+    fn image_markers_follow_cursor_edits_and_literal_text_is_never_an_attachment() {
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().unwrap();
+        let first = ImageInput::from_rgba(1, 1, &[200, 0, 0, 255]).unwrap();
+        let second = ImageInput::from_rgba(1, 1, &[0, 0, 200, 255]).unwrap();
+        attach_image(&mut screen, second.clone()).unwrap();
+        screen.cursor_left();
+        assert_eq!(screen.input_cursor, 0);
+        type_text(&mut app, &mut screen, "文字[图片]");
+        attach_image(&mut screen, first.clone()).unwrap();
+        handle_paste(&mut app, &mut screen, "段落\n[图片]");
+        screen.cursor_right();
+        assert_eq!(screen.input_cursor, screen.input.len());
+        type_text(&mut app, &mut screen, "对比");
+        let turn = TurnInput::new(input_events(&app, &screen)).unwrap();
+        let (events, message) = turn.into_parts();
+        assert_eq!(message.content, "文字[图片][图片] 段落\n[图片][图片]对比");
+        assert_eq!(message.image_count(), 2);
+        message.validate_images().unwrap();
+        assert_eq!(events.len(), 5);
+        for (i, expected) in [(1, first), (3, second)] {
+            let HistoryEvent::Image { image, .. } = &events[i] else {
+                panic!()
+            };
+            assert_eq!(
+                serde_json::to_value(image).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+
+        screen.cursor_left();
+        screen.cursor_left();
+        screen.cursor_left();
+        pop_input_at_cursor(&mut app, &mut screen);
+        pop_input_at_cursor(&mut app, &mut screen);
+        assert_eq!(screen.input, "文字[图片][图片]对比");
+        assert_eq!(screen.input_images[0].0, "文字[图片]".len());
+        screen.cursor_right();
+        pop_input_at_cursor(&mut app, &mut screen);
+        assert!(screen.input_images.is_empty());
+        assert_eq!(screen.input, "文字[图片]对比");
+    }
+
+    #[test]
+    fn image_only_turn_keeps_the_draft_on_submission_failure() {
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().unwrap();
+        attach_image(&mut screen, ImageInput::from_rgba(1, 1, &[255; 4]).unwrap()).unwrap();
+        let (events, message) = TurnInput::new(input_events(&app, &screen))
+            .unwrap()
+            .into_parts();
+        assert!(matches!(events.as_slice(), [HistoryEvent::Image { .. }]));
+        assert_eq!(message.image_count(), 1);
+        app.session.close().unwrap();
+        assert!(try_submit_user_input(&mut app, &mut screen).is_err());
+        assert_eq!(screen.input, IMAGE_LABEL);
+        assert_eq!(screen.input_images.len(), 1);
+        clear_input_buffer(&mut app, &mut screen);
+        assert!(screen.input_images.is_empty() && screen.input.is_empty());
     }
 
     #[test]
@@ -249,10 +349,7 @@ mod tests {
         type_text(&mut app, &mut screen, "/commit queued");
         assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
         handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(
-            app.dequeue_message(&mut screen).as_deref(),
-            Some("/commit queued")
-        );
+        assert_eq!(screen.message_queue_labels, ["/commit queued"]);
         assert!(app.cmd_picker.candidates.is_empty());
 
         app.running = false;

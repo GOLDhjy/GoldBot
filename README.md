@@ -6,33 +6,30 @@ GoldBot 是用 Rust 编写的跨平台编程助手。你可以在终端交互、
 
 ## 共享架构
 
-**TUI 直接驱动 Agent 核心，独立 GUI 和 IDE 通过 ACP 接入同一套核心。** 模型调用、工具执行、权限检查和会话管理都在核心实现。
+**一套 Agent 核心，多种交互入口，统一会话存储。** 例如，在终端完成一次修改后，可以退出进程，在编辑器中选中同一会话，请 GoldBot 接着补测试。各端独立启动，按会话 ID 读取最近一次提交的结果，无需让原进程一直运行。
 
-```text
-  TUI / 单次任务                      后续 GUI / IDE
-         │                                   │
-         │                              ACP 适配层
-         │                                   │
-         └─────────────────┬─────────────────┘
-                           │
-                     AgentRuntime
-                      AgentState
-                      AgentEvent
-                           │
-         ┌─────────────────┼─────────────────┐
-         │                 │                 │
-      Session         ReAct 引擎        工具执行器
-         │                 │                 │
-     历史存储          模型调用     文件 / Shell / MCP
+```mermaid
+flowchart TD
+    T["终端 TUI / 单次任务 -p"] --> R
+    I["编辑器"] --> A["goldbot acp · 协议适配"]
+    D["桌面客户端（规划）"] -.-> A
+    W["Web（规划）"] -.-> G["本地 Web 服务（规划）"]
+    G -.-> A
+    A --> R
+    subgraph Core["各进程复用同一套 GoldBot 核心"]
+        P["HostProfile · 交互方式与执行策略"] --> R["AgentRuntime / AgentState"]
+        R --> E["模型、审批、工具、验证与子代理"]
+        R -->|"开始轮次、记录回执、提交快照"| S["SessionManager / Session"]
+    end
+    S --> F[("共享数据目录 · 按会话 ID 保存历史和上下文")]
 ```
 
-[AgentRuntime](src/agent/runtime.rs) 推进每一轮任务，[AgentState](src/agent/state.rs) 保存当前会话的执行状态。核心通过 [AgentEvent](src/types.rs) 把进度、工具状态和结果传回各端。
+实线表示已有接入，虚线表示规划。Web 服务和独立桌面客户端尚未实现。将来桌面客户端通过 ACP 接入，浏览器通过本地服务转接 ACP，沿用相同的会话和执行规则。
 
-- [TUI](src/ui/) 通过 `poll` 和 `advance` 推进任务，处理按键并渲染事件。
-- [ACP 适配层](src/acp/) 协商客户端能力，将请求转换为 `run_turn` 的输入，并把核心事件转换为协议通知。独立 GUI 和 IDE 启动 `goldbot acp` 即可接入。
-- [Session](src/session/) 分开保存可回放的历史和下一轮模型上下文。换端续聊时，客户端可以回放工具结果，无需重新执行工具。
-
-新增能力时，先在 [ReAct 引擎](src/agent/engine.rs) 或[工具执行器](src/agent/executor.rs)等核心模块实现，再由各端展示。GUI 可参考 [ACP 接入](docs/session.md#acp-接入)，仓库内的 Rust GUI 也可直接实现 [`Host` 和 `Reviewer`](docs/session.md#同进程接入)。
+- **续聊**需要相同的工作区和数据目录（默认 `~/.goldbot`，可用 `GOLDBOT_MEMORY_DIR` 指定）。[Session](src/session/) 分开保存界面回放历史和下一轮模型上下文。回放不会重跑工具。会话正在写入时需等待，旧版本已被其他进程更新时需重新打开。
+- **执行**由 [AgentRuntime](src/agent/runtime.rs) 推进。[终端](src/ui/) 用 `poll` 和 `advance`，[ACP](src/acp/) 通过 `run_turn` 调用同一核心。每次打开都按 [HostProfile](src/agent/profile.rs) 重建宿主能力和权限边界。审批选择、附加目录授权和后台任务不会随对话转移。
+- **完成与保存**由[轮次逻辑](src/agent/turn.rs)统一处理。流式文字可以先显示，提交成功后才报告完成。保存失败时，终端会标明未保存的答复，下一轮从上次成功提交的上下文继续。已经写入工作区的文件仍需单独核对。
+- **开发**时把执行规则和[共享会话操作](src/agent/operations.rs)放在核心，界面负责交互和展示，ACP 负责协议转换。新入口复用现有会话接口，禁止自行读写会话文件或根据屏幕文字重建模型请求。详见[开发约束](AGENTS.md#架构约束)和[接入说明](docs/session.md)。
 
 ## 快速开始
 
@@ -64,12 +61,17 @@ irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps
 | 切换工作模式 | `Shift+Tab` 在 Agent、Yolo、Plan 间切换。`-y` 显式启用 Yolo |
 | 查看帮助、当前会话 ID | `/help`、`/status` |
 | 切换模型与思考等级 | `/model`，`Tab` 切换思考或本地预览 |
+| 粘贴截图 | `F4` 直接读取剪贴板图片。`Ctrl+V` 优先粘贴文字，终端可能拦截此键 |
 | 选择文件、命令或技能 | 在空输入框键入 `@` 或 `/` |
 | 中断任务、退出程序 | `Esc`、`Ctrl+C` |
 | 展开已完成任务的详情、查看子代理 | `Ctrl+D`、`Ctrl+G` |
 | 新建、恢复、归档会话 | `/new`、`/Session`、`/delete-session` |
 | 压缩或清空模型上下文，保留回放历史 | `/compact`、`/clear` |
 | 查看项目记忆、切换记忆注入 | `/memory`、`/nomemory`，启动时用 `-M` 启用注入 |
+
+**排队与中断**　任务运行中按回车可排队追问。当前任务完成并保存后按顺序处理。如果需要你先回答问题，或任务取消、出错、保存失败、达到每轮 128 次模型调用上限，终端会列出未发送的追问，方便重新提交。排队内容仅保留在本次进程中。中断后请等正在运行的工具退出，再输入补充说明。
+
+**发送截图**　用 `/status` 查看当前模型是否支持图片。截图后在空闲的对话输入框按 `F4`，看到 `[图片]` 后，可以补充问题或直接按回车发送。光标在标记后时按退格键可删除该图。剪贴板图片会转成 PNG，大小限制见[附件与模型](#附件与模型)。`@` 只引用文件路径。排队、插话和 `-p` 的新输入仅接收文字。
 
 终端和编辑器指向**同一工作区和数据目录**即可续聊。先列出会话，再将 `SESSION_ID` 换成实际 ID。
 

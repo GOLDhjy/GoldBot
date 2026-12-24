@@ -6,33 +6,30 @@ GoldBot is a cross-platform coding assistant written in Rust. Work in the termin
 
 ## Shared architecture
 
-**The TUI drives the agent core directly. Standalone GUIs and IDEs connect to the same core through ACP.** The core manages sessions, calls models, checks permissions and runs tools.
+**One agent core, multiple interfaces, one session store.** After finishing an edit in the terminal, you can close GoldBot, open the same session in your editor and ask for tests. Each process resumes the last committed turn by session ID.
 
-```text
-  TUI / CLI task                     Future GUI / IDE
-         │                                   │
-         │                              ACP adapter
-         │                                   │
-         └─────────────────┬─────────────────┘
-                           │
-                     AgentRuntime
-                      AgentState
-                      AgentEvent
-                           │
-         ┌─────────────────┼─────────────────┐
-         │                 │                 │
-      Session        ReAct engine      Tool executor
-         │                 │                 │
-   History store      Model calls   Files / Shell / MCP
+```mermaid
+flowchart TD
+    T["Terminal TUI / single task -p"] --> R
+    I["Editor"] --> A["goldbot acp · protocol adapter"]
+    D["Desktop client (planned)"] -.-> A
+    W["Web (planned)"] -.-> G["Local web service (planned)"]
+    G -.-> A
+    A --> R
+    subgraph Core["GoldBot core reused by each process"]
+        P["HostProfile · interaction and execution policy"] --> R["AgentRuntime / AgentState"]
+        R --> E["Models, approvals, tools, checks and subagents"]
+        R -->|"Start turns, record results, commit snapshots"| S["SessionManager / Session"]
+    end
+    S --> F[("Shared data directory · history and context by session ID")]
 ```
 
-[AgentRuntime](src/agent/runtime.rs) drives each turn. [AgentState](src/agent/state.rs) holds execution state for one session. The core sends progress, tool updates and results back to clients through [AgentEvent](src/types.rs).
+Solid lines show existing integrations. Dashed lines show the planned desktop client and browser access through a local service. Both will use ACP and the same execution rules.
 
-- The [TUI](src/ui/) and single-task runs use `poll` and `advance` to drive the runtime. The TUI handles keyboard input and renders events.
-- The [ACP adapter](src/acp/) negotiates client capabilities, translates requests into inputs for `run_turn` and maps core events to protocol notifications. Standalone GUIs and IDEs launch `goldbot acp` to connect.
-- [Session](src/session/) stores replayable history separately from the next turn’s model context. When you switch clients, you can replay tool results without running the tools again.
-
-When adding a capability, implement it once in a core module such as the [ReAct engine](src/agent/engine.rs) or [tool executor](src/agent/executor.rs). Each client can then present it in its own UI. See [ACP integration](docs/session.md#acp-接入) for standalone GUIs. A Rust GUI built into GoldBot can also implement [`Host` and `Reviewer`](docs/session.md#同进程接入) directly.
+- **To resume**, use the same workspace and data directory (`~/.goldbot` by default, configurable with `GOLDBOT_MEMORY_DIR`). [Session](src/session/) keeps visible history separate from the next model request. Replay never runs tools. Wait for active writes to finish and reopen a session if another process has updated it.
+- **To run a turn**, the [terminal](src/ui/) uses `poll` and `advance`, and the [ACP adapter](src/acp/) uses `run_turn`. Both use [AgentRuntime](src/agent/runtime.rs). Each open receives a fresh [HostProfile](src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
+- **Completion** follows a successful [turn commit](src/agent/turn.rs). Text can stream earlier. If saving fails, the terminal marks the reply as unsaved and restores the last committed context. Check any files already changed in the workspace separately.
+- **To add a feature**, put execution rules and [shared session operations](src/agent/operations.rs) in the core. Keep interaction and rendering in the UI and protocol translation in ACP. Use session APIs instead of reading session files directly or rebuilding model requests from displayed text. See the [developer guide](AGENTS.md) and [integration notes](docs/session.md).
 
 ## Quick start
 
@@ -64,12 +61,17 @@ To build from source, run `cargo build --release --locked` at the repository roo
 | Switch modes | `Shift+Tab` cycles through Agent, Yolo and Plan. `-y` explicitly enables Yolo |
 | Show help or the current session ID | `/help`, `/status` |
 | Select a model or thinking level | `/model`. Press `Tab` to toggle thinking or local previews |
+| Paste a screenshot | `F4` reads the clipboard image. `Ctrl+V` prefers text and may be intercepted by the terminal |
 | Pick a file, command or skill | Type `@` or `/` in an empty input field |
 | Interrupt a task or quit | `Esc`, `Ctrl+C` |
 | Expand completed task details or inspect subagents | `Ctrl+D`, `Ctrl+G` |
 | Start, reopen or archive a session | `/new`, `/Session`, `/delete-session` |
 | Compact or clear model context while keeping history | `/compact`, `/clear` |
 | View project memory or toggle its inclusion in prompts | `/memory`, `/nomemory`. Start with `-M` to include memory |
+
+**Queue a follow-up**  Press Enter during a task to queue a message in the current terminal. After the task finishes and saves successfully, GoldBot handles follow-ups in order. If the turn needs an answer, is cancelled, fails, cannot be saved or reaches the 128-request limit, the terminal lists unsent messages for you to resubmit. After interrupting a task, wait for running tools to exit before continuing.
+
+**Send a screenshot**  Check image support with `/status`. Take a screenshot and press `F4` at an idle prompt. Once `[图片]` appears, add a question or press Enter to send the image on its own. Press Backspace immediately after the marker to remove the image. GoldBot encodes clipboard images as PNG. See [Attachments and models](#attachments-and-models) for size limits. `@` references file paths only. Queued messages, interjections and new input via `-p` accept text only.
 
 Point the terminal and editor at **the same workspace and data directory** to continue a conversation. List sessions first, then replace `SESSION_ID` with the ID you want.
 

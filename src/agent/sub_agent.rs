@@ -135,7 +135,8 @@ pub(crate) struct SubAgents {
     pub(super) manager: Manager,
     pending: Option<Pending>,
     pub(super) watching: bool,
-    pub(super) closing: Option<crate::session::TurnStatus>,
+    /// 轮询宿主等待后台工作退出后才能提交轮次并交付答复。
+    pub(super) closing: Option<(crate::session::TurnStatus, Option<String>)>,
 }
 
 pub(super) struct Reply {

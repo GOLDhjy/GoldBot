@@ -9,10 +9,7 @@ use super::{
 use crate::{
     App,
     agent::{executor::sync_context_budget, sub_agent::AgentView},
-    session::{
-        ActivityState, HistoryEvent, Result, Session, SessionError, SessionInfo, SessionManager,
-    },
-    tools::skills::discover_terminal_skills,
+    session::{ActivityState, HistoryEvent, Result, Session, SessionInfo, SessionManager},
     types::{AgentEvent, SessionSettings, ToolResult},
 };
 
@@ -38,7 +35,7 @@ pub(crate) fn list(manager: &SessionManager, cwd: &std::path::Path) {
 }
 
 pub(crate) fn picker(app: &mut App, screen: &mut Screen) {
-    if let Err(error) = ready(app) {
+    if let Err(error) = app.ensure_idle() {
         app.report_session_error(screen, &error);
         return;
     }
@@ -65,48 +62,20 @@ pub(crate) fn picker(app: &mut App, screen: &mut Screen) {
     screen.refresh();
 }
 
-fn ready(app: &App) -> Result<()> {
-    if app.session.is_active()
-        || app.running
-        || app.llm_calling
-        || app.subagents.busy()
-        || app.shell_task_running
-        || app.interrupt_llm_loop_requested
-    {
-        return Err(SessionError::Busy);
-    }
-    Ok(())
-}
-
 pub(crate) fn open(app: &mut App, id: &str) -> Result<()> {
-    ready(app)?;
+    app.ensure_idle()?;
     let session = app.session.manager.open(&app.workspace, id)?;
     install(app, session)
 }
 
 fn install(app: &mut App, session: Session) -> Result<()> {
-    let skills = discover_terminal_skills(session.cwd());
-    let mut next = App::for_session(session, skills, app.mcp_registry.clone())?;
-    if !next.session.same_handle(&app.session) {
-        app.session.close()?;
-    }
-    next.http_client = app.http_client.clone();
-    next.non_interactive = app.non_interactive;
-    next.use_memory = app.use_memory;
-    next.explicit_yes = app.explicit_yes;
-    next.at_file_index = std::mem::take(&mut app.at_file_index);
-    next.at_file_index_rx = app.at_file_index_rx.take();
-    if next.backend.backend_label() != app.backend.backend_label() {
-        next.refresh_model_tools();
-    } else {
-        next.mcp_discovery_rx = app.mcp_discovery_rx.take();
-    }
-    *app = next;
+    app.replace_session(session)?;
+    reset_input(app);
     Ok(())
 }
 
 pub(crate) fn new_session(app: &mut App, screen: &mut Screen) -> Result<()> {
-    ready(app)?;
+    app.ensure_idle()?;
     let session = app
         .session
         .manager
@@ -118,16 +87,29 @@ pub(crate) fn new_session(app: &mut App, screen: &mut Screen) -> Result<()> {
 }
 
 pub(crate) fn clear(app: &mut App, screen: &mut Screen) -> Result<()> {
-    ready(app)?;
-    app.session.clear_context()?;
-    install(app, app.session.clone())?;
+    app.clear_context()?;
+    reset_input(app);
     reset_screen(app, screen);
     screen.emit(&["  已清空模型上下文，保留会话历史和配置。".into()]);
     Ok(())
 }
 
+fn reset_input(app: &mut App) {
+    app.answering_question = false;
+    app.interjection_mode = false;
+    app.pending_confirm_note = false;
+    app.paste_counter = 0;
+    app.paste_chunks.clear();
+    app.pending_api_key_name = None;
+    app.at_file = Default::default();
+    app.cmd_picker = Default::default();
+    app.model_picker = Default::default();
+    app.pending_session_list = None;
+    app.pending_session_delete = false;
+}
+
 pub(crate) fn confirm_delete(app: &mut App, screen: &mut Screen) -> Result<()> {
-    ready(app)?;
+    app.ensure_idle()?;
     screen.emit(&[format!(
         "  从会话列表中删除 {} 并开始新会话？",
         app.session.id()
@@ -141,7 +123,7 @@ pub(crate) fn confirm_delete(app: &mut App, screen: &mut Screen) -> Result<()> {
 }
 
 pub(crate) fn delete(app: &mut App, screen: &mut Screen) -> Result<()> {
-    ready(app)?;
+    app.ensure_idle()?;
     let session = app
         .session
         .manager
@@ -165,7 +147,7 @@ fn reset_screen(app: &App, screen: &mut Screen) {
     screen.command_labels.clear();
     screen.model_picker_labels.clear();
     screen.status.clear();
-    screen.input.clear();
+    screen.clear_input();
     screen.assist_mode = app.assist_mode;
     screen.is_running = false;
     sync_context_budget(app, screen);
@@ -302,11 +284,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        agent::{
-            executor::perform_manual_compact,
-            provider::{LlmBackend, Message},
-        },
-        session::{SessionContext, TurnStatus, WorkerEvent, workspace},
+        agent::provider::{LlmBackend, Message},
+        session::{SessionContext, SessionError, TurnStatus, WorkerEvent, workspace},
         types::AssistMode,
         ui::input::handle_key,
     };
@@ -330,7 +309,8 @@ mod tests {
                 backend,
             };
             let session = manager.create(cwd, settings).unwrap();
-            let app = App::for_session(session, vec![], Default::default()).unwrap();
+            let app = App::for_session(session, crate::terminal_profile(false), Default::default())
+                .unwrap();
             Self {
                 app,
                 screen: Screen::new_headless().unwrap(),
@@ -364,8 +344,14 @@ mod tests {
                 .unwrap();
             app.messages.push(Message::user(prompt));
             app.messages.push(Message::assistant("已完成"));
-            app.record_terminal(HistoryEvent::assistant("已完成"));
-            app.finish_turn(TurnStatus::Completed).unwrap();
+            app.session
+                .record(HistoryEvent::assistant("已完成"))
+                .unwrap();
+            app.finish_turn(
+                &mut std::collections::VecDeque::new(),
+                TurnStatus::Completed,
+            )
+            .unwrap();
         }
     }
 
@@ -417,7 +403,12 @@ mod tests {
             ])
             .unwrap();
         t.app.messages.push(Message::user("检查"));
-        t.app.finish_turn(TurnStatus::Completed).unwrap();
+        t.app
+            .finish_turn(
+                &mut std::collections::VecDeque::new(),
+                TurnStatus::Completed,
+            )
+            .unwrap();
         t.command("/session");
         t.key(KeyCode::Enter);
         assert!(!t.app.subagents.busy() && !t.app.running);
@@ -542,7 +533,12 @@ mod tests {
         t.command(prompt);
         assert!(t.app.running && t.app.needs_agent_executor && !t.app.interjection_mode);
         assert!(t.app.messages.last().unwrap().content.ends_with(prompt));
-        t.app.finish_turn(TurnStatus::Completed).unwrap();
+        t.app
+            .finish_turn(
+                &mut std::collections::VecDeque::new(),
+                TurnStatus::Completed,
+            )
+            .unwrap();
         let history = t.reload().history().unwrap();
         assert_eq!(history[0].events[1].user_text().as_deref(), Some(prompt));
     }
@@ -588,7 +584,8 @@ mod tests {
         t.key(KeyCode::Tab);
         assert!(!t.app.show_thinking);
         assert_eq!(t.app.backend, t.reload().settings().backend);
-        t.key(KeyCode::Tab);
+        t.command("/clear");
+        t.command("/thinking");
         assert!(t.app.show_thinking);
         assert_eq!(t.app.backend.thought_level(), Some("max"));
         assert_eq!(t.app.backend, t.reload().settings().backend);
@@ -601,6 +598,25 @@ mod tests {
         assert_eq!(t.app.backend.thought_level(), Some("max"));
         assert_eq!(t.reload().settings().backend.thought_level(), Some("low"));
         open(&mut t.app, concurrent.id()).unwrap();
+        assert_eq!(t.app.backend.thought_level(), Some("low"));
+    }
+
+    #[test]
+    fn thinking_toggle_respects_a_model_change_without_an_off_level() {
+        let mut t = Terminal::new();
+        t.app
+            .session
+            .change(|settings| {
+                settings.select_model(LlmBackend::from_label("GLM", "glm-5.4").unwrap());
+                settings.set("thought_level", "low")
+            })
+            .unwrap();
+        t.command("/thinking");
+        assert!(!t.app.show_thinking);
+        assert_eq!(t.app.backend.thought_level(), Some("low"));
+        assert_eq!(t.app.backend, t.reload().settings().backend);
+        t.key(KeyCode::Tab);
+        assert!(t.app.show_thinking);
         assert_eq!(t.app.backend.thought_level(), Some("low"));
     }
 
@@ -727,7 +743,15 @@ mod tests {
         }
         t.command("/compact");
         assert!(t.app.pending_manual_compact);
-        let (summary, dropped) = perform_manual_compact(&mut t.app, &mut t.screen).await;
+        t.app.llm_calling = true;
+        assert!(matches!(
+            t.app.compact(&mut t.screen).await,
+            Err(SessionError::Busy)
+        ));
+        assert!(t.app.pending_manual_compact);
+        t.app.llm_calling = false;
+        let (summary, dropped) = t.app.compact(&mut t.screen).await.unwrap().unwrap();
+        assert!(!t.app.pending_manual_compact);
         assert!(dropped > 0 && !summary.is_empty());
         let loaded = t.reload();
         let messages = loaded.context().unwrap().messages;

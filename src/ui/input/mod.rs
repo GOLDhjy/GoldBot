@@ -8,6 +8,7 @@ use crate::App;
 use crate::ui::format::toggle_collapse;
 use crate::ui::screen::Screen;
 
+mod clipboard;
 mod modes;
 mod paste;
 mod pickers;
@@ -16,7 +17,7 @@ mod submit;
 use self::modes::{handle_confirm_mode, handle_idle_mode, handle_note_mode, handle_running_mode};
 use self::paste::{coalesce_pasted_keys, log_raw_events};
 use self::pickers::{enter_at_file_mode, enter_command_mode};
-use self::submit::{interrupt_llm_chat_loop, should_interrupt_llm_chat_loop};
+use self::submit::interrupt_llm_chat_loop;
 
 pub(crate) use self::pickers::apply_at_file_filter;
 pub(crate) use self::submit::handle_paste;
@@ -30,17 +31,16 @@ pub(crate) fn handle_key(
     if key == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
         return true;
     }
-    if key == KeyCode::Char('v') && modifiers.contains(KeyModifiers::CONTROL) {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            if let Ok(text) = cb.get_text() {
-                if !text.is_empty() {
-                    handle_paste(app, screen, &text);
-                }
-            }
-        }
+    let image_only = key == KeyCode::F(4) && modifiers.is_empty();
+    if image_only || (key == KeyCode::Char('v') && modifiers.contains(KeyModifiers::CONTROL)) {
+        clipboard::paste(app, screen, image_only);
         return false;
     }
-    if key == KeyCode::Esc && modifiers.is_empty() && should_interrupt_llm_chat_loop(app) {
+    if key == KeyCode::Esc
+        && modifiers.is_empty()
+        && !app.pending_confirm_note
+        && app.can_interrupt()
+    {
         interrupt_llm_chat_loop(app, screen);
         return false;
     }

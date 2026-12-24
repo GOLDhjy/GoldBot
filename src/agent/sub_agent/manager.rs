@@ -552,6 +552,7 @@ mod tests {
             &app.session,
             Default::default(),
             app.file_edits.fork(),
+            app.profile.policy(),
         );
         // 零步任务无需发起模型请求，但仍经过真实的任务调度与回收流程。
         config.max_steps = 0;

@@ -372,14 +372,13 @@ impl FileEdits {
         path: &Path,
         edit: Edit<'_>,
     ) -> Result<Option<Change>> {
-        let Some(write) = self.host.writer.clone() else {
-            return self.apply(path, edit);
-        };
+        // 分派时会重新解析目标。即使宿主没有写接口，也只能使用刚刚核准的路径一次。
+        let verified = self.verified.take();
         let path = std::path::absolute(path)?;
-        ensure!(
-            self.verified.take().as_ref() == Some(&path),
-            "尚未核对此文件的写入版本"
-        );
+        ensure!(verified.as_ref() == Some(&path), "尚未核对此文件的写入版本");
+        let Some(write) = self.host.writer.clone() else {
+            return self.apply(&path, edit);
+        };
         let (change, disk) = self.prepare_change(&path, edit)?;
         if change.before.as_ref() == Some(&change.after) {
             return Ok(None);
@@ -583,12 +582,7 @@ mod tests {
     use super::*;
 
     fn workspace() -> PathBuf {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("goldbot-edits-{}-{stamp}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("goldbot-edits-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         root
     }
@@ -761,6 +755,38 @@ mod tests {
             edits.apply(&path, Edit::Write(text)).unwrap();
         }
         assert!(edits.undo_preview().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn disk_write_requires_a_fresh_check_of_the_approved_target() {
+        let root = workspace().canonicalize().unwrap();
+        let approved = root.join("approved.txt");
+        let other = root.join("other.txt");
+        let mut files = FileEdits::default();
+        files.verify_buffer(&approved).await.unwrap();
+        for target in [&other, &approved] {
+            assert!(
+                files
+                    .apply_approved(target, Edit::Write("wrong"))
+                    .await
+                    .is_err()
+            );
+            assert!(!target.exists());
+        }
+        files.verify_buffer(&approved).await.unwrap();
+        files
+            .apply_approved(&approved, Edit::Write("saved"))
+            .await
+            .unwrap();
+        assert!(
+            files
+                .apply_approved(&approved, Edit::Write("retry"))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&approved).unwrap(), "saved");
+        assert_eq!(files.undo().unwrap(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

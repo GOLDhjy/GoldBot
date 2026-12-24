@@ -3,20 +3,26 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
+    hash::{DefaultHasher, Hash, Hasher},
     num::NonZeroU64,
     path::Path,
     sync::LazyLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{
-    Deserialize, Deserializer,
-    de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor},
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
 };
 use serde_json::{Map, Value, json};
 
-use super::dag::{TaskGraph, validate_graph};
-use crate::types::{AgentAction, AgentIdentity, AssistMode, LlmAction, Question, TodoItem};
+use super::{
+    dag::{TaskGraph, validate_graph},
+    profile::ExecutionPolicy,
+};
+use crate::types::{
+    AgentAction, AgentIdentity, ArgumentDiagnostic, ArgumentIssue, AssistMode, LlmAction, Question,
+    TodoItem,
+};
 
 const MODES: &[&str] = &["agent", "yolo", "plan"];
 
@@ -78,7 +84,7 @@ fn agent_fields(mut fields: Value) -> Value {
     fields
 }
 
-fn graph_parameters(client: bool) -> Value {
+fn graph_parameters(policy: ExecutionPolicy) -> Value {
     let mut fields = agent_fields(json!({
         "id":string(),
         "task":string(),
@@ -86,7 +92,7 @@ fn graph_parameters(client: bool) -> Value {
         "depends_on":{"type":"array","items":string(),"uniqueItems":true},
         "input_merge":one_of(&["concat","structured"])
     }));
-    if !client {
+    if policy.allow_worker_model_override {
         fields["model"] = string();
     }
     let node = object(fields, &["id", "task"]);
@@ -104,7 +110,7 @@ fn graph_parameters(client: bool) -> Value {
 }
 
 /// 仅向模型声明当前执行器能处理的内置工具。实际执行仍须经过权限和路径检查。
-pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
+pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
     let positive = json!({"type":"integer","minimum":1});
     let search = json!({"pattern":string(),"path":{"type":"string","minLength":1,"default":"."}});
     let mut tools = vec![
@@ -133,7 +139,7 @@ pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
             &["name"],
         ),
     ];
-    if worker && client {
+    if read_only {
         return tools;
     }
     tools.extend([
@@ -165,9 +171,12 @@ pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
             &["query"],
         ),
     ]);
-    if worker {
-        return tools;
-    }
+    tools
+}
+
+pub(crate) fn tools(policy: ExecutionPolicy) -> Vec<Value> {
+    let mut tools = worker_tools(false);
+    let positive = json!({"type":"integer","minimum":1});
     let item = object(
         json!({
             "label":string(),"status":one_of(&["pending","running","done"])
@@ -205,7 +214,7 @@ pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
         function(
             "sub_agent",
             "Delegate a DAG of self-contained tasks with unique IDs. Use depends_on for prerequisites.",
-            graph_parameters(client),
+            graph_parameters(policy),
         ),
         tool(
             "spawn_agent",
@@ -244,65 +253,137 @@ pub(crate) fn tools(client: bool, worker: bool) -> Vec<Value> {
             &["agent_id"],
         ),
     ]);
-    if !client {
-        tools.extend([
-            tool(
-                "set_mode",
-                "Enter plan mode or reduce local permissions. Only the user can leave plan mode or enable Yolo.",
-                json!({"mode":one_of(MODES)}),
-                &["mode"],
-            ),
-            tool(
-                "create_mcp",
-                "Configure a local MCP server only when requested. Restart GoldBot to activate.",
-                json!({
-                    "name":string(),
-                    "command":{
-                        "type":"array","items":{"type":"string"},"minItems":1,
-                        "description":"Executable followed by its arguments."
-                    },
-                    "env":{"type":"object","additionalProperties":{"type":"string"}},
-                    "cwd":string()
-                }),
-                &["name", "command"],
-            ),
-        ]);
+    if policy.allow_model_mode_change {
+        tools.push(tool(
+            "set_mode",
+            "Enter plan mode or reduce local permissions. Only the user can leave plan mode or enable Yolo.",
+            json!({"mode":one_of(MODES)}),
+            &["mode"],
+        ));
+    }
+    if policy.allows_mcp_setup() {
+        tools.push(tool(
+            "create_mcp",
+            "Configure a local MCP server only when requested. Restart GoldBot to activate.",
+            json!({
+                "name":string(),
+                "command":{
+                    "type":"array","items":{"type":"string"},"minItems":1,
+                    "description":"Executable followed by its arguments."
+                },
+                "env":{"type":"object","additionalProperties":{"type":"string"}},
+                "cwd":string()
+            }),
+            &["name", "command"],
+        ));
     }
     tools
 }
 
-// 直接反序列化为 Value 会让后出现的同名字段覆盖前值。每一层都要拒绝歧义，
-// 包括动态 MCP 参数和嵌套的任务节点，避免预览、审批和执行使用不同参数。
-struct CheckedJson(Value);
+#[derive(Debug, Clone)]
+pub(super) struct ArgumentError {
+    pub diagnostic: ArgumentDiagnostic,
+    pub fingerprint: u64,
+}
 
-impl<'de> Deserialize<'de> for CheckedJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(JsonVisitor).map(Self)
+impl ArgumentError {
+    // 只回显内置工具声明中的顶层字段。MCP 参数、环境变量名等都可能含有敏感信息。
+    pub fn new(
+        call: usize,
+        name: &str,
+        raw: &str,
+        kind: ArgumentIssue,
+        field: Option<&str>,
+    ) -> Self {
+        static BUILTINS: LazyLock<Vec<Value>> = LazyLock::new(|| tools(ExecutionPolicy::LOCAL));
+        let schema = BUILTINS.iter().find(|t| t["function"]["name"] == name);
+        let properties = schema.map(|tool| &tool["function"]["parameters"]["properties"]);
+        let field = field.filter(|key| properties.and_then(|p| p.get(*key)).is_some());
+        // 调用 ID 在重试时会变化，只在内存中比较工具名和参数原文。
+        let mut hash = DefaultHasher::new();
+        (name, raw).hash(&mut hash);
+        Self {
+            diagnostic: ArgumentDiagnostic {
+                call,
+                kind,
+                tool: schema.map(|_| name.to_owned()),
+                field: field.map(str::to_owned),
+            },
+            fingerprint: hash.finish(),
+        }
     }
 }
 
-struct JsonVisitor;
+impl fmt::Display for ArgumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let info = &self.diagnostic;
+        write!(f, "第 {} 个调用校验失败，", info.call)?;
+        if let Some(name) = &info.tool {
+            write!(f, "{name} 参数")?;
+        } else {
+            f.write_str("工具参数")?;
+        }
+        match info.kind {
+            ArgumentIssue::DuplicateField => match &info.field {
+                Some(name) => write!(f, " {name} 重复"),
+                None => f.write_str("字段重复"),
+            },
+            ArgumentIssue::InvalidJson => f.write_str(" JSON 无效"),
+            ArgumentIssue::NotObject => f.write_str("必须是 JSON 对象"),
+            ArgumentIssue::InvalidParameters => f.write_str("校验失败"),
+        }
+    }
+}
 
-impl<'de> Visitor<'de> for JsonVisitor {
+impl std::error::Error for ArgumentError {}
+
+// 直接反序列化为 Value 会让后出现的同名字段覆盖前值。每一层都要拒绝歧义，
+// 包括动态 MCP 参数和嵌套的任务节点，避免预览、审批和执行使用不同参数。
+struct JsonVisitor<'a> {
+    top_level: bool,
+    duplicate: &'a mut Option<String>,
+}
+
+impl JsonVisitor<'_> {
+    fn nested(&mut self) -> JsonVisitor<'_> {
+        JsonVisitor {
+            top_level: false,
+            duplicate: self.duplicate,
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for JsonVisitor<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonVisitor<'_> {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("有效的 JSON 参数")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Value, A::Error> {
         let mut fields = Map::new();
-        while let Some((key, CheckedJson(value))) = map.next_entry()? {
-            if fields.insert(key, value).is_some() {
+        while let Some(key) = map.next_key::<String>()? {
+            if fields.contains_key(&key) {
+                // 嵌套字段名不参与诊断，空字符串也不会匹配内置参数。
+                *self.duplicate = Some(if self.top_level { key } else { String::new() });
                 return Err(de::Error::custom("参数字段重复"));
             }
+            fields.insert(key, map.next_value_seed(self.nested())?);
         }
         Ok(Value::Object(fields))
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Value, A::Error> {
         let mut values = Vec::new();
-        while let Some(CheckedJson(value)) = seq.next_element()? {
+        while let Some(value) = seq.next_element_seed(self.nested())? {
             values.push(value);
         }
         Ok(Value::Array(values))
@@ -496,13 +577,41 @@ fn parse_graph(arguments: Value) -> Result<TaskGraph> {
 }
 
 /// 输入来自模型，不将原始参数或可能含有机密的反序列化错误带入日志。
-pub(crate) fn parse_call(name: &str, arguments: &str) -> Result<LlmAction> {
-    let CheckedJson(value) =
-        serde_json::from_str(arguments).map_err(|_| anyhow!("工具参数 JSON 无效或字段重复"))?;
+pub(super) fn parse_call(call: usize, name: &str, arguments: &str) -> Result<LlmAction> {
+    let mut decoder = serde_json::Deserializer::from_str(arguments);
+    let mut duplicate = None;
+    let value = JsonVisitor {
+        top_level: true,
+        duplicate: &mut duplicate,
+    }
+    .deserialize(&mut decoder)
+    .and_then(|value| decoder.end().map(|()| value))
+    .map_err(|_| {
+        let kind = if duplicate.is_some() {
+            ArgumentIssue::DuplicateField
+        } else {
+            ArgumentIssue::InvalidJson
+        };
+        ArgumentError::new(call, name, arguments, kind, duplicate.as_deref())
+    })?;
     let Value::Object(fields) = value else {
-        bail!("工具参数必须是 JSON 对象");
+        return Err(
+            ArgumentError::new(call, name, arguments, ArgumentIssue::NotObject, None).into(),
+        );
     };
-    let mut args = Arguments(fields);
+    parse_fields(name, Arguments(fields)).map_err(|error| {
+        let issue = ArgumentError::new(
+            call,
+            name,
+            arguments,
+            ArgumentIssue::InvalidParameters,
+            None,
+        );
+        anyhow!(issue).context(format!("第 {call} 个调用校验失败，{error}"))
+    })
+}
+
+fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
     let action = match name {
         "read" => {
             let path = args.file_path()?;
@@ -625,6 +734,10 @@ mod tests {
     use crate::agent::dag::{InputMerge, OutputMerge};
     use crate::types::TodoStatus;
 
+    fn parse_call(name: &str, arguments: &str) -> Result<LlmAction> {
+        super::parse_call(1, name, arguments)
+    }
+
     fn call(name: &str, args: Value) -> Result<LlmAction> {
         parse_call(name, &args.to_string())
     }
@@ -654,7 +767,7 @@ mod tests {
             "set_mode":{"mode":"agent"},
             "create_mcp":{"name":"fixture","command":["server"]}
         });
-        let declarations = tools(false, false);
+        let declarations = tools(ExecutionPolicy::LOCAL);
         let mut names = HashSet::new();
         for schema in &declarations {
             assert_eq!(schema["type"], "function");
@@ -684,14 +797,28 @@ mod tests {
 
     #[test]
     fn declarations_follow_executor_capabilities() {
-        for client in [true, false] {
-            let main = tools(client, false);
+        use crate::agent::profile::{HostProfile, McpSource};
+
+        let local = HostProfile::local("", "").policy();
+        let hosted = HostProfile::hosted("", "").policy();
+        assert_eq!(HostProfile::headless("").policy(), local);
+        assert_eq!(local, ExecutionPolicy::LOCAL);
+        assert_eq!(hosted, ExecutionPolicy::HOSTED);
+        // 即使子代理只读，模型选择与 MCP 配置权限也各自独立。
+        let mixed = ExecutionPolicy {
+            worker_read_only: true,
+            mcp_source: McpSource::Local { allow_setup: false },
+            ..local
+        };
+        assert!(mixed.uses_local_mcp() && !mixed.allows_mcp_setup());
+        for policy in [hosted, local, mixed] {
+            let main = tools(policy);
             let names = main
                 .iter()
                 .map(|t| t["function"]["name"].as_str().unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(names.contains(&"set_mode"), !client);
-            assert_eq!(names.contains(&"create_mcp"), !client);
+            assert_eq!(names.contains(&"set_mode"), policy.allow_model_mode_change);
+            assert_eq!(names.contains(&"create_mcp"), policy.allows_mcp_setup());
             assert!(!names.contains(&"task"));
             for name in [
                 "spawn_agent",
@@ -708,7 +835,10 @@ mod tests {
                 .find(|t| t["function"]["name"] == "sub_agent")
                 .unwrap();
             let node = &dag["function"]["parameters"]["properties"]["nodes"]["items"];
-            assert_eq!(node["properties"].get("model").is_some(), !client);
+            assert_eq!(
+                node["properties"].get("model").is_some(),
+                policy.allow_worker_model_override
+            );
             for name in ["spawn_agent", "sub_agent"] {
                 let tool = main.iter().find(|t| t["function"]["name"] == name).unwrap();
                 let fields = if name == "sub_agent" {
@@ -726,10 +856,10 @@ mod tests {
             }
 
             let mut expected = vec!["read", "search", "glob", "skill"];
-            if !client {
+            if !policy.worker_read_only {
                 expected.extend(["write", "update", "shell", "web_search"]);
             }
-            let worker = tools(client, true);
+            let worker = worker_tools(policy.worker_read_only);
             let names = worker
                 .iter()
                 .map(|t| t["function"]["name"].as_str().unwrap())
@@ -773,6 +903,65 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(update, LlmAction::UpdateFile { new_string,.. } if new_string == body)
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_diagnostics_only_name_declared_top_level_fields() {
+        for (tool, raw, expected) in [
+            (
+                "read",
+                r#"{"path":"private","\u0070ath":"private"}"#,
+                "read 参数 path 重复",
+            ),
+            (
+                "write",
+                r#"{"private":1,"private":2}"#,
+                "write 参数字段重复",
+            ),
+            (
+                "create_mcp",
+                r#"{"env":{"command":"private","command":"x"}}"#,
+                "create_mcp 参数字段重复",
+            ),
+            (
+                "mcp_private",
+                r#"{"a":[{"private":1,"private":2}]}"#,
+                "工具参数字段重复",
+            ),
+            (
+                "private",
+                r#"{"path":"private","path":"b"}"#,
+                "工具参数字段重复",
+            ),
+        ] {
+            let error = parse_call(tool, raw).unwrap_err();
+            let diagnostic = &error.downcast_ref::<ArgumentError>().unwrap().diagnostic;
+            assert_eq!(diagnostic.kind, ArgumentIssue::DuplicateField);
+            assert_eq!(
+                format!("{error:#}"),
+                format!("第 1 个调用校验失败，{expected}")
+            );
+            assert!(
+                !serde_json::to_string(diagnostic)
+                    .unwrap()
+                    .contains("private")
+            );
+        }
+        for raw in [r#"{"path":"private"#, r#"{"path":"private"}{}"#] {
+            let error = parse_call("read", raw).unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<ArgumentError>()
+                    .unwrap()
+                    .diagnostic
+                    .kind,
+                ArgumentIssue::InvalidJson
+            );
+            assert_eq!(
+                format!("{error:#}"),
+                "第 1 个调用校验失败，read 参数 JSON 无效"
             );
         }
     }
@@ -1044,7 +1233,10 @@ mod tests {
 
     #[test]
     fn mcp_arguments_are_objects_with_unique_fields_at_every_depth() {
-        let params = json!({"query":{"items":[1,-2,0.5,null,false,"文本"]}});
+        // 不同对象可以有相同字段，字符串里的 JSON 片段也不参与查重。
+        let params = json!({"query":{"items":[1,-2,0.5,null,false,"文本",
+            {"key":"a"},{"key":r#"{"x":1,"x":2}"#}
+        ]}});
         let action = call("mcp_example", params.clone()).unwrap();
         assert!(
             matches!(action,LlmAction::Mcp {tool,arguments} if tool == "mcp_example" && arguments == params)

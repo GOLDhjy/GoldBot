@@ -11,6 +11,7 @@ mod store;
 mod tests;
 
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -228,6 +229,16 @@ struct ActiveTurn {
     cancel: TurnCancel,
 }
 
+/// 仅限制本次工具回执的可回放正文，模型上下文、结构化差异和旧记录保留原文。
+fn replay_output(text: &str) -> Cow<'_, str> {
+    const MAX_OUTPUT_BYTES: usize = 12_000;
+    if text.len() <= MAX_OUTPUT_BYTES {
+        return Cow::Borrowed(text);
+    }
+    let end = text.floor_char_boundary(MAX_OUTPUT_BYTES);
+    Cow::Owned(format!("{}\n…（输出已截断）", &text[..end]))
+}
+
 impl ActiveTurn {
     fn push(&mut self, event: HistoryEvent) {
         if let HistoryEvent::Tool { extra, .. } = &event {
@@ -251,7 +262,11 @@ impl ActiveTurn {
         let HistoryEvent::Tool { id, extra, .. } = &self.events[pending.index] else {
             unreachable!()
         };
-        let mut update = HistoryEvent::result(id.clone(), result.exit_code == 0, &result.output);
+        let mut update = HistoryEvent::result(
+            id.clone(),
+            result.exit_code == 0,
+            &replay_output(&result.output),
+        );
         if let HistoryEvent::ToolUpdate { fields, .. } = &mut update {
             if let Some(metadata) = result.metadata() {
                 fields.insert("rawOutput".into(), metadata);
@@ -281,6 +296,24 @@ impl ActiveTurn {
 impl Drop for ActiveTurn {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+/// 独立压缩只修改内存中的候选上下文。宿主丢弃摘要请求时，释放本次操作的写锁。
+#[must_use]
+pub(crate) struct CompactionGuard {
+    session: Session,
+    pub cancel: TurnCancel,
+}
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.session.state()
+            && let SessionRuntime::Running(turn) = &state.runtime
+            && std::ptr::eq(turn.cancel.flag(), self.cancel.flag())
+        {
+            state.runtime = SessionRuntime::Idle;
+        }
     }
 }
 
@@ -330,6 +363,12 @@ impl Session {
 
     pub fn history(&self) -> Result<Vec<Turn>> {
         Ok(self.state()?.record.history.clone())
+    }
+
+    /// 当前轮次尚未写入历史。诊断只取序号，避免为此复制整份会话。
+    pub fn active_turn_number(&self) -> Option<usize> {
+        let state = self.state().ok()?;
+        matches!(state.runtime, SessionRuntime::Running(_)).then(|| state.record.history.len() + 1)
     }
 
     pub fn activate(&self, settings: SessionSettings) -> Result<()> {
@@ -390,6 +429,13 @@ impl Session {
     /// 清空、撤销和手动压缩也必须在动作开始前验证版本。
     pub fn begin_edit(&self, events: Vec<HistoryEvent>) -> Result<TurnCancel> {
         self.start_locked(events, false)
+    }
+
+    pub fn begin_compaction(&self, needs_model: bool) -> Result<CompactionGuard> {
+        Ok(CompactionGuard {
+            session: self.clone(),
+            cancel: self.start_locked(vec![], needs_model)?,
+        })
     }
 
     fn start_locked(&self, events: Vec<HistoryEvent>, needs_model: bool) -> Result<TurnCancel> {

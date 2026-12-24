@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::dispatch::{self, Local, Tool};
+use super::dispatch::{Local, Tool};
 use crate::{
     agent::state::AgentState,
     session::{HistoryEvent, SessionError},
@@ -91,13 +91,7 @@ impl AgentState {
                     "不能通过符号链接修改文件"
                 );
                 let target = self.resolve_tool_path(path)?;
-                let prepared = dispatch::prepare(
-                    &self.workspace,
-                    &self.additional_directories,
-                    &settings,
-                    dispatch::Scope::Main,
-                    action,
-                )?;
+                let prepared = self.prepare_tool(action)?;
                 let Tool::Local(Local::Edit { edit, .. }) = prepared else {
                     bail!("无效的编辑操作");
                 };

@@ -6,7 +6,9 @@ mod dispatch;
 pub(crate) mod engine;
 pub(crate) mod events;
 pub mod executor;
+mod operations;
 pub(crate) mod plan;
+pub(crate) mod profile;
 pub(crate) mod protocol;
 #[path = "LLMProvider/mod.rs"]
 pub mod provider;

@@ -63,7 +63,8 @@ fn model_tools_preserve_nested_schemas() {
             input_schema: schema.clone(),
         },
     );
-    let tools = crate::agent::react::model_tools(false, &registry);
+    let tools =
+        crate::agent::react::model_tools(crate::agent::profile::ExecutionPolicy::LOCAL, &registry);
     let function = &tools.last().unwrap()["function"];
     assert_eq!(function["name"], "mcp_server_lookup");
     assert_eq!(function["parameters"], schema);

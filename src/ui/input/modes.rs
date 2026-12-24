@@ -1,12 +1,8 @@
 use crossterm::{event::KeyCode, event::KeyModifiers, style::Stylize};
 
 use crate::App;
-use crate::agent::executor::{execute_command, push_tool_result_to_llm, sync_context_budget};
-use crate::agent::provider::Message;
-use crate::agent::verification;
-use crate::session::{HistoryEvent, TurnStatus};
-use crate::types::{AgentEvent, ToolResult};
-use crate::ui::format::emit_live_event;
+use crate::agent::executor::resolve_command;
+use crate::types::CommandReply;
 use crate::ui::screen::Screen;
 use crate::ui::session;
 
@@ -64,23 +60,10 @@ pub(super) fn handle_confirm_mode(
                 screen.question_labels.clear();
                 screen.input_focused = true;
                 if key == KeyCode::Enter && sel == 1 {
-                    // 撤销也会修改工作区，在触碰文件前检查其他入口是否已经推进了会话。
-                    if let Err(error) = app.session.begin_edit(vec![HistoryEvent::user("/undo")]) {
-                        app.report_session_error(screen, &error);
-                        screen.refresh();
-                        return;
-                    }
-                    let notice = match app.file_edits.undo() {
-                        Ok(count) => format!("已撤销本轮原生文件工具对 {count} 个文件的修改。"),
-                        Err(e) => format!("撤销未完成，{e:#}"),
-                    };
+                    let notice = app
+                        .undo(screen)
+                        .unwrap_or_else(|error| format!("{error:#}"));
                     screen.emit(&[format!("  /undo  {notice}")]);
-                    app.record_terminal(HistoryEvent::assistant(&notice));
-                    app.messages.push(Message::user(format!(
-                        "[GoldBot /undo] {notice} 后续编辑前请重新读取磁盘上的文件。"
-                    )));
-                    app.finish_terminal_turn(screen, TurnStatus::Completed);
-                    sync_context_budget(app, screen);
                 } else {
                     screen.emit(&["  已取消撤销。".to_string()]);
                 }
@@ -155,7 +138,6 @@ pub(super) fn handle_confirm_mode(
                     .unwrap_or_else(|| "<user_input>".into());
                 screen.confirm_selected = None;
                 screen.question_labels.clear();
-                app.running = false;
                 screen.input_focused = true;
                 if raw_opt == "<user_input>" {
                     app.answering_question = true;
@@ -187,43 +169,21 @@ pub(super) fn handle_confirm_mode(
                 screen.refresh();
             }
             KeyCode::Enter => match sel {
-                0 => {
+                0 | 1 => {
                     screen.confirm_selected = None;
                     screen.input_focused = true;
                     app.pending_confirm_note = false;
-                    let Some(cmd) = app.pending_confirm.take() else {
-                        screen.refresh();
-                        return;
+                    let reply = if sel == 0 {
+                        CommandReply::Run
+                    } else {
+                        CommandReply::Skip
                     };
-                    execute_command(app, screen, &cmd);
-                }
-                1 => {
-                    screen.confirm_selected = None;
-                    screen.input_focused = true;
-                    app.pending_confirm_note = false;
-                    let Some(cmd) = app.pending_confirm.take() else {
-                        screen.refresh();
-                        return;
-                    };
-                    if app.verification.is_running() {
-                        verification::skip(app, screen, "用户跳过了验证命令");
-                        return;
-                    }
-                    let msg = format!("User chose to skip this command: {cmd}");
-                    app.record_terminal(HistoryEvent::named_tool("shell", cmd));
-                    push_tool_result_to_llm(app, "Tool result:", &msg);
-                    let ev = AgentEvent::ToolResult(ToolResult::new(-1, msg));
-                    emit_live_event(screen, &ev);
-                    app.push_task_event(ev);
-                    app.needs_agent_executor = true;
+                    resolve_command(app, screen, reply);
                 }
                 2 => {
                     screen.confirm_selected = None;
                     app.pending_confirm_note = false;
-                    app.pending_confirm = None;
-                    app.interrupt_llm_loop_requested = true;
-                    app.running = false;
-                    app.needs_agent_executor = false;
+                    app.request_cancel();
                     screen.input_focused = true;
                     screen.emit(&["  任务已取消。".into()]);
                     screen.refresh();
@@ -252,23 +212,8 @@ pub(super) fn handle_note_mode(
                 return;
             }
 
-            let pending_cmd = app.pending_confirm.clone().unwrap_or_default();
-            app.record_terminal(HistoryEvent::user(&note));
-            verification::decline_with_note(app);
-            crate::agent::react::close_pending_calls(&mut app.messages, "用户拒绝执行命令");
-            app.messages.push(Message::user(format!(
-                "User rejected the pending risky command and added instruction:\n{note}\nPending command was:\n{pending_cmd}"
-            )));
-            sync_context_budget(app, screen);
-            let ev = AgentEvent::Thinking {
-                text: format!("User note: {note}"),
-            };
-            emit_live_event(screen, &ev);
-            app.task_events.push(ev);
-
-            app.pending_confirm = None;
+            resolve_command(app, screen, CommandReply::Revise(note));
             app.pending_confirm_note = false;
-            app.needs_agent_executor = true;
             screen.status.clear();
             clear_input_buffer(app, screen);
             screen.input_focused = true;
@@ -536,23 +481,7 @@ pub(super) fn handle_idle_mode(
                 screen.insert_char_at_cursor('\n');
                 screen.refresh();
             }
-            KeyCode::Enter => {
-                let raw = expand_input_text(app, &screen.input);
-                let task = raw.trim();
-                if !task.is_empty() {
-                    let at_file_chunks = std::mem::take(&mut app.at_file.chunks);
-                    cancel_at_file_mode(app, screen);
-                    let final_task = attach_files_to_task(&at_file_chunks, task);
-                    clear_input_buffer(app, screen);
-                    if app.answering_question {
-                        app.answering_question = false;
-                        screen.status.clear();
-                        submit_question_answer(app, screen, final_task);
-                    } else {
-                        submit_user_input(app, screen, final_task);
-                    }
-                }
-            }
+            KeyCode::Enter => submit_user_input(app, screen),
             KeyCode::Esc if modifiers.is_empty() => {
                 if app.at_file.query.is_some() {
                     cancel_at_file_mode(app, screen);
@@ -640,12 +569,14 @@ pub(super) fn handle_running_mode(
             let raw = expand_input_text(app, &screen.input);
             let task = raw.trim().to_string();
             if !task.is_empty() {
-                let at_file_chunks = std::mem::take(&mut app.at_file.chunks);
-                cancel_at_file_mode(app, screen);
-                let final_task = attach_files_to_task(&at_file_chunks, &task);
-                clear_input_buffer(app, screen);
+                let final_task = attach_files_to_task(&app.at_file.chunks, &task);
                 let preview: String = final_task.chars().take(40).collect();
-                let queue_len = app.enqueue_message(screen, final_task);
+                let queue_len = match app.enqueue_message(screen, final_task) {
+                    Ok(len) => len,
+                    Err(error) => return app.report_session_error(screen, &error),
+                };
+                cancel_at_file_mode(app, screen);
+                clear_input_buffer(app, screen);
                 screen.status = format!("Queued ({queue_len}): {preview}")
                     .dark_yellow()
                     .to_string();

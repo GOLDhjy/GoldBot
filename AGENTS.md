@@ -1,6 +1,22 @@
 # GoldBot 开发指南
 
-TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心，界面负责输入和展示，ACP 只做协议适配。** 参见 [README](README.md#共享架构) 和 [会话与 GUI 接入](docs/session.md)。
+**一套 Agent 核心，多种交互入口，统一会话存储。** 目标是终端完成任务并提交后，用户可以关闭终端，在另一个入口按同一会话 ID 继续工作。参见 [README](README.md#共享架构) 和 [会话与 GUI 接入](docs/session.md)。
+
+```mermaid
+flowchart TD
+    T["TUI / 单次任务"] --> R["AgentRuntime / AgentState"]
+    I["编辑器"] --> A["goldbot acp"]
+    D["桌面客户端（规划）"] -.-> A
+    W["Web（规划）"] -.-> G["本地 Web 服务（规划）"]
+    G -.-> A
+    A --> R
+    P["HostProfile · 交互方式与执行策略"] --> R
+    R --> E["模型、审批、工具、验证与子代理"]
+    R -->|"开始轮次、记录回执、提交快照"| S["SessionManager / Session"]
+    S --> F[("共享会话存储")]
+```
+
+实线为现有实现，虚线为未来接入方向。各入口可独立启动。跨端续聊只依赖已提交的会话，无需常驻 Agent、跨进程共享内存或实时接管运行中的任务。
 
 ## 代码分工
 
@@ -8,6 +24,8 @@ TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心
 | --- | --- |
 | 终端启动、按键、渲染 | `src/main.rs` 的 `App` 和 `src/ui/` 的 `Screen` |
 | 协议、能力协商、宿主请求 | `src/acp/`，标准输出只传 JSON-RPC |
+| 宿主能力与执行策略 | `src/agent/profile.rs` 的 `HostProfile` |
+| 清空上下文、压缩、撤销、排队与思考等级 | `src/agent/operations.rs` 中的 `AgentState` 方法 |
 | 执行状态、轮次与调度 | `src/agent/state.rs`、`turn.rs`、`runtime.rs` |
 | ReAct、工具分派、审批 | `src/agent/` 下的 `engine.rs`、`executor.rs`、`dispatch.rs`、`approval.rs` |
 | 模型、压缩、子代理、验证 | `src/agent/` 下的 `LLMProvider/`、`context.rs`、`sub_agent/`、`dag.rs`、`verification/` |
@@ -15,17 +33,22 @@ TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心
 
 ## 架构约束
 
+- 执行规则改在核心，界面负责输入、展示与授权交互，ACP 只做协议适配。未来桌面客户端走 ACP，Web 通过本地服务转接 ACP。不要为新入口复制执行循环、拼接模型上下文或直接操作会话文件。
+- 换端时使用相同工作区、数据目录和会话 ID。由 `SessionManager` 打开已提交的版本，再创建新的 `AgentState`。写入忙时等待或返回占用，版本过期时重新打开，禁止覆盖新版本。
+- 入口通过 `HostProfile::local`、`headless`、`hosted` 选择预设。工具声明、权限上限、项目范围和子代理限制由 `ExecutionPolicy` 决定。`ClientRun` 只存异步宿主的轮内数据，禁止根据它是否存在授予权限。
+- UI 可直接读取展示字段。思考等级通过 `toggle_thinking` 或 `change_settings` 修改，切换会话用 `replace_session`。清空当前上下文保留本次授权，重新打开时重建权限。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不得跨端恢复。
 - 核心不依赖 `App`、`Screen`、`crossterm` 或 ACP SDK。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`。异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`。独立 GUI 走 `goldbot acp`。
-- 用 `TurnInput::new` 校验输入，`AgentState` 隔离会话执行状态，`SessionManager` 和 `Session` 管理会话。取消后等工具和子任务退出再释放写锁。
-- 统一使用 `AgentEvent`。可回放事件写入 `HistoryEvent`，与模型上下文分开保存。回放不得重跑工具。临时预览、原始推理、审批选择和密钥不进入可见历史。
-- 主代理和子代理共用工具核心。审批后复核权限、路径和文件版本。宿主写入或命令执行结果不明时禁止在本机重试。
+- 用 `TurnInput::new` 校验输入。新任务、跨轮补答和终端追问共用 `begin_turn`，在 `advance` 检查每轮 128 步上限。活动轮次内的回答或插话不重置预算。排队仅用于终端，异步宿主继续用 `run_turn`，会话占用时返回忙碌。
+- 先回收工具和子任务，再由 `finish_turn` 提交并释放写锁。只有成功提交 `completed` 才报告完成或启动下一条追问。待答、取消、失败或超限时退回未发送的消息。撤销和独立压缩通过 `commit_context` 提交，保留待答状态。
+- 统一使用 `AgentEvent`。工具回执通过 `task_event` 交给 `Session::tool_result` 配对并限制回放文本长度。可回放的 `HistoryEvent` 与模型上下文分开保存。回放不得重跑工具。临时预览、原始推理、审批选择和密钥不进入可见历史。
+- 主代理和子代理共用工具核心。审批后复核权限、路径和文件版本。选择编辑器写入或磁盘写入前统一核对本次核准的目标。宿主写入或命令执行结果不明时禁止在本机重试。
 - 新会话默认 `yolo`，显式选择优先。自动批准仍受本会话已记住的拒绝、命令拦截和 ACP 子代理只读限制约束。自定义验证单独授权。重开时保留 `agent` 和 `plan`，`yolo` 恢复为 `agent`，清空审批记忆。
 
 ## 开发与验证
 
 - Rust 2024，默认 `rustfmt`，中文注释，短函数签名尽量单行。按标准库、外部 crate、仓库模块分组导入。共享类型放 `src/types.rs`，按需公开。
 - 沿用模块的错误类型，用 `?` 传播错误，在边界补充上下文并隐藏敏感输入。Tokio 任务应可取消、可回收，阻塞操作移出异步执行线程。
-- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，跨端测试复用 `tests/acp.rs` 和 `tests/acp/`，覆盖成功、拒绝、取消和回放。
+- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，跨端测试复用 `tests/acp.rs` 和 `tests/acp/`，覆盖成功、拒绝、取消和回放。修改跨端规则时补充 `tests/acp/parity.rs`，核对共同输入、工具回执、终态与重开后的授权差异。
 
 ```bash
 cargo fmt --check

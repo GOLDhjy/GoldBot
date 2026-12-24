@@ -83,6 +83,7 @@ impl EventSink for Screen {
                 self.message_queue_labels.clear();
                 self.todo_items.clear();
             }
+            AgentEvent::QueueChanged(labels) => self.message_queue_labels = labels,
             AgentEvent::Stopped => {
                 self.is_running = false;
                 self.status.clear();
@@ -174,17 +175,19 @@ impl EventSink for Screen {
             }
             AgentEvent::Final { summary } => {
                 self.todo_items.clear();
-                if !state.message_queue.is_empty() {
+                if !self.message_queue_labels.is_empty() {
                     emit_live_event(
                         self,
                         &AgentEvent::Final {
                             summary: display_summary(state, &summary),
                         },
                     );
-                    self.status =
-                        format!("Queued follow-up pending ({})", state.message_queue.len())
-                            .grey()
-                            .to_string();
+                    self.status = format!(
+                        "Queued follow-up pending ({})",
+                        self.message_queue_labels.len()
+                    )
+                    .grey()
+                    .to_string();
                 } else {
                     self.task_collapsed = true;
                     self.collapse_to(&collapsed_lines(state));
@@ -202,7 +205,7 @@ impl EventSink for Screen {
                 }
                 self.refresh();
             }
-            AgentEvent::Failed(reason) if state.non_interactive => {
+            AgentEvent::Failed(reason) if state.profile.is_headless() => {
                 self.task_error.get_or_insert(reason);
             }
             AgentEvent::Failed(reason) => self.emit(&[reason.dark_yellow().to_string()]),
@@ -346,7 +349,6 @@ mod tests {
         let mut screen = crate::ui::screen::Screen::new_headless().unwrap();
         app.assist_mode = crate::types::AssistMode::Yolo;
         app.running = true;
-        app.non_interactive = false;
         app.explicit_yes = false;
         let mut response = Message::assistant("");
         response.tool_calls.push(ToolCall::new(

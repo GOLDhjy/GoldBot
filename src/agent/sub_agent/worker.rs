@@ -10,6 +10,7 @@ use crate::agent::{
     context,
     dispatch::{self, ReadBatch, Scope, Tool},
     engine::{self, ModelRequest, Policy, ReactEngine, Step},
+    profile::ExecutionPolicy,
     protocol,
     provider::Message,
     react::{
@@ -19,7 +20,7 @@ use crate::agent::{
 };
 use crate::session::{Session, TurnCancel, WorkerEvent};
 use crate::tools::{AdditionalDirectories, file_edits::FileEdits, skills::Skill};
-use crate::types::{AssistMode, LlmAction, SessionSettings};
+use crate::types::{LlmAction, SessionSettings};
 
 const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 1_200;
 const DEFAULT_SUBAGENT_MAX_STEPS: usize = 100;
@@ -32,11 +33,12 @@ const SUMMARY_INSTRUCTION: &str = "\
 #[derive(Clone)]
 pub(crate) struct WorkerConfig {
     file_edits: FileEdits,
-    pub read_only: bool,
+    policy: ExecutionPolicy,
     workspace: PathBuf,
     pub additional_directories: AdditionalDirectories,
     pub system_prompt_append: String,
     session_settings: watch::Receiver<SessionSettings>,
+    retry_log: engine::RetryLog,
     http_client: reqwest::Client,
     skills: Arc<Vec<Skill>>,
     pub preloaded_skill_contexts: Vec<String>,
@@ -50,14 +52,16 @@ impl WorkerConfig {
         session: &Session,
         skills: Arc<Vec<Skill>>,
         file_edits: FileEdits,
+        policy: ExecutionPolicy,
     ) -> Self {
         Self {
             file_edits,
-            read_only: false,
+            policy,
             workspace: session.cwd().to_owned(),
             additional_directories: AdditionalDirectories::default(),
             system_prompt_append: String::new(),
             session_settings: session.subscribe(),
+            retry_log: engine::RetryLog::new(session),
             http_client,
             skills,
             preloaded_skill_contexts: Vec::new(),
@@ -77,7 +81,7 @@ impl WorkerConfig {
             let mode = self.session_settings.borrow().mode;
             let prompt = worker_prompt(
                 &self.workspace,
-                self.read_only,
+                self.policy,
                 mode,
                 &self.skills,
                 &request.job.identity,
@@ -93,14 +97,11 @@ impl WorkerConfig {
     }
 
     fn prepare<'a>(&self, action: &'a LlmAction) -> Result<Tool<'a>> {
-        let scope = Scope::Worker {
-            read_only: self.read_only,
-        };
         dispatch::prepare(
             &self.workspace,
             &self.additional_directories,
             &self.session_settings.borrow(),
-            scope,
+            Scope::Worker(self.policy),
             action,
         )
     }
@@ -115,9 +116,7 @@ impl WorkerConfig {
             workspace: self.workspace.clone(),
             additional_directories: self.additional_directories.clone(),
             settings: self.session_settings.clone(),
-            scope: Scope::Worker {
-                read_only: self.read_only,
-            },
+            scope: Scope::Worker(self.policy),
             cancel: request.cancel.clone(),
         };
         let id = request.id;
@@ -341,15 +340,15 @@ async fn run_loop(
         while let Ok(text) = request.inbox.try_recv() {
             request.append(messages, text);
         }
-        // 每轮继承当前会话的模型、推理级别和模式，编辑器不允许覆盖模型。
+        // 每轮继承当前会话的模型、推理级别和模式，节点模型覆盖由宿主策略独立控制。
         let settings = config.session_settings.borrow_and_update().clone();
         let mut backend = settings.backend;
-        if !config.read_only
+        if config.policy.allow_worker_model_override
             && let Some(model) = &request.job.model
         {
             backend = backend.with_model(model);
         }
-        let read_only = config.read_only || settings.mode == AssistMode::Plan;
+        let read_only = config.policy.worker_read_only_in(settings.mode);
         sync_worker_access(&mut messages[0].content, read_only);
         // 剩余步数包含当前请求。最后一步留给汇报，即使上一步刚用完工具。
         let remaining = config.max_steps - engine.steps;
@@ -364,7 +363,7 @@ async fn run_loop(
         let tools = if summary_only {
             Vec::new()
         } else {
-            protocol::tools(read_only, true)
+            protocol::worker_tools(read_only)
         };
         request.report(Activity::Thinking);
         let llm_result = tokio::select! {
@@ -384,7 +383,8 @@ async fn run_loop(
                 report_budget(&request.events,request.id,&engine,messages,backend.context_window_tokens(),&mut last_usage);
                 let call = ModelRequest {
                     backend: &backend, client: &config.http_client, messages, tools: &tools,
-                    retry: engine.retry.as_ref(), step_instruction: step_instruction.as_ref(),
+                    retry: engine.retry.as_ref(), retry_log: &config.retry_log, worker_id: Some(request.id),
+                    step_instruction: step_instruction.as_ref(),
                 };
                 Some(call.send(false, |_| {}, |_| {}).await)
             } => match result {
@@ -496,6 +496,7 @@ mod tests {
     use crate::agent::provider::LlmBackend;
     use crate::agent::sub_agent::Mailbox;
     use crate::session::SessionManager;
+    use crate::types::AssistMode;
 
     fn config(mode: AssistMode) -> WorkerConfig {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -513,6 +514,7 @@ mod tests {
             &session,
             Arc::default(),
             FileEdits::default(),
+            ExecutionPolicy::LOCAL,
         )
     }
 
@@ -652,7 +654,9 @@ mod tests {
     fn restricted_workers_report_only_permitted_tools() {
         for mode in [AssistMode::Off, AssistMode::Plan] {
             let mut config = config(mode);
-            config.read_only = mode == AssistMode::Off;
+            if mode == AssistMode::Off {
+                config.policy = ExecutionPolicy::HOSTED;
+            }
             let signal = TurnCancel::default();
             let activity = Cell::new("");
             let report = |name| activity.set(name);

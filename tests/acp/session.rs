@@ -72,6 +72,14 @@ impl Client {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
+    fn retry_log(&self) -> Vec<Value> {
+        fs::read_to_string(self.root.join("home/tool_retries.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     // 保持两个请求都不应答，验证父子模型可同时运行。实际到达顺序由调度器决定。
     fn parent_and_worker(&self) -> [(TcpStream, Value); 2] {
         let mut requests = [self.accept(), self.accept()];
@@ -159,7 +167,7 @@ fn agent_receipt(result: &Value) -> Value {
     serde_json::from_str(body).expect(text)
 }
 
-fn terminal_output(mut child: Child) -> std::process::Output {
+pub(super) fn terminal_output(mut child: Child) -> std::process::Output {
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > WAIT {
@@ -1377,6 +1385,15 @@ fn background_worker_retries_incomplete_and_invalid_calls_without_replaying_them
     Client::reply_tool(child, "read", json!({"path":"sample.txt"}));
     let inspected = c.answer("worker recovered");
     assert!(inspected.to_string().contains("verified-by-child"));
+    let log = c.retry_log();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["worker_id"], 1);
+    assert_eq!(
+        log[0]["error"],
+        json!({"tool":"write","call":1,"kind":"invalid_json"})
+    );
+    assert_eq!(log[1]["error"]["kind"], "invalid_parameters");
+    assert!(!json!(log).to_string().contains("invalid.txt"));
     let parent = c.answer("reviewed");
     assert_eq!(agent_result(&parent)["output"], "worker recovered");
     assert!(!parent.to_string().contains("verified-by-child"));
@@ -1681,6 +1698,112 @@ fn interrupted_streams_fall_back_once_without_replaying_tools_or_saving_retry_hi
     c.finished(3, "done");
     let snapshot = c.history(&id).to_string();
     assert!(!snapshot.contains("结束标记前中断") && !snapshot.contains("discarded.txt"));
+}
+
+#[test]
+fn duplicate_fields_retry_one_call_without_executing_or_saving_the_rejected_batch() {
+    let mut c = Client::new();
+    let id = c.session("retry-duplicate");
+    c.prompt(3, &id, "inspect");
+    let (mut stream, first) = c.accept();
+    let mut valid = function_call("write", json!({"path":"private.txt","content":"draft"}));
+    valid["index"] = json!(0);
+    let mut invalid = function_call("write", json!({}));
+    invalid["index"] = json!(1);
+    invalid["function"]["arguments"] = json!(r#"{"path":"private-a","content":"draft","#);
+    let start = json!({"choices":[{"delta":{"tool_calls":[valid,invalid]}}]});
+    let end = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":1,"function":{"arguments":r#""\u0070ath":"private-b"}"#}}
+    ]},"finish_reason":"tool_calls"}]});
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+         data: {start}\n\ndata: {end}\n\ndata: [DONE]\n\n"
+    )
+    .unwrap();
+    drop(stream);
+    let (stream, retry) = c.accept();
+    assert_eq!(retry["stream"], false);
+    let (hint, history) = retry["messages"].as_array().unwrap().split_last().unwrap();
+    assert_eq!(history, first["messages"].as_array().unwrap().as_slice());
+    let text = hint["content"].as_str().unwrap();
+    assert!(text.contains("第 2 个调用") && text.contains("write 参数 path 重复"));
+    assert!(text.contains("只发一个") && !text.contains("private"));
+    assert!(!c.root.join("retry-duplicate/private.txt").exists());
+
+    Client::reply_tool(stream, "glob", json!({"pattern":"*.txt"}));
+    let call = c.update("tool_call");
+    c.status(&call, "in_progress");
+    c.status(&call, "completed");
+    let (stream, next) = c.accept();
+    assert_eq!(next["stream"], true);
+    let original = first["messages"].as_array().unwrap();
+    let messages = next["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), original.len() + 2);
+    assert_eq!(&messages[..original.len()], original);
+    assert_eq!(
+        messages[original.len()]["tool_calls"][0]["function"]["name"],
+        "glob"
+    );
+    Client::reply(stream, "done");
+    c.finished(3, "done");
+    let saved = c.history(&id).to_string();
+    assert!(!saved.contains("private") && !saved.contains("write 参数 path 重复"));
+    let log = c.retry_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["session_id"], id);
+    assert_eq!(log[0]["turn"], 1);
+    assert_eq!(log[0]["retry_stream"], false);
+    assert_eq!(log[0]["step"], 1);
+    assert_eq!(log[0]["retry"], 1);
+    assert_eq!(
+        log[0]["error"],
+        json!({"call":2,"tool":"write","kind":"duplicate_field","field":"path"})
+    );
+    assert!(!log[0].to_string().contains("private"));
+}
+
+#[test]
+fn identical_bad_json_stops_after_one_retry_even_with_a_new_call_id() {
+    for args in [
+        r#"{"command":"private","command":"other"}"#,
+        r#"{"command":"private"#,
+    ] {
+        let mut c = Client::new();
+        let id = c.session("repeat");
+        c.prompt(3, &id, "inspect");
+        for streaming in [true, false] {
+            let (stream, request) = c.accept();
+            assert_eq!(request["stream"], streaming);
+            let mut call = function_call("shell", json!({}));
+            call["function"]["arguments"] = json!(args);
+            reply_batch(stream, &[call]);
+        }
+        let response = c.recv();
+        let reason = response["error"]["message"].as_str().unwrap();
+        assert!(reason.contains("连续两次收到相同") && reason.contains("停止重试"));
+        assert!(!reason.contains("private"));
+        assert_eq!(c.retry_log().len(), 1);
+        assert!(!c.history(&id).to_string().contains("private"));
+    }
+}
+
+#[test]
+fn changed_bad_arguments_can_recover_when_the_retry_log_is_unwritable() {
+    let mut c = Client::new();
+    let id = c.session("log-error");
+    fs::create_dir(c.root.join("home/tool_retries.jsonl")).unwrap();
+    c.prompt(3, &id, "inspect");
+    for raw in [r#"{"path":"a","path":"b"}"#, r#"{"path":"a","path":"c"}"#] {
+        let mut call = function_call("read", json!({}));
+        call["function"]["arguments"] = json!(raw);
+        reply_batch(c.accept().0, &[call]);
+    }
+    let (stream, last) = c.accept();
+    assert_eq!(last["stream"], false);
+    Client::reply(stream, "done");
+    c.finished(3, "done");
+    assert_eq!(c.history(&id)["history"][0]["status"], "completed");
 }
 
 #[test]
