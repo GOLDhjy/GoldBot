@@ -1,148 +1,60 @@
 # GoldBot — Copilot Instructions
 
-GoldBot is a cross-platform Rust TUI agent that uses LLMs to automate shell command execution via a ReAct (Reasoning-Acting) loop.
+GoldBot is a cross-platform Rust coding assistant with **one shared Agent core, multiple entrypoints (TUI, `-p` headless, ACP v1), and one unified session store**. See [README.md](../README.md#共享架构), [AGENTS.md](../AGENTS.md), and [docs/session.md](../docs/session.md) for the authoritative architecture guide.
 
 ## Build, Test & Lint
 
 ```bash
-cargo build                          # debug build
-cargo build --release                # release build
-cargo check                          # fast compile check, no binary
-cargo run                            # launch TUI
-GOLDBOT_TASK="describe task" cargo run  # start with a pre-filled task
-
-cargo test                           # all tests
-cargo test rm_requires_confirmation  # single test by name pattern
-cargo test tools::safety::tests::rm_requires_confirmation  # exact module path
-cargo test -- --nocapture            # show println! in tests
-
-cargo clippy --all-targets --all-features   # lint
-cargo fmt                            # format (run before committing)
+cargo fmt --check
+cargo check --locked --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets --all-features
 ```
 
-## Architecture
+Run targeted suites during iteration:
 
-### ReAct Loop
+```bash
+cargo run                                    # launch TUI
+cargo run -- acp                             # launch ACP v1 stdio process
+cargo test --locked session::                # session core & concurrency tests
+cargo test --locked --test acp               # cross-client & ACP integration tests
+```
 
-`main.rs` owns the `App` struct and event loop. When a task starts (`agent/step.rs: start_task`):
+## Architecture & Module Map
 
-1. `maybe_flush_and_compact_before_call()` — at 48+ messages, compacts older context into a summary block, keeping the 18 most recent.
-2. LLM is called via `provider.rs: chat_stream_with()` — streaming over SSE, two channels: `content` (text) and `reasoning_content` (thinking).
-3. The raw response is parsed by `agent/react.rs: parse_llm_response()` into `(thought, Vec<LlmAction>)`.
-4. `process_llm_result()` dispatches each `LlmAction` in document order, stopping at the first blocking action (shell, question, final, etc.).
+Execution rules live in the core; frontends handle input, rendering, and authorization prompts; ACP only translates protocol messages. Never duplicate the execution loop, rebuild model context from display text, or manipulate session files outside `SessionManager` / `Session`.
 
-### LLM Tool Protocol
+| Area | Location |
+| --- | --- |
+| Terminal startup, key handling, rendering | `src/main.rs` (`App`) and `src/ui/` (`Screen`, `events.rs`, `session.rs`, `input/`) |
+| ACP v1 protocol, capability negotiation, host requests | `src/acp/` (stdout is strictly JSON-RPC) |
+| Host capabilities & execution policy | `src/agent/profile.rs` (`HostProfile`, `ExecutionPolicy`) |
+| Shared session operations (clear, compact, undo, queue, thinking) | `src/agent/operations.rs` |
+| Execution state, turn lifecycle & dual-drive runtime | `src/agent/state.rs` (`AgentState`), `turn.rs`, `runtime.rs` (`AgentRuntime`) |
+| ReAct loop, tool protocol, batching, dispatch & approval | `src/agent/` (`engine.rs`, `protocol.rs`, `react.rs`, `batch.rs`, `executor.rs`, `dispatch.rs`, `approval.rs`) |
+| LLM providers, vision, compaction, subagents, verification | `src/agent/` (`LLMProvider/`, `context.rs`, `sub_agent/`, `dag.rs`, `verification/`) |
+| Unified sessions, locking, project memory, tools | `src/session/`, `src/memory/project.rs`, `src/tools/` |
 
-The LLM responds with XML-style tags. `parse_llm_response()` extracts them in this priority order:
+### Execution & Session Model
 
-1. `<final>` / `<skill>` / `<create_mcp>` — handled directly, not wrapped in `<tool>`.
-2. `<memory>` — non-blocking, collected alongside any other action.
-3. `<tool>toolname</tool>` + companion tags — all tool calls in document order.
-4. Bare `<command>` — backward-compat fallback.
+- **Dual-drive core**: TUI drives `AgentRuntime` via `poll` and `advance`; async hosts (ACP and in-process hosts) implement `Host` and `Reviewer` and call `AgentRuntime::run_turn`. Core modules must not depend on `App`, `Screen`, `crossterm`, or the ACP SDK.
+- **Turn lifecycle**: Validate user input with `TurnInput::new`, acquire the session write lock in `begin_turn`, enforce the 128-step main-agent budget in `advance`, drain running tools and subagents before `finish_turn`, and release the write lock only after committing.
+- **Native tool calling & sequential batches**: Models invoke tools via structured JSON function calling (`src/agent/protocol.rs`, `src/agent/react.rs`). A single response may mix multiple tools; the core validates the whole batch first (retrying malformed arguments and logging metadata to `tool_retries.jsonl`), then checks permissions and executes items strictly in order. If `write` or `update` fails or is denied, remaining `write`/`update` calls in that batch are skipped.
+- **Separate replay history and model context**: `HistoryEvent` (display replay) and `SessionContext` (next LLM request + pending question) are stored separately in `~/.goldbot/sessions/<uuid>.json` (protected by `.lock` and optimistic version checks). Replay never re-runs tools.
+- **Modes & approvals**: New sessions default to `yolo` unless explicitly set; reopening preserves `agent` and `plan`, resets `yolo` to `agent`, and clears session approval memory. `plan` is read-only. Custom verification requires separate authorization. Additional directories, approval memory, MCP instances, undo stack, and background tasks never transfer across sessions/reopens.
+- **Subagents & DAG**: Both dynamic subagents (`spawn_agent`) and DAG nodes (`sub_agent`) follow the current session mode (`plan` read-only; `agent`/`yolo` allow edits, shell, and web search). Subagents cannot delegate further, switch modes, or self-approve. Each agent tracks its own read file versions; ACP routes subagent approvals and writes serially through the main loop via `Manager`.
 
-Key blocking tools: `shell`, `question`, `final`, `sub_agent`, `task`.  
-Non-blocking tools (may combine with blocking): `phase`, `memory`, `set_mode`.  
-File tools: `read`, `write`, `update`, `search`, `glob`.
+### Providers, Memory, MCP & Safety
 
-### Provider System
-
-`agent/provider.rs` defines `Message`, `Role`, `Usage`, and `build_http_client()`.  
-Provider implementations: `provider_glm.rs`, `provider_kimi.rs`, `provider_minimax.rs`.  
-`BACKEND_PRESETS` in `provider.rs` lists all selectable backends and their model names (used by the `/model` switcher).  
-The active provider is selected at runtime via environment variables or the `/model` command.
-
-### Safety Assessment
-
-Every shell command passes through `tools/safety.rs: assess_command()` → `RiskLevel`:
-- `Block` — hard stops (e.g., `sudo`, `format`, `:(){` fork bombs).
-- `Confirm` — user must approve (e.g., `rm`, `mv`, `curl`, output redirection `>`/`>>`).
-- `Safe` — read-only, executes immediately.
-
-### Memory System
-
-- **Short-term**: `~/.goldbot/memory/YYYY-MM-DD.md` — auto-updated daily logs including file change diffs.
-- **Long-term**: project-scoped `MEMORY.md` at the workspace root — written by `<memory>` tags.
-- **Injection**: Both are injected into the system prompt on each LLM call (last 30 long-term entries + 2 days short-term).
-- **Compaction**: `memory/compactor.rs` handles context compression at the 48-message threshold.
-
-### Sub-Agent DAG
-
-The `<tool>sub_agent</tool>` action dispatches a dependency graph of typed sub-agents (`agent/sub_agent.rs`). Nodes have roles (`search`, `coding`, `analysis`, `writer`, `reviewer`, `docs`), optional `depends_on` lists, and `input_merge` strategies (`concat` / `structured`). The graph executes with topological ordering; independent nodes run in parallel.
-
-### MCP Integration
-
-MCP servers discovered from `~/.goldbot/mcp_servers.json` (or `GOLDBOT_MCP_SERVERS` env var) at startup. Each stdio server is registered, its tools extracted, and the system prompt augmented with the available tool list (`tools/mcp.rs: augment_system_prompt()`). The LLM calls MCP tools via `<tool>mcp_<server>_<tool></tool>`.
+- **Providers** (`src/agent/LLMProvider/`): `glm.rs` (`glm-5.4`), `kimi.rs`, `mimo.rs` (`mimo-v2.5-pro` default), `deepseek.rs` (`deepseek-flash` default), `minimax.rs` (`MiniMax-M2.5` default), plus `vision.rs` for image validation and model allowlist (`GOLDBOT_IMAGE_MODELS`).
+- **Project memory** (`src/memory/project.rs`): Workspace-scoped long-term notes persisted at `<data_dir>/memory/<project-key>/MEMORY.md` (default `<data_dir>` is `~/.goldbot`, overridable via `GOLDBOT_MEMORY_DIR`).
+- **Safety** (`src/tools/safety.rs`): Shell commands are classified into `Block`, `Confirm`, or `Safe`. `Block` commands are always rejected, including in `yolo` mode.
+- **MCP** (`src/tools/mcp/`): Supports local stdio and remote Streamable HTTP servers. Local TUI reads `~/.goldbot/mcp_servers.json` (plus discovered configs); ACP connects only to client-provided servers.
 
 ## Key Conventions
 
-### Shared Types
-
-All cross-module domain types live in `src/types.rs` — import from there, not from intermediate modules. When adding a new action variant, add it to both `LlmAction` (in `types.rs`) and the dispatch match in `agent/step.rs`.
-
-### Error Handling
-
-```rust
-// Use anyhow::Result<T> for fallible functions
-use anyhow::{anyhow, Context, Result};
-
-let content = fs::read_to_string(&path).context("failed to read config file")?;
-// Use anyhow! for actionable error messages — never include secrets/tokens
-```
-
-### Constants
-
-Module-level constants at the top of the file in `SCREAMING_SNAKE_CASE`:
-
-```rust
-const MAX_OUTPUT_CHARS: usize = 10_000;
-const DEFAULT_CMD_TIMEOUT_SECS: u64 = 120;
-```
-
-### Testing Pattern
-
-Tests live in `#[cfg(test)] mod tests` at the bottom of the source file. Names describe behavior:
-
-```rust
-#[test]
-fn rm_requires_confirmation() {
-    let (risk, _) = assess_command("rm README.md");
-    assert_eq!(risk, RiskLevel::Confirm);
-}
-```
-
-Use `memory/store.rs: unique_base()` to create isolated temp directories in tests; clean up after.
-
-### Imports
-
-```rust
-use std::{collections::HashMap, path::PathBuf};
-use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
-use crate::types::LlmAction;
-```
-
-### Commits
-
-Follow Conventional Commits: `feat: ...`, `fix: ...`, `refactor: ...`. Include `cargo test` + `cargo clippy` results in PR descriptions.
-
-## Environment Variables
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `BIGMODEL_API_KEY` | — | GLM API key (required) |
-| `BIGMODEL_CODING_BASE_URL` | `https://open.bigmodel.cn/api/coding/paas/v4` | GLM coding endpoint |
-| `BIGMODEL_MODEL` | `GLM-4.7` | Model name |
-| `DEEPSEEK_API_KEY` | — | DeepSeek API key for chat and web search |
-| `GOLDBOT_TASK` | — | Pre-filled task on startup |
-| `GOLDBOT_MCP_SERVERS` | — | MCP config JSON (inline) |
-| `GOLDBOT_MCP_SERVERS_FILE` | `~/.goldbot/mcp_servers.json` | MCP config path |
-| `HTTP_PROXY` | — | HTTP proxy |
-| `API_TIMEOUT_MS` | — | Request timeout in ms |
-
-Config auto-created at `~/.goldbot/.env` on first run.
-
-## Runtime Artifacts (Do Not Commit)
-
-- `target/` — build output
-- `memory/` — short-term memory logs
-- `MEMORY.md` — long-term project memory (workspace-scoped)
+- **Rust 2024**, default `rustfmt`, Chinese comments, keep short function signatures on one line where practical.
+- Group imports in order: `std`, external crates, `crate::` modules. Place shared cross-module types in `src/types.rs`.
+- Propagate errors with `?`, add boundary context without leaking secrets/tokens, keep Tokio tasks cancellable/drainable, and offload blocking work from async executor threads.
+- Keep unit tests in nearby `#[cfg(test)]` modules using isolated temp directories. Cover cross-client behavior (success, denial, cancel, replay, reopen parity) in `tests/acp.rs`, `tests/acp/`, and `tests/acp/parity.rs`.
+- Follow Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`). Never commit `target/`, API keys, or runtime data.

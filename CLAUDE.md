@@ -1,6 +1,6 @@
 # GoldBot 开发指南
 
-TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心，界面负责输入和展示，ACP 只做协议适配。** 参见 [README](README.md#共享架构) 和 [会话与 GUI 接入](docs/session.md)。
+**一套 Agent 核心，多种交互入口，统一会话存储。** TUI、单次任务和 ACP 共用同一套 Agent 核心，执行规则改在核心，界面负责输入与展示，ACP 只做协议适配。参见 [README](README.md#共享架构)、[AGENTS.md](AGENTS.md) 和 [会话与 GUI 接入](docs/session.md)。
 
 ## 代码分工
 
@@ -8,6 +8,8 @@ TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心
 | --- | --- |
 | 终端启动、按键、渲染 | `src/main.rs` 的 `App` 和 `src/ui/` 的 `Screen` |
 | 协议、能力协商、宿主请求 | `src/acp/`，标准输出只传 JSON-RPC |
+| 宿主能力与执行策略 | `src/agent/profile.rs` 的 `HostProfile` |
+| 清空上下文、压缩、撤销、排队与思考等级 | `src/agent/operations.rs` 中的 `AgentState` 方法 |
 | 执行状态、轮次与调度 | `src/agent/state.rs`、`turn.rs`、`runtime.rs` |
 | ReAct、工具分派、审批 | `src/agent/` 下的 `engine.rs`、`executor.rs`、`dispatch.rs`、`approval.rs` |
 | 模型、压缩、子代理、验证 | `src/agent/` 下的 `LLMProvider/`、`context.rs`、`sub_agent/`、`dag.rs`、`verification/` |
@@ -15,16 +17,19 @@ TUI、单次任务和 ACP 共用一套 Agent 核心。**执行规则改在核心
 
 ## 架构约束
 
-- 核心不依赖 `App`、`Screen`、`crossterm` 或 ACP SDK。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`。异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`。独立 GUI 走 `goldbot acp`。
-- 用 `TurnInput::new` 校验输入，`AgentState` 隔离会话执行状态，`SessionManager` 和 `Session` 管理会话。取消后等工具和子任务退出再释放写锁。
-- 统一使用 `AgentEvent`。可回放事件写入 `HistoryEvent`，与模型上下文分开保存。回放不得重跑工具。临时预览、原始推理、审批选择和密钥不进入可见历史。
-- 主代理和子代理共用工具核心。审批后复核权限、路径和文件版本。宿主写入或命令执行结果不明时禁止在本机重试。Yolo 和审批记忆不跨会话恢复。
+- 核心不依赖 `App`、`Screen`、`crossterm` 或 ACP SDK。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`；异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`；未来桌面客户端和本地 Web 服务统一走 `goldbot acp`。不要为新入口复制执行循环、拼接上下文或直接操作会话文件。
+- 入口通过 `HostProfile::local`、`headless`、`hosted` 选择预设；`ExecutionPolicy` 限制项目范围、模型选择和 MCP 配置；`ClientRun` 仅存异步宿主轮内数据，禁止据此授予权限。
+- 用 `TurnInput::new` 校验输入，新任务、跨轮补答与追问共用 `begin_turn`，在 `advance` 检查每轮 128 步上限。先回收工具和子任务，再由 `finish_turn` 提交并释放写锁；仅成功提交 `completed` 才报告完成或继续下一条排队追问。撤销与独立压缩经 `commit_context` 提交并保留待答状态。
+- 换端使用相同工作区、数据目录和会话 ID，经 `SessionManager` 打开已提交版本再重建 `AgentState`；写入忙时等待或返回占用，版本过期必须重开，禁止覆盖新版本。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不跨端恢复。
+- 统一使用 `AgentEvent`。可回放的 `HistoryEvent` 与模型上下文分开保存，回放不得重跑工具；临时预览、原始推理、审批选择和密钥不进入可见历史。
+- 动态子代理和 DAG 节点都跟随当前会话模式（`plan` 只读，`agent`/`yolo` 允许编辑、Shell 与联网搜索），不得再委派、切模式或自批。ACP 主、子代理共用 `approval.rs` 规则与会话记忆，经主循环串行复核并写入；各代理独立跟踪读取版本。宿主写入或命令结果不明时禁止在本机重试。
+- 新会话默认 `yolo`（显式选择优先），自动批准仍受本会话已记住的拒绝、命令拦截和文件版本检查约束；自定义验证单独授权。重开时保留 `agent`/`plan`，`yolo` 恢复为 `agent` 并清空审批记忆。
 
 ## 开发与验证
 
 - Rust 2024，默认 `rustfmt`，中文注释，短函数签名尽量单行。按标准库、外部 crate、仓库模块分组导入。共享类型放 `src/types.rs`，按需公开。
 - 沿用模块的错误类型，用 `?` 传播错误，在边界补充上下文并隐藏敏感输入。Tokio 任务应可取消、可回收，阻塞操作移出异步执行线程。
-- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，跨端测试复用 `tests/acp.rs` 和 `tests/acp/`，覆盖成功、拒绝、取消和回放。
+- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，跨端测试复用 `tests/acp.rs`、`tests/acp/` 与 `tests/acp/parity.rs`，覆盖成功、拒绝、取消、回放及重开后的授权差异。
 
 ```bash
 cargo fmt --check
