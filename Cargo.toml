@@ -1,9 +1,15 @@
+[workspace]
+members = [".", "crates/goldbot-core"]
+default-members = [".", "crates/goldbot-core"]
+resolver = "3"
+
 [package]
 name = "GoldBot"
 version = "1.0.0"
 edition = "2024"
 
 [dependencies]
+goldbot-core = { path = "crates/goldbot-core" }
 agent-client-protocol = { version = "5.9", features = ["stdio", "unstable_session_options"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 crossterm = "0.29"
@@ -13,20 +19,12 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-toml = { version = "0.8", default-features = false, features = ["parse"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 dotenvy = "0.15"
 unicode-width = "0.1"
-regex = "1"
-ignore = "0.4"
-similar = "2"
-glob = "0.3"
 arboard = "3"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
 image = { version = "0.25", default-features = false, features = ["bmp"] }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }

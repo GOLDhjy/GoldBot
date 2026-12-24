@@ -9,7 +9,7 @@ use agent_client_protocol::{
 use anyhow::{Context, bail};
 
 use super::{capabilities::Client, protocol_path};
-use crate::tools::file_edits::{BufferRead, FileHost, TextFileReader};
+use goldbot_core::tools::file_edits::{BufferRead, FileHost, TextFileReader};
 
 const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -35,7 +35,10 @@ pub(super) fn host(client: &Client, id: &SessionId) -> FileHost {
                 Err(e) if e.code == ErrorCode::REQUEST_CANCELLED => {
                     bail!("编辑器已取消写入，请重新 read")
                 }
-                Err(_) => bail!("无法确认编辑器写入结果，未回退到磁盘，请重新 read"),
+                Err(e) => bail!(
+                    "无法确认编辑器写入结果（错误码 {}），未回退到磁盘，请重新 read",
+                    e.code
+                ),
             }
         }
     })
@@ -69,7 +72,10 @@ fn reader(client: &Client, id: &SessionId) -> Option<TextFileReader> {
                     Ok(BufferRead::Missing)
                 }
                 Err(e) if e.code == ErrorCode::REQUEST_CANCELLED => bail!("编辑器已取消读取"),
-                Err(_) => bail!("编辑器拒绝或无法读取文件，未回退到磁盘"),
+                Err(e) => bail!(
+                    "编辑器拒绝或无法读取文件（错误码 {}），未回退到磁盘",
+                    e.code
+                ),
             }
         }
     }))

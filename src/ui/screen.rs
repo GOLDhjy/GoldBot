@@ -10,12 +10,12 @@ use crossterm::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::agent::provider::{IMAGE_LABEL, ImageInput};
-use crate::agent::sub_agent::AgentView;
-use crate::session::Session;
-use crate::types::{AssistMode, TodoItem, TodoStatus};
 use crate::ui::agents::AgentPanel;
 use crate::ui::symbols::Symbols;
+use goldbot_core::agent::provider::{IMAGE_LABEL, ImageInput};
+use goldbot_core::agent::sub_agent::AgentView;
+use goldbot_core::session::Session;
+use goldbot_core::types::{AssistMode, TodoItem, TodoStatus};
 
 const TITLE_BORDER_COLOR: Color = Color::Rgb {
     r: 221,
@@ -1072,7 +1072,7 @@ fn startup_subtitle_lines(session: &Session) -> Vec<String> {
     let version = env!("CARGO_PKG_VERSION");
     let (model, base_url) = session.settings().backend.display_info();
     let provider = extract_host_from_url(&base_url).unwrap_or_else(|| "本地配置".into());
-    let cwd = crate::paths::display_path(session.cwd())
+    let cwd = goldbot_core::paths::display_path(session.cwd())
         .to_string_lossy()
         .replace('\\', "/");
 
@@ -1400,7 +1400,7 @@ mod tests {
 
     #[test]
     fn title_reads_the_session_model_effort_and_directory() {
-        use crate::{
+        use goldbot_core::{
             agent::provider::LlmBackend,
             session::SessionManager,
             types::{AssistMode, SessionSettings},
@@ -1421,7 +1421,7 @@ mod tests {
         assert!(lines[1].starts_with("deepseek-v4-pro · max · "));
         assert_eq!(
             lines[2],
-            crate::paths::display_path(session.cwd())
+            goldbot_core::paths::display_path(session.cwd())
                 .to_string_lossy()
                 .replace('\\', "/")
         );

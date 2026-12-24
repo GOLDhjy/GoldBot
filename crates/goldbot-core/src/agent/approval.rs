@@ -1,0 +1,398 @@
+//! 需要交互审批的宿主共用同一套范围、版本和策略检查。授权不会进入历史或模型上下文。
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+
+use super::{
+    dispatch::{Local, Tool},
+    sub_agent::{WorkerPermit, WorkerReview},
+};
+use crate::{
+    agent::state::AgentState,
+    session::{HistoryEvent, SessionError},
+    tools::{
+        file_edits::{Change, FileEdits},
+        safety::{RiskLevel, assess_command},
+    },
+    types::{AgentAction, AgentEvent, AssistMode, LlmAction, ToolCategory},
+};
+
+#[derive(Default)]
+pub(crate) struct Approvals(HashMap<Scope, bool>);
+
+// 命令包括所有参数，不做前缀匹配。不同来源的同名操作不能借用授权。
+#[derive(PartialEq, Eq, Hash)]
+pub enum Scope {
+    Write(PathBuf),
+    Update(PathBuf),
+    Shell(String),
+    Verification(String),
+    Mcp(String, Value),
+    Search(String),
+    Memory(String),
+}
+
+pub enum Choice {
+    Yolo,
+    AllowOnce,
+    RejectOnce,
+    AllowSession,
+    RejectSession,
+}
+
+struct Review {
+    auto_approve: bool,
+    pub change: Option<Change>,
+    pub scope: Option<Scope>,
+}
+
+impl Approvals {
+    fn remembered(&self, scope: &Scope) -> Option<Choice> {
+        self.0.get(scope).map(|allowed| {
+            if *allowed {
+                Choice::AllowOnce
+            } else {
+                Choice::RejectOnce
+            }
+        })
+    }
+}
+
+impl AgentState {
+    fn resolve_tool_path(&self, path: &mut String, mode: AssistMode) -> Result<PathBuf> {
+        let resolved = if self.profile.policy().restrict_files || mode == AssistMode::Plan {
+            self.additional_directories
+                .resolve(&self.workspace, path)
+                .context("文件工具只能访问当前工作区内的有效路径")?
+        } else {
+            self.workspace.join(&*path)
+        };
+        *path = resolved.to_str().context("工作区路径无效")?.to_owned();
+        Ok(resolved)
+    }
+
+    /// 直接规范化待执行的动作，确保展示、授权和实际调用指向同一个目标。
+    fn review(&self, action: &mut LlmAction, worker: Option<&FileEdits>) -> Result<Review> {
+        let settings = self.session.settings();
+        if let Some(reason) = settings.action_denial(action) {
+            bail!(reason);
+        }
+        let mut auto_approve = settings.mode == AssistMode::Yolo;
+        let mut change = None;
+        let scope = match action {
+            LlmAction::ReadFile { path, .. }
+            | LlmAction::SearchFiles { path, .. }
+            | LlmAction::GlobFiles { path, .. } => {
+                self.resolve_tool_path(path, settings.mode)?;
+                None
+            }
+            LlmAction::WriteFile { path, .. } | LlmAction::UpdateFile { path, .. } => {
+                ensure!(
+                    !self.workspace.join(&*path).is_symlink(),
+                    "不能通过符号链接修改文件"
+                );
+                let target = self.resolve_tool_path(path, settings.mode)?;
+                let prepared = self.prepare_tool(action)?;
+                let Tool::Local(Local::Edit { edit, .. }) = prepared else {
+                    bail!("无效的编辑操作");
+                };
+                change = Some(worker.unwrap_or(&self.file_edits).preview(&target, edit)?);
+                Some(if matches!(action, LlmAction::WriteFile { .. }) {
+                    Scope::Write(target)
+                } else {
+                    Scope::Update(target)
+                })
+            }
+            LlmAction::Shell { command } => {
+                let (risk, reason) = assess_command(command);
+                ensure!(risk != RiskLevel::Block, reason);
+                Some(if worker.is_none() && self.verification.is_running() {
+                    auto_approve &= !self.verification.requires_confirmation(risk);
+                    Scope::Verification(command.clone())
+                } else {
+                    Scope::Shell(command.clone())
+                })
+            }
+            LlmAction::WebSearch { query } => Some(Scope::Search(query.clone())),
+            LlmAction::Memory { note } => Some(Scope::Memory(note.clone())),
+            LlmAction::Mcp { tool, arguments } => {
+                let (spec, normalized) = self
+                    .mcp_registry
+                    .prepare_call(tool, arguments)
+                    .context("未知的 MCP 工具")?;
+                *arguments = normalized;
+                Some(Scope::Mcp(spec.action_name.clone(), arguments.clone()))
+            }
+            LlmAction::Skill { .. } | LlmAction::SubAgent { .. } | LlmAction::Agent(_) => None,
+            _ => bail!("此操作在当前会话中不可用"),
+        };
+        Ok(Review {
+            auto_approve,
+            change,
+            scope,
+        })
+    }
+
+    fn check_approval(&self, action: &LlmAction, scope: &Scope, choice: &Choice) -> Result<()> {
+        ensure!(!self.turn_cancel.is_cancelled(), "操作已取消");
+        let settings = self.session.settings();
+        ensure!(
+            settings.action_denial(action).is_none(),
+            "会话已切换到计划模式，操作已取消"
+        );
+        ensure!(
+            !matches!(choice, Choice::Yolo) || settings.mode == AssistMode::Yolo,
+            "已退出 Yolo 模式，自动批准已取消"
+        );
+        if self.profile.policy().restrict_files
+            && let Scope::Write(path) | Scope::Update(path) = scope
+        {
+            let current = path
+                .to_str()
+                .and_then(|p| self.additional_directories.resolve(&self.workspace, p));
+            ensure!(
+                current.as_ref() == Some(path),
+                "审批期间目标路径已变化，请重新读取文件"
+            );
+        }
+        Ok(())
+    }
+
+    /// 自动批准、用户审批和命中记忆走相同的复核路径。等待编辑器期间也可能发生模式变更。
+    async fn confirm<R: Reviewer>(
+        &mut self,
+        ui: &mut R,
+        action: &LlmAction,
+        review: Review,
+        event: HistoryEvent,
+        worker: Option<(uuid::Uuid, &mut FileEdits)>,
+    ) -> Result<bool> {
+        let Some(scope) = review.scope else {
+            return Ok(false);
+        };
+        let choice = match self.approvals.remembered(&scope) {
+            Some(choice) => choice,
+            None if review.auto_approve => Choice::Yolo,
+            None => {
+                ui.choose(event, &scope, worker.as_ref().map(|(id, _)| *id))
+                    .await
+            }
+        };
+        self.check_approval(action, &scope, &choice)?;
+        let allowed = matches!(
+            choice,
+            Choice::Yolo | Choice::AllowOnce | Choice::AllowSession
+        );
+        if allowed && let Scope::Write(path) | Scope::Update(path) = &scope {
+            let files = worker
+                .map(|(_, files)| files)
+                .unwrap_or(&mut self.file_edits);
+            files.verify_buffer(path).await?;
+            self.check_approval(action, &scope, &choice)?;
+        }
+        if matches!(choice, Choice::AllowSession | Choice::RejectSession) {
+            self.approvals.0.insert(scope, allowed);
+        }
+        ensure!(allowed, "未获得用户授权，请勿绕过或重复执行");
+        Ok(matches!(choice, Choice::Yolo))
+    }
+
+    // 即使无需弹窗，也要为每次调用发出独立的状态事件和当前版本的预览。
+    pub(super) async fn authorize<R: Reviewer>(
+        &mut self,
+        ui: &mut R,
+        action: &mut LlmAction,
+    ) -> Result<Option<String>, R::Error> {
+        let review = self.review(action, None);
+        let event = describe(self, action, review.as_ref().ok());
+        self.session.record(event.clone())?;
+        ui.present_event(AgentEvent::History(event.clone()))?;
+        let review = match review {
+            Ok(review) => review,
+            Err(error) => return Ok(Some(error.to_string())),
+        };
+        if let Err(error) = self.confirm(ui, action, review, event, None).await {
+            return Ok(Some(error.to_string()));
+        }
+        ui.present_event(AgentEvent::History(self.session.start_tool()?))?;
+        if matches!(action, LlmAction::Shell { .. })
+            && let Some(run) = &mut self.client_run
+        {
+            let id = self.session.active_shell().ok_or(SessionError::Corrupt)?;
+            run.terminal = ui.terminal(&id, None);
+        }
+        Ok(None)
+    }
+
+    /// 主、子代理在同一驱动中串行完成预览、授权、复核和写入，避免同时通过旧缓冲区检查。
+    /// 子任务沿用自己的调用 ID 和回执，不占用主代理的工具记录。
+    pub(super) async fn review_worker<R: Reviewer>(
+        &mut self,
+        ui: &mut R,
+        id: uuid::Uuid,
+        request: WorkerReview,
+    ) {
+        let WorkerReview {
+            mut action,
+            call_id,
+            cancel,
+            mut files,
+            mut reply,
+        } = request;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = reply.closed() => return,
+            result = self.authorize_worker(ui, id, &call_id, &mut action, &mut files) => result,
+        };
+        let _ = reply.send((files, result));
+    }
+
+    async fn authorize_worker<R: Reviewer>(
+        &mut self,
+        ui: &mut R,
+        id: uuid::Uuid,
+        call_id: &str,
+        action: &mut LlmAction,
+        files: &mut FileEdits,
+    ) -> Result<WorkerPermit> {
+        ensure!(
+            action.is_file_edit()
+                || matches!(
+                    action,
+                    LlmAction::Shell { .. } | LlmAction::WebSearch { .. }
+                ),
+            "子代理不支持该工具"
+        );
+        let review = self.review(action, Some(files))?;
+        let mut event = describe(self, action, Some(&review));
+        if let HistoryEvent::Tool { id, title, .. } = &mut event {
+            *id = call_id.to_owned();
+            title.insert_str(0, "子任务 · ");
+        }
+        let auto = self
+            .confirm(ui, action, review, event, Some((id, files)))
+            .await?;
+        match self.prepare_tool(action)? {
+            Tool::Local(edit) => {
+                let observed = edit.apply_approved(files).await?;
+                self.record_edit(&observed);
+                Ok(WorkerPermit::Edited(observed.into_reply()))
+            }
+            Tool::Shell { .. } => Ok(WorkerPermit::Run {
+                terminal: ui.terminal(call_id, Some(id)),
+                auto,
+            }),
+            Tool::Web(_) => Ok(WorkerPermit::Run {
+                terminal: None,
+                auto,
+            }),
+            _ => bail!("子代理不支持该工具"),
+        }
+    }
+}
+
+/// 宿主只需提供展示和选择，权限范围、策略与记忆生命周期由执行器管理。
+#[allow(async_fn_in_trait)]
+pub trait Reviewer {
+    type Error: From<SessionError>;
+    async fn choose(
+        &mut self,
+        event: HistoryEvent,
+        scope: &Scope,
+        worker: Option<uuid::Uuid>,
+    ) -> Choice;
+    fn present_event(&mut self, event: AgentEvent) -> Result<(), Self::Error>;
+    fn terminal(
+        &self,
+        _id: &str,
+        _worker: Option<uuid::Uuid>,
+    ) -> Option<crate::tools::terminal::Terminal> {
+        None
+    }
+}
+
+/// 生成一次展示信息，宿主审批、实时工具状态和会话回放沿用同一个调用标识和预览。
+fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> HistoryEvent {
+    let call = |kind, title: String| HistoryEvent::pending_tool(action.tool_name(), kind, title);
+    match action {
+        LlmAction::Shell { command } => {
+            call(ToolCategory::Execute, command.clone()).with_input(json!({"command":command}))
+        }
+        LlmAction::ReadFile { path, .. }
+        | LlmAction::SearchFiles { path, .. }
+        | LlmAction::GlobFiles { path, .. }
+        | LlmAction::WriteFile { path, .. }
+        | LlmAction::UpdateFile { path, .. } => {
+            let path = Path::new(path);
+            let display = path.strip_prefix(&app.workspace).unwrap_or(path).display();
+            let tool = match action {
+                LlmAction::SearchFiles { pattern, .. } => {
+                    call(ToolCategory::Search, format!("搜索 {pattern}"))
+                }
+                LlmAction::GlobFiles { pattern, .. } => {
+                    call(ToolCategory::Search, format!("查找 {pattern}"))
+                }
+                LlmAction::WriteFile { .. } => call(ToolCategory::Edit, format!("写入 {display}")),
+                LlmAction::UpdateFile {
+                    line_start,
+                    line_end,
+                    ..
+                } => call(
+                    ToolCategory::Edit,
+                    format!("修改 {display} 第 {line_start}–{line_end} 行"),
+                ),
+                _ => call(ToolCategory::Read, format!("读取 {display}")),
+            };
+            let Some(review) = review else { return tool };
+            tool.with_target(path, review.change.as_ref())
+        }
+        LlmAction::WebSearch { query } => call(ToolCategory::Fetch, format!("联网搜索 {query}")),
+        LlmAction::Skill { name } => call(ToolCategory::Read, format!("加载技能 {name}")),
+        LlmAction::Mcp { tool, arguments } => {
+            let Some(spec) = app.mcp_registry.resolve_tool_spec(tool) else {
+                return call(ToolCategory::Other, tool.clone());
+            };
+            // 冲突时优先展示破坏性操作。注解只影响分类，不放宽审批或计划模式。
+            let kind = if spec.destructive_hint == Some(true) {
+                ToolCategory::Edit
+            } else if spec.read_only_hint {
+                ToolCategory::Read
+            } else {
+                ToolCategory::Execute
+            };
+            call(
+                kind,
+                format!("MCP {} / {}", spec.server_name, spec.tool_name),
+            )
+            .with_input(arguments.clone())
+        }
+        LlmAction::Memory { note } => call(ToolCategory::Other, format!("保存项目记忆：{note}")),
+        LlmAction::SubAgent { graph } => call(
+            ToolCategory::Other,
+            format!("并行执行（{} 个子任务）", graph.nodes.len()),
+        ),
+        LlmAction::Agent(action) => {
+            let title = match action {
+                AgentAction::Spawn {
+                    description,
+                    identity,
+                    ..
+                } => format!("启动子任务 · {}", identity.title(description)),
+                AgentAction::Send { agent_id, .. } => format!("向子任务 #{agent_id} 发送消息"),
+                AgentAction::Resume { agent_id, .. } => format!("继续子任务 #{agent_id}"),
+                AgentAction::List => "查看子任务状态".into(),
+                AgentAction::Wait { agent_id: Some(id) } => format!("等待子任务 #{id}"),
+                AgentAction::Wait { agent_id: None } => "等待任一子任务".into(),
+                AgentAction::Cancel { agent_id } => format!("取消子任务 #{agent_id}"),
+            };
+            call(ToolCategory::Other, title)
+        }
+        _ => call(ToolCategory::Other, "不支持的操作".into()),
+    }
+}

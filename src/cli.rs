@@ -45,7 +45,7 @@ pub(crate) fn is_update_subcommand() -> bool {
 
 /// 若 `~/.goldbot/.env` 不存在，则从内置模板创建。
 pub(crate) fn ensure_dot_env() {
-    let home = crate::paths::data_dir();
+    let home = goldbot_core::paths::data_dir();
     let env_path = home.join(".env");
     if env_path.exists() {
         return;

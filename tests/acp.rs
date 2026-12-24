@@ -124,7 +124,7 @@ impl Client {
         Self::start(None, &[], capabilities)
     }
 
-    fn start(shared: Option<PathBuf>, overrides: &[(&str, &str)], capabilities: Value) -> Self {
+    fn start_uninitialized(shared: Option<PathBuf>, overrides: &[(&str, &str)]) -> Self {
         let root = std::env::temp_dir().join(format!("goldbot-acp-{}", Uuid::new_v4()));
         fs::create_dir_all(root.join("home")).unwrap();
         fs::write(root.join("home/.env"), "").unwrap();
@@ -161,6 +161,7 @@ impl Client {
             .env("KIMI_MODEL", "kimi-k2.5")
             .env_remove("GOLDBOT_MAX_PARALLEL_AGENTS")
             .env_remove("GOLDBOT_IMAGE_MODELS")
+            .env_remove("GOLDBOT_ACP_LIST_PAGE_SIZE")
             .envs(overrides.iter().copied())
             .env_remove("HTTP_PROXY")
             .env("NO_PROXY", "127.0.0.1")
@@ -178,13 +179,17 @@ impl Client {
                 }
             }
         });
-        let mut client = Self {
+        Self {
             image_capable: false,
             root,
             child,
             rx,
             model,
-        };
+        }
+    }
+
+    fn start(shared: Option<PathBuf>, overrides: &[(&str, &str)], capabilities: Value) -> Self {
+        let mut client = Self::start_uninitialized(shared, overrides);
         client.request(
             1,
             "initialize",

@@ -1,10 +1,9 @@
 use crossterm::{event::KeyCode, event::KeyModifiers, style::Stylize};
 
 use crate::App;
-use crate::agent::executor::resolve_command;
-use crate::types::CommandReply;
 use crate::ui::screen::Screen;
 use crate::ui::session;
+use goldbot_core::types::CommandReply;
 
 use super::insert_char_with_trigger;
 use super::pickers::{
@@ -36,7 +35,7 @@ pub(super) fn handle_confirm_mode(
                 screen.input_focused = true;
                 let approved = key == KeyCode::Enter && sel == 1;
                 if app.pending_mcp.is_some() {
-                    crate::agent::executor::resolve_mcp_setup(app, screen, approved);
+                    app.core.resolve_mcp_setup(screen, approved);
                 } else {
                     app.pending_session_delete = false;
                     if approved && let Err(error) = session::delete(app, screen) {
@@ -61,6 +60,7 @@ pub(super) fn handle_confirm_mode(
                 screen.input_focused = true;
                 if key == KeyCode::Enter && sel == 1 {
                     let notice = app
+                        .core
                         .undo(screen)
                         .unwrap_or_else(|error| format!("{error:#}"));
                     screen.emit(&[format!("  /undo  {notice}")]);
@@ -178,12 +178,12 @@ pub(super) fn handle_confirm_mode(
                     } else {
                         CommandReply::Skip
                     };
-                    resolve_command(app, screen, reply);
+                    app.core.resolve_command(screen, reply);
                 }
                 2 => {
                     screen.confirm_selected = None;
                     app.pending_confirm_note = false;
-                    app.request_cancel();
+                    app.core.request_cancel();
                     screen.input_focused = true;
                     screen.emit(&["  任务已取消。".into()]);
                     screen.refresh();
@@ -212,7 +212,7 @@ pub(super) fn handle_note_mode(
                 return;
             }
 
-            resolve_command(app, screen, CommandReply::Revise(note));
+            app.core.resolve_command(screen, CommandReply::Revise(note));
             app.pending_confirm_note = false;
             screen.status.clear();
             clear_input_buffer(app, screen);
@@ -571,7 +571,7 @@ pub(super) fn handle_running_mode(
             if !task.is_empty() {
                 let final_task = attach_files_to_task(&app.at_file.chunks, &task);
                 let preview: String = final_task.chars().take(40).collect();
-                let queue_len = match app.enqueue_message(screen, final_task) {
+                let queue_len = match app.core.enqueue_message(screen, final_task) {
                     Ok(len) => len,
                     Err(error) => return app.report_session_error(screen, &error),
                 };

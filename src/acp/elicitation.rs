@@ -9,7 +9,7 @@ use agent_client_protocol::{
 };
 
 use super::events::Turn;
-use crate::types::{Question, QuestionReply};
+use goldbot_core::types::{Question, QuestionReply};
 
 pub(super) async fn ask(turn: &Turn, question: &Question) -> QuestionReply {
     let capabilities = &turn.client.capabilities;

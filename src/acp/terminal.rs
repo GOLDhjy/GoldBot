@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use tokio::{runtime::Handle, sync::oneshot, time};
 
 use super::{Connection, capabilities::Client, protocol_path};
-use crate::tools::terminal::{self, Command, ShellExit};
+use goldbot_core::tools::terminal::{self, Command, ShellExit};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);

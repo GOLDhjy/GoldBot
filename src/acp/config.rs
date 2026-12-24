@@ -10,14 +10,21 @@ use agent_client_protocol::{
     },
 };
 
-use super::invalid;
-use crate::{
+use goldbot_core::{
     session::settings::{available_models, configured, model_id},
     types::{AssistMode, SessionSettings},
 };
 
-impl SessionSettings {
-    pub fn modes(&self) -> SessionModeState {
+use super::invalid;
+
+pub(super) trait SessionSettingsExt {
+    fn modes(&self) -> SessionModeState;
+    fn options(&self) -> Vec<SessionConfigOption>;
+    fn apply_initial(&mut self, initial: &[InitialSessionConfigOption]) -> Result<()>;
+}
+
+impl SessionSettingsExt for SessionSettings {
+    fn modes(&self) -> SessionModeState {
         SessionModeState::new(
             self.mode.id(),
             vec![
@@ -30,7 +37,7 @@ impl SessionSettings {
         )
     }
 
-    pub fn options(&self) -> Vec<SessionConfigOption> {
+    fn options(&self) -> Vec<SessionConfigOption> {
         let modes = self.modes();
         let modes = modes
             .available_modes
@@ -89,7 +96,7 @@ impl SessionSettings {
         options
     }
 
-    pub fn apply_initial(&mut self, initial: &[InitialSessionConfigOption]) -> Result<()> {
+    fn apply_initial(&mut self, initial: &[InitialSessionConfigOption]) -> Result<()> {
         let mut seen = HashSet::new();
         for item in initial {
             if !seen.insert(&item.config_id) {

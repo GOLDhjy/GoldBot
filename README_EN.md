@@ -11,8 +11,8 @@ GoldBot is a cross-platform coding assistant written in Rust. Work in the termin
 ```mermaid
 flowchart TD
     T["Terminal TUI / single task -p"] --> R
+    D["goldesk · GPUI desktop (planned)"] -.-> R
     I["Editor"] --> A["goldbot acp · protocol adapter"]
-    D["Desktop client (planned)"] -.-> A
     W["Web (planned)"] -.-> G["Local web service (planned)"]
     G -.-> A
     A --> R
@@ -24,12 +24,12 @@ flowchart TD
     S --> F[("Shared data directory · history and context by session ID")]
 ```
 
-Solid lines show existing integrations. Dashed lines show the planned desktop client and browser access through a local service. Both will use ACP and the same execution rules.
+Solid lines show existing integrations. Dashed lines show the planned GPUI desktop client `goldesk` (linking directly to [goldbot-core](crates/goldbot-core/)) and browser access through a local service. All clients share the same execution rules and session store.
 
-- **To resume**, use the same workspace and data directory (`~/.goldbot` by default, configurable with `GOLDBOT_MEMORY_DIR`). [Session](src/session/) keeps visible history separate from the next model request. Replay never runs tools. Wait for active writes to finish and reopen a session if another process has updated it.
-- **To run a turn**, the [terminal](src/ui/) uses `poll` and `advance`, and the [ACP adapter](src/acp/) uses `run_turn`. Both use [AgentRuntime](src/agent/runtime.rs). Each open receives a fresh [HostProfile](src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
-- **Completion** follows a successful [turn commit](src/agent/turn.rs). Text can stream earlier. If saving fails, the terminal marks the reply as unsaved and restores the last committed context. Check any files already changed in the workspace separately.
-- **To add a feature**, put execution rules and [shared session operations](src/agent/operations.rs) in the core. Keep interaction and rendering in the UI and protocol translation in ACP. Use session APIs instead of reading session files directly or rebuilding model requests from displayed text. See the [developer guide](AGENTS.md) and [integration notes](docs/session.md).
+- **To resume**, use the same workspace and data directory (`~/.goldbot` by default, configurable with `GOLDBOT_MEMORY_DIR`). [Session](crates/goldbot-core/src/session/) keeps visible history separate from the next model request. Replay never runs tools. Wait for active writes to finish and reopen a session if another process has updated it.
+- **To run a turn**, the [terminal](src/ui/) uses `poll` and `advance`, and the [ACP adapter](src/acp/) uses `run_turn`. Both use [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs), and `goldesk` will connect directly through [CoreEngine](crates/goldbot-core/src/core/). Each open receives a fresh [HostProfile](crates/goldbot-core/src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
+- **Completion** follows a successful [turn commit](crates/goldbot-core/src/agent/turn.rs). Text can stream earlier. If saving fails, the terminal marks the reply as unsaved and restores the last committed context. Check any files already changed in the workspace separately.
+- **To add a feature**, put execution rules and [shared session operations](crates/goldbot-core/src/agent/operations.rs) in the core. Keep interaction and rendering in the UI and protocol translation in ACP. Use session APIs instead of reading session files directly or rebuilding model requests from displayed text. See the [developer guide](AGENTS.md), [integration notes](docs/session.md), and [core architecture](docs/core-architecture.md).
 
 ## Quick start
 

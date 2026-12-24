@@ -11,8 +11,8 @@ GoldBot 是用 Rust 编写的跨平台编程助手。你可以在终端交互、
 ```mermaid
 flowchart TD
     T["终端 TUI / 单次任务 -p"] --> R
+    D["goldesk · GPUI 桌面端（规划）"] -.-> R
     I["编辑器"] --> A["goldbot acp · 协议适配"]
-    D["桌面客户端（规划）"] -.-> A
     W["Web（规划）"] -.-> G["本地 Web 服务（规划）"]
     G -.-> A
     A --> R
@@ -24,12 +24,12 @@ flowchart TD
     S --> F[("共享数据目录 · 按会话 ID 保存历史和上下文")]
 ```
 
-实线表示已有接入，虚线表示规划。Web 服务和独立桌面客户端尚未实现。将来桌面客户端通过 ACP 接入，浏览器通过本地服务转接 ACP，沿用相同的会话和执行规则。
+实线表示已有接入，虚线表示规划。Web 服务和独立桌面客户端尚未实现。将来 GPUI 桌面客户端 `goldesk` 直接链接 [goldbot-core](crates/goldbot-core/)，第三方编辑器走 ACP，浏览器通过本地服务接入，沿用相同的会话和执行规则。
 
-- **续聊**需要相同的工作区和数据目录（默认 `~/.goldbot`，可用 `GOLDBOT_MEMORY_DIR` 指定）。[Session](src/session/) 分开保存界面回放历史和下一轮模型上下文。回放不会重跑工具。会话正在写入时需等待，旧版本已被其他进程更新时需重新打开。
-- **执行**由 [AgentRuntime](src/agent/runtime.rs) 推进。[终端](src/ui/) 用 `poll` 和 `advance`，[ACP](src/acp/) 通过 `run_turn` 调用同一核心。每次打开都按 [HostProfile](src/agent/profile.rs) 重建宿主能力和权限边界。审批选择、附加目录授权和后台任务不会随对话转移。
-- **完成与保存**由[轮次逻辑](src/agent/turn.rs)统一处理。流式文字可以先显示，提交成功后才报告完成。保存失败时，终端会标明未保存的答复，下一轮从上次成功提交的上下文继续。已经写入工作区的文件仍需单独核对。
-- **开发**时把执行规则和[共享会话操作](src/agent/operations.rs)放在核心，界面负责交互和展示，ACP 负责协议转换。新入口复用现有会话接口，禁止自行读写会话文件或根据屏幕文字重建模型请求。详见[开发约束](AGENTS.md#架构约束)和[接入说明](docs/session.md)。
+- **续聊**需要相同的工作区和数据目录（默认 `~/.goldbot`，可用 `GOLDBOT_MEMORY_DIR` 指定）。[Session](crates/goldbot-core/src/session/) 分开保存界面回放历史和下一轮模型上下文。回放不会重跑工具。会话正在写入时需等待，旧版本已被其他进程更新时需重新打开。
+- **执行**由 [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs) 推进。[终端](src/ui/) 用 `poll` 和 `advance`，[ACP](src/acp/) 通过 `run_turn` 调用同一核心，桌面端 `goldesk` 可直接通过 [CoreEngine](crates/goldbot-core/src/core/) 接入。每次打开都按 [HostProfile](crates/goldbot-core/src/agent/profile.rs) / [SessionPolicy](crates/goldbot-core/src/core/policy.rs) 重建宿主能力和权限边界。审批选择、附加目录授权和后台任务不会随对话转移。
+- **完成与保存**由[轮次逻辑](crates/goldbot-core/src/agent/turn.rs)统一处理。流式文字可以先显示，提交成功后才报告完成。保存失败时，终端会标明未保存的答复，下一轮从上次成功提交的上下文继续。已经写入工作区的文件仍需单独核对。
+- **开发**时把执行规则和[共享会话操作](crates/goldbot-core/src/agent/operations.rs)放在核心，界面负责交互和展示，ACP 负责协议转换。新入口复用现有会话接口，禁止自行读写会话文件或根据屏幕文字重建模型请求。详见[开发约束](AGENTS.md#架构约束)、[接入说明](docs/session.md)与[核心库分层设计](docs/core-architecture.md)。
 
 ## 快速开始
 

@@ -4,8 +4,8 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use crossterm::style::Stylize;
 use unicode_width::UnicodeWidthChar;
 
-use crate::agent::sub_agent::AgentView;
 use crate::ui::screen::{rendered_text_width as width, strip_ansi};
+use goldbot_core::agent::sub_agent::AgentView;
 
 const SUMMARY_ROWS: usize = 3;
 const HISTORY_ROWS: usize = 5;

@@ -7,14 +7,18 @@ use agent_client_protocol::{
 };
 use tokio::sync::watch;
 
-use super::{capabilities::Client, elicitation, events::Turn, filesystem, history, invalid, mcp};
-use crate::{
+use goldbot_core::{
     agent::profile::HostProfile,
     agent::runtime::{AgentRuntime, Host},
     agent::state::AgentState,
     session::{Session, SessionManager, TurnStatus, workspace},
     tools::AdditionalDirectories,
     types::SessionSettings as Settings,
+};
+
+use super::{
+    capabilities::Client, config::SessionSettingsExt, elicitation, events::Turn, filesystem,
+    history, invalid, map_session_error, mcp,
 };
 
 fn append_prompt(prompt: Option<SystemPrompt>) -> Result<String> {
@@ -66,8 +70,9 @@ impl Conversation {
         id: Option<SessionId>,
         http: reqwest::Client,
     ) -> Result<(Self, Settings, Ready)> {
-        let cwd = workspace(&req.cwd)?;
-        let additional_directories = AdditionalDirectories::new(&cwd, &req.additional_directories)?;
+        let cwd = workspace(&req.cwd).map_err(map_session_error)?;
+        let additional_directories = AdditionalDirectories::new(&cwd, &req.additional_directories)
+            .map_err(map_session_error)?;
         let system_prompt_append = append_prompt(req.system_prompt)?;
         let session = if let Some(id) = id {
             let session = manager
@@ -78,7 +83,9 @@ impl Conversation {
                 .map_err(|error| super::session_error(&id, error))?;
             session
         } else {
-            manager.draft(cwd.clone(), Settings::defaults())?
+            manager
+                .draft(cwd.clone(), Settings::defaults())
+                .map_err(map_session_error)?
         };
         let mut settings = session.settings();
         settings.apply_initial(&req.config_options)?;
@@ -87,10 +94,9 @@ impl Conversation {
             "This model accepts image blocks sent by the ACP client. Attachment controls depend on the client.",
             "This model cannot accept images. Select a vision model in the ACP client before attaching images.",
         );
-        let mut app = AgentState::for_session(session, registry, profile)?;
-        app.additional_directories = additional_directories;
-        app.system_prompt_append = system_prompt_append;
-        app.rebuild_system_message();
+        let mut app =
+            AgentState::for_session(session, registry, profile).map_err(map_session_error)?;
+        app.configure_host_grants(additional_directories, system_prompt_append);
         let ready = Ready {
             commands: super::commands::available(&app),
             warning,
@@ -126,11 +132,14 @@ impl Conversation {
 }
 
 impl Host for Turn {
-    fn files(&self) -> crate::tools::file_edits::FileHost {
+    fn files(&self) -> goldbot_core::tools::file_edits::FileHost {
         filesystem::host(&self.client, &self.id)
     }
 
-    async fn ask(&mut self, question: &crate::types::Question) -> crate::types::QuestionReply {
+    async fn ask(
+        &mut self,
+        question: &goldbot_core::types::Question,
+    ) -> goldbot_core::types::QuestionReply {
         elicitation::ask(self, question).await
     }
 }

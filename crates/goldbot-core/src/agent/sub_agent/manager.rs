@@ -1,0 +1,796 @@
+//! 单个轮次独占管理器。仅主循环修改状态，后台任务只发送活动并返回执行结果。
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::json;
+use tokio::{
+    sync::mpsc,
+    task::{Id, JoinError, JoinSet},
+};
+
+use super::{
+    Activity, AgentView, Job, Mailbox, SubAgentResult, SubAgentStatus, WorkerConfig, WorkerRequest,
+    WorkerReview, worker,
+};
+use crate::session::{ActivityState, HistoryEvent, TurnCancel, WorkerEvent};
+
+const DEFAULT_PARALLEL_AGENTS: usize = 8;
+const MAX_PARALLEL_AGENTS: usize = 32;
+const MAX_HISTORY: usize = 80;
+
+struct Agent {
+    runtime_id: uuid::Uuid,
+    open_calls: Vec<String>,
+    view: AgentView,
+    dynamic: bool,
+    claimed: bool,
+    cancel: TurnCancel,
+    mailbox: Option<Mailbox>,
+    result: Option<SubAgentResult>,
+}
+
+impl Agent {
+    fn detail(&mut self, detail: WorkerEvent) -> HistoryEvent {
+        match &detail {
+            WorkerEvent::ToolStarted { call_id, .. } => self.open_calls.push(call_id.clone()),
+            WorkerEvent::ToolFinished { call_id, .. } => self.open_calls.retain(|id| id != call_id),
+            _ => {}
+        }
+        HistoryEvent::WorkerDetail {
+            id: self.runtime_id.to_string(),
+            detail,
+        }
+    }
+
+    fn activity(&self, state: ActivityState) -> HistoryEvent {
+        HistoryEvent::Worker {
+            id: self.runtime_id.to_string(),
+            title: self.view.title.clone(),
+            state,
+        }
+    }
+}
+
+impl AgentView {
+    /// 只恢复最后一轮的面板快照，不重建任务、收件箱或模型上下文。
+    pub fn from_history(events: &[HistoryEvent]) -> Vec<Self> {
+        let mut indices = HashMap::new();
+        let mut views = Vec::new();
+        for event in events {
+            let id = match event {
+                HistoryEvent::Worker { id, .. } | HistoryEvent::WorkerDetail { id, .. } => id,
+                _ => continue,
+            };
+            let index = *indices.entry(id).or_insert_with(|| {
+                let index = views.len();
+                views.push(Self {
+                    id: index as u64 + 1,
+                    title: "子任务".into(),
+                    status: "未完成",
+                    ..Self::default()
+                });
+                index
+            });
+            let view = &mut views[index];
+            match event {
+                HistoryEvent::Worker { title, state, .. } => {
+                    view.title = Self::label(title, 120);
+                    view.status = match state {
+                        ActivityState::Running => {
+                            view.record(if view.history.is_empty() {
+                                "开始工作"
+                            } else {
+                                "继续工作"
+                            });
+                            "未完成"
+                        }
+                        ActivityState::Completed => "已完成",
+                        ActivityState::Failed => "失败",
+                        ActivityState::Cancelled => "已取消",
+                    };
+                    if !matches!(state, ActivityState::Running) {
+                        view.record(view.status);
+                    }
+                }
+                HistoryEvent::WorkerDetail { detail, .. } => match detail {
+                    WorkerEvent::Usage { used, size } => view.context_usage = Some((*used, *size)),
+                    WorkerEvent::ToolStarted { name, target, .. } => {
+                        let target = target.as_deref().map(|s| Self::label(s, 36));
+                        let line = view.tool_line(name, target.as_deref());
+                        view.record(&line);
+                    }
+                    WorkerEvent::ToolFinished { .. } | WorkerEvent::Message { .. } => {}
+                },
+                _ => unreachable!(),
+            }
+        }
+        views
+    }
+
+    fn label(text: &str, limit: usize) -> String {
+        text.chars()
+            .filter(|c| !c.is_control())
+            .take(limit)
+            .collect()
+    }
+
+    fn tool_line(&mut self, name: &str, target: Option<&str>) -> String {
+        self.tools += 1;
+        self.commands += usize::from(name == "shell");
+        let verb = match name {
+            "shell" => "执行命令",
+            "read" => "读取文件",
+            "write" => "写入文件",
+            "update" => "修改文件",
+            "search" => "搜索内容",
+            "glob" => "查找文件",
+            "web_search" => "联网搜索",
+            "skill" => "加载技能",
+            _ => "调用工具",
+        };
+        match target {
+            Some(target) => format!("{verb} {target}"),
+            None => verb.to_owned(),
+        }
+    }
+
+    fn record(&mut self, line: &str) {
+        if self.history.len() >= MAX_HISTORY {
+            self.history.remove(0);
+        }
+        self.history.push(line.to_owned());
+    }
+
+    fn activity(&mut self, event: Activity) {
+        let text = match event {
+            Activity::Detail(_) | Activity::Review(_) => return,
+            Activity::Thinking => {
+                self.current = "等待模型响应".into();
+                return;
+            }
+            Activity::Message => "已接收补充指令".to_owned(),
+            Activity::Tool(name, target) => self.tool_line(name, target.as_deref()),
+        };
+        self.record(&text);
+        self.current = text;
+    }
+}
+
+struct Queued {
+    id: u64,
+    job: Job,
+    inbox: mpsc::UnboundedReceiver<String>,
+}
+
+pub(crate) struct Manager {
+    parallel_limit: usize,
+    agents: BTreeMap<u64, Agent>,
+    queue: VecDeque<Queued>,
+    workers: JoinSet<SubAgentResult>,
+    pending_joined: VecDeque<Result<(Id, SubAgentResult), JoinError>>,
+    running: HashMap<Id, u64>,
+    completed: VecDeque<u64>,
+    events: mpsc::UnboundedSender<(u64, Activity)>,
+    receiver: mpsc::UnboundedReceiver<(u64, Activity)>,
+    dirty: bool,
+    notices: Vec<String>,
+    transitions: Vec<HistoryEvent>,
+    reviews: VecDeque<(uuid::Uuid, Box<WorkerReview>)>,
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        let value = std::env::var("GOLDBOT_MAX_PARALLEL_AGENTS").ok();
+        Self::with_parallel_limit(value.as_deref())
+    }
+}
+
+impl Manager {
+    pub(in crate::agent) fn with_parallel_limit(value: Option<&str>) -> Self {
+        // 同一轮的动态子代理和 DAG 节点共用名额，零值会导致队列永远无法启动。
+        let parallel_limit = value
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_PARALLEL_AGENTS)
+            .min(MAX_PARALLEL_AGENTS);
+        let (events, receiver) = mpsc::unbounded_channel();
+        Self {
+            parallel_limit,
+            agents: BTreeMap::new(),
+            queue: VecDeque::new(),
+            workers: JoinSet::new(),
+            pending_joined: VecDeque::new(),
+            running: HashMap::new(),
+            completed: VecDeque::new(),
+            events,
+            receiver,
+            dirty: false,
+            notices: Vec::new(),
+            transitions: Vec::new(),
+            reviews: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, title: String, dynamic: bool) -> u64 {
+        let id = self.agents.len() as u64 + 1;
+        let title = AgentView::label(&title, 120);
+        let view = AgentView {
+            id,
+            title,
+            status: "等待依赖",
+            active: true,
+            ..Default::default()
+        };
+        self.agents.insert(
+            id,
+            Agent {
+                runtime_id: uuid::Uuid::new_v4(),
+                open_calls: Vec::new(),
+                view,
+                dynamic,
+                claimed: false,
+                cancel: TurnCancel::default(),
+                mailbox: None,
+                result: None,
+            },
+        );
+        self.transitions
+            .push(self.agents[&id].activity(ActivityState::Running));
+        self.dirty = true;
+        id
+    }
+
+    pub(crate) fn queue(&mut self, id: u64, job: Job) {
+        let agent = self.agents.get_mut(&id).expect("子代理已登记");
+        let (tx, inbox) = Mailbox::channel();
+        agent.mailbox = Some(tx);
+        if !agent.view.active {
+            self.transitions
+                .push(agent.activity(ActivityState::Running));
+        }
+        agent.view.active = true;
+        agent.view.status = "排队中";
+        agent.claimed = false;
+        agent.cancel = TurnCancel::default();
+        self.queue.push_back(Queued { id, job, inbox });
+        self.dirty = true;
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        !self.queue.is_empty() || !self.workers.is_empty() || !self.pending_joined.is_empty()
+    }
+
+    pub(in crate::agent) fn has_running_workers(&self) -> bool {
+        !self.workers.is_empty()
+    }
+
+    pub(in crate::agent) fn has_pending_joined(&self) -> bool {
+        !self.pending_joined.is_empty()
+    }
+
+    pub(in crate::agent) fn has_pending_review(&self) -> bool {
+        self.reviews.iter().any(|(_, review)| !review.expired())
+    }
+
+    pub(crate) fn can_start(&self) -> bool {
+        !self.queue.is_empty() && self.workers.len() < self.parallel_limit
+    }
+
+    pub(crate) fn start_ready(&mut self, config: &WorkerConfig, parent: &TurnCancel) {
+        while self.can_start() && !parent.is_cancelled() {
+            let Some(Queued { id, job, inbox }) = self.queue.pop_front() else {
+                break;
+            };
+            let agent = self.agents.get_mut(&id).expect("子代理已登记");
+            agent.view.status = "运行中";
+            agent.view.record(if job.context.is_empty() {
+                "开始工作"
+            } else {
+                "继续工作"
+            });
+            let request = WorkerRequest {
+                id,
+                job,
+                cancel: agent.cancel.clone(),
+                parent_cancel: parent.clone(),
+                mailbox: agent.mailbox.clone().expect("排队时已创建收件箱"),
+                inbox,
+                events: self.events.clone(),
+            };
+            let mut config = config.clone();
+            config.file_edits.scope_worker(agent.runtime_id);
+            let handle = self.workers.spawn(worker::run(request, config));
+            self.running.insert(handle.id(), id);
+            self.dirty = true;
+        }
+    }
+
+    fn apply_activity(&mut self, id: u64, event: Activity) {
+        if let Some(agent) = self.agents.get_mut(&id) {
+            if let Activity::Review(review) = event {
+                self.reviews.push_back((agent.runtime_id, review));
+            } else if let Activity::Detail(detail) = event {
+                if let WorkerEvent::Usage { used, size } = &detail {
+                    agent.view.context_usage = Some((*used, *size));
+                }
+                self.transitions.push(agent.detail(detail));
+            } else {
+                agent.view.activity(event);
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn activities(&mut self) {
+        while let Ok((id, event)) = self.receiver.try_recv() {
+            self.apply_activity(id, event);
+        }
+    }
+
+    /// 事件驱动等待子代理产生活动、审批请求或结束。全部分支取消安全。
+    pub(in crate::agent) async fn wait_next(&mut self) {
+        if self.workers.is_empty() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            Some(joined) = self.workers.join_next_with_id() => {
+                self.pending_joined.push_back(joined);
+            }
+            Some((id, event)) = self.receiver.recv() => {
+                self.apply_activity(id, event);
+            }
+        }
+    }
+
+    pub(in crate::agent) fn next_review(&mut self) -> Option<(uuid::Uuid, Box<WorkerReview>)> {
+        while let Some((id, review)) = self.reviews.pop_front() {
+            if !review.expired() {
+                return Some((id, review));
+            }
+        }
+        None
+    }
+
+    fn joined(&mut self, joined: Result<(Id, SubAgentResult), JoinError>) -> u64 {
+        // 已结束的任务不会再发送事件，先消费最后的工具计数再发布完成状态。
+        self.activities();
+        let (key, result) = joined.unwrap_or_else(|err| {
+            let reason = "子代理异常退出";
+            (
+                err.id(),
+                SubAgentResult::stopped(SubAgentStatus::Failed(reason.into()), reason),
+            )
+        });
+        let id = self.running.remove(&key).expect("后台任务已登记");
+        self.finish(id, result);
+        id
+    }
+
+    pub(super) fn poll(&mut self) -> Vec<u64> {
+        self.activities();
+        let mut finished = Vec::new();
+        while let Some(joined) = self.pending_joined.pop_front() {
+            finished.push(self.joined(joined));
+        }
+        while let Some(joined) = self.workers.try_join_next_with_id() {
+            finished.push(self.joined(joined));
+        }
+        finished
+    }
+
+    pub(crate) fn finish(&mut self, id: u64, mut result: SubAgentResult) {
+        let agent = self.agents.get_mut(&id).expect("子代理已登记");
+        // 复用活动面板已过滤的记录，不向主代理转发原始命令、文件内容或模型错误。
+        if matches!(result.status, SubAgentStatus::Incomplete(_)) && agent.view.tools > 0 {
+            let history = &agent.view.history;
+            let recent = &history[history.len().saturating_sub(5)..];
+            result.output.push_str("\n最近活动：");
+            result.output.push_str(&recent.join("、"));
+        }
+        agent.mailbox = None;
+        agent.view.active = false;
+        agent.view.current.clear();
+        agent.view.status = result.status.label();
+        let state = match result.status {
+            SubAgentStatus::Completed => ActivityState::Completed,
+            SubAgentStatus::Cancelled | SubAgentStatus::Skipped => ActivityState::Cancelled,
+            _ => ActivityState::Failed,
+        };
+        // 取消或异常退出也要配对所有已经展示的调用，再宣布子会话空闲。
+        for call_id in std::mem::take(&mut agent.open_calls) {
+            self.transitions
+                .push(agent.detail(WorkerEvent::ToolFinished {
+                    call_id,
+                    exit_code: -1,
+                    summary: format!("子任务{}", agent.view.status),
+                }));
+        }
+        if matches!(
+            result.status,
+            SubAgentStatus::Completed | SubAgentStatus::Incomplete(_)
+        ) && !result.output.trim().is_empty()
+        {
+            self.transitions.push(agent.detail(WorkerEvent::Message {
+                text: result.output.clone(),
+            }));
+        }
+        self.transitions.push(agent.activity(state));
+        agent.view.record(agent.view.status);
+        self.notices
+            .push(format!("子任务 {} {}", agent.view.title, agent.view.status));
+        if agent.dynamic {
+            self.completed.push_back(id);
+        } else {
+            // DAG 节点不会恢复，立即释放工具上下文。
+            result.messages = Vec::new();
+        }
+        agent.result = Some(result);
+        self.dirty = true;
+    }
+
+    pub(crate) fn result(&self, id: u64) -> Option<&SubAgentResult> {
+        self.agents.get(&id)?.result.as_ref()
+    }
+
+    pub(super) fn check_dynamic(&self, id: u64) -> Result<()> {
+        ensure!(
+            self.agents.get(&id).is_some_and(|a| a.dynamic),
+            "当前轮次没有该后台子代理"
+        );
+        Ok(())
+    }
+
+    pub(super) fn send(&self, id: u64, message: String) -> Result<()> {
+        self.check_dynamic(id)?;
+        let agent = &self.agents[&id];
+        ensure!(!agent.cancel.is_cancelled(), "子代理正在停止或已停止");
+        ensure!(
+            agent
+                .mailbox
+                .as_ref()
+                .is_some_and(|tx| tx.send(message).is_ok()),
+            "子代理已结束或正在结束，请 wait_agent 后使用 resume_agent"
+        );
+        Ok(())
+    }
+
+    pub(super) fn resume(&mut self, id: u64, prompt: String) -> Result<()> {
+        self.check_dynamic(id)?;
+        let agent = self.agents.get_mut(&id).context("子代理不存在")?;
+        let result = agent
+            .result
+            .as_mut()
+            .context("子代理仍在运行，请使用 send_message")?;
+        ensure!(!result.messages.is_empty(), "子代理没有可恢复的上下文");
+        let context = std::mem::take(&mut result.messages);
+        agent.result = None;
+        self.completed.retain(|v| *v != id);
+        self.queue(
+            id,
+            Job {
+                prompt,
+                context,
+                ..Default::default()
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn has_unclaimed(&self) -> bool {
+        self.agents.values().any(|a| a.dynamic && !a.claimed)
+    }
+
+    pub(super) fn next_completed(&self) -> Option<u64> {
+        self.completed.front().copied()
+    }
+
+    pub(super) fn collect(&mut self, id: u64) -> Option<(bool, String)> {
+        let agent = self.agents.get_mut(&id)?;
+        let result = agent.result.as_ref()?;
+        agent.claimed = true;
+        self.completed.retain(|v| *v != id);
+        Some((
+            !result.success(),
+            json!({
+                "agent_id":id, "status":agent.view.status, "output":result.output,
+            })
+            .to_string(),
+        ))
+    }
+
+    pub(super) fn list(&self) -> String {
+        let rows: Vec<_> = self
+            .agents
+            .values()
+            .filter(|a| a.dynamic)
+            .map(|a| {
+                let view = &a.view;
+                json!({"agent_id":view.id, "description":view.title, "status":view.status,
+                "activity":view.current, "tools":view.tools, "commands":view.commands,
+                "collected":a.claimed})
+            })
+            .collect();
+        json!(rows).to_string()
+    }
+
+    pub(crate) fn snapshot(&mut self) -> Option<Vec<AgentView>> {
+        std::mem::take(&mut self.dirty)
+            .then(|| self.agents.values().map(|a| a.view.clone()).collect())
+    }
+
+    pub(crate) fn notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub(crate) fn transitions(&mut self) -> Vec<HistoryEvent> {
+        std::mem::take(&mut self.transitions)
+    }
+
+    pub(super) fn cancel_one(&mut self, id: u64) -> Result<()> {
+        self.check_dynamic(id)?;
+        ensure!(self.agents[&id].view.active, "子代理已结束");
+        self.queue.retain(|q| q.id != id);
+        self.stop(id);
+        Ok(())
+    }
+
+    fn stop(&mut self, id: u64) {
+        let agent = self.agents.get_mut(&id).expect("子代理已登记");
+        agent.cancel.cancel();
+        if self.running.values().any(|v| *v == id) {
+            agent.view.status = "取消中";
+            self.dirty = true;
+        } else {
+            self.finish(
+                id,
+                SubAgentResult::stopped(SubAgentStatus::Cancelled, "子任务已取消"),
+            );
+        }
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        self.queue.clear();
+        self.reviews.clear();
+        let active: Vec<_> = self
+            .agents
+            .values()
+            .filter(|a| a.view.active)
+            .map(|a| a.view.id)
+            .collect();
+        for id in active {
+            self.stop(id);
+        }
+    }
+
+    pub(crate) async fn drain(&mut self) {
+        while let Some(joined) = self.pending_joined.pop_front() {
+            self.joined(joined);
+        }
+        while let Some(joined) = self.workers.join_next_with_id().await {
+            self.joined(joined);
+        }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        for agent in self.agents.values() {
+            agent.cancel.cancel();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::executor::{poll_subagents, resolve_command};
+    use crate::agent::state::test_state;
+    use crate::agent::sub_agent::WorkerPermit;
+    use crate::types::{AgentAction, AgentEvent, CommandReply, LlmAction};
+
+    #[tokio::test]
+    async fn terminal_confirmation_routes_only_to_the_waiting_worker() {
+        let mut app = test_state();
+        let mut events = VecDeque::new();
+        let id = app.subagents.manager.reserve("运行检查".into(), true);
+        app.subagents
+            .manage(AgentAction::Wait { agent_id: Some(id) })
+            .unwrap();
+        for decision in [
+            Some(CommandReply::Skip),
+            Some(CommandReply::Run),
+            Some(CommandReply::Revise("重新规划".into())),
+            None,
+        ] {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let request = WorkerReview {
+                action: LlmAction::Shell {
+                    command: "echo test > report.txt".into(),
+                },
+                call_id: "worker".into(),
+                cancel: TurnCancel::default(),
+                files: app.file_edits.fork(),
+                reply,
+            };
+            app.subagents
+                .manager
+                .events
+                .send((id, Activity::Review(Box::new(request))))
+                .unwrap();
+            poll_subagents(&mut app, &mut events);
+            assert!(
+                matches!(events.back(), Some(AgentEvent::NeedsConfirmation { command, .. }) if command == "echo test > report.txt")
+            );
+            let Some(decision) = decision else {
+                drop(rx);
+                poll_subagents(&mut app, &mut events);
+                assert!(app.pending_confirm.is_none() && app.subagents.pending_command.is_none());
+                continue;
+            };
+            let allowed = matches!(decision, CommandReply::Run);
+            let revised = matches!(decision, CommandReply::Revise(_));
+            resolve_command(&mut app, &mut events, decision);
+            let (_, permit) = rx.await.unwrap();
+            assert_eq!(
+                matches!(permit, Ok(WorkerPermit::Run { auto: false, .. })),
+                allowed
+            );
+            assert_eq!(
+                matches!(permit, Ok(WorkerPermit::Revise(note)) if note == "重新规划"),
+                revised
+            );
+            assert!(!app.shell_task_running && app.pending_confirm.is_none());
+        }
+    }
+
+    #[test]
+    fn parallel_limit_defaults_to_eight_and_caps_valid_values_at_thirty_two() {
+        for value in [None, Some(""), Some("0"), Some("-1"), Some("invalid")] {
+            assert_eq!(Manager::with_parallel_limit(value).parallel_limit, 8);
+        }
+        for (value, expected) in [("1", 1), (" 12 ", 12), ("32", 32), ("33", 32)] {
+            let manager = Manager::with_parallel_limit(Some(value));
+            assert_eq!(manager.parallel_limit, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_limits_parallelism_and_never_runs_a_cancelled_job() {
+        let app = test_state();
+        let mut config = WorkerConfig::new(
+            reqwest::Client::new(),
+            &app.session,
+            Default::default(),
+            app.file_edits.fork(),
+            app.profile,
+        );
+        // 零步任务无需发起模型请求，但仍经过真实的任务调度与回收流程。
+        config.max_steps = 0;
+        let mut manager = Manager::with_parallel_limit(Some("3"));
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let id = manager.reserve(format!("任务 {i}"), i % 2 != 0);
+            manager.queue(id, Job::default());
+            ids.push(id);
+        }
+        manager.start_ready(&config, &app.turn_cancel);
+        assert_eq!(manager.workers.len(), 3);
+        assert_eq!(manager.queue.len(), 2);
+        let waiting = ids[3];
+        manager.send(waiting, "准备".into()).unwrap();
+        manager.cancel_one(waiting).unwrap();
+        assert!(manager.send(waiting, "迟到的消息".into()).is_err());
+        assert!(!manager.can_start());
+        manager.drain().await;
+        assert!(manager.can_start());
+        manager.start_ready(&config, &app.turn_cancel);
+        assert_eq!(manager.workers.len(), 1);
+        manager.drain().await;
+        assert!(!manager.busy());
+        let agent = &manager.agents[&waiting];
+        assert_eq!(agent.view.status, "已取消");
+        assert!(!agent.view.history.iter().any(|text| text == "开始工作"));
+        assert!(!app.turn_cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn worker_panic_is_reported_and_can_be_collected() {
+        let mut manager = Manager::default();
+        let id = manager.reserve("异常节点".into(), true);
+        let task = manager.workers.spawn(async { panic!("模拟内部异常") });
+        manager.running.insert(task.id(), id);
+        manager.drain().await;
+        assert_eq!(manager.next_completed(), Some(id));
+        let (failed, output) = manager.collect(id).unwrap();
+        assert!(failed && output.contains("异常退出"));
+        assert!(!output.contains("模拟内部异常"));
+        assert!(!manager.has_unclaimed());
+        assert_eq!(manager.next_completed(), None);
+    }
+
+    #[test]
+    fn replay_groups_resumed_workers_and_keeps_incomplete_snapshots_inactive() {
+        let state = |id: &str, state| HistoryEvent::Worker {
+            id: id.into(),
+            title: format!("检查\x1b{id}"),
+            state,
+        };
+        let tool = |name: &str| HistoryEvent::WorkerDetail {
+            id: "b".into(),
+            detail: WorkerEvent::ToolStarted {
+                call_id: name.into(),
+                name: name.into(),
+                target: Some("main\x1b.rs".into()),
+            },
+        };
+        let views = AgentView::from_history(&[
+            state("b", ActivityState::Running),
+            state("a", ActivityState::Running),
+            tool("read"),
+            state("b", ActivityState::Completed),
+            state("b", ActivityState::Running),
+            tool("shell"),
+            state("a", ActivityState::Cancelled),
+        ]);
+        assert_eq!(views.len(), 2);
+        assert!(
+            views
+                .iter()
+                .all(|view| !view.active && view.current.is_empty())
+        );
+        assert_eq!((views[0].id, views[0].title.as_str()), (1, "检查b"));
+        assert_eq!((views[0].tools, views[0].commands), (2, 1));
+        assert_eq!(views[0].status, "未完成");
+        assert_eq!(
+            views[0].history,
+            [
+                "开始工作",
+                "读取文件 main.rs",
+                "已完成",
+                "继续工作",
+                "执行命令 main.rs"
+            ]
+        );
+        assert_eq!(
+            (views[1].id, views[1].tools, views[1].status),
+            (2, 0, "已取消")
+        );
+    }
+
+    #[test]
+    fn activity_is_scoped_bounded_and_survives_completion() {
+        let mut manager = Manager::default();
+        let a = manager.reserve("审查".into(), true);
+        let b = manager.reserve("独立任务".into(), false);
+        for _ in 0..MAX_HISTORY {
+            manager
+                .events
+                .send((a, Activity::Tool("read", Some("main.rs".into()))))
+                .unwrap();
+        }
+        manager
+            .events
+            .send((a, Activity::Tool("shell", Some("cargo test".into()))))
+            .unwrap();
+        manager.events.send((a, Activity::Thinking)).unwrap();
+        manager.poll();
+        let views = manager.snapshot().unwrap();
+        assert_eq!(views[0].tools, MAX_HISTORY + 1);
+        assert_eq!(views[0].commands, 1);
+        assert_eq!(views[0].current, "等待模型响应");
+        assert_eq!(views[1].tools, 0);
+        assert!(manager.snapshot().is_none());
+        assert!(manager.check_dynamic(b).is_err());
+        manager.finish(
+            a,
+            SubAgentResult::stopped(SubAgentStatus::Completed, "完成"),
+        );
+        let view = &manager.snapshot().unwrap()[0];
+        assert!(!view.active && view.current.is_empty());
+        assert_eq!(view.history.len(), MAX_HISTORY);
+        assert_eq!(view.history[MAX_HISTORY - 2], "执行命令 cargo test");
+        assert_eq!(view.history[MAX_HISTORY - 1], "已完成");
+    }
+}

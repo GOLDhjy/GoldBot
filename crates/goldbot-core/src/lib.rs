@@ -1,0 +1,19 @@
+//! GoldBot 共享 Agent 核心库，不依赖终端界面（TUI）、剪贴板或 ACP 协议 SDK。
+//! 终端、ACP 适配器以及未来的 GPUI 客户端均通过本 crate 复用同一套会话与运行时核心。
+
+pub mod agent;
+pub mod core;
+pub mod memory;
+pub mod paths;
+pub mod session;
+pub mod tools;
+pub mod types;
+
+pub use crate::core::{
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreConfig,
+    CoreEngine, CoreEvent, EventReceiver, FileDiff, HistoryItem, HostBridges, McpPolicy,
+    McpStatusSummary, ModelCatalog, ModelEntry, NoticeLevel, OpenSessionRequest, OpenedSession,
+    PageRequest, QuestionId, QuestionRequest, SessionFilter, SessionHandle, SessionPage,
+    SessionPolicy, SessionSnapshot, TerminalFactory, ToolCallRecord, ToolOutputPart, ToolStatus,
+    ToolUpdateRecord, TurnHistory,
+};

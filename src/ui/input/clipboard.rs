@@ -7,15 +7,15 @@ use arboard::{Clipboard, Error as ClipboardError};
 use crossterm::style::Stylize;
 
 use super::handle_paste;
-use crate::{
-    App,
+use goldbot_core::{
     agent::{
         executor::run_blocking_compat,
         provider::{IMAGE_LABEL, ImageInput, ImageLimits},
     },
     session::{Result, SessionError::Invalid},
-    ui::screen::Screen,
 };
+
+use crate::{App, ui::screen::Screen};
 
 pub(super) fn paste(app: &mut App, screen: &mut Screen, image_only: bool) {
     let result = run_blocking_compat(|| {
@@ -105,22 +105,22 @@ pub(super) fn attach_image(screen: &mut Screen, image: ImageInput) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::provider::LlmBackend;
+    use goldbot_core::agent::provider::LlmBackend;
 
     #[test]
     fn only_idle_conversation_input_accepts_images() {
         let mut app = App::new();
         let mut screen = Screen::new_headless().unwrap();
         for model in ["deepseek-v4-pro", "deepseek-flash"] {
-            app.backend = LlmBackend::from_label("DeepSeek", model).unwrap();
+            app.core.backend = LlmBackend::from_label("DeepSeek", model).unwrap();
             assert_eq!(
                 check_image_mode(&app, &screen).is_ok(),
                 app.backend.supports_images()
             );
         }
-        app.running = true;
+        app.core.running = true;
         assert!(check_image_mode(&app, &screen).is_err());
-        app.running = false;
+        app.core.running = false;
         app.interjection_mode = true;
         assert!(check_image_mode(&app, &screen).is_err());
         app.interjection_mode = false;

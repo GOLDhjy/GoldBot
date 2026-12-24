@@ -9,7 +9,7 @@ use agent_client_protocol::{
 };
 
 use super::{capabilities::Client, history};
-use crate::types::AgentEvent;
+use goldbot_core::types::AgentEvent;
 
 pub(super) struct Turn {
     pub id: SessionId,

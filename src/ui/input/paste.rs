@@ -83,7 +83,7 @@ fn run_to_paste_text(run: &[CEvent]) -> Option<String> {
     }
     // 长命令和最后一次 Enter 可能在同一帧到达。仅放行完整内置命令，保留多行粘贴保护。
     if let Some(name) = text.strip_prefix('/').and_then(|s| s.strip_suffix('\r'))
-        && crate::tools::command::is_builtin(name)
+        && goldbot_core::tools::command::is_builtin(name)
     {
         return None;
     }

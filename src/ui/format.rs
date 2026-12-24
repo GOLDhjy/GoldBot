@@ -3,8 +3,8 @@ use std::path::Path;
 use crossterm::style::Stylize;
 use unicode_width::UnicodeWidthStr;
 
-use crate::types::{AgentEvent, ToolResult};
 use crate::ui::symbols::Symbols;
+use goldbot_core::types::{AgentEvent, ToolResult};
 
 /// 只过滤终端显示，历史和模型仍保留附件中的原文。
 pub(super) fn safe_text(raw: &str) -> String {
@@ -862,7 +862,7 @@ fn absolutize_path_for_display(path: &str) -> String {
             .map(|cwd| cwd.join(p))
             .unwrap_or_else(|_| p.to_path_buf())
     };
-    crate::paths::display_path(&abs)
+    goldbot_core::paths::display_path(&abs)
         .to_string_lossy()
         .replace('\\', "/")
 }
@@ -994,7 +994,7 @@ pub(crate) fn collapsed_task_event_lines(events: &[AgentEvent]) -> Vec<String> {
 
 // ── Collapse / expand ─────────────────────────────────────────────────────────
 
-pub(crate) fn collapsed_lines(app: &crate::agent::state::AgentState) -> Vec<String> {
+pub(crate) fn collapsed_lines(app: &goldbot_core::agent::state::AgentState) -> Vec<String> {
     let summary = super::events::display_summary(app, app.final_summary.as_deref().unwrap_or(""));
     let mut lines = format_event(&AgentEvent::UserTask {
         text: app.task.clone(),
@@ -1011,7 +1011,7 @@ pub(crate) fn collapsed_lines(app: &crate::agent::state::AgentState) -> Vec<Stri
     lines
 }
 
-pub(crate) fn expanded_lines(app: &crate::agent::state::AgentState) -> Vec<String> {
+pub(crate) fn expanded_lines(app: &goldbot_core::agent::state::AgentState) -> Vec<String> {
     let summary = super::events::display_summary(app, app.final_summary.as_deref().unwrap_or(""));
     let mut lines = format_event(&AgentEvent::UserTask {
         text: app.task.clone(),

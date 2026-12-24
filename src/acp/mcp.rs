@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 use agent_client_protocol::{Result, v1::schema::McpServer};
 
 use super::invalid;
-use crate::tools::mcp::{LocalServerSpec, McpRegistry, RemoteServerSpec, ServerSpec};
+use goldbot_core::tools::mcp::{LocalServerSpec, McpRegistry, RemoteServerSpec, ServerSpec};
 
 pub(super) async fn connect(
     cwd: &Path,

@@ -11,10 +11,11 @@ use agent_client_protocol::{
 };
 use serde_json::{Value, json};
 
-use super::{capabilities::Client, invalid, protocol_path};
-use crate::session::{
+use goldbot_core::session::{
     ActivityState, HistoryEvent, Session, SessionManager, TurnInput, WorkerEvent, workspace,
 };
+
+use super::{capabilities::Client, invalid, map_session_error, protocol_path};
 
 pub(super) async fn parse_prompt(blocks: Vec<ContentBlock>) -> Result<TurnInput> {
     if blocks
@@ -48,7 +49,7 @@ fn prompt(blocks: Vec<ContentBlock>) -> Result<TurnInput> {
         };
         events.push(event);
     }
-    Ok(TurnInput::new(events)?)
+    TurnInput::new(events).map_err(map_session_error)
 }
 
 // 在适配器边界保留结构化附加字段，核心只识别自己的事件类型。
@@ -196,7 +197,7 @@ pub(super) fn send_event(parent: &SessionId, client: &Client, event: HistoryEven
 
 pub(super) fn replay(session: &Session, client: &Client) -> Result<()> {
     let id = SessionId::new(session.id().to_owned());
-    for turn in session.history()? {
+    for turn in session.history().map_err(map_session_error)? {
         for event in turn.events {
             send_event(&id, client, event)?;
         }
@@ -209,24 +210,62 @@ pub(super) fn replay(session: &Session, client: &Client) -> Result<()> {
     Ok(())
 }
 
+const DEFAULT_LIST_PAGE_SIZE: usize = 50;
+const MAX_LIST_PAGE_SIZE: usize = 500;
+
+fn list_page_size() -> usize {
+    std::env::var("GOLDBOT_ACP_LIST_PAGE_SIZE")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&size| size > 0)
+        .map_or(DEFAULT_LIST_PAGE_SIZE, |size| size.min(MAX_LIST_PAGE_SIZE))
+}
+
+fn parse_cursor(cursor: Option<&str>) -> Result<usize> {
+    match cursor {
+        None => Ok(0),
+        Some(raw) => raw
+            .strip_prefix("v1:")
+            .and_then(|offset| offset.parse::<usize>().ok())
+            .filter(|&offset| offset > 0)
+            .ok_or_else(|| invalid("未知的会话游标")),
+    }
+}
+
 pub(super) fn list(
     manager: &SessionManager,
     req: ListSessionsRequest,
 ) -> Result<ListSessionsResponse> {
-    if req.cursor.is_some() {
-        return Err(invalid("未知的会话游标"));
-    }
-    let cwd = req.cwd.as_deref().map(workspace).transpose()?;
-    let sessions = manager
-        .list(cwd.as_deref())
+    list_with_page_size(manager, req, list_page_size())
+}
+
+fn list_with_page_size(
+    manager: &SessionManager,
+    req: ListSessionsRequest,
+    page_size: usize,
+) -> Result<ListSessionsResponse> {
+    let offset = parse_cursor(req.cursor.as_deref())?;
+    let cwd = req
+        .cwd
+        .as_deref()
+        .map(workspace)
+        .transpose()
+        .map_err(map_session_error)?;
+    let all = manager.list(cwd.as_deref());
+    let total = all.len();
+    let sessions = all
         .into_iter()
+        .skip(offset)
+        .take(page_size.max(1))
         .map(|s| {
             SessionInfo::new(SessionId::new(s.id), protocol_path(&s.cwd))
                 .title(s.title)
                 .updated_at(s.updated_at)
         })
         .collect::<Vec<_>>();
-    Ok(ListSessionsResponse::new(sessions))
+    let next_offset = offset.saturating_add(sessions.len());
+    let next_cursor = (next_offset < total).then(|| format!("v1:{next_offset}"));
+    Ok(ListSessionsResponse::new(sessions).next_cursor(next_cursor))
 }
 
 #[cfg(test)]
@@ -247,5 +286,16 @@ mod tests {
         };
         assert!(prompt(vec![resource(size), resource(size)]).is_ok());
         assert!(prompt(vec![resource(size), resource(size + 1)]).is_err());
+    }
+
+    #[test]
+    fn parse_cursor_validates_opaque_v1_tokens() {
+        assert_eq!(parse_cursor(None).unwrap(), 0);
+        assert_eq!(parse_cursor(Some("v1:1")).unwrap(), 1);
+        assert_eq!(parse_cursor(Some("v1:50")).unwrap(), 50);
+        for bad in ["", "0", "50", "v1:", "v1:0", "v1:-1", "v2:10", "abc"] {
+            let err = parse_cursor(Some(bad)).unwrap_err();
+            assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+        }
     }
 }

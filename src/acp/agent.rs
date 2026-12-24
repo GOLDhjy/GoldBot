@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex, MutexGuard},
+    time::Duration,
+};
 
 use agent_client_protocol::{
     Agent, Error, Result, Stdio, on_receive_notification, on_receive_request,
@@ -16,18 +20,22 @@ use agent_client_protocol::{
 };
 use tokio::sync::{Mutex, watch};
 
-use super::{
-    Connection,
-    capabilities::{Client, Handshake},
-    history, invalid, missing_session,
-    session::{Conversation, Ready},
-    session_error,
-};
-use crate::{
-    session::{Session, SessionManager, workspace},
+use goldbot_core::{
+    session::{Session, SessionError, SessionManager, workspace},
     tools::AdditionalDirectories,
     types::SessionSettings as Settings,
 };
+
+use super::{
+    Connection,
+    capabilities::{Client, Handshake},
+    config::SessionSettingsExt,
+    history, invalid, map_session_error, missing_session,
+    session::{Conversation, Ready},
+    session_error,
+};
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 // 这里只管理本连接的任务、取消通知和路由。持久化与写入互斥统一交给会话核心。
 struct Slot {
@@ -37,10 +45,17 @@ struct Slot {
     cancel: watch::Sender<()>,
 }
 
+struct LoadingEntry {
+    token: u64,
+    stop: watch::Sender<()>,
+}
+
 #[derive(Default)]
 struct Routes {
     open: HashMap<SessionId, Slot>,
-    loading: HashMap<SessionId, watch::Sender<()>>,
+    loading: HashMap<SessionId, LoadingEntry>,
+    next_load: u64,
+    closing: bool,
 }
 
 impl Routes {
@@ -51,6 +66,10 @@ impl Routes {
         replay: Option<&Client>,
     ) -> Result<SessionId> {
         let session = conversation.session().clone();
+        if self.closing {
+            let _ = session.close();
+            return Err(Error::internal_error());
+        }
         let id = SessionId::new(session.id().to_owned());
         session
             .activate(settings)
@@ -59,7 +78,7 @@ impl Routes {
             history::replay(&session, client)?;
         }
         if let Some(previous) = self.open.get(&id) {
-            previous.session.close()?;
+            previous.session.close().map_err(map_session_error)?;
         }
         self.open.insert(
             id.clone(),
@@ -85,11 +104,27 @@ impl Routes {
         Ok(())
     }
 
-    fn reserve(&mut self, id: &SessionId) -> Result<watch::Receiver<()>> {
+    fn reserve(&mut self, id: &SessionId) -> Result<(u64, watch::Receiver<()>)> {
+        if self.closing {
+            return Err(Error::internal_error());
+        }
         self.idle(id)?;
+        self.next_load = self.next_load.wrapping_add(1);
+        let token = self.next_load;
         let (stop, cancel) = watch::channel(());
-        self.loading.insert(id.clone(), stop);
-        Ok(cancel)
+        self.loading
+            .insert(id.clone(), LoadingEntry { token, stop });
+        Ok((token, cancel))
+    }
+
+    fn remove_loading(&mut self, id: &SessionId, token: u64) {
+        if self
+            .loading
+            .get(id)
+            .is_some_and(|entry| entry.token == token)
+        {
+            self.loading.remove(id);
+        }
     }
 }
 
@@ -97,7 +132,40 @@ impl Routes {
 struct Sessions {
     handshake: Handshake,
     manager: SessionManager,
-    routes: Mutex<Routes>,
+    routes: StdMutex<Routes>,
+}
+
+/// 保证异步加载任务异常、取消或派发失败时都能释放 `routes.loading` 占位。
+struct LoadingGuard {
+    sessions: Arc<Sessions>,
+    id: SessionId,
+    token: u64,
+    armed: bool,
+}
+
+impl LoadingGuard {
+    fn new(sessions: Arc<Sessions>, id: SessionId, token: u64) -> Self {
+        Self {
+            sessions,
+            id,
+            token,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LoadingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.sessions
+                .lock_routes()
+                .remove_loading(&self.id, self.token);
+        }
+    }
 }
 
 // 两种恢复请求共用接管和取消流程，仅 load 向客户端回放历史。
@@ -124,6 +192,47 @@ impl RestoreReply {
 }
 
 impl Sessions {
+    fn lock_routes(&self) -> MutexGuard<'_, Routes> {
+        self.routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 连接断开或退出前取消全部运行中任务与挂起加载，等待核心收尾落盘并释放会话锁。
+    async fn shutdown(&self) {
+        let (open, loading) = {
+            let mut routes = self.lock_routes();
+            routes.closing = true;
+            let open = routes
+                .open
+                .drain()
+                .map(|(_, slot)| slot)
+                .collect::<Vec<_>>();
+            let loading = routes
+                .loading
+                .drain()
+                .map(|(_, entry)| entry.stop)
+                .collect::<Vec<_>>();
+            (open, loading)
+        };
+        for stop in &loading {
+            stop.send_replace(());
+        }
+        for slot in &open {
+            slot.cancel.send_replace(());
+        }
+        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async move {
+            for stop in loading {
+                stop.closed().await;
+            }
+            for slot in open {
+                drop(slot.conversation.lock().await);
+                let _ = slot.session.close();
+            }
+        })
+        .await;
+    }
+
     async fn new_session(
         &self,
         req: NewSessionRequest,
@@ -132,9 +241,7 @@ impl Sessions {
         let (conversation, settings, ready) =
             Conversation::open(&self.manager, req, None, http).await?;
         let id = self
-            .routes
-            .lock()
-            .await
+            .lock_routes()
             .insert(conversation, settings.clone(), None)?;
         let response = NewSessionResponse::new(id)
             .modes(settings.modes())
@@ -158,21 +265,29 @@ impl Sessions {
             return reply.respond(Err(error));
         }
         // 在启动任何 MCP 进程前占用会话，确保后到的 close 可以取消并等待本次加载。
-        let cancel = match self.routes.lock().await.reserve(&id) {
-            Ok(cancel) => cancel,
+        let (token, cancel) = match self.lock_routes().reserve(&id) {
+            Ok(reserved) => reserved,
             Err(error) => return reply.respond(Err(error)),
         };
+        let guard = LoadingGuard::new(self.clone(), id.clone(), token);
         let sessions = self.clone();
         let http = http.clone();
         cx.spawn(async move {
             let replay = matches!(reply, RestoreReply::Load(_)).then_some(&client);
-            match sessions.restore(&id, setup, http, replay, cancel).await {
+            match sessions
+                .restore(&id, setup, http, replay, cancel, guard)
+                .await
+            {
                 Ok((settings, ready)) => {
-                    reply.respond(Ok(settings))?;
-                    ready.send(&client, &id)
+                    if reply.respond(Ok(settings)).is_ok() {
+                        let _ = ready.send(&client, &id);
+                    }
                 }
-                Err(error) => reply.respond(Err(error)),
+                Err(error) => {
+                    let _ = reply.respond(Err(error));
+                }
             }
+            Ok(())
         })
     }
 
@@ -183,6 +298,7 @@ impl Sessions {
         http: reqwest::Client,
         replay: Option<&Client>,
         mut cancel: watch::Receiver<()>,
+        mut guard: LoadingGuard,
     ) -> Result<(Settings, Ready)> {
         let result = tokio::select! {
             biased;
@@ -190,11 +306,12 @@ impl Sessions {
             opened = Conversation::open(&self.manager, setup, Some(id.clone()), http) => opened,
         };
         // close 与异步初始化同时完成时，只有最初预留的加载任务仍有效才可回放、写盘或注册。
-        let mut routes = self.routes.lock().await;
+        let mut routes = self.lock_routes();
         if cancel.has_changed().unwrap_or(true) {
             return Err(missing_session(id));
         }
-        routes.loading.remove(id);
+        routes.remove_loading(id, guard.token);
+        guard.disarm();
         let (conversation, settings, ready) = result?;
         routes.insert(conversation, settings.clone(), replay)?;
         Ok((settings, ready))
@@ -208,7 +325,7 @@ impl Sessions {
         self.handshake.ready()?;
         let id = req.session_id;
         self.handshake.require_root(&id)?;
-        let routes = self.routes.lock().await;
+        let routes = self.lock_routes();
         if routes.loading.contains_key(&id) {
             return Err(busy());
         }
@@ -228,8 +345,9 @@ impl Sessions {
     }
 
     async fn change(&self, id: &SessionId, key: &str, value: &str) -> Result<Settings> {
+        self.handshake.ready()?;
         self.handshake.require_root(id)?;
-        let routes = self.routes.lock().await;
+        let routes = self.lock_routes();
         if routes.loading.contains_key(id) {
             return Err(busy());
         }
@@ -242,18 +360,18 @@ impl Sessions {
     async fn delete(&self, id: &SessionId) -> Result<DeleteSessionResponse> {
         self.handshake.ready()?;
         self.handshake.require_root(id)?;
-        let mut routes = self.routes.lock().await;
+        let mut routes = self.lock_routes();
         routes.idle(id)?;
         let result = match routes.open.get(id) {
             Some(slot) => slot.session.delete(),
             None => self.manager.delete(&id.0),
         };
         match result {
-            Ok(()) | Err(crate::session::SessionError::NotFound) => {
+            Ok(()) | Err(SessionError::NotFound) => {
                 routes.open.remove(id);
                 Ok(DeleteSessionResponse::new())
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(map_session_error(error)),
         }
     }
 
@@ -262,16 +380,14 @@ impl Sessions {
         if let Some(id) = &req.session_id {
             self.handshake.require_root(id)?;
         }
-        let cwd = workspace(&req.cwd)?;
-        AdditionalDirectories::new(&cwd, &req.additional_directories)?;
+        let cwd = workspace(&req.cwd).map_err(map_session_error)?;
+        AdditionalDirectories::new(&cwd, &req.additional_directories).map_err(map_session_error)?;
         // 查询不创建会话、不启动 MCP，也不向客户端回放任何消息。
         let settings = match req.session_id {
             Some(id) => {
                 // 运行中的模式可能包含不落盘的 Yolo 授权。
                 let active = self
-                    .routes
-                    .lock()
-                    .await
+                    .lock_routes()
                     .open
                     .get(&id)
                     .map(|slot| slot.session.clone());
@@ -326,7 +442,8 @@ fn busy() -> Error {
 
 pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
     let sessions = Arc::new(Sessions::default());
-    Agent
+    let drain = sessions.clone();
+    let result = Agent
         .v1()
         .name("goldbot")
         .on_receive_request(
@@ -358,11 +475,16 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                 cx.spawn(async move {
                     let (response, ready) = match sessions.new_session(req, http).await {
                         Ok(opened) => opened,
-                        Err(error) => return reply.respond_with_error(error),
+                        Err(error) => {
+                            let _ = reply.respond_with_error(error);
+                            return Ok(());
+                        }
                     };
                     let id = response.session_id.clone();
-                    reply.respond(response)?;
-                    ready.send(&client, &id)
+                    if reply.respond(response).is_ok() {
+                        let _ = ready.send(&client, &id);
+                    }
+                    Ok(())
                 })
             },
             on_receive_request!(),
@@ -418,7 +540,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                             .await
                             .unwrap_or_else(|_| Err(Error::internal_error()));
                     if let Ok(list) = &mut result {
-                        let routes = sessions.routes.lock().await;
+                        let routes = sessions.lock_routes();
                         for info in &mut list.sessions {
                             if let Some(slot) = routes.open.get(&info.session_id) {
                                 info.additional_directories = slot
@@ -430,7 +552,8 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                             }
                         }
                     }
-                    reply.respond_with_result(result)
+                    let _ = reply.respond_with_result(result);
+                    Ok(())
                 })
             },
             on_receive_request!(),
@@ -456,22 +579,25 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                 if let Err(error) = sessions.handshake.require_root(&req.session_id) {
                     return reply.respond_with_error(error);
                 }
-                let routes = sessions.routes.lock().await;
-                if routes.loading.contains_key(&req.session_id) {
-                    return reply.respond_with_error(busy());
-                }
-                let Some(slot) = routes.open.get(&req.session_id) else {
-                    return reply.respond_with_error(missing_session(&req.session_id));
-                };
-                let Ok(mut session) = slot.conversation.clone().try_lock_owned() else {
-                    return reply.respond_with_error(busy());
+                let (mut session, cancel) = {
+                    let routes = sessions.lock_routes();
+                    if routes.loading.contains_key(&req.session_id) {
+                        return reply.respond_with_error(busy());
+                    }
+                    let Some(slot) = routes.open.get(&req.session_id) else {
+                        return reply.respond_with_error(missing_session(&req.session_id));
+                    };
+                    let Ok(session) = slot.conversation.clone().try_lock_owned() else {
+                        return reply.respond_with_error(busy());
+                    };
+                    (session, slot.cancel.subscribe())
                 };
                 // 接收循环必须立即返回，否则等待审批时无法处理取消和客户端应答。
-                let cancel = slot.cancel.subscribe();
                 cx.spawn(async move {
                     let result = session.prompt(req.prompt, client, cancel).await;
                     drop(session);
-                    reply.respond_with_result(result.map(PromptResponse::new))
+                    let _ = reply.respond_with_result(result.map(PromptResponse::new));
+                    Ok(())
                 })
             },
             on_receive_request!(),
@@ -479,7 +605,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
         .on_receive_notification(
             async |req: CancelNotification, _| {
                 // 目前子会话不声明独立取消能力，通知只匹配已打开的根会话。
-                if let Some(slot) = sessions.routes.lock().await.open.get(&req.session_id) {
+                if let Some(slot) = sessions.lock_routes().open.get(&req.session_id) {
                     slot.cancel.send_replace(());
                 }
                 Ok(())
@@ -494,32 +620,48 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
         )
         .on_receive_request(
             async |req: CloseSessionRequest, reply, cx| {
+                if let Err(error) = sessions.handshake.ready() {
+                    return reply.respond_with_error(error);
+                }
                 if let Err(error) = sessions.handshake.require_root(&req.session_id) {
                     return reply.respond_with_error(error);
                 }
-                let mut routes = sessions.routes.lock().await;
-                let slot = routes.open.remove(&req.session_id);
-                let loading = routes.loading.remove(&req.session_id);
-                if let Some(stop) = &loading {
-                    stop.send_replace(());
-                }
-                if let Some(slot) = &slot {
-                    slot.cancel.send_replace(());
-                }
-                drop(routes);
+                let (slot, loading) = {
+                    let mut routes = sessions.lock_routes();
+                    let slot = routes.open.remove(&req.session_id);
+                    let loading = routes.loading.remove(&req.session_id).map(|e| e.stop);
+                    if let Some(stop) = &loading {
+                        stop.send_replace(());
+                    }
+                    if let Some(slot) = &slot {
+                        slot.cancel.send_replace(());
+                    }
+                    (slot, loading)
+                };
                 cx.spawn(async move {
                     if let Some(stop) = loading {
                         stop.closed().await;
                     }
                     if let Some(slot) = slot {
                         drop(slot.conversation.lock().await);
-                        slot.session.close()?;
+                        if let Err(error) = slot.session.close().map_err(map_session_error) {
+                            let _ = reply.respond_with_error(error);
+                            return Ok(());
+                        }
                     }
-                    reply.respond(CloseSessionResponse::new())
+                    let _ = reply.respond(CloseSessionResponse::new());
+                    Ok(())
                 })
             },
             on_receive_request!(),
         )
-        .connect_to(Stdio::new())
-        .await
+        .connect_with(Stdio::new(), async move |cx| {
+            // 收到 EOF 后保持任务执行器存活，等待活动轮次完成中断提交并释放会话锁再退出。
+            cx.incoming_closed().await;
+            drain.shutdown().await;
+            Ok(())
+        })
+        .await;
+    sessions.shutdown().await;
+    result
 }

@@ -1,11 +1,11 @@
 use crossterm::style::Stylize;
 
-use crate::agent::{executor::run_blocking_compat, provider::IMAGE_LABEL};
-use crate::session::{HistoryEvent, TurnInput};
-use crate::types::AgentEvent;
 use crate::ui::format::emit_live_event;
 use crate::ui::screen::Screen;
-use crate::{App, PasteChunk, session};
+use crate::{App, PasteChunk};
+use goldbot_core::agent::{executor::run_blocking_compat, provider::IMAGE_LABEL};
+use goldbot_core::session;
+use goldbot_core::session::{HistoryEvent, TurnInput};
 
 use super::{
     modes::begin_confirm_note_mode,
@@ -13,7 +13,7 @@ use super::{
 };
 
 pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer: String) {
-    if let Err(error) = app.submit_text(screen, answer.clone()) {
+    if let Err(error) = app.core.submit_text(screen, answer.clone()) {
         app.report_session_error(screen, &error);
         return;
     }
@@ -22,11 +22,8 @@ pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer:
 
 fn show_answer(app: &mut App, screen: &mut Screen, answer: String) {
     app.answering_question = false;
-    let ev = AgentEvent::Thinking {
-        text: format!("用户回答：{answer}"),
-    };
+    let ev = app.core.record_user_answer(&answer);
     emit_live_event(screen, &ev);
-    app.task_events.push(ev);
     screen.status.clear();
     screen.refresh();
 }
@@ -40,7 +37,7 @@ pub(super) fn submit_user_input(app: &mut App, screen: &mut Screen) {
 
 pub(super) fn interrupt_llm_chat_loop(app: &mut App, screen: &mut Screen) {
     let canceling_shell = app.shell_task_running && !app.web_search_pending;
-    app.request_cancel();
+    app.core.request_cancel();
     app.interjection_mode = true;
     screen.clear_preview();
     screen.input_focused = true;
@@ -109,7 +106,7 @@ fn try_submit_user_input(app: &mut App, screen: &mut Screen) -> session::Result<
         let [HistoryEvent::User { text }] = events.as_slice() else {
             return Err(session::SessionError::Invalid("插话只接收文字"));
         };
-        app.submit_interjection(screen, text)?;
+        app.core.submit_interjection(screen, text)?;
         app.interjection_mode = false;
     } else {
         let input = if screen.input_images.is_empty() {
@@ -117,7 +114,7 @@ fn try_submit_user_input(app: &mut App, screen: &mut Screen) -> session::Result<
         } else {
             run_blocking_compat(|| TurnInput::new(events))?
         };
-        app.submit_turn(screen, input)?;
+        app.core.submit_turn(screen, input)?;
     }
 
     // 校验和会话提交成功后再清空，失败时允许用户继续编辑原草稿。
@@ -270,8 +267,8 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     use super::*;
-    use crate::agent::provider::ImageInput;
     use crate::ui::input::{clipboard::attach_image, handle_key};
+    use goldbot_core::agent::provider::ImageInput;
 
     fn type_text(app: &mut App, screen: &mut Screen, text: &str) {
         for c in text.chars() {
@@ -345,14 +342,14 @@ mod tests {
     fn queued_and_interjected_text_does_not_open_or_leave_a_command_picker() {
         let mut app = App::new();
         let mut screen = Screen::new_headless().unwrap();
-        app.running = true;
+        app.core.running = true;
         type_text(&mut app, &mut screen, "/commit queued");
         assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
         handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(screen.message_queue_labels, ["/commit queued"]);
         assert!(app.cmd_picker.candidates.is_empty());
 
-        app.running = false;
+        app.core.running = false;
         app.interjection_mode = true;
         type_text(&mut app, &mut screen, "/commit follow-up");
         assert_eq!(screen.input, "/commit follow-up");
@@ -370,7 +367,7 @@ mod tests {
     fn question_input_is_literal_and_dismissing_options_keeps_only_local_commands() {
         let mut app = App::new();
         let mut screen = Screen::new_headless().unwrap();
-        app.pending_question = Some(("问题".into(), Vec::new()));
+        app.core.pending_question = Some(("问题".into(), Vec::new()));
         screen.confirm_selected = Some(0);
         handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.answering_question);
@@ -389,7 +386,7 @@ mod tests {
         assert!(
             options
                 .iter()
-                .all(|name| crate::tools::command::is_builtin(name))
+                .all(|name| goldbot_core::tools::command::is_builtin(name))
         );
         type_text(&mut app, &mut screen, "help");
         handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
@@ -404,7 +401,8 @@ mod tests {
     fn pasting_into_a_command_preserves_arguments_and_dismisses_the_picker() {
         let mut app = App::new();
         // 用户目录可能还装有恰好名为 com 的命令，测试只保留本例所需的模板。
-        app.user_commands
+        app.core
+            .user_commands
             .retain(|cmd| cmd.name.eq_ignore_ascii_case("commit"));
         let mut screen = Screen::new_headless().unwrap();
         for (typed, pasted, expected) in [

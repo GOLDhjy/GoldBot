@@ -6,7 +6,7 @@ use std::{io::Cursor, num::NonZeroU32};
 use clipboard_win::{Clipboard, formats, is_format_avail, raw, seq_num};
 use image::{DynamicImage, ImageDecoder, RgbaImage, codecs::bmp::BmpDecoder};
 
-use crate::{
+use goldbot_core::{
     agent::provider::ImageInput,
     session::{Result, SessionError::Invalid},
 };

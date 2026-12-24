@@ -6,12 +6,13 @@ use super::{
     format::{format_event, safe_text},
     screen::Screen,
 };
-use crate::{
-    App,
+use goldbot_core::{
     agent::{executor::sync_context_budget, sub_agent::AgentView},
     session::{ActivityState, HistoryEvent, Result, Session, SessionInfo, SessionManager},
     types::{AgentEvent, SessionSettings, ToolResult},
 };
+
+use crate::App;
 
 fn label(info: &SessionInfo) -> String {
     let time = DateTime::parse_from_rfc3339(&info.updated_at)
@@ -69,7 +70,7 @@ pub(crate) fn open(app: &mut App, id: &str) -> Result<()> {
 }
 
 fn install(app: &mut App, session: Session) -> Result<()> {
-    app.replace_session(session)?;
+    app.core.replace_session(session)?;
     reset_input(app);
     Ok(())
 }
@@ -87,7 +88,7 @@ pub(crate) fn new_session(app: &mut App, screen: &mut Screen) -> Result<()> {
 }
 
 pub(crate) fn clear(app: &mut App, screen: &mut Screen) -> Result<()> {
-    app.clear_context()?;
+    app.core.clear_context()?;
     reset_input(app);
     reset_screen(app, screen);
     screen.emit(&["  已清空模型上下文，保留会话历史和配置。".into()]);
@@ -148,7 +149,7 @@ fn reset_screen(app: &App, screen: &mut Screen) {
     screen.model_picker_labels.clear();
     screen.status.clear();
     screen.clear_input();
-    screen.assist_mode = app.assist_mode;
+    screen.assist_mode = app.current_mode();
     screen.is_running = false;
     sync_context_budget(app, screen);
     screen.clear_screen();
@@ -283,12 +284,13 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::{
+    use goldbot_core::{
         agent::provider::{LlmBackend, Message},
         session::{SessionContext, SessionError, TurnStatus, WorkerEvent, workspace},
         types::AssistMode,
-        ui::input::handle_key,
     };
+
+    use crate::ui::input::handle_key;
 
     struct Terminal {
         app: App,
@@ -338,7 +340,7 @@ mod tests {
         }
 
         fn seed(&mut self, prompt: &str) {
-            let app = &mut self.app;
+            let app = &mut self.app.core;
             app.session
                 .begin_edit(vec![HistoryEvent::user(prompt)])
                 .unwrap();
@@ -402,8 +404,9 @@ mod tests {
                 worker(ActivityState::Completed),
             ])
             .unwrap();
-        t.app.messages.push(Message::user("检查"));
+        t.app.core.messages.push(Message::user("检查"));
         t.app
+            .core
             .finish_turn(
                 &mut std::collections::VecDeque::new(),
                 TurnStatus::Completed,
@@ -453,35 +456,29 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_cancel_and_quit_both_save_one_interrupted_command() {
-        use crate::agent::{executor::ShellExecResult, runtime::AgentRuntime};
-        use crate::tools::shell::CommandResult;
+        use goldbot_core::agent::runtime::AgentRuntime;
+        use goldbot_core::tools::shell::CommandResult;
 
         for quit in [false, true] {
             let mut t = Terminal::new();
             let mut runtime = AgentRuntime::new();
-            t.app.turn_cancel = t
+            t.app.core.turn_cancel = t
                 .app
                 .session
                 .begin_edit(vec![HistoryEvent::named_tool("shell", "检查".into())])
                 .unwrap();
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            t.app.shell_task_running = true;
-            t.app.shell_exec_rx = Some(rx);
-            tx.send(ShellExecResult::Command {
-                result: Ok(CommandResult {
-                    exit_code: -1,
-                    duration_ms: 31,
-                    timed_out: false,
-                    output: "中止前的预览".into(),
-                    changed_paths: vec![],
-                }),
-            })
-            .unwrap();
+            t.app.core.attach_command_result(Ok(CommandResult {
+                exit_code: -1,
+                duration_ms: 31,
+                timed_out: false,
+                output: "中止前的预览".into(),
+                changed_paths: vec![],
+            }));
             if quit {
-                runtime.shutdown(&mut t.app, &mut t.screen).await;
+                runtime.shutdown(&mut t.app.core, &mut t.screen).await;
             } else {
-                runtime.interrupt(&mut t.app, &mut t.screen);
-                runtime.poll(&mut t.app, &mut t.screen);
+                runtime.interrupt(&mut t.app.core, &mut t.screen);
+                runtime.poll(&mut t.app.core, &mut t.screen);
             }
             let history = t.reload().history().unwrap();
             let events = &history[0].events;
@@ -523,7 +520,7 @@ mod tests {
     #[test]
     fn interjection_keeps_command_like_text_in_the_current_turn() {
         let mut t = Terminal::new();
-        t.app.turn_cancel = t
+        t.app.core.turn_cancel = t
             .app
             .session
             .begin_edit(vec![HistoryEvent::user("检查")])
@@ -534,6 +531,7 @@ mod tests {
         assert!(t.app.running && t.app.needs_agent_executor && !t.app.interjection_mode);
         assert!(t.app.messages.last().unwrap().content.ends_with(prompt));
         t.app
+            .core
             .finish_turn(
                 &mut std::collections::VecDeque::new(),
                 TurnStatus::Completed,
@@ -684,7 +682,7 @@ mod tests {
             "resource":{"uri":"untitled:data", "text":"a\u{1b}[2Jb\n\tc\u{7}"}
         }))
         .unwrap();
-        t.app.task = event.user_text().unwrap();
+        t.app.core.task = event.user_text().unwrap();
         let replay = format_event(&display(event).unwrap());
         for lines in [
             replay,
@@ -719,8 +717,8 @@ mod tests {
             .session
             .finish(TurnStatus::WaitingForAnswer, context)
             .unwrap();
-        t.app.pending_confirm = Some("old approval".into());
-        t.app.explicit_yes = false;
+        t.app.core.pending_confirm = Some("old approval".into());
+        t.app.core.set_explicit_yes(false);
         open(&mut t.app, &id).unwrap();
         replay(&t.app, &mut t.screen).unwrap();
         assert_eq!(t.app.pending_question, Some(question));
@@ -743,14 +741,14 @@ mod tests {
         }
         t.command("/compact");
         assert!(t.app.pending_manual_compact);
-        t.app.llm_calling = true;
+        t.app.core.llm_calling = true;
         assert!(matches!(
-            t.app.compact(&mut t.screen).await,
+            t.app.core.compact(&mut t.screen).await,
             Err(SessionError::Busy)
         ));
         assert!(t.app.pending_manual_compact);
-        t.app.llm_calling = false;
-        let (summary, dropped) = t.app.compact(&mut t.screen).await.unwrap().unwrap();
+        t.app.core.llm_calling = false;
+        let (summary, dropped) = t.app.core.compact(&mut t.screen).await.unwrap().unwrap();
         assert!(!t.app.pending_manual_compact);
         assert!(dropped > 0 && !summary.is_empty());
         let loaded = t.reload();
@@ -770,8 +768,8 @@ mod tests {
         assert!(matches!(
             &events[events.len()-2..],
             [
-                HistoryEvent::Compaction { state: crate::session::ActivityState::Running, id: first, .. },
-                HistoryEvent::Compaction { state: crate::session::ActivityState::Completed, id: last, dropped: count },
+                HistoryEvent::Compaction { state: goldbot_core::session::ActivityState::Running, id: first, .. },
+                HistoryEvent::Compaction { state: goldbot_core::session::ActivityState::Completed, id: last, dropped: count },
             ] if first == last && *count == dropped
         ));
     }

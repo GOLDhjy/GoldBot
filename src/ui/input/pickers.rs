@@ -1,13 +1,13 @@
 use crossterm::style::Stylize;
 
-use crate::agent::credentials::normalize_api_key_value;
-use crate::agent::provider::{BACKEND_PRESETS, LlmBackend};
-use crate::tools::command::{
-    BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
-};
 use crate::ui::screen::Screen;
 use crate::ui::session;
 use crate::{App, AtFileChunk};
+use goldbot_core::agent::credentials::normalize_api_key_value;
+use goldbot_core::agent::provider::{BACKEND_PRESETS, LlmBackend};
+use goldbot_core::tools::command::{
+    BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
+};
 
 use super::submit::clear_input_buffer;
 
@@ -29,7 +29,7 @@ pub(super) fn submit_api_key_input(app: &mut App, screen: &mut Screen, raw: Stri
     clear_input_buffer(app, screen);
 
     app.pending_api_key_name = None;
-    app.refresh_model_tools();
+    app.core.refresh_model_tools();
     screen.status.clear();
     screen.emit(&[format!("  {} 已保存。", key_name)]);
     screen.refresh();
@@ -56,7 +56,7 @@ pub(super) fn resolve_valid_api_key(key_name: &str) -> Option<String> {
 }
 
 fn read_key_from_dot_env(key_name: &str) -> Option<String> {
-    let env_path = crate::paths::data_dir().join(".env");
+    let env_path = goldbot_core::paths::data_dir().join(".env");
     let raw = std::fs::read_to_string(env_path).ok()?;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -306,7 +306,7 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
 
 fn preview_undo(app: &mut App, screen: &mut Screen) {
     let files = match app.undo_preview() {
-        Err(crate::session::SessionError::Busy) => {
+        Err(goldbot_core::session::SessionError::Busy) => {
             screen.emit(&["  请等待当前任务结束后再撤销。".to_string()]);
             return;
         }
@@ -379,7 +379,7 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
         }
         BuiltinCommand::Undo => preview_undo(app, screen),
         BuiltinCommand::Compact => {
-            let notice = if app.request_compaction() {
+            let notice = if app.core.request_compaction() {
                 "已加入压缩队列。"
             } else {
                 "已在排队，等待当前步骤结束后执行。"
@@ -406,8 +406,8 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
             screen.emit(&[label]);
         }
         BuiltinCommand::NoMemory => {
-            app.use_memory = !app.use_memory;
-            let state = if app.use_memory {
+            let enabled = app.core.toggle_use_memory();
+            let state = if enabled {
                 "ON（记忆注入已启用）"
             } else {
                 "OFF（记忆注入已禁用）"
@@ -440,7 +440,7 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
         BuiltinCommand::Status => {
             let settings = app.session.settings();
             let backend = &settings.backend;
-            let ws = crate::paths::display_path(&app.workspace)
+            let ws = goldbot_core::paths::display_path(&app.workspace)
                 .to_string_lossy()
                 .replace('\\', "/");
             let mode_str = settings.mode.display_name();
@@ -473,15 +473,18 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
     }
 }
 
-pub(super) fn toggle_thinking(app: &mut App, screen: &mut Screen) -> crate::session::Result<()> {
-    app.toggle_thinking(screen)?;
+pub(super) fn toggle_thinking(
+    app: &mut App,
+    screen: &mut Screen,
+) -> goldbot_core::session::Result<()> {
+    app.core.toggle_thinking(screen)?;
     // 切换预览来源时，不把已缓存的思考内容拼到正文中。
     screen.clear_preview();
     Ok(())
 }
 
 fn persist_api_key_to_env(key_name: &str, key_value: &str) {
-    let env_path = crate::paths::data_dir().join(".env");
+    let env_path = goldbot_core::paths::data_dir().join(".env");
     let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
 
     let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
@@ -661,7 +664,7 @@ fn apply_model_selection(
     selected: LlmBackend,
     effort: Option<String>,
 ) {
-    let result = app.change_settings(screen, |settings| {
+    let result = app.core.change_settings(screen, |settings| {
         settings.select_model(selected);
         if let Some(level) = effort {
             settings.set("thought_level", &level)?;
@@ -691,7 +694,7 @@ fn apply_model_selection(
             std::env::set_var(&key_name, &key_value);
         }
     } else {
-        let env_path = crate::paths::data_dir().join(".env");
+        let env_path = goldbot_core::paths::data_dir().join(".env");
         app.pending_api_key_name = Some(key_name.clone());
         screen.input_focused = true;
         lines.push(format!(
@@ -714,26 +717,29 @@ fn apply_model_selection(
 mod tests {
     use super::dispatch_builtin_command;
     use crate::App;
-    use crate::agent::provider::Message;
-    use crate::tools::command::BuiltinCommand;
     use crate::ui::screen::Screen;
+    use goldbot_core::agent::provider::Message;
+    use goldbot_core::tools::command::BuiltinCommand;
 
     #[test]
     fn undo_previews_files_and_requires_explicit_confirmation() {
-        use crate::tools::file_edits::Edit;
         use crate::ui::input::handle_key;
         use crossterm::event::{KeyCode, KeyModifiers};
+        use goldbot_core::tools::file_edits::Edit;
 
         let mut app = App::new();
         let mut screen = Screen::new_headless().unwrap();
         let root = std::env::temp_dir().join(format!("goldbot-undo-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let manager = crate::session::SessionManager::new(root.clone());
-        app.session = manager
+        let manager = goldbot_core::session::SessionManager::new(root.clone());
+        app.core.session = manager
             .draft(app.workspace.clone(), app.session.settings())
             .unwrap();
         let file = root.join("undo.txt");
-        app.file_edits.apply(&file, Edit::Write("example")).unwrap();
+        app.core
+            .file_edits
+            .apply(&file, Edit::Write("example"))
+            .unwrap();
         for cancel in [KeyCode::Enter, KeyCode::Esc] {
             dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Undo);
             assert!(screen.pending_undo && file.exists());
@@ -774,10 +780,10 @@ mod tests {
     fn compact_command_does_not_truncate_messages_immediately() {
         let mut app = App::new();
         let mut screen = Screen::new_headless().expect("headless screen");
-        app.messages.push(Message::user("task"));
-        app.messages.push(Message::assistant("step 1"));
-        app.messages.push(Message::user("more context"));
-        app.messages.push(Message::assistant("step 2"));
+        app.core.messages.push(Message::user("task"));
+        app.core.messages.push(Message::assistant("step 1"));
+        app.core.messages.push(Message::user("more context"));
+        app.core.messages.push(Message::assistant("step 2"));
         let before: Vec<_> = app
             .messages
             .iter()

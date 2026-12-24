@@ -70,6 +70,8 @@ pub(crate) fn handle_key(
     if key == KeyCode::Tab
         && modifiers.is_empty()
         && app.cmd_picker.query.is_none()
+        && app.at_file.query.is_none()
+        && app.model_picker.labels.is_empty()
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
@@ -93,8 +95,8 @@ pub(crate) fn handle_key(
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
-        let next = app.assist_mode.cycle();
-        app.change_mode(screen, next);
+        let next = app.current_mode().cycle();
+        app.core.change_mode(screen, next);
         screen.refresh();
         return false;
     }

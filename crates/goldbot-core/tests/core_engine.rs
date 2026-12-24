@@ -1,0 +1,482 @@
+//! 验证 `goldbot-core` 作为独立外部库被 GPUI 等非 Tokio 宿主直接调用的完整链路。
+
+use std::{
+    fs,
+    future::Future,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Wake, Waker},
+    thread,
+    time::Duration,
+};
+
+use goldbot_core::{
+    ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, McpPolicy,
+    OpenSessionRequest, PageRequest, SessionFilter, SessionPolicy, ToolOutputPart, ToolStatus,
+    agent::provider::LlmBackend,
+    session::{SessionError, TurnStatus},
+    types::{AssistMode, QuestionReply, SessionSettings},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+static ENV_GUARD: Mutex<()> = Mutex::new(());
+
+/// 最小纯 `std` 执行器（零 Tokio 上下文），模拟 GPUI 前台任务直接 `.await` `goldbot-core` API。
+fn block_on_non_tokio<F: Future>(future: F) -> F::Output {
+    struct ThreadWaker(thread::Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "测试必须运行在无 Tokio 运行时的线程中"
+    );
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = Box::pin(future);
+    loop {
+        match Pin::as_mut(&mut future).poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => thread::park_timeout(Duration::from_millis(50)),
+        }
+    }
+}
+
+struct MockModel {
+    listener: TcpListener,
+    base_url: String,
+}
+
+impl MockModel {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        Self {
+            listener,
+            base_url: format!("http://127.0.0.1:{port}"),
+        }
+    }
+
+    fn accept(&self) -> (TcpStream, Value) {
+        let (mut stream, _) = self.listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(n > 0, "请求意外提前断开");
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                let body = &buf[end..end + content_len];
+                let json: Value = serde_json::from_slice(body).unwrap();
+                return (stream, json);
+            }
+        }
+    }
+
+    fn reply_json(mut stream: TcpStream, message: Value) {
+        let reason = if message.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let body = json!({
+            "choices": [{ "message": message, "finish_reason": reason }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20 }
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+    }
+
+    fn reply_text(stream: TcpStream, text: &str) {
+        Self::reply_json(stream, json!({ "role": "assistant", "content": text }));
+    }
+
+    fn reply_tool(stream: TcpStream, name: &str, arguments: Value) {
+        Self::reply_json(
+            stream,
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": format!("call_{}", Uuid::new_v4()),
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments.to_string() }
+                }]
+            }),
+        );
+    }
+}
+
+struct EnvFixture {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    root: PathBuf,
+    cwd: PathBuf,
+    data_dir: PathBuf,
+    prev_provider: Option<String>,
+    prev_key: Option<String>,
+    prev_url: Option<String>,
+    prev_model: Option<String>,
+}
+
+impl EnvFixture {
+    fn new(base_url: &str) -> Self {
+        let lock = ENV_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("goldbot-core-e2e-{}", Uuid::new_v4()));
+        let cwd = root.join("workspace");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let prev_provider = std::env::var("LLM_PROVIDER").ok();
+        let prev_key = std::env::var("DEEPSEEK_API_KEY").ok();
+        let prev_url = std::env::var("DEEPSEEK_BASE_URL").ok();
+        let prev_model = std::env::var("DEEPSEEK_MODEL").ok();
+        unsafe {
+            std::env::set_var("LLM_PROVIDER", "deepseek");
+            std::env::set_var("DEEPSEEK_API_KEY", "test-key");
+            std::env::set_var("DEEPSEEK_BASE_URL", base_url);
+            std::env::set_var("DEEPSEEK_MODEL", "deepseek-flash");
+        }
+        Self {
+            _lock: lock,
+            root,
+            cwd,
+            data_dir,
+            prev_provider,
+            prev_key,
+            prev_url,
+            prev_model,
+        }
+    }
+
+    fn desktop_request(&self, mode: AssistMode) -> OpenSessionRequest {
+        let mut policy = SessionPolicy::desktop_local();
+        policy.mcp = McpPolicy::Disabled;
+        let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        OpenSessionRequest::desktop(self.cwd.clone())
+            .with_policy(policy)
+            .with_initial_settings(SessionSettings { mode, backend })
+    }
+}
+
+impl Drop for EnvFixture {
+    fn drop(&mut self) {
+        let restore = |k: &str, v: &Option<String>| unsafe {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        };
+        restore("LLM_PROVIDER", &self.prev_provider);
+        restore("DEEPSEEK_API_KEY", &self.prev_key);
+        restore("DEEPSEEK_BASE_URL", &self.prev_url);
+        restore("DEEPSEEK_MODEL", &self.prev_model);
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn next_event(events: &mut EventReceiver) -> CoreEvent {
+    events.recv().await.expect("事件流意外关闭")
+}
+
+#[test]
+fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    let server = thread::spawn(move || {
+        let (stream, req) = model.accept();
+        assert_eq!(req["messages"][1]["content"], "你好 GPUI");
+        MockModel::reply_text(stream, "来自核心的回复");
+    });
+
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        let id = opened.handle.id().to_owned();
+        assert_eq!(opened.snapshot.settings.mode, AssistMode::Yolo);
+        assert!(!opened.snapshot.running);
+
+        opened.handle.submit_text("你好 GPUI").await.unwrap();
+        let mut got_started = false;
+        let mut got_reply = false;
+        let mut finished = None;
+        while let Some(ev) = opened.events.recv().await {
+            match ev {
+                CoreEvent::TurnStarted => got_started = true,
+                CoreEvent::HistoryAppended(HistoryItem::AssistantText { text })
+                    if text.contains("来自核心的回复") =>
+                {
+                    got_reply = true
+                }
+                CoreEvent::TurnFinished { status } => {
+                    finished = Some(status);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(got_started && got_reply);
+        assert_eq!(finished, Some(TurnStatus::Completed));
+
+        // 列表分页、改名、只读 inspect 与关闭后重开（yolo 应降回 agent）
+        let renamed = engine
+            .rename_session(id.clone(), "GPUI 测试会话".into())
+            .await
+            .unwrap();
+        assert_eq!(renamed, "GPUI 测试会话");
+        let page = engine
+            .list_sessions(
+                SessionFilter {
+                    cwd: Some(env.cwd.clone()),
+                },
+                PageRequest {
+                    offset: 0,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert!(!page.has_more);
+        assert_eq!(page.sessions[0].title.as_deref(), Some("GPUI 测试会话"));
+
+        let (info, turns) = engine
+            .inspect_session(env.cwd.clone(), id.clone())
+            .await
+            .unwrap();
+        assert_eq!(info.id, id);
+        assert_eq!(turns.len(), 1);
+
+        opened.handle.close().await.unwrap();
+        let reopened = engine
+            .open_session(id, env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        assert_eq!(reopened.snapshot.settings.mode, AssistMode::Off);
+        assert_eq!(reopened.handle.history().await.unwrap().len(), 1);
+        reopened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+}
+
+#[test]
+fn non_blocking_approval_undo_and_mid_wait_cancellation() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let target = env.cwd.join("created.txt");
+
+    let server = thread::spawn(move || {
+        // 第 1 轮：请求写入 -> 获批后回复完成
+        let (s1, _) = model.accept();
+        MockModel::reply_tool(
+            s1,
+            "write",
+            json!({ "path": "created.txt", "content": "hello gpui" }),
+        );
+        let (s2, _) = model.accept();
+        MockModel::reply_text(s2, "文件已写入");
+
+        // 第 2 轮：请求再次写入 -> 审批等待期间被取消
+        let (s3, _) = model.accept();
+        MockModel::reply_tool(
+            s3,
+            "write",
+            json!({ "path": "blocked.txt", "content": "should not exist" }),
+        );
+    });
+
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Off))
+            .await
+            .unwrap();
+
+        opened.handle.submit_text("写一个文件").await.unwrap();
+
+        // 等到审批请求弹出，验证强类型 diff 预览 + 期间句柄非阻塞操作（Busy 检查 + 实时改标题）
+        let approval_id = loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::ApprovalRequested(req) => {
+                    assert_eq!(req.tool_call.status, ToolStatus::Pending);
+                    assert!(matches!(
+                        req.tool_call.outputs.as_slice(),
+                        [ToolOutputPart::Diff(diff)] if diff.new_text == "hello gpui"
+                    ));
+                    break req.id;
+                }
+                CoreEvent::TurnFinished { status } => panic!("未收到审批请求就结束了: {status:?}"),
+                _ => {}
+            }
+        };
+        assert!(matches!(
+            opened.handle.submit_text("并发请求").await,
+            Err(SessionError::Busy)
+        ));
+        assert_eq!(
+            opened.handle.set_title("审批中改名").await.unwrap(),
+            "审批中改名"
+        );
+        assert_eq!(
+            opened.handle.snapshot().title.as_deref(),
+            Some("审批中改名")
+        );
+
+        opened
+            .handle
+            .respond_approval(approval_id, ApprovalDecision::AllowOnce)
+            .unwrap();
+
+        loop {
+            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "hello gpui");
+
+        // 预览并撤销原生写文件修改
+        let preview = opened.handle.undo_preview().await.unwrap();
+        assert_eq!(preview.len(), 1);
+        opened.handle.undo().await.unwrap();
+        assert!(!target.exists());
+
+        // 第 2 轮：在等待审批时取消，确认收到 ApprovalCancelled 且文件未写入
+        opened.handle.submit_text("写第二个文件").await.unwrap();
+        let second_id = loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::ApprovalRequested(req) => break req.id,
+                CoreEvent::TurnFinished { status } => panic!("提前结束: {status:?}"),
+                _ => {}
+            }
+        };
+        opened.handle.cancel_turn();
+
+        let mut cancelled_req = false;
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::ApprovalCancelled { id } if id == second_id => cancelled_req = true,
+                CoreEvent::TurnFinished { status } => {
+                    assert_eq!(status, TurnStatus::Cancelled);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(cancelled_req);
+        assert!(!env.cwd.join("blocked.txt").exists());
+        opened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+}
+
+#[test]
+fn question_elicitation_and_followup_queue_run_cleanly() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    let server = thread::spawn(move || {
+        // 第 1 轮：发起提问 -> 收到回答 -> 完成
+        let (s1, _) = model.accept();
+        MockModel::reply_tool(
+            s1,
+            "question",
+            json!({ "text": "选择方案？", "options": ["方案A", "方案B"] }),
+        );
+        let (s2, req2) = model.accept();
+        let last = req2["messages"].as_array().unwrap().last().unwrap();
+        assert!(last["content"].as_str().unwrap().contains("方案A"));
+        MockModel::reply_text(s2, "已按方案A完成");
+
+        // 排队追问自动触发第 2 轮
+        let (s3, req3) = model.accept();
+        let last3 = req3["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last3["content"], "补一下测试");
+        MockModel::reply_text(s3, "测试已补充");
+    });
+
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        opened.handle.set_use_memory(true).await.unwrap();
+        assert!(opened.handle.snapshot().use_memory);
+
+        opened.handle.submit_text("执行任务").await.unwrap();
+        let qid = loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::QuestionRequested(req) => break req.id,
+                CoreEvent::TurnFinished { status } => panic!("未收到提问: {status:?}"),
+                _ => {}
+            }
+        };
+
+        // 运行中排队一条追问，随后回答问题
+        assert_eq!(opened.handle.enqueue_followup("补一下测试").unwrap(), 1);
+        opened
+            .handle
+            .respond_question(qid, QuestionReply::Answer("方案A".into()))
+            .unwrap();
+
+        let mut completed_turns = 0usize;
+        while completed_turns < 2 {
+            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                assert_eq!(status, TurnStatus::Completed);
+                completed_turns += 1;
+            }
+        }
+        assert!(opened.handle.snapshot().queued_messages.is_empty());
+        assert_eq!(opened.handle.history().await.unwrap().len(), 2);
+
+        opened.handle.clear_context().await.unwrap();
+        assert_eq!(opened.handle.history().await.unwrap().len(), 3);
+        let id = opened.handle.id().to_owned();
+        opened.handle.close().await.unwrap();
+        engine.delete_session(id).await.unwrap();
+    });
+
+    server.join().unwrap();
+}

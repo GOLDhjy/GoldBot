@@ -18,21 +18,39 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema},
 };
 
-use crate::paths::display_path as protocol_path;
+use goldbot_core::{paths::display_path as protocol_path, session::SessionError};
 
 type Connection = ConnectionTo<Client>;
 
-impl From<crate::session::SessionError> for Error {
-    fn from(error: crate::session::SessionError) -> Self {
-        use crate::session::SessionError::*;
-        let code = match error {
-            NotFound => -32002,
-            Busy | Stale => -32600,
-            Invalid(_) => -32602,
-            Storage | Corrupt | NotReady(_) => -32603,
-        };
-        Self::new(code, error.to_string())
+pub(super) struct AcpError(pub Error);
+
+impl From<SessionError> for AcpError {
+    fn from(error: SessionError) -> Self {
+        Self(map_session_error(error))
     }
+}
+
+impl From<Error> for AcpError {
+    fn from(error: Error) -> Self {
+        Self(error)
+    }
+}
+
+impl From<AcpError> for Error {
+    fn from(error: AcpError) -> Self {
+        error.0
+    }
+}
+
+pub(super) fn map_session_error(error: SessionError) -> Error {
+    use SessionError::*;
+    let code = match error {
+        NotFound => -32002,
+        Busy | Stale => -32600,
+        Invalid(_) => -32602,
+        Storage | Corrupt | NotReady(_) => -32603,
+    };
+    Error::new(code, error.to_string())
 }
 
 fn invalid(message: &'static str) -> Error {
@@ -43,11 +61,11 @@ fn missing_session(id: &schema::SessionId) -> Error {
     schema::Error::session_not_found(id.clone()).into()
 }
 
-fn session_error(id: &schema::SessionId, error: crate::session::SessionError) -> Error {
-    if matches!(error, crate::session::SessionError::NotFound) {
+fn session_error(id: &schema::SessionId, error: SessionError) -> Error {
+    if matches!(error, SessionError::NotFound) {
         missing_session(id)
     } else {
-        error.into()
+        map_session_error(error)
     }
 }
 

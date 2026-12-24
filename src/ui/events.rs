@@ -6,7 +6,7 @@ use super::{
     format::{collapsed_lines, emit_live_event, sanitize_final_summary_for_tui},
     screen::Screen,
 };
-use crate::{
+use goldbot_core::{
     agent::{events::EventSink, state::AgentState},
     types::AgentEvent,
 };
@@ -142,7 +142,7 @@ impl EventSink for Screen {
                 self.refresh_status_only();
             }
             AgentEvent::ShellOutput { text: output, .. } => self.show_shell_preview(
-                state.verification.label().as_deref().unwrap_or("Shell"),
+                state.verification_label().as_deref().unwrap_or("Shell"),
                 &output,
             ),
             AgentEvent::PlanText(text) => render_plan(self, &text),
@@ -336,10 +336,9 @@ fn render_plan(screen: &mut Screen, content: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        App,
-        agent::provider::{Message, ToolCall},
-    };
+    use goldbot_core::agent::provider::{Message, ToolCall};
+
+    use crate::App;
 
     #[test]
     fn cancelling_mcp_setup_replies_to_the_call_without_saving_arguments() {
@@ -347,17 +346,18 @@ mod tests {
 
         let mut app = crate::App::new();
         let mut screen = crate::ui::screen::Screen::new_headless().unwrap();
-        app.assist_mode = crate::types::AssistMode::Yolo;
-        app.running = true;
-        app.explicit_yes = false;
+        app.core
+            .change_mode(&mut screen, goldbot_core::types::AssistMode::Yolo);
+        app.core.running = true;
+        app.core.set_explicit_yes(false);
         let mut response = Message::assistant("");
         response.tool_calls.push(ToolCall::new(
             "setup",
             "create_mcp",
             r#"{"name":"fixture","command":["fixture-only"],"env":{"TOKEN":"private-setup"}}"#,
         ));
-        crate::agent::executor::process_llm_result(
-            &mut app,
+        goldbot_core::agent::executor::process_llm_result(
+            &mut app.core,
             &mut screen,
             Ok((response, Default::default())),
         );
@@ -378,14 +378,14 @@ mod tests {
 
     #[test]
     fn invalid_replies_stop_the_spinner_and_keep_unfinished_todos_pending() {
-        use crate::types::{TodoItem, TodoStatus};
+        use goldbot_core::types::{TodoItem, TodoStatus};
 
         let mut app = App::new();
         let mut screen = crate::ui::screen::Screen::new_headless().unwrap();
-        app.running = true;
+        app.core.running = true;
         screen.is_running = true;
-        app.task_started_at = Some(std::time::Instant::now());
-        app.todo_items = vec![
+        app.core.task_started_at = Some(std::time::Instant::now());
+        app.core.todo_items = vec![
             TodoItem {
                 label: "读取".into(),
                 status: TodoStatus::Done,
@@ -395,20 +395,20 @@ mod tests {
                 status: TodoStatus::Running,
             },
         ];
-        for attempt in 1..=crate::agent::engine::MAX_INVALID_RESPONSE_RETRIES + 1 {
+        for attempt in 1..=goldbot_core::agent::engine::MAX_INVALID_RESPONSE_RETRIES + 1 {
             let mut response = Message::assistant("");
             response.tool_calls.push(ToolCall::new("x", "shell", "{}"));
-            crate::agent::executor::process_llm_result(
-                &mut app,
+            goldbot_core::agent::executor::process_llm_result(
+                &mut app.core,
                 &mut screen,
                 Ok((response, Default::default())),
             );
-            if attempt <= crate::agent::engine::MAX_INVALID_RESPONSE_RETRIES {
-                app.llm_calling = true;
-                crate::agent::executor::refresh_llm_status(&mut app, &mut screen);
+            if attempt <= goldbot_core::agent::engine::MAX_INVALID_RESPONSE_RETRIES {
+                app.core.llm_calling = true;
+                goldbot_core::agent::executor::refresh_llm_status(&mut app.core, &mut screen);
                 assert!(screen.status.contains("缺少工具参数 command"));
                 assert!(screen.status.contains(&format!("正在重试 {attempt}/")));
-                app.llm_calling = false;
+                app.core.llm_calling = false;
             }
         }
         assert!(!app.running && !screen.is_running && !app.needs_agent_executor);

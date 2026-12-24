@@ -1,13 +1,9 @@
 mod acp;
-mod agent;
 mod cli;
-mod memory;
-mod paths;
-mod session;
-mod tools;
-mod types;
 mod ui;
 mod update;
+
+use goldbot_core::{agent, session, tools, types};
 
 use std::{
     io::{self, IsTerminal},
@@ -32,9 +28,6 @@ use session::{Session, SessionManager};
 use types::{AssistMode, SessionSettings};
 use ui::input::handle_terminal_events;
 use ui::screen::{Screen, format_mcp_status_line, format_skills_status_line};
-
-pub(crate) const KEEP_RECENT_MESSAGES_AFTER_COMPACTION: usize = 18;
-pub(crate) const MAX_COMPACTION_SUMMARY_ITEMS: usize = 8;
 
 // ── App ───────────────────────────────────────────────────────────────────────
 pub(crate) struct App {
@@ -138,11 +131,6 @@ impl std::ops::Deref for App {
         &self.core
     }
 }
-impl std::ops::DerefMut for App {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.core
-    }
-}
 
 fn terminal_profile(headless: bool) -> HostProfile {
     if headless {
@@ -172,7 +160,7 @@ impl App {
         headless: bool,
     ) -> session::Result<Self> {
         let settings = SessionSettings::defaults();
-        let (mut mcp_registry, mcp_warnings) = crate::tools::mcp::McpRegistry::from_env();
+        let (mut mcp_registry, mcp_warnings) = goldbot_core::tools::mcp::McpRegistry::from_env();
         mcp_registry.inject_builtin_for_backend(settings.backend.backend_label());
         for warning in mcp_warnings {
             eprintln!("[mcp] {warning}");
@@ -211,7 +199,7 @@ impl App {
 fn configured_http_client() -> anyhow::Result<reqwest::Client> {
     // 在初始化模型及 HTTP 客户端之前读取用户配置。
     cli::ensure_dot_env();
-    let _ = dotenvy::from_path(crate::paths::data_dir().join(".env"));
+    let _ = dotenvy::from_path(goldbot_core::paths::data_dir().join(".env"));
     build_http_client()
 }
 
@@ -248,7 +236,7 @@ async fn main() -> anyhow::Result<()> {
 
     if options.list_sessions {
         // 查询不要求模型密钥，也不创建模板、启动 MCP 或切换进程目录。
-        let _ = dotenvy::from_path(crate::paths::data_dir().join(".env"));
+        let _ = dotenvy::from_path(goldbot_core::paths::data_dir().join(".env"));
         ui::session::list(&SessionManager::default(), &terminal_workspace()?);
         return Ok(());
     }
@@ -264,7 +252,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(id) = &options.session {
         ui::session::open(&mut app, id)?;
     }
-    app.http_client = Some(http_client.clone());
+    app.core.set_http_client(http_client.clone());
 
     if !headless {
         enable_raw_mode()?;
@@ -275,7 +263,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Screen::new(&app.session)?
     };
-    screen.assist_mode = app.assist_mode;
+    screen.assist_mode = app.current_mode();
     sync_context_budget(&app, &mut screen);
     if options.session.is_some() && !headless {
         ui::session::replay(&app, &mut screen)?;
@@ -297,9 +285,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Start MCP discovery in background; results arrive via channel in run_loop.
-    app.discover_model_tools();
+    app.core.discover_model_tools();
 
-    app.use_memory = options.use_memory;
+    app.core.set_use_memory(options.use_memory);
     let run_result = run_loop(
         &mut app,
         &mut screen,
@@ -336,16 +324,16 @@ async fn run_loop(
     initial_task: Option<String>,
     yolo_mode: bool,
 ) -> anyhow::Result<()> {
-    app.explicit_yes = yolo_mode;
+    app.core.set_explicit_yes(yolo_mode);
     // -y / --yes 直接进入 Yolo 模式，自动执行非 Block 命令。
     if yolo_mode {
-        app.change_settings(screen, |settings| {
+        app.core.change_settings(screen, |settings| {
             settings.mode = AssistMode::Yolo;
             Ok(())
         })?;
     }
     if let Some(task) = initial_task {
-        app.submit_text(screen, task)?;
+        app.core.submit_text(screen, task)?;
     }
 
     let mut runtime = AgentRuntime::new();
@@ -353,7 +341,7 @@ async fn run_loop(
 
     loop {
         // 更新模型可用的 MCP 函数并显示服务状态
-        if let Some((status, warnings)) = app.poll_model_tools() {
+        if let Some((status, warnings)) = app.core.poll_model_tools() {
             for w in &warnings {
                 screen.emit(&[format!(
                     "  {}",
@@ -378,7 +366,7 @@ async fn run_loop(
         }
 
         let confirming = app.pending_confirm.is_some();
-        runtime.poll(app, screen);
+        runtime.poll(&mut app.core, screen);
         if confirming && app.pending_confirm.is_none() {
             app.pending_confirm_note = false;
             screen.confirm_selected = None;
@@ -386,14 +374,14 @@ async fn run_loop(
             screen.status.clear();
             screen.refresh();
         }
-        runtime.advance(app, screen, &http_client).await;
+        runtime.advance(&mut app.core, screen, &http_client).await;
 
         // 同步运行状态，每 400ms 推进一次 spinner 帧，避免频繁刷屏闪烁
         screen.is_running = app.running;
         if app.running && last_spinner_refresh.elapsed() >= Duration::from_millis(400) {
             screen.spinner_tick = screen.spinner_tick.wrapping_add(1);
             if app.llm_calling {
-                refresh_llm_status(app, screen);
+                refresh_llm_status(&mut app.core, screen);
             } else {
                 screen.refresh_status_only();
             }
@@ -408,13 +396,13 @@ async fn run_loop(
             || (app.profile.is_headless()
                 && (app.final_summary.is_some() || screen.task_error.is_some()))
         {
-            runtime.shutdown(app, screen).await;
+            runtime.shutdown(&mut app.core, screen).await;
             // 退出时删除 debug 日志（仅在开启了 GOLDBOT_DEBUG_LOG 时才有该文件）。
             if !std::env::var("GOLDBOT_DEBUG_LOG")
                 .unwrap_or_default()
                 .is_empty()
             {
-                let log_path = crate::paths::data_dir().join("llm_context.log");
+                let log_path = goldbot_core::paths::data_dir().join("llm_context.log");
                 let _ = std::fs::remove_file(&log_path);
             }
             break;

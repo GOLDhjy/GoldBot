@@ -2,27 +2,28 @@
 
 一个会话由一个 UUID 和一个固定工作区标识。TUI、`goldbot -p` 和 ACP 都用同一个会话打开对话、修改配置、启动轮次和保存结果。新界面只需接入这些操作，界面可以自行决定历史如何显示、如何询问用户授权。
 
-跨端续聊以**已提交的轮次**为界。例如，终端完成任务并退出后，编辑器用同一工作区和数据目录，通过 `session/list` 找到原 ID，再用 `session/load` 回放并发送下一条消息。两个进程无需同时运行。独立桌面客户端和 Web 服务均处于规划阶段，后续按 [README 架构图](../README.md#共享架构) 复用 ACP。
+跨端续聊以**已提交的轮次**为界。例如，终端完成任务并退出后，编辑器用同一工作区和数据目录，通过 `session/list` 找到原 ID，再用 `session/load` 回放并发送下一条消息。两个进程无需同时运行。规划中的 GPUI 桌面客户端 `goldesk` 将直接链接 `crates/goldbot-core`（参见 [核心库分层设计](core-architecture.md)），第三方编辑器继续复用 ACP。
 
 ## 各层职责
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/session/mod.rs` | `SessionManager` 创建、预览、打开、列出、改名和删除会话。`Session` 管理版本校验、配置与标题变更、轮次互斥、关闭和清空上下文。 |
-| `src/session/history.rs` | `Turn` 保存可见事件和结束状态。`SessionContext` 保存下一轮需要的消息、待答问题和对应任务。 |
-| `src/session/settings.rs` | 各入口共用模型目录、模型和思考等级校验、配置恢复、本机可用性与操作权限检查。 |
-| `src/session/store.rs` 与 `legacy.rs` | 负责私有文件、锁、原子提交、版本校验和旧数据导入。 |
-| `src/session/cancel.rs` | `TurnCancel` 用同一信号通知异步请求和阻塞工具。每轮创建独立信号。 |
-| `src/paths.rs` 与 `src/memory/project.rs` | 所有入口用同一个数据目录。运行时按会话的工作区创建项目记忆，避免读取其他项目。 |
-| `src/agent/state.rs` 与 `events.rs` | `AgentState` 保存单个会话的执行状态，`EventSink` 接收 `AgentEvent`。状态与事件不依赖终端控件或 ACP SDK。 |
-| `src/agent/profile.rs` | `HostProfile` 隔离本次打开的交互能力和执行策略，限制工作区、项目指令、工具及子代理权限。 |
-| `src/agent/operations.rs` | 在已有 `AgentState` 上处理清空、手动压缩、撤销、排队、取消和思考等级切换。 |
-| `src/agent/turn.rs` 与 `runtime.rs` | 装载上下文，提交输入，驱动模型和工具，处理提问、取消和收尾，提交当前轮次。 |
-| `src/agent/executor.rs` 与 `approval.rs` | 共用工具批次分派、审批范围、记忆与执行前复核。等待异步审批时保留剩余动作，每次只恢复已审核的一项。 |
-| `src/agent/context.rs` 与 `dispatch.rs` | 按当前模型预算压缩消息，执行工具前检查会话模式、工作区和子任务权限。 |
-| `src/tools/workspace.rs` 与 `command.rs` | 解析本次打开授予的文件根目录，发现模板和技能，统一展开斜杠命令。 |
-| `src/tools/shell.rs` 与 `terminal.rs` | 本机和宿主终端共用命令检查、超时、取消和输出限制，使用同一份 `ToolResult` 记录退出码和耗时。 |
-| `src/tools/file_edits.rs` 与 `mcp/` | 读取缓冲区与磁盘版本，复核后在本机原子替换文件或请求编辑器写入。MCP 注册表负责工具发现、传输和执行。 |
+| `crates/goldbot-core/src/core/` | 面向 GPUI（`goldesk`）等非 Tokio 宿主的 `CoreEngine`、`SessionHandle`、`CoreEvent`、`HistoryItem` 与 `SessionPolicy`。 |
+| `crates/goldbot-core/src/session/mod.rs` | `SessionManager` 创建、预览、打开、列出、改名和删除会话。`Session` 管理版本校验、配置与标题变更、轮次互斥、关闭和清空上下文。 |
+| `crates/goldbot-core/src/session/history.rs` | `Turn` 保存可见事件和结束状态。`SessionContext` 保存下一轮需要的消息、待答问题和对应任务。 |
+| `crates/goldbot-core/src/session/settings.rs` | 各入口共用模型目录、模型和思考等级校验、配置恢复、本机可用性与操作权限检查。 |
+| `crates/goldbot-core/src/session/store.rs` 与 `legacy.rs` | 负责私有文件、锁、原子提交、版本校验、元数据侧车索引和旧数据导入。 |
+| `crates/goldbot-core/src/session/cancel.rs` | `TurnCancel` 用同一信号通知异步请求和阻塞工具。每轮创建独立信号。 |
+| `crates/goldbot-core/src/paths.rs` 与 `memory/project.rs` | 所有入口用同一个数据目录。运行时按会话的工作区创建项目记忆，避免读取其他项目。 |
+| `crates/goldbot-core/src/agent/state.rs` 与 `events.rs` | `AgentState` 保存单个会话的执行状态，`EventSink` 接收 `AgentEvent`。状态与事件不依赖终端控件或 ACP SDK。 |
+| `crates/goldbot-core/src/agent/profile.rs` | `HostProfile` 隔离本次打开的交互能力和执行策略，限制工作区、项目指令、工具及子代理权限。 |
+| `crates/goldbot-core/src/agent/operations.rs` | 在已有 `AgentState` 上处理清空、手动压缩、撤销、排队、取消和思考等级切换。 |
+| `crates/goldbot-core/src/agent/turn.rs` 与 `runtime.rs` | 装载上下文，提交输入，驱动模型和工具，处理提问、取消和收尾，提交当前轮次。 |
+| `crates/goldbot-core/src/agent/executor.rs` 与 `approval.rs` | 共用工具批次分派、审批范围、记忆与执行前复核。等待异步审批时保留剩余动作，每次只恢复已审核的一项。 |
+| `crates/goldbot-core/src/agent/context.rs` 与 `dispatch.rs` | 按当前模型预算压缩消息，执行工具前检查会话模式、工作区和子任务权限。 |
+| `crates/goldbot-core/src/tools/workspace.rs` 与 `command.rs` | 解析本次打开授予的文件根目录，发现模板和技能，统一展开斜杠命令。 |
+| `crates/goldbot-core/src/tools/shell.rs` 与 `terminal.rs` | 本机和宿主终端共用命令检查、超时、取消和输出限制，使用同一份 `ToolResult` 记录退出码和耗时。 |
+| `crates/goldbot-core/src/tools/file_edits.rs` 与 `mcp/` | 读取缓冲区与磁盘版本，复核后在本机原子替换文件或请求编辑器写入。MCP 注册表负责工具发现、传输和执行。 |
 | `src/ui/events.rs` 与 `src/ui/session.rs` | 将核心事件渲染为状态栏、工具输出和菜单，维护本地预览，恢复已保存的历史。 |
 | `src/acp/` | 协商客户端能力，转换输入和事件，适配权限、文件、终端及表单请求。 |
 
@@ -31,8 +32,8 @@
 ```mermaid
 flowchart TD
     T["终端与单次任务"] --> A["Agent 运行时"]
+    D1["goldesk · GPUI 桌面端（规划）"] -.-> A
     C["编辑器"] --> P["ACP 适配器"]
-    D1["桌面客户端（规划）"] -.-> P
     W["Web（规划）"] -.-> G1["本地 Web 服务（规划）"]
     G1 -.-> P
     P --> A

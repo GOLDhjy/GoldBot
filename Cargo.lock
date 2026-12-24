@@ -14,17 +14,12 @@ dependencies = [
  "clipboard-win",
  "crossterm",
  "dotenvy",
- "glob",
- "ignore",
+ "goldbot-core",
  "image",
- "regex",
  "reqwest",
- "rustix",
  "serde",
  "serde_json",
- "similar",
  "tokio",
- "toml",
  "unicode-width",
  "uuid",
 ]
@@ -750,6 +745,27 @@ dependencies = [
  "log",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "goldbot-core"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "glob",
+ "ignore",
+ "image",
+ "regex",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "similar",
+ "tokio",
+ "toml",
+ "uuid",
 ]
 
 [[package]]

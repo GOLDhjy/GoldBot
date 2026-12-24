@@ -1,8 +1,13 @@
 //! 恢复会话和更新标题共用持久化记录，标题通知不会混入对话历史。
 
-use std::{thread, time::Instant};
+use std::{
+    collections::HashSet,
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde_json::json;
+use uuid::Uuid;
 
 use super::{Client, WAIT, tool_schema};
 
@@ -272,4 +277,180 @@ fn announced_children_are_observable_but_not_client_managed() {
             }
         }
     }
+}
+
+#[test]
+fn requests_before_initialize_are_rejected_including_mode_config_and_close() {
+    let mut c = Client::start_uninitialized(None, &[]);
+    let dummy = Uuid::new_v4().to_string();
+    let cwd = c.root.clone();
+    let cases = [
+        (
+            "session/set_mode",
+            json!({"sessionId":dummy,"modeId":"plan"}),
+        ),
+        (
+            "session/set_config_option",
+            json!({"sessionId":dummy,"configId":"mode","value":"plan"}),
+        ),
+        ("session/close", json!({"sessionId":dummy})),
+        ("session/delete", json!({"sessionId":dummy})),
+        ("session/list", json!({})),
+        ("session/options", json!({"cwd":cwd})),
+        (
+            "session/set_title",
+            json!({"sessionId":dummy,"title":"未初始化"}),
+        ),
+        ("session/new", json!({"cwd":cwd,"mcpServers":[]})),
+        (
+            "session/prompt",
+            json!({"sessionId":dummy,"prompt":[{"type":"text","text":"hi"}]}),
+        ),
+    ];
+    for (idx, (method, params)) in cases.into_iter().enumerate() {
+        let req_id = (idx + 10) as u64;
+        c.request(req_id, method, params);
+        let reply = c.recv();
+        assert_eq!(reply["id"], req_id, "{method}: {reply}");
+        assert_eq!(reply["error"]["code"], -32600, "{method}: {reply}");
+    }
+    // 随后正常握手仍然可用。
+    c.request(
+        100,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{}}),
+    );
+    assert_eq!(c.result(100)["protocolVersion"], 1);
+}
+
+#[test]
+fn session_list_paginates_with_opaque_cursor_and_rejects_invalid_cursor() {
+    let mut c = Client::configured(None, &[("GOLDBOT_ACP_LIST_PAGE_SIZE", "2")]);
+    let cwd = c.root.join("paged");
+    let mut created = HashSet::new();
+    for i in 0..5 {
+        let id = c.session("paged");
+        c.request_title(10 + i, &id, &format!("会话 {i}"));
+        c.update("session_info_update");
+        c.result(10 + i);
+        c.request(20 + i, "session/close", json!({"sessionId":id}));
+        c.result(20 + i);
+        assert!(created.insert(id));
+    }
+
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut params = json!({"cwd":cwd});
+        if let Some(ref token) = cursor {
+            params["cursor"] = json!(token);
+        }
+        let req_id = 40 + pages as u64;
+        c.request(req_id, "session/list", params);
+        let page = c.result(req_id);
+        let items = page["sessions"].as_array().unwrap();
+        assert!(!items.is_empty());
+        assert!(items.len() <= 2);
+        for item in items {
+            collected.push(item["sessionId"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        cursor = page["nextCursor"].as_str().map(ToOwned::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(collected.len(), 5);
+    assert_eq!(collected.into_iter().collect::<HashSet<_>>(), created);
+
+    // 越界但格式合法的游标返回空页且不再返回 nextCursor。
+    c.request(60, "session/list", json!({"cwd":cwd,"cursor":"v1:99"}));
+    let empty = c.result(60);
+    assert_eq!(empty["sessions"], json!([]));
+    assert!(empty.get("nextCursor").is_none_or(|v| v.is_null()));
+
+    // 非法游标返回 -32602。
+    for (idx, bad) in ["", "bad", "v1:0", "v2:2", "2"].into_iter().enumerate() {
+        let req_id = 70 + idx as u64;
+        c.request(req_id, "session/list", json!({"cwd":cwd,"cursor":bad}));
+        let reply = c.recv();
+        assert_eq!(reply["id"], req_id);
+        assert_eq!(reply["error"]["code"], -32602, "cursor={bad}: {reply}");
+    }
+}
+
+#[test]
+fn failed_restore_releases_loading_reservation_for_immediate_retry() {
+    let mut c = Client::new();
+    let id = c.session("retry-load");
+    let cwd = c.root.join("retry-load");
+    c.request(3, "session/close", json!({"sessionId":id}));
+    c.result(3);
+
+    // 故意用错误工作区和非法系统提示触发加载失败，随后应能立即恢复而不卡在 busy。
+    c.request(
+        4,
+        "session/load",
+        json!({"sessionId":id,"cwd":c.root,"mcpServers":[]}),
+    );
+    assert_eq!(c.recv()["error"]["code"], -32002);
+
+    c.request(
+        5,
+        "session/load",
+        json!({
+            "sessionId":id,"cwd":cwd,"mcpServers":[],
+            "systemPrompt":{"mode":"append","content":[]}
+        }),
+    );
+    assert_eq!(c.recv()["error"]["code"], -32602);
+
+    c.request(
+        6,
+        "session/load",
+        json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+    );
+    assert_eq!(c.result(6)["modes"]["currentModeId"], "agent");
+}
+
+#[test]
+fn stdio_eof_drains_active_turn_commits_cancellation_and_releases_lock() {
+    let mut c = Client::new();
+    let id = c.session("eof-drain");
+    let cwd = c.root.join("eof-drain");
+    let home = c.root.join("home");
+
+    c.prompt(3, &id, "正在执行的任务");
+    // 挂起模型连接不返回响应，确保中断来自客户端 stdin EOF 而非模型断开。
+    let _pending_model = c.accept();
+
+    // 模拟编辑器断开标准输入，等待 ACP 进程完成中断落盘并优雅退出。
+    c.child.stdin.take();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = c.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < WAIT, "ACP 在 stdin EOF 后未及时优雅退出");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "ACP 退出码异常: {status}");
+    drop(_pending_model);
+
+    // 另一进程立即重新加载，验证写锁已释放且中断轮次已提交落盘。
+    let mut peer = Client::with_memory(Some(home));
+    let (loaded, replay) = peer.reload(&id, &cwd);
+    assert_eq!(loaded["modes"]["currentModeId"], "agent");
+    assert_eq!(replay[0]["content"]["text"], "正在执行的任务");
+    assert!(
+        replay
+            .iter()
+            .any(|item| item["content"]["text"] == "\n\n[任务已取消]"),
+        "回放缺少中断标记: {replay:?}"
+    );
+    peer.prompt(10, &id, "继续");
+    peer.answer("已恢复");
+    peer.finished(10, "已恢复");
 }

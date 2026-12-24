@@ -1,17 +1,14 @@
-use agent_client_protocol::{
-    Result,
-    v1::schema::{
-        PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-        SessionUpdate, ToolCall,
-    },
+use agent_client_protocol::v1::schema::{
+    PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    SessionUpdate, ToolCall,
 };
-
-use super::{events::Turn, history};
-use crate::{
+use goldbot_core::{
     agent::approval::{Choice, Reviewer, Scope},
     session::HistoryEvent,
     types::AgentEvent,
 };
+
+use super::{AcpError, events::Turn, history};
 
 async fn request(turn: &Turn, call: ToolCall, scope: &Scope, worker: Option<uuid::Uuid>) -> Choice {
     let label = match scope {
@@ -53,7 +50,7 @@ async fn request(turn: &Turn, call: ToolCall, scope: &Scope, worker: Option<uuid
 }
 
 impl Reviewer for Turn {
-    type Error = agent_client_protocol::Error;
+    type Error = AcpError;
 
     async fn choose(
         &mut self,
@@ -71,11 +68,11 @@ impl Reviewer for Turn {
         &self,
         id: &str,
         worker: Option<uuid::Uuid>,
-    ) -> Option<crate::tools::terminal::Terminal> {
+    ) -> Option<goldbot_core::tools::terminal::Terminal> {
         super::terminal::host(&self.client, &self.id, id, worker)
     }
 
-    fn present_event(&mut self, event: AgentEvent) -> Result<()> {
-        self.send(event)
+    fn present_event(&mut self, event: AgentEvent) -> std::result::Result<(), AcpError> {
+        self.send(event).map_err(Into::into)
     }
 }
