@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{
     Client, function_call,
-    session::{terminal_done, terminal_output},
+    session::{batch_replies, reply_batch, terminal_done, terminal_output},
     tool_schema,
 };
 
@@ -95,6 +95,81 @@ fn terminal_and_acp_share_the_same_read_and_final_answer() {
         assert_eq!(result["toolCallId"], replay[1]["toolCallId"]);
         assert_eq!(result["content"], live["content"]);
         assert_eq!(replay.last().unwrap()["content"]["text"], "done");
+    }
+}
+
+#[test]
+fn terminal_and_acp_run_a_mixed_batch_once_and_replay_its_ordered_results() {
+    let mut c = Client::new();
+    let cwd = c.root.join("mixed");
+    fs::create_dir(&cwd).unwrap();
+    let file = cwd.join("item.txt");
+    fs::write(&file, "before\n").unwrap();
+    let calls = [
+        function_call("read", json!({"path":"item.txt"})),
+        function_call("search", json!({"pattern":"before"})),
+        function_call("shell", json!({"command":"echo first-command"})),
+        function_call("shell", json!({"command":"echo second-command"})),
+        function_call(
+            "update",
+            json!({"path":"item.txt","line_start":1,"line_end":1,"new_string":"after"}),
+        ),
+        function_call("read", json!({"path":"item.txt"})),
+    ];
+
+    let terminal = c.terminal(&cwd).args(["-p", "inspect"]).spawn().unwrap();
+    reply_batch(c.accept().0, &calls);
+    let local = c.answer("done");
+    terminal_done(terminal, "done");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "after\n");
+    let local_id = only_session(&mut c, &cwd);
+
+    fs::write(&file, "before\n").unwrap();
+    let id = c.agent_session("mixed");
+    c.prompt(3, &id, "inspect");
+    reply_batch(c.accept().0, &calls);
+    // 每一项收到终态后才能启动下一项，连续读取也一样。两条命令和编辑须分别审批。
+    for name in ["read", "search", "shell", "shell", "update", "read"] {
+        let call = c.update("tool_call");
+        assert_eq!(call["name"], name);
+        if matches!(name, "shell" | "update") {
+            c.permission(&call, "allow");
+        }
+        c.status(&call, "in_progress");
+        c.status(&call, "completed");
+    }
+    let hosted = c.answer("done");
+    c.finished(3, "done");
+    let replies = batch_replies(&local, &calls);
+    assert_eq!(replies, batch_replies(&hosted, &calls));
+    let expected = [
+        "1: before",
+        "item.txt:1: before",
+        "first-command",
+        "second-command",
+        "exit=0",
+        "1: after",
+    ];
+    for (reply, text) in replies.iter().zip(expected) {
+        assert!(reply["content"].as_str().unwrap().contains(text), "{reply}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "after\n");
+    fs::write(&file, "external\n").unwrap();
+    for session in [&local_id, &id] {
+        assert_eq!(c.history(session)["history"][0]["status"], "completed");
+        let (_, replay) = c.reload(session, &cwd);
+        let mut events = replay
+            .iter()
+            .filter(|e| e["sessionUpdate"] == "tool_call" || e["status"] == "completed");
+        for call in &calls {
+            let start = events.next().unwrap();
+            let end = events.next().unwrap();
+            assert_eq!(start["name"], call["function"]["name"]);
+            assert_eq!(end["status"], "completed");
+            assert_eq!(start["toolCallId"], end["toolCallId"]);
+        }
+        assert!(events.next().is_none());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "external\n");
     }
 }
 

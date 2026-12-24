@@ -1,4 +1,5 @@
 pub(crate) mod approval;
+mod batch;
 pub(crate) mod context;
 pub(crate) mod credentials;
 pub mod dag;

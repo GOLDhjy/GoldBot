@@ -34,7 +34,7 @@ impl AgentState {
         Ok(())
     }
 
-    pub(super) fn ask_question(&mut self, question: Question) -> String {
+    fn question_body(&mut self, question: Question) -> String {
         let Question {
             text,
             mut options,
@@ -48,16 +48,25 @@ impl AgentState {
         if allow_custom {
             options.push("<user_input>".into());
         }
-        reply_to_tool(&mut self.messages, "[question shown]");
         self.pending_question = Some((text, options));
         self.running = false;
         body
     }
 
+    pub(super) fn ask_question(&mut self, question: Question) -> String {
+        reply_to_tool(&mut self.messages, "[question shown]");
+        self.question_body(question)
+    }
+
     fn answer_question(&mut self, out: &mut dyn EventSink, mut input: Message) {
         self.pending_question = None;
         input.prepend("[回答]: ");
-        self.messages.push(input);
+        if self.batch.is_empty() {
+            self.messages.push(input);
+        } else {
+            // 同轮表单在批次中间返回时不能插入 user 消息，否则后续回执无法配对。
+            reply_to_tool(&mut self.messages, input.content);
+        }
         self.running = true;
         self.needs_agent_executor = true;
         executor::report_context_budget(self, out);
@@ -72,9 +81,12 @@ impl AgentState {
     ) -> Result<()> {
         match reply {
             QuestionReply::Answer(answer) => {
-                let question = self.ask_question(question);
+                let question = self.question_body(question);
                 self.session.record(HistoryEvent::assistant(question))?;
                 self.session.record(HistoryEvent::user(&answer))?;
+                if self.batch.is_empty() {
+                    reply_to_tool(&mut self.messages, "[question shown]");
+                }
                 self.answer_question(out, Message::user(answer));
             }
             QuestionReply::Declined => {
@@ -127,7 +139,7 @@ impl AgentState {
         self.last_task_elapsed = None;
         self.final_summary = None;
         self.current_phase_summary = None;
-        self.pending_edits = Default::default();
+        self.batch = Default::default();
         self.pending_confirm = None;
         self.pending_mcp = None;
         self.interrupt_llm_loop_requested = false;
@@ -223,7 +235,8 @@ impl AgentState {
     ) -> Result<()> {
         let reason = status
             .interruption()
-            .unwrap_or("任务已中止，未获得工具结果");
+            .unwrap_or("本轮已结束，未执行剩余调用");
+        self.batch = Default::default();
         super::react::close_pending_calls(&mut self.messages, reason);
         if let Some(reason) = status.interruption() {
             for event in self.session.interrupt_tools(reason)? {

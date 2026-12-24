@@ -415,14 +415,6 @@ impl LlmAction {
         }
     }
 
-    /// 只并行执行本地只读操作。技能会改变上下文，外部工具另有审批和执行规则。
-    pub(crate) fn is_parallel_read(&self) -> bool {
-        matches!(
-            self,
-            Self::ReadFile { .. } | Self::SearchFiles { .. } | Self::GlobFiles { .. }
-        )
-    }
-
     pub(crate) fn is_file_edit(&self) -> bool {
         matches!(self, Self::WriteFile { .. } | Self::UpdateFile { .. })
     }

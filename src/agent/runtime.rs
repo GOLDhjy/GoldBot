@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 use super::executor::{
-    LlmWorkerEvent, interrupt_active_llm_loop, poll_shell_exec_result, poll_subagents,
-    poll_terminal_edit, process_llm_result, report_context_budget, shutdown_background_work,
+    LlmWorkerEvent, execute_batch, interrupt_active_llm_loop, poll_shell_exec_result,
+    poll_subagents, process_llm_result, report_context_budget, shutdown_background_work,
     spawn_llm_worker,
 };
 use crate::{
@@ -18,12 +18,28 @@ pub(crate) struct ClientRun {
     pub(super) terminal: Option<crate::tools::terminal::Terminal>,
     pub(super) usage: Option<(u32, u32)>,
     pub(super) compaction: Option<String>,
-    pub(super) pending: Option<(LlmAction, std::vec::IntoIter<LlmAction>)>,
+    pub(super) pending: Option<LlmAction>,
     /// 已流式发给编辑器的正文前缀，最终只补齐未发送的尾部。
     pub(super) sent: String,
 }
 
 impl AgentState {
+    /// 只有上一次操作完成后才能继续调度。批次有剩余时先执行工具，整批结束才请求模型。
+    fn ready_to_advance(&self) -> bool {
+        self.running
+            && self.needs_agent_executor
+            && !self.turn_cancel.is_cancelled()
+            && !self.llm_calling
+            && !self.shell_task_running
+            && self.pending_confirm.is_none()
+            && self.pending_mcp.is_none()
+            && !self.subagents.blocking()
+            && self
+                .client_run
+                .as_ref()
+                .is_none_or(|run| run.pending.is_none())
+    }
+
     pub(super) fn record_activity(
         &mut self,
         out: &mut dyn EventSink,
@@ -271,7 +287,9 @@ impl AgentRuntime {
         if app.interrupt_llm_loop_requested {
             self.interrupt(app, out);
         }
-        poll_terminal_edit(app, out);
+        if !app.batch.is_empty() && app.ready_to_advance() {
+            execute_batch(app, out, None);
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 LlmWorkerEvent::Delta(delta) => {
@@ -315,15 +333,7 @@ impl AgentRuntime {
         http: &reqwest::Client,
     ) -> Option<TurnStatus> {
         app.process_pending_operations(out).await;
-        if !app.running
-            || !app.needs_agent_executor
-            || !app.pending_edits.as_slice().is_empty()
-            || app.pending_confirm.is_some()
-            || app.pending_mcp.is_some()
-            || app.llm_calling
-            || app.shell_task_running
-            || app.subagents.blocking()
-        {
+        if !app.batch.is_empty() || !app.ready_to_advance() {
             return None;
         }
         if app.engine.steps >= MAX_TURN_REQUESTS {
@@ -349,11 +359,9 @@ impl AgentRuntime {
         out: &mut dyn EventSink,
         ui: &mut R,
     ) -> Result<bool, R::Error> {
-        if let Some((action, remaining)) =
-            app.client_run.as_mut().and_then(|run| run.pending.take())
-        {
+        if let Some(action) = app.client_run.as_mut().and_then(|run| run.pending.take()) {
             tokio::task::yield_now().await;
-            super::executor::resume_batch(app, out, ui, action, remaining).await?;
+            super::executor::resume_batch(app, out, ui, action).await?;
         } else if app.pending_confirm.is_some() {
             super::executor::review_verification(app, out, ui).await?;
         } else if let Some((id, request)) = app.subagents.manager.next_review() {
@@ -473,6 +481,55 @@ mod tests {
         );
         assert_eq!(app.message_queue, ["第一条", "第二条"]);
         fs::remove_dir_all(&app.workspace).unwrap();
+    }
+
+    #[test]
+    fn skipping_one_command_continues_the_batch_but_new_instructions_stop_it() {
+        use crate::agent::executor::resolve_command;
+        use crate::types::{AssistMode, CommandReply};
+
+        for revise in [false, true] {
+            let mut app = polled_turn();
+            let mut events = VecDeque::new();
+            let mut runtime = AgentRuntime::new();
+            app.change_mode(&mut events, AssistMode::Off);
+            let mut response = Message::assistant("");
+            response.tool_calls = vec![
+                ToolCall::new("cmd", "shell", r#"{"command":"echo test > report.txt"}"#),
+                ToolCall::new("tail", "plan", r#"{"content":"后续步骤"}"#),
+            ];
+            process_llm_result(&mut app, &mut events, Ok((response, Default::default())));
+            runtime.poll(&mut app, &mut events);
+            assert!(app.pending_confirm.is_some() && !app.batch.is_empty());
+            assert!(app.messages.last().unwrap().tool_call_id.is_none());
+
+            let decision = if revise {
+                CommandReply::Revise("换个办法".into())
+            } else {
+                CommandReply::Skip
+            };
+            resolve_command(&mut app, &mut events, decision);
+            runtime.poll(&mut app, &mut events);
+            assert!(app.batch.is_empty() && app.needs_agent_executor);
+            assert_eq!(app.engine.steps, 1);
+            let ids: Vec<_> = app
+                .messages
+                .iter()
+                .filter_map(|m| m.tool_call_id.as_deref())
+                .collect();
+            assert_eq!(ids, ["cmd", "tail"]);
+            let shown = events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::PlanText(_)));
+            assert_eq!(shown, !revise);
+            assert_eq!(
+                app.messages.last().unwrap().content.contains("换个办法"),
+                revise
+            );
+            assert!(!app.workspace.join("report.txt").exists());
+            app.finish_turn(&mut events, TurnStatus::Completed).unwrap();
+            fs::remove_dir_all(&app.workspace).unwrap();
+        }
     }
 
     #[test]

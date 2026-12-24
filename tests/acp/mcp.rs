@@ -9,7 +9,11 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Client, WAIT, tool_schema};
+use super::{
+    Client, WAIT, function_call,
+    session::{batch_replies, reply_batch},
+    tool_schema,
+};
 
 fn remote(transport: &str) -> Value {
     json!({
@@ -245,13 +249,15 @@ fn session_mcp_decisions_match_all_arguments_and_are_not_serialized() {
     let http = HttpMcp::new();
     let id = http.open(&mut c);
     c.prompt(3, &id, "查询");
-    for (query, choice) in [
+    let queries = [
         ("one", Some("allow_always")),
         ("two", Some("reject_always")),
         ("two", None),
         ("one", None),
-    ] {
-        c.tool("mcp_web_lookup", json!({"q":query}));
+    ];
+    let calls = queries.map(|(query, _)| function_call("mcp_web_lookup", json!({"q":query})));
+    reply_batch(c.accept().0, &calls);
+    for (query, choice) in queries {
         let call = c.update("tool_call");
         assert_eq!(call["rawInput"], json!({"q":query}));
         if let Some(choice) = choice {
@@ -270,10 +276,22 @@ fn session_mcp_decisions_match_all_arguments_and_are_not_serialized() {
             c.status(&call, "completed");
         } else {
             c.status(&call, "failed");
-            assert!(http.0.accept().is_err());
         }
     }
-    c.answer("完成");
+    let messages = c.answer("完成");
+    // 拒绝后下一条已授权请求可能已到达。上面核对每次实际请求的参数，收齐回执后再排除多余请求。
+    assert!(http.0.accept().is_err());
+    for (reply, (query, _)) in batch_replies(&messages, &calls).iter().zip(queries) {
+        let expected = if query == "one" {
+            "exit=0"
+        } else {
+            "未获得用户授权"
+        };
+        assert!(
+            reply["content"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+    }
     c.finished(3, "完成");
     let history = c.history(&id).to_string();
     assert!(!history.contains("allow_always") && !history.contains("reject_always"));

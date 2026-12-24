@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
 use super::{
@@ -7,7 +7,7 @@ use super::{
     provider::{Message, Role, ToolCall},
 };
 use crate::tools::mcp::McpRegistry;
-use crate::types::{AgentAction, LlmAction};
+use crate::types::LlmAction;
 
 mod prompt;
 
@@ -54,30 +54,7 @@ pub fn build_interjection_user_message(task: &str) -> String {
     )
 }
 
-/// 只允许主代理在批次开头追加计划等操作。后面的相邻调用必须属于同一类。
-fn can_follow(previous: &LlmAction, next: &LlmAction, worker: bool) -> bool {
-    if previous.is_parallel_read() {
-        return next.is_parallel_read();
-    }
-    if previous.is_file_edit() {
-        return next.is_file_edit();
-    }
-    if worker {
-        return false;
-    }
-    match previous {
-        LlmAction::Plan { .. }
-        | LlmAction::Todo { .. }
-        | LlmAction::SetMode { .. }
-        | LlmAction::Memory { .. } => true,
-        LlmAction::Agent(AgentAction::Spawn { .. }) => {
-            matches!(next, LlmAction::Agent(AgentAction::Spawn { .. }))
-        }
-        _ => false,
-    }
-}
-
-/// 只有主代理持有工具注册表。整批校验通过后，执行器才会接触这些动作。
+/// 整批校验参数和 MCP 注册信息，保留模型调用顺序，权限在分派每个动作时复核。
 pub(super) fn parse_llm_response(
     response: &mut Message,
     main: Option<&McpRegistry>,
@@ -99,31 +76,14 @@ pub(super) fn parse_llm_response(
         if matches!(action, LlmAction::CreateMcp { .. }) {
             // 只在执行动作中保留配置，避免环境变量、命令行密钥进入历史和后续请求。
             function.arguments = "{}".into();
-        }
-        actions.push(action);
-    }
-    let registered =
-        |tool: &str| main.is_some_and(|mcp| mcp.model_tools().any(|spec| spec.action_name == tool));
-    for (i, pair) in actions.windows(2).enumerate() {
-        if !can_follow(&pair[0], &pair[1], main.is_none()) {
-            // 只回显已匹配的内置工具名和注册表中存在的 MCP 工具名。
-            let name = |index: usize| match &actions[index] {
-                LlmAction::Mcp { tool, .. } if !registered(tool) => "MCP",
-                _ => response.tool_calls[index].function.name.as_str(),
-            };
-            bail!(
-                "第 {} 个调用 {} 与第 {} 个调用 {} 不能同批执行，请在此处拆分，等前一批返回后再继续",
-                i + 1,
-                name(i),
-                i + 2,
-                name(i + 1)
+        } else if let LlmAction::Mcp { tool, .. } = &action {
+            ensure!(
+                main.is_some_and(|mcp| mcp.model_tools().any(|spec| spec.action_name == *tool)),
+                "第 {} 个调用的 MCP 工具未注册",
+                i + 1
             );
         }
-    }
-    for (i, action) in actions.iter().enumerate() {
-        if let LlmAction::Mcp { tool, .. } = action {
-            ensure!(registered(tool), "第 {} 个调用的 MCP 工具未注册", i + 1);
-        }
+        actions.push(action);
     }
     Ok(actions)
 }
@@ -156,17 +116,10 @@ pub(crate) fn close_pending_calls(messages: &mut Vec<Message>, reason: &str) {
     messages.extend(replies);
 }
 
-/// 后续编辑的行号可能依赖前一次写入，失败后等待模型根据实际结果重新决定。
-pub(crate) fn skip_remaining_edits(messages: &mut Vec<Message>) {
-    close_pending_calls(
-        messages,
-        "Tool result (exit=-1):\n同批前一项编辑失败或被拒绝，已跳过本次编辑。请核对文件版本和行号，不要重复被拒绝的操作。",
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::AgentAction;
 
     fn parse_main(response: &mut Message) -> Result<Vec<LlmAction>> {
         parse_llm_response(response, Some(&McpRegistry::default()))
@@ -187,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn file_batches_keep_their_prefix_and_call_order() {
+    fn consecutive_file_calls_keep_their_order_and_individual_replies() {
         let mut response = Message::assistant("");
         response.tool_calls = vec![
             ToolCall::new("p", "plan", r#"{"content":"先读后写"}"#),
@@ -207,6 +160,12 @@ mod tests {
                 LlmAction::ReadFile { .. },
             ]
         ));
+        let mut messages = vec![response];
+        for id in ["p", "r", "g", "s", "r2"] {
+            reply_to_tool(&mut messages, "ok");
+            assert_eq!(messages.last().unwrap().tool_call_id.as_deref(), Some(id));
+        }
+        let mut response = Message::assistant("");
         response.tool_calls = vec![
             ToolCall::new("t", "todo", r#"{"items":[]}"#),
             ToolCall::new("w", "write", r#"{"path":"a","content":"new"}"#),
@@ -228,45 +187,43 @@ mod tests {
     }
 
     #[test]
-    fn batch_errors_identify_the_conflict_without_revealing_model_input() {
+    fn unregistered_mcp_rejects_the_batch_without_revealing_model_input() {
         let mut response = Message::assistant("");
         response.tool_calls = vec![
-            ToolCall::new("t", "todo", r#"{"items":[]}"#),
-            ToolCall::new("g", "glob", r#"{"pattern":"*.rs"}"#),
             ToolCall::new("r", "read", r#"{"path":"private-file"}"#),
+            ToolCall::new("m", "mcp_private-name", r#"{"token":"private-key"}"#),
             ToolCall::new("w", "write", r#"{"path":"a","content":"private-data"}"#),
         ];
-        let error = parse_main(&mut response).unwrap_err().to_string();
-        assert!(error.contains("第 3 个调用 read") && error.contains("第 4 个调用 write"));
-        assert!(error.contains("拆分") && !error.contains("private"));
-
-        let mcp = ToolCall::new("m", "mcp_private-name", r#"{"token":"private-key"}"#);
-        let read = response.tool_calls[2].clone();
-        for calls in [vec![mcp.clone(), read.clone()], vec![read, mcp]] {
-            response.tool_calls = calls;
-            let error = parse_main(&mut response).unwrap_err().to_string();
-            assert!(error.contains("MCP") && error.contains("read") && !error.contains("private"));
+        for registry in [Some(&McpRegistry::default()), None] {
+            let error = parse_llm_response(&mut response, registry).unwrap_err();
+            assert_eq!(error.to_string(), "第 2 个调用的 MCP 工具未注册");
         }
     }
 
     #[test]
-    fn file_batches_cannot_include_late_prefixes_or_other_tools() {
-        let read = ToolCall::new("r", "read", r#"{"path":"a"}"#);
-        let write = ToolCall::new("w", "write", r#"{"path":"a","content":"b"}"#);
-        let plan = ToolCall::new("p", "plan", r#"{"content":"确认"}"#);
-        let shell = ToolCall::new("s", "shell", r#"{"command":"pwd"}"#);
+    fn main_and_worker_preserve_mixed_calls_including_consecutive_shell_commands() {
         let mut response = Message::assistant("");
-        for calls in [
-            vec![read.clone(), plan.clone()],
-            vec![write.clone(), plan],
-            vec![read.clone(), shell.clone()],
-            vec![shell.clone(), shell.clone()],
-            vec![shell, write.clone()],
-            vec![write, read],
-        ] {
-            response.tool_calls = calls;
-            assert!(parse_main(&mut response).is_err());
-            assert!(parse_llm_response(&mut response, None).is_err());
+        response.tool_calls = vec![
+            ToolCall::new("g", "glob", r#"{"pattern":"*.rs"}"#),
+            ToolCall::new("r", "read", r#"{"path":"a"}"#),
+            ToolCall::new("s", "shell", r#"{"command":"pwd"}"#),
+            ToolCall::new("s2", "shell", r#"{"command":"echo ok"}"#),
+            ToolCall::new("w", "write", r#"{"path":"a","content":"b"}"#),
+            ToolCall::new("r2", "read", r#"{"path":"a"}"#),
+        ];
+        for registry in [Some(&McpRegistry::default()), None] {
+            let actions = parse_llm_response(&mut response, registry).unwrap();
+            assert!(matches!(
+                actions.as_slice(),
+                [
+                    LlmAction::GlobFiles { .. },
+                    LlmAction::ReadFile { .. },
+                    LlmAction::Shell { command: first },
+                    LlmAction::Shell { command: second },
+                    LlmAction::WriteFile { .. },
+                    LlmAction::ReadFile { .. },
+                ] if first == "pwd" && second == "echo ok"
+            ));
         }
     }
 
@@ -303,37 +260,29 @@ mod tests {
     }
 
     #[test]
-    fn invalid_or_mixed_spawn_batches_are_rejected_as_a_whole() {
-        let mut response = Message::assistant("");
-        let plan = ToolCall::new("p", "plan", r#"{"content":"并行分析"}"#);
-        let read = ToolCall::new("r", "read", r#"{"path":"a"}"#);
-        let invalid = ToolCall::new("bad", "spawn_agent", r#"{"description":"缺少任务"}"#);
-        for calls in [
-            vec![plan.clone(), spawn("a"), invalid],
-            vec![spawn("a"), plan.clone(), spawn("b")],
-            vec![spawn("a"), spawn("b"), plan],
-            vec![read.clone(), spawn("a")],
-            vec![spawn("a"), read],
-            vec![spawn("a"), ToolCall::new("w", "wait_agent", "{}")],
-            vec![spawn("a"), ToolCall::new("l", "list_agents", "{}")],
-            vec![
-                spawn("a"),
-                ToolCall::new("s", "shell", r#"{"command":"pwd"}"#),
-            ],
-        ] {
-            response.tool_calls = calls;
-            assert!(parse_main(&mut response).is_err());
-        }
-    }
-
-    #[test]
-    fn other_agent_management_calls_still_require_a_tool_reply() {
+    fn mixed_agent_management_calls_still_validate_every_argument() {
         let mut response = Message::assistant("");
         response.tool_calls = vec![
+            spawn("a"),
+            ToolCall::new("r", "read", r#"{"path":"a"}"#),
+            ToolCall::new("p", "plan", r#"{"content":"检查模块"}"#),
+            spawn("b"),
             ToolCall::new("w", "wait_agent", "{}"),
             ToolCall::new("l", "list_agents", "{}"),
         ];
-        assert!(parse_main(&mut response).is_err());
+        let actions = parse_main(&mut response).unwrap();
+        let names = response
+            .tool_calls
+            .iter()
+            .map(|call| call.function.name.as_str());
+        assert!(actions.iter().map(LlmAction::tool_name).eq(names));
+        response.tool_calls.push(ToolCall::new(
+            "bad",
+            "spawn_agent",
+            r#"{"description":"缺少任务"}"#,
+        ));
+        let error = parse_main(&mut response).unwrap_err().to_string();
+        assert!(error.contains("第 7 个调用") && !error.contains("缺少任务"));
     }
 
     #[test]

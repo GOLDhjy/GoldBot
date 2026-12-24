@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 
-use super::Client;
+use super::{
+    Client, function_call,
+    session::{batch_replies, reply_batch},
+};
 
 fn form() -> Client {
     Client::new_with_capabilities(json!({"elicitation":{"form":{}}}))
@@ -77,6 +80,40 @@ fn preset_and_custom_answers_continue_the_current_turn_and_replay_exactly_once()
 }
 
 #[test]
+fn answering_a_question_mid_batch_resumes_the_next_call_with_no_interleaved_messages() {
+    let mut c = form();
+    let id = c.session("batch");
+    std::fs::write(c.root.join("batch/item.txt"), "data").unwrap();
+    let calls = [
+        function_call("question", json!({"text":"继续？","options":["好"]})),
+        function_call("read", json!({"path":"item.txt"})),
+    ];
+    c.prompt(3, &id, "问后读取");
+    reply_batch(c.accept().0, &calls);
+    let req = c.recv();
+    assert_eq!(req["method"], "elicitation/create");
+    reply(
+        &mut c,
+        &req["id"],
+        json!({"action":"accept","content":{"answer":"好"}}),
+    );
+    let read = c.update("tool_call");
+    assert_eq!(read["name"], "read");
+    c.status(&read, "in_progress");
+    c.status(&read, "completed");
+    let messages = c.answer("完成");
+    let replies = batch_replies(&messages, &calls);
+    assert_eq!(replies[0]["content"], "[回答]: 好");
+    assert!(replies[1]["content"].as_str().unwrap().contains("1: data"));
+    c.finished(3, "完成");
+    let (_, replay) = c.reload(&id, &c.root.join("batch"));
+    assert_eq!(replay[1]["content"]["text"], "继续？\n- 好");
+    assert_eq!(replay[2]["sessionUpdate"], "user_message_chunk");
+    assert_eq!(replay[2]["content"]["text"], "好");
+    assert_eq!(replay[3]["name"], "read");
+}
+
+#[test]
 fn a_blank_custom_field_keeps_the_selected_option_and_the_current_file_version() {
     let mut c = form();
     let id = c.agent_session("same-turn");
@@ -119,8 +156,15 @@ fn explicit_decline_and_cancel_leave_no_pending_answer() {
     let mut c = form();
     let id = c.session("decline");
     for action in ["decline", "cancel"] {
-        let req = ask(&mut c, &id, false);
-        reply(&mut c, &req, json!({"action":action}));
+        c.prompt(3, &id, "是否继续");
+        let calls = [
+            function_call("question", json!({"text":"继续？","options":["好"]})),
+            function_call("write", json!({"path":"stale.txt","content":"discard"})),
+        ];
+        reply_batch(c.accept().0, &calls);
+        let req = c.recv();
+        assert_eq!(req["method"], "elicitation/create");
+        reply(&mut c, &req["id"], json!({"action":action}));
         if action == "decline" {
             c.finished(3, "用户已跳过该问题。");
         } else {
@@ -130,6 +174,7 @@ fn explicit_decline_and_cancel_leave_no_pending_answer() {
         let context = c.answer("好");
         assert!(!context.to_string().contains("[回答]:"));
         c.finished(4, "好");
+        assert!(!c.root.join("decline/stale.txt").exists());
     }
 }
 

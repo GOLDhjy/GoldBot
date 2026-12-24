@@ -218,7 +218,7 @@ pub(crate) fn tools(policy: ExecutionPolicy) -> Vec<Value> {
         ),
         tool(
             "spawn_agent",
-            "Start a worker with a self-contained prompt. For independent work, end one response with consecutive spawn_agent calls. Collect each returned agent_id with wait_agent in a later response.",
+            "Start a worker with a self-contained prompt. You can start multiple independent workers in one response. Use wait_agent to collect each result.",
             agent_fields(json!({"description":string(),"prompt":string()})),
             &["description","prompt"],
         ),

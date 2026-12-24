@@ -127,6 +127,7 @@ goldbot --session SESSION_ID -p "继续上次的分析"
 
 ## 文件修改与验证
 
+- 模型可在一次回复中混用当前可用的工具，例如依次调用 `read`、`search` 和两次 `shell`。GoldBot 按原顺序逐项检查权限、执行并记录结果，收到上一项回执后才处理下一项。
 - 覆盖文件前先读取，写入前复核版本。发生冲突时先检查文件并重新读取。终端 `/undo` 仅撤销当前任务的原生 `write` 和 `update` 改动，须在下一任务开始前使用。Shell 和 MCP 修改不在撤销范围内。
 - Rust 项目改动源码、依赖或构建配置后，默认依次执行 `cargo fmt --check`、`cargo check` 和 `cargo test`，失败时最多自动修复两次。Plan 模式不执行验证。`-p` 模式下，已触发的验证失败或未完成会返回非零退出码。
 - 在工作区的 `.goldbot/verify.toml` 设置 `commands` 和 `max_repairs` 可覆盖默认检查。该文件优先于 `AGENTS.md` 的 `goldbot-verify` 配置块。仅在可信项目中使用。终端自动批准自定义验证和保存 MCP 配置需要显式传入 `-y` 且处于 Yolo 模式。

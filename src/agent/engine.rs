@@ -22,8 +22,8 @@ const LLM_RETRY_BASE_DELAY_MS: u64 = 500;
 pub(crate) const MAX_INVALID_RESPONSE_RETRIES: usize = 2;
 pub(super) const RETRY_INSTRUCTION: &str = "\
 上一条回复未通过校验，未执行其中的操作。请使用原生工具调用并提供完整的 JSON 对象参数。\
-read/search/glob 可同批并行，write/update 可同批按序执行。读写分批，等结果返回后再继续。\
-不确定时一次只发一个调用。完成后直接用正文答复。\
+同一回复可混用不同工具，每项操作单独调用。所有调用均按原顺序逐项执行，包括 read、search 和 glob。\
+如需根据前一项的结果决定下一步，请等结果返回后再调用。完成后直接用正文答复。\
 本轮首次修改已有文件前先 read，版本冲突或行号不确定时重新 read。\
 write 需要 content，update 需要 new_string。长文件请分段 update，不要用 Shell 绕过文件检查。";
 
@@ -195,11 +195,11 @@ impl ReactEngine {
             sent, unclaimed, ..
         } = policy
         {
+            // 混合批次中可能有收取子代理结果的调用，交给执行器在提问时复核。
             if unclaimed
-                && matches!(
-                    actions.last(),
-                    Some(LlmAction::Final { .. } | LlmAction::Question(_))
-                )
+                && actions.iter().all(|action| {
+                    matches!(action, LlmAction::Final { .. } | LlmAction::Question(_))
+                })
             {
                 self.retry = None;
                 return Ok(Step::Defer);
@@ -420,35 +420,40 @@ mod tests {
     }
 
     #[test]
-    fn worker_rejects_a_spawn_batch_without_recording_any_calls() {
-        let mut engine = ReactEngine::default();
-        let mut messages = vec![Message::user("检查模块")];
-        let mut response = Message::assistant("");
-        for id in ["a", "b"] {
-            response.tool_calls.push(ToolCall::new(
-                id,
-                "spawn_agent",
-                r#"{"description":"委派","prompt":"继续检查"}"#,
-            ));
-        }
-        let policy = Policy::Worker {
-            accept_final: &mut || true,
-        };
-        let step = engine
-            .advance(&mut messages, Ok((response, Usage::default())), policy)
-            .unwrap();
-        assert!(matches!(step, Step::Retry));
-        assert_eq!(messages.len(), 1);
-        let retry = engine.retry.as_ref().unwrap();
-        let hint = retry.instruction().content;
-        assert!(
-            hint.contains("第 1 个调用 spawn_agent") && hint.contains("第 2 个调用 spawn_agent")
+    fn unclaimed_results_defer_a_lone_question_but_keep_calls_before_it() {
+        let mcp = McpRegistry::default();
+        let question = ToolCall::new(
+            "q",
+            "question",
+            r#"{"text":"继续吗","options":["是","否"]}"#,
         );
-        assert!(hint.contains("拆分") && !hint.contains("继续检查"));
+        let wait = ToolCall::new("w", "wait_agent", "{}");
+        for calls in [vec![question.clone()], vec![wait, question]] {
+            let mut engine = ReactEngine::default();
+            let mut messages = vec![Message::user("检查模块")];
+            let mut response = Message::assistant("");
+            let lone_question = calls.len() == 1;
+            response.tool_calls = calls;
+            let policy = Policy::Main {
+                sent: "",
+                unclaimed: true,
+                mcp: &mcp,
+            };
+            let step = engine
+                .advance(&mut messages, Ok((response, Usage::default())), policy)
+                .unwrap();
+            if lone_question {
+                assert!(matches!(step, Step::Defer));
+                assert_eq!(messages.len(), 1);
+            } else {
+                assert!(matches!(step, Step::Actions(actions) if actions.len() == 2));
+                assert_eq!(messages[1].tool_calls.len(), 2);
+            }
+        }
     }
 
     #[test]
-    fn worker_accepts_file_batches_but_retries_a_prefixed_or_invalid_batch() {
+    fn worker_leaves_permissions_to_dispatch_but_retries_invalid_arguments() {
         let read = ToolCall::new("r", "read", r#"{"path":"a"}"#);
         let glob = ToolCall::new("g", "glob", r#"{"pattern":"*.rs"}"#);
         let write = ToolCall::new("w", "write", r#"{"path":"a","content":"hello"}"#);
@@ -459,12 +464,18 @@ mod tests {
         );
         let invalid = ToolCall::new("x", "write", r#"{"path":"private-file"}"#);
         let todo = ToolCall::new("t", "todo", r#"{"items":[]}"#);
+        let spawn = ToolCall::new(
+            "a",
+            "spawn_agent",
+            r#"{"description":"委派","prompt":"继续检查"}"#,
+        );
         for (calls, accepted) in [
             (vec![read.clone(), glob], true),
             (vec![write.clone(), update], true),
-            (vec![todo, read.clone()], false),
-            (vec![read, write.clone()], false),
-            (vec![write, invalid], false),
+            (vec![todo, read.clone()], true),
+            (vec![spawn, read.clone()], true),
+            (vec![read.clone(), write], true),
+            (vec![read, invalid], false),
         ] {
             let mut engine = ReactEngine::default();
             let mut messages = vec![Message::user("检查模块")];
@@ -483,7 +494,9 @@ mod tests {
                 assert!(matches!(step, Step::Retry));
                 assert_eq!(messages.len(), 1);
                 let hint = engine.retry.unwrap().instruction().content;
-                assert!(hint.contains("读写分批") && !hint.contains("private-file"));
+                assert!(hint.contains("第 2 个调用") && !hint.contains("private-file"));
+                assert!(hint.contains("同一回复可混用不同工具"));
+                assert!(hint.contains("按原顺序逐项执行"));
             }
         }
     }

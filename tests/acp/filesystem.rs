@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use super::{
     Client,
     activity::{child_message, launch, worker_request},
-    function_call, tool_schema,
+    function_call,
+    session::{batch_replies, reply_batch},
+    tool_schema,
 };
 
 fn editor() -> (Client, String) {
@@ -111,7 +113,7 @@ fn unsaved_buffer_is_readable_but_does_not_grant_a_disk_edit() {
 }
 
 #[test]
-fn parallel_reads_obey_workspace_and_keep_model_order_in_plan_mode() {
+fn serial_reads_obey_workspace_and_keep_model_order_in_plan_mode() {
     let (mut c, id) = editor();
     c.request(
         3,
@@ -121,36 +123,28 @@ fn parallel_reads_obey_workspace_and_keep_model_order_in_plan_mode() {
     c.update("current_mode_update");
     c.result(3);
     c.prompt(4, &id, "读两份草稿");
-    let calls =
-        ["a.txt", "../secret.txt", "b.txt"].map(|path| function_call("read", json!({"path":path})));
-    Client::reply_message(
-        c.accept().0,
-        json!({"role":"assistant","content":null,"tool_calls":calls}),
-    );
-    let mut active = Vec::new();
-    for index in 0..calls.len() {
+    let expected = [
+        ("a.txt", "completed", "草稿甲"),
+        ("../secret.txt", "failed", "工作区"),
+        ("b.txt", "completed", "草稿乙"),
+    ];
+    let calls = expected.map(|(path, _, _)| function_call("read", json!({"path":path})));
+    reply_batch(c.accept().0, &calls);
+    for (path, status, text) in expected {
         let call = c.update("tool_call");
-        if index != 1 {
+        assert_eq!(call["name"], "read");
+        // 越界项应直接返回失败，不能向编辑器查询文件，也不能阻止后面的合法读取。
+        if status == "completed" {
             c.status(&call, "in_progress");
+            let req = request(&c, &id);
+            assert!(Path::new(req["params"]["path"].as_str().unwrap()).ends_with(path));
+            reply(&mut c, &req, text);
         }
-        active.push(call);
+        assert!(c.status(&call, status).to_string().contains(text));
     }
-    let mut requests = [request(&c, &id), request(&c, &id)];
-    requests.sort_by(|a, b| {
-        a["params"]["path"]
-            .as_str()
-            .cmp(&b["params"]["path"].as_str())
-    });
-    reply(&mut c, &requests[1], "草稿乙");
-    reply(&mut c, &requests[0], "草稿甲");
     let messages = c.answer("已检查");
-    let messages = messages.as_array().unwrap();
-    let replies = &messages[messages.len() - 3..];
-    for (i, expected) in ["草稿甲", "工作区", "草稿乙"].into_iter().enumerate() {
-        let status = if i == 1 { "failed" } else { "completed" };
-        assert!(c.status(&active[i], status).to_string().contains(expected));
-        assert_eq!(replies[i]["tool_call_id"], calls[i]["id"]);
-        assert!(replies[i]["content"].as_str().unwrap().contains(expected));
+    for (receipt, (_, _, text)) in batch_replies(&messages, &calls).iter().zip(expected) {
+        assert!(receipt["content"].as_str().unwrap().contains(text));
     }
     c.finished(4, "已检查");
 }

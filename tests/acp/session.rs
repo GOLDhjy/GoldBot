@@ -191,14 +191,14 @@ pub(super) fn terminal_done(child: Child, expected: &str) {
     assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
 }
 
-fn reply_batch(stream: TcpStream, calls: &[Value]) {
+pub(super) fn reply_batch(stream: TcpStream, calls: &[Value]) {
     Client::reply_message(
         stream,
         json!({"role":"assistant","content":null,"tool_calls":calls}),
     );
 }
 
-fn batch_replies<'a>(messages: &'a Value, calls: &[Value]) -> &'a [Value] {
+pub(super) fn batch_replies<'a>(messages: &'a Value, calls: &[Value]) -> &'a [Value] {
     let messages = messages.as_array().unwrap();
     let (history, replies) = messages.split_at(messages.len() - calls.len());
     assert_eq!(history.last().unwrap()["tool_calls"], json!(calls));
@@ -234,18 +234,6 @@ fn acp_batch_reads_keep_each_result_and_edits_approve_each_version_in_order() {
         function_call("read", json!({"path":"item.txt","offset":2})),
     ];
     reply_batch(c.accept().0, &reads);
-    // 所有允许的读取都应在第一条结果返回前启动。越界请求不能进入执行状态。
-    let mut active = Vec::new();
-    for index in 0..reads.len() {
-        let call = c.update("tool_call");
-        if index != 1 {
-            c.status(&call, "in_progress");
-        }
-        active.push(call);
-    }
-    let (stream, request) = c.accept();
-    let replies = batch_replies(&request["messages"], &reads);
-    assert!(!request.to_string().contains("outside-data"));
     let expected = [
         ("completed", "item.txt:1: needle"),
         ("failed", "工作区"),
@@ -253,15 +241,25 @@ fn acp_batch_reads_keep_each_result_and_edits_approve_each_version_in_order() {
         ("failed", "读取失败"),
         ("completed", "2: tail"),
     ];
-    for ((call, reply), (status, text)) in active.iter().zip(replies).zip(expected) {
-        let update = c.status(call, status);
+    // 同批读取也必须先完成当前项再启动下一项。越界请求不能进入执行状态。
+    let mut receipts = Vec::new();
+    for (index, (status, text)) in expected.into_iter().enumerate() {
+        let call = c.update("tool_call");
+        assert_eq!(call["name"], reads[index]["function"]["name"]);
+        if index != 1 {
+            c.status(&call, "in_progress");
+        }
+        let update = c.status(&call, status);
         let body = update["content"][0]["content"]["text"].as_str().unwrap();
         assert!(body.contains(text), "{body}");
         let code = if status == "completed" { 0 } else { -1 };
-        assert_eq!(
-            reply["content"],
-            format!("Tool result (exit={code}):\n{body}")
-        );
+        receipts.push(format!("Tool result (exit={code}):\n{body}"));
+    }
+    let (stream, request) = c.accept();
+    let replies = batch_replies(&request["messages"], &reads);
+    assert!(!request.to_string().contains("outside-data"));
+    for (reply, receipt) in replies.iter().zip(receipts) {
+        assert_eq!(reply["content"], receipt);
     }
 
     let edits = edit_batch("second");
@@ -281,30 +279,40 @@ fn acp_batch_reads_keep_each_result_and_edits_approve_each_version_in_order() {
 }
 
 #[test]
-fn rejecting_an_edit_stops_the_batch_and_closes_every_model_call() {
+fn rejecting_an_edit_skips_later_edits_but_keeps_the_other_calls_in_order() {
     let mut c = Client::new();
     let id = c.agent_session("reject-edits");
+    fs::write(c.root.join("reject-edits/check.txt"), "unchanged").unwrap();
     c.prompt(3, &id, "创建并修改");
-    let edits = edit_batch("second");
-    reply_batch(c.accept().0, &edits);
+    let [write, update] = edit_batch("second");
+    let calls = [
+        write,
+        function_call("read", json!({"path":"check.txt"})),
+        update,
+        function_call("glob", json!({"pattern":"*.txt"})),
+    ];
+    reply_batch(c.accept().0, &calls);
     let call = c.update("tool_call");
     c.permission(&call, "reject");
     c.status(&call, "failed");
+    for name in ["read", "glob"] {
+        let call = c.update("tool_call");
+        assert_eq!(call["name"], name);
+        c.status(&call, "in_progress");
+        c.status(&call, "completed");
+    }
     let messages = c.answer("已停止");
-    let replies = batch_replies(&messages, &edits);
-    assert!(
-        replies[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("未获得用户授权")
-    );
-    assert!(replies[1]["content"].as_str().unwrap().contains("已跳过"));
+    let replies = batch_replies(&messages, &calls);
+    let expected = ["未获得用户授权", "unchanged", "已跳过", "check.txt"];
+    for (reply, text) in replies.iter().zip(expected) {
+        assert!(reply["content"].as_str().unwrap().contains(text), "{reply}");
+    }
     c.finished(3, "已停止");
     assert!(!c.root.join("reject-edits/item.txt").exists());
 }
 
 #[test]
-fn terminal_and_worker_apply_serial_edits_after_parallel_reads() {
+fn terminal_and_worker_continue_a_mixed_batch_after_shell_failure_and_worker_wait() {
     let c = Client::new();
     let cwd = c.root.join("batch");
     fs::create_dir_all(&cwd).unwrap();
@@ -312,20 +320,21 @@ fn terminal_and_worker_apply_serial_edits_after_parallel_reads() {
     fs::write(&file, "start\n").unwrap();
     let terminal = c.terminal(&cwd).args(["-p", "inspect"]).spawn().unwrap();
     let edit = |stream, before: &str, after: &str| {
-        let reads = [
+        let [write, update] = edit_batch(after);
+        let calls = [
             function_call("glob", json!({"pattern":"*.txt"})),
             function_call("read", json!({"path":"item.txt"})),
+            function_call("shell", json!({"command":"exit 7"})),
+            write,
+            update,
+            function_call("read", json!({"path":"item.txt"})),
         ];
-        reply_batch(stream, &reads);
+        reply_batch(stream, &calls);
         let (next, request) = c.accept();
-        let replies = batch_replies(&request["messages"], &reads);
-        assert!(replies[0]["content"].as_str().unwrap().contains("item.txt"));
-        assert!(replies[1]["content"].as_str().unwrap().contains(before));
-        let edits = edit_batch(after);
-        reply_batch(next, &edits);
-        let (next, request) = c.accept();
-        for reply in batch_replies(&request["messages"], &edits) {
-            assert!(reply["content"].as_str().unwrap().contains("exit=0"));
+        let replies = batch_replies(&request["messages"], &calls);
+        let expected = ["item.txt", before, "exit=7", "exit=0", "exit=0", after];
+        for (reply, text) in replies.iter().zip(expected) {
+            assert!(reply["content"].as_str().unwrap().contains(text), "{reply}");
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), format!("{after}\n"));
         next
@@ -337,35 +346,22 @@ fn terminal_and_worker_apply_serial_edits_after_parallel_reads() {
         json!({"description":"检查","prompt":"复核修改"}),
     );
     let [(parent, _), (worker, _)] = c.parent_and_worker();
-    Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
-    Client::reply(edit(worker, "main", "worker"), "checked");
-    assert_eq!(agent_result(&c.answer("done"))["output"], "checked");
-    terminal_done(terminal, "done");
-}
-
-#[test]
-fn mixed_batch_retry_names_both_calls_without_executing_or_echoing_arguments() {
-    let c = Client::new();
-    let cwd = c.root.join("batch");
-    fs::create_dir_all(&cwd).unwrap();
-    let terminal = c.terminal(&cwd).args(["-p", "inspect"]).spawn().unwrap();
-    let (stream, initial) = c.accept();
-    let calls = [
-        function_call(
-            "write",
-            json!({"path":"private.txt","content":"private-value"}),
-        ),
-        function_call("glob", json!({"pattern":"private*"})),
+    let wait = [
+        function_call("wait_agent", json!({"agent_id":1})),
+        function_call("read", json!({"path":"item.txt"})),
     ];
-    reply_batch(stream, &calls);
-    let retry = c.answer("done");
-    let (hint, history) = retry.as_array().unwrap().split_last().unwrap();
-    assert_eq!(history, initial["messages"].as_array().unwrap().as_slice());
-    let text = hint["content"].as_str().unwrap();
-    assert!(text.contains("第 1 个调用 write") && text.contains("第 2 个调用 glob"));
-    assert!(!text.contains("private"));
+    reply_batch(parent, &wait);
+    Client::reply(edit(worker, "main", "worker"), "checked");
+    let messages = c.answer("done");
+    let replies = batch_replies(&messages, &wait);
+    assert_eq!(agent_receipt(&replies[0])["output"], "checked");
+    assert!(
+        replies[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("1: worker")
+    );
     terminal_done(terminal, "done");
-    assert!(!cwd.join("private.txt").exists());
 }
 
 #[test]
@@ -592,11 +588,16 @@ fn waiting_for_answer_survives_both_frontends_and_resets_after_the_reply() {
     let id = c.session("question");
     let cwd = c.root.join("question");
     c.prompt(3, &id, "ask me");
-    c.tool(
-        "question",
-        json!({"text":"Proceed?", "options":["Yes","No"], "allow_custom":true}),
-    );
+    let calls = [
+        function_call(
+            "question",
+            json!({"text":"Proceed?", "options":["Yes","No"], "allow_custom":true}),
+        ),
+        function_call("write", json!({"path":"stale.txt","content":"old action"})),
+    ];
+    reply_batch(c.accept().0, &calls);
     c.finished(3, "Proceed?\n- Yes\n- No");
+    assert!(!cwd.join("stale.txt").exists());
     c.close(&id);
     assert_eq!(c.history(&id)["history"][0]["status"], "waiting_for_answer");
     let child = c
@@ -605,11 +606,15 @@ fn waiting_for_answer_survives_both_frontends_and_resets_after_the_reply() {
         .spawn()
         .unwrap();
     let messages = c.tool("question", json!({"text":"Again?", "options":["Yes","No"]}));
+    // 跨轮补答之前必须配齐原批次的全部回执，不能恢复上一轮未执行的写入。
+    assert_eq!(messages[3]["tool_call_id"], calls[0]["id"]);
+    assert_eq!(messages[4]["tool_call_id"], calls[1]["id"]);
     assert_eq!(
         messages.as_array().unwrap().last().unwrap()["content"],
         "[回答]: Yes"
     );
     terminal_done(child, "Again?");
+    assert!(!cwd.join("stale.txt").exists());
     c.reload(&id, &cwd);
     c.prompt(4, &id, "No");
     let messages = c.answer("done");
@@ -674,12 +679,22 @@ fn close_during_approval_commits_cancellation_before_another_client_resumes() {
     let mut c = Client::new();
     let id = c.agent_session("close-approval");
     let cwd = c.root.join("close-approval");
+    fs::write(cwd.join("before.txt"), "already read").unwrap();
     c.prompt(3, &id, "prepare an edit");
-    c.tool(
-        "write",
-        json!({"path":"pending.txt","content":"must not execute"}),
-    );
+    let calls = [
+        function_call("read", json!({"path":"before.txt"})),
+        function_call(
+            "write",
+            json!({"path":"pending.txt","content":"must not execute"}),
+        ),
+        function_call("shell", json!({"command":"echo late > late.txt"})),
+    ];
+    reply_batch(c.accept().0, &calls);
+    let read = c.update("tool_call");
+    c.status(&read, "in_progress");
+    c.status(&read, "completed");
     let call = c.update("tool_call");
+    assert_eq!(call["name"], "write");
     let permission = c.recv();
     assert_eq!(permission["method"], "session/request_permission");
     c.request(4, "session/close", json!({"sessionId":id}));
@@ -704,13 +719,22 @@ fn close_during_approval_commits_cancellation_before_another_client_resumes() {
         "result":{"outcome":{"outcome":"selected","optionId":"allow"}}}));
     let messages = c.answer("resumed");
     terminal_done(child, "resumed");
-    assert_eq!(
-        messages[3]["tool_call_id"],
-        messages[2]["tool_calls"][0]["id"]
+    assert_eq!(messages[2]["tool_calls"], json!(calls));
+    for (i, call) in calls.iter().enumerate() {
+        assert_eq!(messages[3 + i]["tool_call_id"], call["id"]);
+    }
+    assert!(
+        messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .contains("already read")
     );
-    assert_eq!(messages[4]["content"], "[任务已取消]");
-    assert!(!cwd.join("pending.txt").exists());
+    assert_eq!(messages[4]["content"], "任务已取消");
+    assert_eq!(messages[5]["content"], "任务已取消");
+    assert_eq!(messages[6]["content"], "[任务已取消]");
+    assert!(!cwd.join("pending.txt").exists() && !cwd.join("late.txt").exists());
     let (_, replay) = c.reload(&id, &cwd);
+    assert!(!replay.iter().any(|event| event["name"] == "shell"));
     assert_eq!(replay.last().unwrap()["content"]["text"], "resumed");
 }
 
@@ -1273,16 +1297,22 @@ fn acp_worker_identity_shares_project_rules_without_parent_history_or_extra_perm
     assert!(tool_schema(&worker, "shell").is_none());
     assert!(tool_schema(&worker, "spawn_agent").is_none());
 
-    // 即使身份指引要求执行命令，伪造的未授权工具调用仍须在子代理内被拒绝。
-    Client::reply_tool(
-        stream,
-        "shell",
-        json!({"command":"echo bypass > forbidden.txt"}),
-    );
-    let retry = c.answer("只读检查完成");
-    let denial = retry.as_array().unwrap().last().unwrap();
-    assert_eq!(denial["role"], "tool");
-    assert!(denial["content"].as_str().unwrap().contains("计划模式"));
+    // 同批的越权命令和再次委派应分别拒绝，后面的合法读取仍须执行。
+    let calls = [
+        function_call("shell", json!({"command":"echo bypass > forbidden.txt"})),
+        function_call(
+            "spawn_agent",
+            json!({"description":"再委派","prompt":"继续检查"}),
+        ),
+        function_call("read", json!({"path":"AGENTS.md"})),
+    ];
+    reply_batch(stream, &calls);
+    let messages = c.answer("只读检查完成");
+    let replies = batch_replies(&messages, &calls);
+    let expected = ["计划模式", "子代理不支持该工具", "1: shared-project-rule"];
+    for (reply, text) in replies.iter().zip(expected) {
+        assert!(reply["content"].as_str().unwrap().contains(text), "{reply}");
+    }
     assert!(!cwd.join("forbidden.txt").exists() && !c.root.join("forbidden.txt").exists());
     c.update("agent_message_chunk");
     c.status(&wait, "completed");

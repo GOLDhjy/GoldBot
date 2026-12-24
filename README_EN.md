@@ -127,6 +127,7 @@ The default vision models are `deepseek/deepseek-flash`, `glm/glm-5.4`, `kimi/ki
 
 ## File edits and verification
 
+- The model can mix available tools in one response, such as `read`, `search` and two `shell` calls. GoldBot handles each call in order, checking permissions and recording the result before starting the next call.
 - GoldBot reads files before overwriting them and rechecks the version before writing. If a conflict occurs, inspect the file and read it again. In the terminal, `/undo` reverts only the current task’s built-in `write` and `update` edits. Use it before starting the next task. Shell and MCP changes are outside its scope.
 - After changes to Rust source files, dependencies or build settings, GoldBot runs `cargo fmt --check`, `cargo check` and `cargo test` in order. By default it attempts up to two repairs. Plan mode skips verification. In `-p` mode, a failed or incomplete check returns a nonzero exit code.
 - Set `commands` and `max_repairs` in the workspace’s `.goldbot/verify.toml` to override the defaults. This file takes precedence over a `goldbot-verify` block in `AGENTS.md`. Use custom checks only in trusted projects. For automatic approval of custom checks and MCP configuration changes in the terminal, pass `-y` explicitly and keep Yolo active.

@@ -253,7 +253,7 @@ impl ActiveTurn {
         self.events.push(event);
     }
 
-    /// 并行读取按照请求顺序回执，穿插的文本、子任务和预览不影响配对。
+    /// 工具按调用顺序回执，穿插的文本、子任务和预览不影响配对。
     fn complete(&mut self, result: &ToolResult) -> HistoryEvent {
         if self.tools.is_empty() {
             self.push(HistoryEvent::tool("工具".into()));

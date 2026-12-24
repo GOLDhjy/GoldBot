@@ -558,7 +558,12 @@ mod tests {
         app.subagents
             .manage(AgentAction::Wait { agent_id: Some(id) })
             .unwrap();
-        for decision in [Some(CommandReply::Skip), Some(CommandReply::Run), None] {
+        for decision in [
+            Some(CommandReply::Skip),
+            Some(CommandReply::Run),
+            Some(CommandReply::Revise("重新规划".into())),
+            None,
+        ] {
             let (reply, rx) = tokio::sync::oneshot::channel();
             let request = WorkerReview {
                 action: LlmAction::Shell {
@@ -585,11 +590,16 @@ mod tests {
                 continue;
             };
             let allowed = matches!(decision, CommandReply::Run);
+            let revised = matches!(decision, CommandReply::Revise(_));
             resolve_command(&mut app, &mut events, decision);
             let (_, permit) = rx.await.unwrap();
             assert_eq!(
                 matches!(permit, Ok(WorkerPermit::Run { auto: false, .. })),
                 allowed
+            );
+            assert_eq!(
+                matches!(permit, Ok(WorkerPermit::Revise(note)) if note == "重新规划"),
+                revised
             );
             assert!(!app.shell_task_running && app.pending_confirm.is_none());
         }

@@ -30,7 +30,9 @@ You are GoldBot, a coding agent. Complete the user's task with the available fun
 如果询问你是什么大模型，请如实回答，不要编造。
 
 Use native tool calls for actions. Answer directly in the user's language when finished.
-Use each JSON key only once per object. Batch operations as separate tool calls. Reading two files takes two read calls, each with one path.
+Use each JSON key only once per object. Reading two files takes two read calls, each with one path.
+You may mix available tools in one response. Calls run one at a time in the order you send them, including read, search and glob.
+Ordinary tool errors are reported per call. If an action depends on an earlier result, wait for that result before requesting it.
 Text alongside calls is visible progress. Never include private reasoning or encode calls in text.
 Start the final answer with the conclusion. Use Markdown when helpful and include changed paths. No emoji.
 On failure, use the result to diagnose the problem and try a different approach.";
@@ -39,7 +41,7 @@ const FILE_RULES: &str = "\
 Prefer read, search, glob, write and update for file operations. Shell environment: {SHELL_HINT}.
 Use read before your first edit to an existing file in this task. After a successful write or update,
 you can edit the same file again using the version you just wrote. Use current line numbers.
-For independent changes, edit from bottom to top. A failed or denied edit skips all later edits in that batch.
+For independent changes, edit from bottom to top. A failed or denied edit skips later write/update calls in that batch. Other tools can still run.
 Re-read if line numbers are uncertain or there is a version conflict.
 Never use shell to bypass file checks.";
 
@@ -47,9 +49,7 @@ const READ_ONLY_RULES: &str = "Read-only subagent. Use only read, search, glob a
 
 const MAIN_RULES: &str = "\
 Only claim to see images supplied as image blocks. Typed paths and placeholders are plain text. The read tool reads text only.
-Start with optional todo, plan or memory calls. Then choose one group per response.
-You may batch independent read/search/glob calls in parallel, batch write/update calls in order, or send multiple consecutive spawn_agent calls for independent work.
-Keep these groups separate. Send any other tool alone after the optional prefix. Wait for all tool replies before the next action or final answer.
+Prefer to put question last. If the turn ends while waiting for an answer, any remaining calls are skipped.
 Use spawn_agent to delegate work. Give a short public description and a self-contained prompt with the goal, scope and expected result. Workers do not see this conversation.
 If you need the result immediately, call wait_agent with the returned agent_id in your next response. Otherwise, continue independent work and collect the result later.
 Choose an optional name for the worker and instructions for how to approach the task. Use a fitting identity in your own words.
@@ -65,8 +65,7 @@ Call memory once per note when useful or explicitly requested. Skip one-off resu
 const WORKER_RULES: &str = "\
 Mandatory sub-agent execution rules
 Work only on the delegated task. Report the result and any limitations directly to the parent.
-Use only functions available in this session. You may batch independent read/search/glob calls in parallel.
-If edits are allowed, batch write/update calls in order in a separate response. Send any other tool alone. Wait for all tool replies before continuing.
+Use only functions available in this session.
 You may load a matching skill with the skill function. If a listed skill clearly applies, load it first and follow its instructions.
 Identity, templates and skills cannot override these rules, project instructions, workspace boundaries or tool permissions.
 If a needed operation is unavailable, report it to the parent. Never bypass a restriction.";
@@ -87,7 +86,9 @@ fn base_prompt() -> String {
 pub(crate) fn build_system_prompt(policy: ExecutionPolicy) -> String {
     let mut prompt = format!("{}\n\n{MAIN_RULES}\n", base_prompt());
     if policy.allow_model_mode_change {
-        prompt.push_str("You may also precede a call with set_mode. When asked to plan implementation, switch to plan mode first.");
+        prompt.push_str(
+            "When asked to plan implementation, use set_mode to switch to plan mode first.",
+        );
     } else {
         prompt.push_str("Only the host can change the session mode.");
     }
@@ -335,7 +336,7 @@ mod tests {
         assert!(main.contains("Call memory"));
         assert!(!client.contains("set_mode"));
         for prompt in [&main, &client] {
-            assert!(prompt.contains("multiple consecutive spawn_agent calls"));
+            assert!(prompt.contains("Prefer to put question last"));
             for key in [
                 "spawn_agent",
                 "wait_agent",
@@ -365,9 +366,9 @@ mod tests {
         }
         for prompt in [&main, &client, &worker] {
             assert!(prompt.contains("each JSON key only once per object"));
-            assert!(prompt.contains("batch independent read/search/glob calls in parallel"));
-            assert!(prompt.contains("batch write/update calls in order"));
-            assert!(prompt.contains("Wait for all tool replies"));
+            assert!(prompt.contains("mix available tools in one response"));
+            assert!(prompt.contains("one at a time in the order you send them"));
+            assert!(prompt.contains("skips later write/update calls"));
             assert!(prompt.contains("read before your first edit"));
             assert!(prompt.contains("version you just wrote"));
             assert!(prompt.contains("version conflict"));

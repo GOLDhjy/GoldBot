@@ -7,16 +7,14 @@ use tokio::sync::{oneshot, watch};
 
 use super::{Activity, SubAgentResult, SubAgentStatus, WorkerPermit, WorkerRequest, WorkerReview};
 use crate::agent::{
+    batch::ToolBatch,
     context,
-    dispatch::{self, ReadBatch, Scope, Tool},
+    dispatch::{self, Scope, Tool},
     engine::{self, ModelRequest, Policy, ReactEngine, Step},
     profile::HostProfile,
     protocol,
     provider::Message,
-    react::{
-        close_pending_calls, session_context, skip_remaining_edits, sync_worker_access,
-        worker_prompt,
-    },
+    react::{close_pending_calls, session_context, sync_worker_access, worker_prompt},
 };
 use crate::session::{Session, TurnCancel, WorkerEvent};
 use crate::tools::{
@@ -95,42 +93,6 @@ impl WorkerConfig {
         Ok(messages)
     }
 
-    async fn read_batch(
-        &mut self,
-        request: &WorkerRequest,
-        actions: Vec<LlmAction>,
-        messages: &mut Vec<Message>,
-    ) {
-        let batch = ReadBatch {
-            workspace: self.workspace.clone(),
-            additional_directories: self.additional_directories.clone(),
-            settings: self.session_settings.clone(),
-            scope: Scope::Worker(self.profile.policy()),
-            cancel: request.cancel.clone(),
-        };
-        let id = request.id;
-        let events = request.events.clone();
-        let calls: Vec<_> = actions
-            .iter()
-            .map(|action| request.tool_started(action))
-            .collect();
-        let reads = actions.into_iter().map(Ok).collect();
-        let results = batch
-            .run_with_reader(
-                reads,
-                move |action, name| {
-                    let _ = events.send((id, Activity::Tool(name, activity_target(action))));
-                },
-                self.file_edits.reader(),
-            )
-            .await;
-        for (call, result) in calls.into_iter().zip(results) {
-            let (code, output) = dispatch::read_reply(&mut self.file_edits, result);
-            request.tool_finished(call, code, &output);
-            engine::observe(messages, &format!("Tool result (exit={code}):"), &output);
-        }
-    }
-
     /// 编辑器的副作用都需要经过主循环。终端只在命令需要确认时借用交互菜单。
     async fn permit(
         &mut self,
@@ -179,7 +141,9 @@ impl WorkerConfig {
                 auto: confirm,
             }
         };
-        request.report(Activity::Tool(name, activity_target(action)));
+        if !matches!(permit, WorkerPermit::Revise(_)) {
+            request.report(Activity::Tool(name, activity_target(action)));
+        }
         Ok(permit)
     }
 
@@ -488,12 +452,8 @@ async fn run_loop(
             }
             Step::Failed(reason) => return Err(SubAgentStatus::Failed(reason)),
         };
-        if actions.first().is_some_and(LlmAction::is_parallel_read) {
-            config.read_batch(request, actions, messages).await;
-            continue;
-        }
-
-        for action in actions {
+        let mut batch = ToolBatch::new(actions);
+        while let Some(action) = batch.next(messages) {
             request.check_cancelled()?;
             if let LlmAction::Final { summary } = action {
                 if summary_only && summary.trim_start().starts_with("[未完成]") {
@@ -502,41 +462,55 @@ async fn run_loop(
                 return Ok(summary);
             }
             let call = request.tool_started(&action);
+            let edit = action.is_file_edit();
             let result = match config.permit(request, &action, &call).await {
                 Err(error) => Err(error),
                 Ok(WorkerPermit::Edited(result)) => Ok(result),
-                Ok(WorkerPermit::Run { auto, .. })
-                    if matches!(action, LlmAction::WebSearch { .. }) =>
-                {
-                    match config.prepare(&action, auto) {
-                        Ok(Tool::Web(query)) => tokio::select! {
-                            biased;
-                            _ = request.cancel.cancelled() => return Err(SubAgentStatus::Cancelled),
-                            result = dispatch::web(&config.http_client, query) => result.map(|body| (0, body)),
-                        },
-                        Err(error) => Err(error),
-                        _ => unreachable!("网络搜索应由异步工具执行"),
+                Ok(WorkerPermit::Revise(note)) => {
+                    let reason = "用户拒绝执行命令，并补充了新指令";
+                    request.tool_finished(call, -1, reason);
+                    close_pending_calls(messages, reason);
+                    messages.push(Message::user(note));
+                    break;
+                }
+                Ok(WorkerPermit::Run { terminal, auto }) => match config.prepare(&action, auto) {
+                    Err(error) => Err(error),
+                    Ok(Tool::Read(read)) => {
+                        let result = read
+                            .run(
+                                config.workspace.clone(),
+                                config.additional_directories.clone(),
+                                config.session_settings.clone(),
+                                Scope::Worker(config.profile.policy()),
+                                config.file_edits.reader(),
+                                request.cancel.clone(),
+                            )
+                            .await;
+                        Ok(dispatch::read_reply(&mut config.file_edits, result))
                     }
-                }
-                Ok(WorkerPermit::Run { terminal, auto }) => {
-                    let cancel = request.cancel.clone();
-                    let (next, result) = tokio::task::spawn_blocking(move || {
-                        let result = config.local_tool(&action, &cancel, terminal, auto);
-                        (config, result)
-                    })
-                    .await
-                    .map_err(|_| SubAgentStatus::Failed("子代理工具异常退出".into()))?;
-                    config = next;
-                    result
-                }
+                    Ok(Tool::Web(query)) => tokio::select! {
+                        biased;
+                        _ = request.cancel.cancelled() => return Err(SubAgentStatus::Cancelled),
+                        result = dispatch::web(&config.http_client, query) => result.map(|body| (0, body)),
+                    },
+                    Ok(_) => {
+                        let cancel = request.cancel.clone();
+                        let (next, result) = tokio::task::spawn_blocking(move || {
+                            let result = config.local_tool(&action, &cancel, terminal, auto);
+                            (config, result)
+                        })
+                        .await
+                        .map_err(|_| SubAgentStatus::Failed("子代理工具异常退出".into()))?;
+                        config = next;
+                        result
+                    }
+                },
             };
             let (code, output) = result.unwrap_or_else(|e| (-1, format!("{e:#}")));
             request.tool_finished(call, code, &output);
             engine::observe(messages, &format!("Tool result (exit={code}):"), &output);
-            // 只读批次在上面并行处理，此处只有文件编辑可能包含后续调用。
-            if code != 0 {
-                skip_remaining_edits(messages);
-                break;
+            if edit && code != 0 {
+                batch.fail_edit();
             }
         }
     }

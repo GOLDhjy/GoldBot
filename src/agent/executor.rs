@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{events::EventSink, state::AgentState};
+use super::{batch::ToolBatch, events::EventSink, state::AgentState};
 use crate::agent::approval::Reviewer;
 use crate::agent::context::{ContextBudget, MIN_RECENT_MESSAGES_AFTER_COMPACTION};
-use crate::agent::dispatch::{self, Local, Observation, ReadBatch, ReadOutput, Scan, Scope, Tool};
+use crate::agent::dispatch::{self, Local, Observation, Read, ReadOutput, Scope, Tool};
 use crate::agent::engine::{self, ModelRequest, Policy, Step};
 use crate::agent::provider::{Message, ThinkingDelta, Usage};
-use crate::agent::react::{reply_to_tool, skip_remaining_edits};
+use crate::agent::react::reply_to_tool;
 use crate::agent::sub_agent::{WorkerConfig, WorkerPermit};
 use crate::agent::verification;
 use crate::session::{ActivityState, HistoryEvent, TurnStatus};
@@ -36,7 +36,7 @@ pub(crate) enum ShellExecResult {
     Text {
         result: Result<String, String>,
     },
-    Reads(Vec<(Option<AgentEvent>, anyhow::Result<ReadOutput>)>),
+    Read(anyhow::Result<ReadOutput>),
 }
 
 impl AgentState {
@@ -205,34 +205,23 @@ pub(crate) fn process_llm_result(
     }
     report_context_budget(app, out);
 
-    execute_batch(app, out, None, actions.into_iter());
+    app.batch = ToolBatch::new(actions);
+    execute_batch(app, out, None);
 }
 
-/// 只读批次逐个登记，再统一调度。所有失败结果均按模型发起顺序配对。
-pub(crate) async fn resume_batch<R: Reviewer>(
+/// 宿主只审批当前操作，下一项等本次回执到达后再检查。
+pub(super) async fn resume_batch<R: Reviewer>(
     app: &mut AgentState,
     out: &mut dyn EventSink,
     ui: &mut R,
     mut action: LlmAction,
-    remaining: std::vec::IntoIter<LlmAction>,
 ) -> Result<(), R::Error> {
-    if action.is_parallel_read() {
-        let mut reads = Vec::with_capacity(1 + remaining.len());
-        for mut read in std::iter::once(action).chain(remaining) {
-            reads.push(match app.authorize(ui, &mut read).await? {
-                Some(reason) => Err(reason),
-                None => Ok(read),
-            });
-        }
-        execute_read_batch(app, out, reads);
-    } else if let Some(reason) = app.authorize(ui, &mut action).await? {
+    if let Some(reason) = app.authorize(ui, &mut action).await? {
         record_tool_result(app, out, "Tool result (exit=-1):", -1, reason);
         if action.is_file_edit() {
-            skip_remaining_edits(&mut app.messages);
-            app.needs_agent_executor = true;
-        } else {
-            execute_batch(app, out, None, remaining);
+            app.batch.fail_edit();
         }
+        app.needs_agent_executor = true;
     } else if action.is_file_edit() {
         let observed = match app.prepare_tool(&action) {
             Ok(Tool::Local(edit)) => edit.apply_approved(&mut app.file_edits).await,
@@ -245,12 +234,10 @@ pub(crate) async fn resume_batch<R: Reviewer>(
         };
         let (code, output) = finish_local(app, path, observed);
         emit_tool_result_event(app, out, code, output);
-        if code == 0 {
-            execute_batch(app, out, None, remaining);
-        } else {
-            skip_remaining_edits(&mut app.messages);
-            app.needs_agent_executor = true;
+        if code != 0 {
+            app.batch.fail_edit();
         }
+        app.needs_agent_executor = true;
     } else if let LlmAction::Mcp { tool, arguments } = action {
         app.verification.before_external(&app.workspace);
         let result = app
@@ -260,7 +247,7 @@ pub(crate) async fn resume_batch<R: Reviewer>(
             .map_err(|_| anyhow::anyhow!("MCP 工具执行失败或超时"));
         finish_mcp_tool(app, out, result);
     } else {
-        execute_batch(app, out, Some(action), remaining);
+        execute_batch(app, out, Some(action));
     }
     Ok(())
 }
@@ -285,50 +272,39 @@ pub(crate) async fn review_verification<R: Reviewer>(
 }
 
 /// 两端共用分派循环。异步审批只恢复当前动作，后续操作仍逐个检查最新的状态。
-fn execute_batch(
+pub(super) fn execute_batch(
     app: &mut AgentState,
     out: &mut dyn EventSink,
     mut approved: Option<LlmAction>,
-    mut actions: std::vec::IntoIter<LlmAction>,
 ) {
     let mut delegated = false;
     let hosted = app.profile.is_hosted();
-    loop {
+    while !app.turn_cancel.is_cancelled() {
+        app.needs_agent_executor = false;
         let reviewed = approved.is_some();
-        let action = if let Some(ready) = approved.take() {
-            ready
-        } else if let Some(next) = actions.next() {
-            if hosted
-                && !matches!(
-                    next,
-                    LlmAction::Plan { .. }
-                        | LlmAction::Todo { .. }
-                        | LlmAction::SetMode { .. }
-                        | LlmAction::Final { .. }
-                        | LlmAction::Question(_)
-                )
-            {
-                let Some(run) = &mut app.client_run else {
-                    app.running = false;
-                    app.emit(out, AgentEvent::Failed("当前轮次缺少宿主审批接口".into()));
-                    return;
-                };
-                run.pending = Some((next, actions));
-                return;
-            }
-            next
-        } else {
+        let Some(action) = approved
+            .take()
+            .or_else(|| app.batch.next(&mut app.messages))
+        else {
             break;
         };
-        if action.is_parallel_read() && !actions.as_slice().is_empty() {
-            // 整批已校验，首个只读操作之后只剩同类调用。
-            let reads = std::iter::once(action).chain(actions).map(Ok).collect();
-            execute_read_batch(app, out, reads);
-            return;
-        }
-        if action.is_file_edit() {
-            app.pending_edits = actions;
-            execute_terminal_edit(app, out, &action);
+        if hosted
+            && !reviewed
+            && !matches!(
+                action,
+                LlmAction::Plan { .. }
+                    | LlmAction::Todo { .. }
+                    | LlmAction::SetMode { .. }
+                    | LlmAction::Final { .. }
+                    | LlmAction::Question(_)
+            )
+        {
+            let Some(run) = &mut app.client_run else {
+                app.running = false;
+                app.emit(out, AgentEvent::Failed("当前轮次缺少宿主审批接口".into()));
+                return;
+            };
+            run.pending = Some(action);
             return;
         }
         match app.prepare_tool(&action) {
@@ -347,6 +323,9 @@ fn execute_batch(
                     );
                 }
                 record_tool_result(app, out, "Tool result (exit=-1):", -1, error.to_string());
+                if action.is_file_edit() {
+                    app.batch.fail_edit();
+                }
                 continue;
             }
             Ok(Tool::Shell { command, risk }) => {
@@ -358,15 +337,22 @@ fn execute_batch(
                 return;
             }
             Ok(Tool::Local(tool)) => {
-                emit_local_call(app, out, local_call(&action));
+                app.task_event(out, local_call(&action));
                 let (code, output) = run_local(app, tool);
                 emit_tool_result_event(app, out, code, output);
                 report_context_budget(app, out);
+                if action.is_file_edit() {
+                    // 每次轮询最多修改一次文件，允许用户在相邻两次写入之间取消。
+                    if code != 0 {
+                        app.batch.fail_edit();
+                    }
+                    app.needs_agent_executor = true;
+                    return;
+                }
                 continue;
             }
-            Ok(Tool::Scan(scan)) => {
-                execute_scan(app, out, scan, local_call(&action));
-                app.needs_agent_executor = true;
+            Ok(Tool::Read(read)) => {
+                execute_read(app, out, read, local_call(&action));
                 return;
             }
             Ok(Tool::Web(query)) => {
@@ -407,6 +393,13 @@ fn execute_batch(
                 }
             }
             LlmAction::Question(question) => {
+                if app.subagents.manager.has_unclaimed() {
+                    reply_to_tool(
+                        &mut app.messages,
+                        "[尚有未领取的子代理结果，请先用 wait_agent 领取后再提问]",
+                    );
+                    continue;
+                }
                 if hosted {
                     app.emit(out, AgentEvent::Question(question));
                     return;
@@ -456,7 +449,7 @@ fn execute_batch(
     }
 
     // 所有同步回执均已配对后，才能继续请求模型。
-    app.needs_agent_executor = true;
+    app.needs_agent_executor = !app.turn_cancel.is_cancelled();
     if delegated && !hosted {
         poll_subagents(app, out);
     }
@@ -576,9 +569,7 @@ pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, rep
                 auto: false,
             }),
             CommandReply::Skip => Err(anyhow::anyhow!("用户拒绝执行命令")),
-            CommandReply::Revise(note) => {
-                Err(anyhow::anyhow!("用户拒绝执行命令，补充说明：{note}"))
-            }
+            CommandReply::Revise(note) => Ok(WorkerPermit::Revise(note)),
         };
         let _ = request.reply.send((request.files, result));
         return;
@@ -601,6 +592,7 @@ pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, rep
         CommandReply::Revise(note) => {
             app.record_history(out, HistoryEvent::user(&note));
             verification::decline_with_note(app);
+            app.batch = Default::default();
             super::react::close_pending_calls(&mut app.messages, "用户拒绝执行命令");
             app.messages.push(Message::user(format!(
                 "User rejected the pending risky command and added instruction:\n{note}\nPending command was:\n{cmd}"
@@ -767,15 +759,9 @@ pub(crate) fn handle_shell_exec_result(
             Ok(output) => record_tool_result(app, out, "Tool result (exit=0):", 0, output),
             Err(err) => record_tool_result(app, out, "Tool result (exit=-1):", -1, err),
         },
-        ShellExecResult::Reads(results) => {
-            for (call, result) in results {
-                // 终端历史按开始、结果成对记录。ACP 已在发起时登记了各自的调用 ID。
-                if let Some(call) = call {
-                    emit_local_call(app, out, call);
-                }
-                let (code, body) = dispatch::read_reply(&mut app.file_edits, result);
-                record_tool_result(app, out, &format!("Tool result (exit={code}):"), code, body);
-            }
+        ShellExecResult::Read(result) => {
+            let (code, body) = dispatch::read_reply(&mut app.file_edits, result);
+            record_tool_result(app, out, &format!("Tool result (exit={code}):"), code, body);
         }
     }
 
@@ -819,42 +805,6 @@ fn local_call(action: &LlmAction) -> AgentEvent {
         command: command.to_owned(),
         multiline: false,
     }
-}
-
-fn emit_local_call(app: &mut AgentState, out: &mut dyn EventSink, call: AgentEvent) {
-    app.task_event(out, call);
-}
-
-pub(super) fn poll_terminal_edit(app: &mut AgentState, out: &mut dyn EventSink) {
-    if app.running
-        && !app.turn_cancel.is_cancelled()
-        && let Some(action) = app.pending_edits.next()
-    {
-        execute_terminal_edit(app, out, &action);
-    }
-}
-
-fn execute_terminal_edit(app: &mut AgentState, out: &mut dyn EventSink, action: &LlmAction) {
-    emit_local_call(app, out, local_call(action));
-    let (code, output) = execute_file_edit(app, action);
-    emit_tool_result_event(app, out, code, output);
-    if code != 0 {
-        skip_remaining_edits(&mut app.messages);
-        app.pending_edits = Default::default();
-    }
-    app.needs_agent_executor = true;
-    report_context_budget(app, out);
-}
-
-/// 终端和 ACP 每项写入前都重新检查权限，使用上一次操作完成时的版本。
-pub(crate) fn execute_file_edit(app: &mut AgentState, action: &LlmAction) -> (i32, String) {
-    let reason = match app.prepare_tool(action) {
-        Ok(Tool::Local(edit @ Local::Edit { .. })) => return run_local(app, edit),
-        Ok(_) => "仅支持文件编辑".into(),
-        Err(error) => error.to_string(),
-    };
-    push_tool_result_to_llm(app, "Tool result (exit=-1):", &reason);
-    (-1, reason)
 }
 
 fn run_local(app: &mut AgentState, tool: Local<'_>) -> (i32, String) {
@@ -913,72 +863,22 @@ fn finish_local(
     (code, display.unwrap_or(body))
 }
 
-pub(crate) fn execute_read_batch(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    reads: Vec<Result<LlmAction, String>>,
-) {
-    let batch = ReadBatch {
-        workspace: app.workspace.clone(),
-        additional_directories: app.additional_directories.clone(),
-        settings: app.session.subscribe(),
-        scope: app.file_scope(),
-        cancel: app.turn_cancel.clone(),
-    };
-    let calls: Vec<_> = reads
-        .iter()
-        .map(|read| {
-            if app.profile.is_hosted() {
-                None
-            } else {
-                read.as_ref().ok().map(local_call)
-            }
-        })
-        .collect();
-    app.emit(
-        out,
-        AgentEvent::Status(format!("正在并行读取和搜索，共 {} 项", reads.len())),
-    );
-
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    app.shell_exec_rx = Some(rx);
-    app.shell_task_running = true;
-    app.needs_agent_executor = false;
+fn execute_read(app: &mut AgentState, out: &mut dyn EventSink, read: Read, call: AgentEvent) {
+    app.task_event(out, call);
+    let workspace = app.workspace.clone();
+    let directories = app.additional_directories.clone();
+    let scope = app.file_scope();
+    let settings = app.session.subscribe();
     let reader = app.file_edits.reader();
-    tokio::spawn(async move {
-        let results = batch.run_with_reader(reads, |_, _| {}, reader).await;
-        let _ = tx.send(ShellExecResult::Reads(
-            calls.into_iter().zip(results).collect(),
-        ));
-    });
-}
-
-fn execute_scan(app: &mut AgentState, out: &mut dyn EventSink, scan: Scan, call: AgentEvent) {
-    if app.shell_task_running {
-        record_tool_result(
-            app,
-            out,
-            "Tool result (exit=-1):",
-            -1,
-            "Another task is still running. Please wait.",
-        );
-        return;
-    }
-    if let Scan::Search { pattern, .. } = &scan {
-        app.emit(
-            out,
-            AgentEvent::Status(format!("Searching: {}", shorten_text(pattern, 40))),
-        );
-    }
-    emit_local_call(app, out, call);
-
+    let cancel = app.turn_cancel.clone();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     app.shell_exec_rx = Some(rx);
     app.shell_task_running = true;
-    let cancel = app.turn_cancel.clone();
-    tokio::task::spawn_blocking(move || {
-        let result = scan.run(&cancel).map_err(|e| format!("{e:#}"));
-        let _ = tx.send(ShellExecResult::Text { result });
+    tokio::spawn(async move {
+        let result = read
+            .run(workspace, directories, settings, scope, reader, cancel)
+            .await;
+        let _ = tx.send(ShellExecResult::Read(result));
     });
 }
 
@@ -1558,7 +1458,7 @@ pub(crate) fn can_update_context(app: &AgentState) -> bool {
             .client_run
             .as_ref()
             .is_none_or(|run| run.pending.is_none())
-        && app.pending_edits.as_slice().is_empty()
+        && app.batch.is_empty()
         && app.pending_confirm.is_none()
         && app.pending_mcp.is_none()
         && !app.llm_calling
@@ -1637,7 +1537,7 @@ pub(crate) fn interrupt_active_llm_loop(
     llm_task_handle: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
     app.turn_cancel.cancel();
-    app.pending_edits = Default::default();
+    app.batch = Default::default();
     cancel_web_search(app);
     if app.shell_task_running {
         app.verification.interrupt();
@@ -1801,7 +1701,7 @@ mod tests {
                 ToolCall::new("last", "write", r#"{"path":"a","content":"last"}"#),
             ];
             super::process_llm_result(&mut app, &mut events, Ok((reply, Default::default())));
-            assert_eq!(app.pending_edits.len(), 2);
+            assert!(!app.batch.is_empty());
             assert_eq!(
                 app.messages.last().unwrap().tool_call_id.as_deref(),
                 Some("first")
@@ -1811,20 +1711,22 @@ mod tests {
                 super::interrupt_active_llm_loop(&mut app, &mut events, &mut None);
                 assert!(!app.needs_agent_executor);
             } else {
-                super::poll_terminal_edit(&mut app, &mut events);
+                let mut runtime = crate::agent::runtime::AgentRuntime::new();
+                runtime.poll(&mut app, &mut events);
+                runtime.poll(&mut app, &mut events);
                 let last = app.messages.last().unwrap();
                 assert_eq!(last.tool_call_id.as_deref(), Some("last"));
                 assert!(last.content.contains("已跳过") && app.needs_agent_executor);
             }
-            assert_eq!(app.pending_edits.len(), 0);
+            assert!(app.batch.is_empty());
             assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "first");
             assert_eq!(app.file_edits.undo().unwrap(), 1);
         }
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn truncated_edits_do_not_reach_disk_and_retries_stop() {
+    #[tokio::test]
+    async fn truncated_edits_do_not_reach_disk_and_retries_stop() {
         use std::fs;
 
         let mut app = test_state();
@@ -1853,6 +1755,10 @@ mod tests {
         );
         for invalid in [write, update] {
             send(&mut app, &mut events, read);
+            while app.shell_task_running {
+                tokio::task::yield_now().await;
+                super::poll_shell_exec_result(&mut app, &mut events);
+            }
             assert!(app.engine.retry.is_none());
             send(&mut app, &mut events, invalid);
             assert_eq!(app.engine.retry.as_ref().unwrap().attempt, 1);
@@ -1930,12 +1836,9 @@ mod tests {
         app.interrupt_llm_loop_requested = true;
         assert!(!can_update_context(&app));
         app.interrupt_llm_loop_requested = false;
-        app.client_run.as_mut().unwrap().pending = Some((
-            super::LlmAction::Shell {
-                command: "echo test".into(),
-            },
-            Default::default(),
-        ));
+        app.client_run.as_mut().unwrap().pending = Some(super::LlmAction::Shell {
+            command: "echo test".into(),
+        });
         assert!(matches!(
             app.compact(&mut events).await,
             Err(crate::session::SessionError::Busy)

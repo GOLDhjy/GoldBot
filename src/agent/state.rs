@@ -19,7 +19,7 @@ use crate::{
         command::{Command as UserCommand, discover_commands},
         skills::{Skill, discover_skills_in, skills_system_prompt},
     },
-    types::{self, AgentEvent, AssistMode, SessionSettings},
+    types::{AgentEvent, AssistMode, SessionSettings},
 };
 
 pub(crate) struct AgentState {
@@ -37,8 +37,8 @@ pub(crate) struct AgentState {
     pub task: String,
     pub(crate) engine: agent::engine::ReactEngine,
     pub file_edits: tools::file_edits::FileEdits,
-    /// 终端每次轮询只做一项文件编辑，给用户留出中断本批后续写入的机会。
-    pub pending_edits: std::vec::IntoIter<types::LlmAction>,
+    /// 审批、后台工具和子任务等待期间，保留同一条回复尚未执行的调用。
+    pub(super) batch: agent::batch::ToolBatch,
     pub verification: agent::verification::Verification,
     /// 只有用户显式传入 -y 才允许无交互执行项目自定义验证命令。
     pub explicit_yes: bool,
@@ -132,7 +132,7 @@ impl AgentState {
             task: String::new(),
             engine: Default::default(),
             file_edits: Default::default(),
-            pending_edits: Default::default(),
+            batch: Default::default(),
             verification: Default::default(),
             explicit_yes: false,
             verification_failed: false,

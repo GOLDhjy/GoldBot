@@ -4,7 +4,7 @@ use std::{fs, io::Write, net::TcpStream};
 
 use serde_json::{Value, json};
 
-use super::{Client, tool_schema};
+use super::{Client, session::reply_batch, tool_schema};
 
 fn usage(c: &Client, id: &str) -> Value {
     let msg = c.recv_raw();
@@ -339,45 +339,29 @@ fn worker_association_precedes_file_traffic_and_cancellation_closes_the_child() 
 }
 
 #[test]
-fn cancellation_finishes_all_parallel_worker_tools_before_idle_and_replays_in_order() {
+fn cancellation_closes_the_active_worker_read_and_never_starts_or_replays_the_next() {
     let mut c = Client::new_with_capabilities(json!({"subagents":{}, "fs":{"readTextFile":true}}));
-    let id = c.session("parallel-worker");
+    let id = c.session("serial-worker");
     let (child, wait, worker) = launch(&mut c, &id, 3);
     let reads =
         ["first.txt", "second.txt"].map(|path| super::function_call("read", json!({"path":path})));
-    Client::reply_message(
-        worker,
-        json!({"role":"assistant","content":null,"tool_calls":reads}),
+    reply_batch(worker, &reads);
+
+    // 第一项保持挂起。第二项既不能发送文件请求，也不能产生工具事件。
+    let (call, request) = worker_request(&c, &child, "read");
+    assert_eq!(call["status"], "in_progress");
+    assert!(call["toolCallId"].is_string());
+    assert_eq!(request["method"], "fs/read_text_file");
+    assert!(
+        request["params"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("first.txt")
     );
-
-    // 独立等待两个文件请求和两个工具开始事件。保持请求挂起，避免依赖调度顺序或定时休眠。
-    let mut requests = Vec::new();
-    let mut calls = Vec::new();
-    let mut live = Vec::new();
-    while requests.len() < reads.len() || calls.len() < reads.len() {
-        let msg = c.recv();
-        let params = &msg["params"];
-        assert_eq!(params["sessionId"], child, "{msg}");
-        if msg["method"] == "fs/read_text_file" {
-            assert!(!requests.contains(&msg["id"]));
-            requests.push(msg["id"].clone());
-        } else {
-            assert_eq!(msg["method"], "session/update");
-            let update = &params["update"];
-            assert_eq!(update["sessionUpdate"], "tool_call");
-            assert_eq!(update["name"], "read");
-            assert_eq!(update["status"], "in_progress");
-            assert!(update["toolCallId"].is_string());
-            assert!(!calls.contains(&update["toolCallId"]));
-            calls.push(update["toolCallId"].clone());
-            live.push(params.clone());
-        }
-    }
-    assert_eq!(requests.len(), reads.len());
-    assert_eq!(calls.len(), reads.len());
-
+    let mut live = vec![(json!(child), call.clone())];
     c.cancel(&id);
-    let mut cancelled = Vec::new();
+    let mut cancelled = false;
+    let mut read_failed = false;
     let mut idle = false;
     let mut wait_failed = false;
     loop {
@@ -388,27 +372,24 @@ fn cancellation_finishes_all_parallel_worker_tools_before_idle_and_replays_in_or
         }
         let params = &msg["params"];
         if msg["method"] == "$/cancel_request" {
-            let request = &params["requestId"];
-            assert!(requests.contains(request) && !cancelled.contains(request));
-            cancelled.push(request.clone());
+            assert!(!cancelled);
+            assert_eq!(params["requestId"], request["id"]);
+            cancelled = true;
             continue;
         }
         assert_eq!(msg["method"], "session/update", "{msg}");
         let update = &params["update"];
         if params["sessionId"] == child {
-            assert!(!idle, "子任务结束后仍收到工具事件 {msg}");
+            assert!(!read_failed && !idle, "子任务结束后仍收到工具事件 {msg}");
             assert_eq!(update["sessionUpdate"], "tool_call_update");
+            assert_eq!(update["toolCallId"], call["toolCallId"]);
             assert_eq!(update["status"], "failed");
             assert_eq!(update["rawOutput"]["exitCode"], -1);
-            let index = calls
-                .iter()
-                .position(|call| call == &update["toolCallId"])
-                .expect("工具必须已开始且仅结束一次");
-            calls.swap_remove(index);
+            read_failed = true;
         } else {
             assert_eq!(params["sessionId"], id);
             if update["sessionUpdate"] == "subagent_update" {
-                assert!(calls.is_empty() && !idle, "{msg}");
+                assert!(read_failed && !idle, "{msg}");
                 assert_eq!(update["sessionId"], child);
                 assert_eq!(update["state"]["state"], "idle");
                 assert_eq!(update["state"]["stopReason"], "cancelled");
@@ -421,19 +402,16 @@ fn cancellation_finishes_all_parallel_worker_tools_before_idle_and_replays_in_or
                 wait_failed = true;
             }
         }
-        live.push(params.clone());
+        live.push((params["sessionId"].clone(), update.clone()));
     }
-    assert!(idle && wait_failed);
-    assert_eq!(cancelled.len(), requests.len());
+    assert!(cancelled && idle && wait_failed);
 
     // 模拟客户端迟到的成功回执。重新加载时只应重放已配对的工具、子会话终态与父调用终态。
-    for request in requests {
-        c.send(json!({"jsonrpc":"2.0","id":request,"result":{"content":"late-worker-content"}}));
-    }
+    c.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"content":"late-worker-content"}}));
     c.request(
         61,
         "session/load",
-        json!({"sessionId":id,"cwd":c.root.join("parallel-worker"),"mcpServers":[]}),
+        json!({"sessionId":id,"cwd":c.root.join("serial-worker"),"mcpServers":[]}),
     );
     let mut replay = Vec::new();
     loop {
@@ -450,7 +428,7 @@ fn cancellation_finishes_all_parallel_worker_tools_before_idle_and_replays_in_or
             || (update["sessionUpdate"] == "subagent_update" && update["state"]["state"] == "idle")
             || (update["toolCallId"] == wait["toolCallId"] && update["status"] == "failed")
         {
-            replay.push(params.clone());
+            replay.push((params["sessionId"].clone(), update.clone()));
         }
     }
     assert_eq!(replay, live);

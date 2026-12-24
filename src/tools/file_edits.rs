@@ -337,6 +337,7 @@ impl FileEdits {
             .map_err(|_| anyhow!("本轮文件修改记录不可用"))
     }
 
+    #[cfg(test)]
     pub(crate) fn read(
         &mut self,
         path: &Path,
