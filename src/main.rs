@@ -377,7 +377,15 @@ async fn run_loop(
             }
         }
 
+        let confirming = app.pending_confirm.is_some();
         runtime.poll(app, screen);
+        if confirming && app.pending_confirm.is_none() {
+            app.pending_confirm_note = false;
+            screen.confirm_selected = None;
+            screen.input_focused = true;
+            screen.status.clear();
+            screen.refresh();
+        }
         runtime.advance(app, screen, &http_client).await;
 
         // 同步运行状态，每 400ms 推进一次 spinner 帧，避免频繁刷屏闪烁

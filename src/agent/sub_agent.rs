@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{
     dag::{DagRun, TaskGraph},
     provider::Message,
 };
 use crate::session::TurnCancel;
-use crate::types::{AgentAction, AgentIdentity};
+use crate::tools::{file_edits::FileEdits, terminal::Terminal};
+use crate::types::{AgentAction, AgentIdentity, LlmAction};
 
 pub(super) use manager::Manager;
 pub(super) use worker::WorkerConfig;
@@ -68,9 +69,33 @@ pub(super) struct WorkerRequest {
 
 pub(super) enum Activity {
     Detail(crate::session::WorkerEvent),
+    Review(Box<WorkerReview>),
     Thinking,
     Tool(&'static str, Option<String>),
     Message,
+}
+
+/// 审批期间借给主循环的是当前子代理自己的文件版本。命令和网络请求仍由子任务执行和回收。
+pub(super) struct WorkerReview {
+    pub action: LlmAction,
+    pub call_id: String,
+    pub cancel: TurnCancel,
+    pub files: FileEdits,
+    pub reply: oneshot::Sender<(FileEdits, Result<WorkerPermit>)>,
+}
+
+impl WorkerReview {
+    pub fn expired(&self) -> bool {
+        self.cancel.is_cancelled() || self.reply.is_closed()
+    }
+}
+
+pub(super) enum WorkerPermit {
+    Edited((i32, String)),
+    Run {
+        terminal: Option<Terminal>,
+        auto: bool,
+    },
 }
 
 pub(super) struct SubAgentResult {
@@ -133,6 +158,7 @@ enum Pending {
 #[derive(Default)]
 pub(crate) struct SubAgents {
     pub(super) manager: Manager,
+    pub(super) pending_command: Option<Box<WorkerReview>>,
     pending: Option<Pending>,
     pub(super) watching: bool,
     /// 轮询宿主等待后台工作退出后才能提交轮次并交付答复。
@@ -240,6 +266,7 @@ impl SubAgents {
 
     pub(crate) fn cancel(&mut self) {
         self.pending = None;
+        self.pending_command = None;
         self.manager.cancel_all();
     }
 }

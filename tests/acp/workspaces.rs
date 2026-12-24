@@ -438,7 +438,7 @@ fn plan_and_subagents_use_additional_editor_buffers_with_the_same_boundaries() {
         );
     }
     let messages = c.answer("检查完成");
-    assert!(messages.to_string().contains("子代理只可读取"));
+    assert!(messages.to_string().contains("计划模式"));
     c.update("agent_message_chunk");
     c.status(&wait, "completed");
     c.answer("已完成");

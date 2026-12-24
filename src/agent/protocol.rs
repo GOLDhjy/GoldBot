@@ -804,9 +804,8 @@ mod tests {
         assert_eq!(HostProfile::headless("").policy(), local);
         assert_eq!(local, ExecutionPolicy::LOCAL);
         assert_eq!(hosted, ExecutionPolicy::HOSTED);
-        // 即使子代理只读，模型选择与 MCP 配置权限也各自独立。
+        // 模型选择与 MCP 配置权限各自独立。
         let mixed = ExecutionPolicy {
-            worker_read_only: true,
             mcp_source: McpSource::Local { allow_setup: false },
             ..local
         };
@@ -854,12 +853,13 @@ mod tests {
                 assert!(fields.get("subagent_type").is_none());
                 assert!(fields.get("permissions").is_none() && fields.get("tools").is_none());
             }
-
+        }
+        for read_only in [true, false] {
             let mut expected = vec!["read", "search", "glob", "skill"];
-            if !policy.worker_read_only {
+            if !read_only {
                 expected.extend(["write", "update", "shell", "web_search"]);
             }
-            let worker = worker_tools(policy.worker_read_only);
+            let worker = worker_tools(read_only);
             let names = worker
                 .iter()
                 .map(|t| t["function"]["name"].as_str().unwrap())

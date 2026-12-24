@@ -841,9 +841,9 @@ fn approved_shell_uses_only_the_selected_workspace_and_can_be_cancelled() {
 }
 
 #[test]
-fn delegated_tasks_cannot_bypass_the_editor_approval_policy() {
+fn delegated_tasks_cannot_bypass_plan_mode() {
     let mut c = Client::new();
-    let id = c.session("dag");
+    let id = c.session_with_mode("dag", Some("plan"));
     c.prompt(3, &id, "delegate");
     c.tool(
         "spawn_agent",
@@ -853,7 +853,7 @@ fn delegated_tasks_cannot_bypass_the_editor_approval_policy() {
     let (wait, worker, _) = c.wait_for_worker(&spawn);
     Client::reply_tool(worker, "write", json!({"path":"bad.txt","content":"bad"}));
     let messages = c.answer("done");
-    assert!(messages.to_string().contains("子代理只可读取"));
+    assert!(messages.to_string().contains("计划模式"));
     assert!(!c.root.join("bad.txt").exists() && !c.root.join("dag/bad.txt").exists());
     c.update("agent_message_chunk");
     c.status(&wait, "completed");

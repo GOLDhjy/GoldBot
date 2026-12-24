@@ -95,6 +95,13 @@ pub(super) struct Client {
 }
 
 impl Client {
+    /// 文件、审批和终端请求使用同一会话。未协商子会话能力的客户端只认识父会话。
+    pub fn tool_session(&self, parent: &SessionId, worker: Option<uuid::Uuid>) -> SessionId {
+        worker
+            .filter(|_| self.capabilities.subagents.is_some())
+            .map_or_else(|| parent.clone(), |id| SessionId::new(id.to_string()))
+    }
+
     pub fn send(&self, id: &SessionId, update: SessionUpdate) -> Result<()> {
         let update = match update {
             SessionUpdate::CompactionUpdate(_)

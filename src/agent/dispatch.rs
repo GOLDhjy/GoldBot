@@ -64,22 +64,8 @@ pub(super) fn prepare<'a>(
         || match scope {
             Scope::Main => false,
             Scope::Workspace => true,
-            Scope::Worker(policy) => policy.restrict_files || policy.worker_read_only,
+            Scope::Worker(policy) => policy.restrict_files,
         };
-    if let Scope::Worker(policy) = scope
-        && policy.worker_read_only_in(settings.mode)
-    {
-        ensure!(
-            matches!(
-                action,
-                LlmAction::ReadFile { .. }
-                    | LlmAction::SearchFiles { .. }
-                    | LlmAction::GlobFiles { .. }
-                    | LlmAction::Skill { .. }
-            ),
-            "子代理只可读取、搜索工作区文件和加载技能"
-        );
-    }
     if let Some(reason) = settings.action_denial(action) {
         bail!(reason);
     }
@@ -132,13 +118,9 @@ pub(super) fn prepare<'a>(
         }),
         LlmAction::WebSearch { query } => Tool::Web(query),
         LlmAction::Shell { command } => {
-            let (risk, _) = assess_command(command);
+            let (risk, reason) = assess_command(command);
             if matches!(scope, Scope::Worker(_)) {
-                ensure!(
-                    risk == RiskLevel::Safe
-                        || (risk == RiskLevel::Confirm && settings.mode == AssistMode::Yolo),
-                    "子任务无权执行该命令，请交由主任务处理"
-                );
+                ensure!(risk != RiskLevel::Block, reason);
             }
             Tool::Shell { command, risk }
         }
@@ -477,18 +459,11 @@ mod tests {
             path: path.into(),
             content: "data".into(),
         };
-        let writable_worker = Scope::Worker(ExecutionPolicy {
-            restrict_files: true,
-            ..ExecutionPolicy::LOCAL
-        });
+        let writable_worker = Scope::Worker(ExecutionPolicy::HOSTED);
         for scope in [Scope::Workspace, writable_worker] {
             assert!(allowed(scope, write("inside.txt")));
             assert!(!allowed(scope, write("../outside.txt")));
         }
-        assert!(!allowed(
-            Scope::Worker(ExecutionPolicy::HOSTED),
-            write("inside.txt")
-        ));
         let plan = || LlmAction::Plan {
             content: "步骤".into(),
         };

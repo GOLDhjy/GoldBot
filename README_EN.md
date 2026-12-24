@@ -114,7 +114,8 @@ Editors launch `goldbot acp` using [ACP v1](https://agentclientprotocol.com/prot
 - Choose `plan` for read-only analysis. Choose `agent` to review file edits, shell commands, web searches, memory writes and MCP calls. Switching to `yolo` preserves remembered denials for the current session. Custom project checks still require separate approval.
 - If the client supports file reads and writes, GoldBot can read and edit unsaved buffers. The editor handles undo. Search and project checks use files on disk, so save your changes first.
 - If the client advertises `terminal`, approved commands and checks run in the editor’s terminal. Otherwise they run locally. Cancellation attempts to stop execution, but changes already made may remain. If the outcome of a client write or command is unclear, GoldBot will not retry it locally.
-- ACP subagents perform read-only analysis. Clients that support `subagents` can show tool calls, result summaries and context usage for each child session.
+- **Subagents follow the session mode.** In both the terminal and ACP, `plan` limits subagents to reading files, searching, finding paths and loading skills. In `agent` and `yolo`, they can also edit files, run shell commands and search the web. ACP asks the client for permission in `agent` mode. The parent and its subagents share remembered decisions for the session. The TUI prompts for commands that need confirmation under local rules. Non-interactive runs skip those commands.
+- Each agent tracks its own file versions. Assign different files to parallel workers when possible. If another agent or the user changes a file, the agent must read it again before editing. Clients that support `subagents` can show tool calls, result summaries and context usage for each child session.
 
 ### Attachments and models
 

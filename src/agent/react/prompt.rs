@@ -124,7 +124,7 @@ pub(crate) fn worker_prompt(
     identity: &AgentIdentity,
     session_context: &str,
 ) -> Result<String> {
-    let read_only = policy.worker_read_only_in(mode);
+    let read_only = mode == AssistMode::Plan;
     let mut out = SYSTEM_PROMPT.to_owned();
     if identity.name.is_some() || identity.instructions.is_some() || identity.template.is_some() {
         let template = identity
@@ -252,13 +252,8 @@ pub(crate) fn build_workspace_context(
             "\nUse only the MCP tools listed for this session. Do not create MCP servers.",
         );
     }
-    if policy.worker_read_only_in(mode) {
-        out.push_str("\nSubagents may only read, search, glob and load skills.");
-        if mode != AssistMode::Plan {
-            out.push_str(" Make changes through the main agent.");
-        }
-    }
     if mode == AssistMode::Plan {
+        out.push_str("\nSubagents may only read, search, glob and load skills.");
         out.push_str("\n\n");
         out.push_str(plan::PLAN_MODE_ASSIST_CONTEXT_APPENDIX);
     } else if !policy.allow_model_mode_change {
@@ -418,11 +413,7 @@ mod tests {
         };
         assert!(worker(ExecutionPolicy::LOCAL).contains("parent-policy"));
         assert!(!worker(ExecutionPolicy::HOSTED).contains("parent-policy"));
-        let read_only = worker(ExecutionPolicy {
-            worker_read_only: true,
-            ..ExecutionPolicy::LOCAL
-        });
-        assert!(read_only.contains("parent-policy") && read_only.ends_with(READ_ONLY_RULES));
+        assert!(!worker(ExecutionPolicy::HOSTED).ends_with(READ_ONLY_RULES));
         assert!(
             !build_workspace_context(&child, AssistMode::Off, &store, ExecutionPolicy::HOSTED)
                 .contains("parent-policy")
@@ -476,7 +467,7 @@ mod tests {
         assert!(plain.contains("review_skill") && !plain.contains("skill-body"));
         identity.template = Some("流程审查".into());
         for (policy, mode) in [
-            (ExecutionPolicy::HOSTED, AssistMode::Off),
+            (ExecutionPolicy::HOSTED, AssistMode::Plan),
             (ExecutionPolicy::LOCAL, AssistMode::Plan),
         ] {
             let prompt = worker_prompt(&root, policy, mode, &skills, &identity, "").unwrap();

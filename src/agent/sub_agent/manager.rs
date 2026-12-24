@@ -11,7 +11,7 @@ use tokio::{
 
 use super::{
     Activity, AgentView, Job, Mailbox, SubAgentResult, SubAgentStatus, WorkerConfig, WorkerRequest,
-    worker,
+    WorkerReview, worker,
 };
 use crate::session::{ActivityState, HistoryEvent, TurnCancel, WorkerEvent};
 
@@ -144,7 +144,7 @@ impl AgentView {
 
     fn activity(&mut self, event: Activity) {
         let text = match event {
-            Activity::Detail(_) => return,
+            Activity::Detail(_) | Activity::Review(_) => return,
             Activity::Thinking => {
                 self.current = "等待模型响应".into();
                 return;
@@ -175,6 +175,7 @@ pub(crate) struct Manager {
     dirty: bool,
     notices: Vec<String>,
     transitions: Vec<HistoryEvent>,
+    reviews: VecDeque<(uuid::Uuid, Box<WorkerReview>)>,
 }
 
 impl Default for Manager {
@@ -205,6 +206,7 @@ impl Manager {
             dirty: false,
             notices: Vec::new(),
             transitions: Vec::new(),
+            reviews: VecDeque::new(),
         }
     }
 
@@ -283,7 +285,7 @@ impl Manager {
                 events: self.events.clone(),
             };
             let mut config = config.clone();
-            config.scope_reader(agent.runtime_id);
+            config.file_edits.scope_worker(agent.runtime_id);
             let handle = self.workers.spawn(worker::run(request, config));
             self.running.insert(handle.id(), id);
             self.dirty = true;
@@ -293,7 +295,9 @@ impl Manager {
     fn activities(&mut self) {
         while let Ok((id, event)) = self.receiver.try_recv() {
             if let Some(agent) = self.agents.get_mut(&id) {
-                if let Activity::Detail(detail) = event {
+                if let Activity::Review(review) = event {
+                    self.reviews.push_back((agent.runtime_id, review));
+                } else if let Activity::Detail(detail) = event {
                     if let WorkerEvent::Usage { used, size } = &detail {
                         agent.view.context_usage = Some((*used, *size));
                     }
@@ -304,6 +308,15 @@ impl Manager {
                 self.dirty = true;
             }
         }
+    }
+
+    pub(in crate::agent) fn next_review(&mut self) -> Option<(uuid::Uuid, Box<WorkerReview>)> {
+        while let Some((id, review)) = self.reviews.pop_front() {
+            if !review.expired() {
+                return Some((id, review));
+            }
+        }
+        None
     }
 
     fn joined(&mut self, joined: Result<(Id, SubAgentResult), JoinError>) -> u64 {
@@ -502,6 +515,7 @@ impl Manager {
 
     pub(super) fn cancel_all(&mut self) {
         self.queue.clear();
+        self.reviews.clear();
         let active: Vec<_> = self
             .agents
             .values()
@@ -531,7 +545,55 @@ impl Drop for Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::executor::{poll_subagents, resolve_command};
     use crate::agent::state::test_state;
+    use crate::agent::sub_agent::WorkerPermit;
+    use crate::types::{AgentAction, AgentEvent, CommandReply, LlmAction};
+
+    #[tokio::test]
+    async fn terminal_confirmation_routes_only_to_the_waiting_worker() {
+        let mut app = test_state();
+        let mut events = VecDeque::new();
+        let id = app.subagents.manager.reserve("运行检查".into(), true);
+        app.subagents
+            .manage(AgentAction::Wait { agent_id: Some(id) })
+            .unwrap();
+        for decision in [Some(CommandReply::Skip), Some(CommandReply::Run), None] {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let request = WorkerReview {
+                action: LlmAction::Shell {
+                    command: "echo test > report.txt".into(),
+                },
+                call_id: "worker".into(),
+                cancel: TurnCancel::default(),
+                files: app.file_edits.fork(),
+                reply,
+            };
+            app.subagents
+                .manager
+                .events
+                .send((id, Activity::Review(Box::new(request))))
+                .unwrap();
+            poll_subagents(&mut app, &mut events);
+            assert!(
+                matches!(events.back(), Some(AgentEvent::NeedsConfirmation { command, .. }) if command == "echo test > report.txt")
+            );
+            let Some(decision) = decision else {
+                drop(rx);
+                poll_subagents(&mut app, &mut events);
+                assert!(app.pending_confirm.is_none() && app.subagents.pending_command.is_none());
+                continue;
+            };
+            let allowed = matches!(decision, CommandReply::Run);
+            resolve_command(&mut app, &mut events, decision);
+            let (_, permit) = rx.await.unwrap();
+            assert_eq!(
+                matches!(permit, Ok(WorkerPermit::Run { auto: false, .. })),
+                allowed
+            );
+            assert!(!app.shell_task_running && app.pending_confirm.is_none());
+        }
+    }
 
     #[test]
     fn parallel_limit_defaults_to_eight_and_caps_valid_values_at_thirty_two() {
@@ -552,7 +614,7 @@ mod tests {
             &app.session,
             Default::default(),
             app.file_edits.fork(),
-            app.profile.policy(),
+            app.profile,
         );
         // 零步任务无需发起模型请求，但仍经过真实的任务调度与回收流程。
         config.max_steps = 0;

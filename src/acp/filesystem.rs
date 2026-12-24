@@ -18,11 +18,12 @@ pub(super) fn host(client: &Client, id: &SessionId) -> FileHost {
     if !client.capabilities.fs.write_text_file {
         return host;
     }
-    let cx = client.cx.clone();
+    let client = client.clone();
     let id = id.clone();
-    host.with_writer(move |path, text| {
-        let request = WriteTextFileRequest::new(id.clone(), protocol_path(&path), text);
-        let cx = cx.clone();
+    host.with_writer(move |path, text, worker| {
+        let session = client.tool_session(&id, worker);
+        let request = WriteTextFileRequest::new(session, protocol_path(&path), text);
+        let cx = client.cx.clone();
         async move {
             // 取消时直接丢弃请求，由 SDK 发送取消通知。不能重试或在本机补写。
             let response =
@@ -44,17 +45,13 @@ fn reader(client: &Client, id: &SessionId) -> Option<TextFileReader> {
     if !client.capabilities.fs.read_text_file {
         return None;
     }
-    let cx = client.cx.clone();
+    let client = client.clone();
     let id = id.clone();
-    let expose_workers = client.capabilities.subagents.is_some();
-    let writer = client.capabilities.fs.write_text_file;
+    let editable = client.capabilities.fs.write_text_file;
     Some(TextFileReader::new(move |path, worker| {
-        let editable = writer && worker.is_none();
-        let session = worker
-            .filter(|_| expose_workers)
-            .map_or_else(|| id.clone(), |child| SessionId::new(child.to_string()));
+        let session = client.tool_session(&id, worker);
         let request = ReadTextFileRequest::new(session, protocol_path(&path));
-        let cx = cx.clone();
+        let cx = client.cx.clone();
         async move {
             let response =
                 tokio::time::timeout(FILE_REQUEST_TIMEOUT, cx.send_request(request).block_task())

@@ -373,14 +373,18 @@ fn delegated_tasks_inherit_the_session_even_when_the_graph_requests_another_mode
     assert_eq!(child["model"], "deepseek-v4-pro");
     assert_eq!(child["reasoning_effort"], "max");
     assert!(tool_schema(&child, "read").is_some());
-    assert!(tool_schema(&child, "write").is_none());
+    assert!(tool_schema(&child, "write").is_some());
     assert!(tool_schema(&child, "sub_agent").is_none());
     c.select(&id, "model", FLASH);
     c.select(&id, "thought_level", "low");
-    Client::reply_tool(stream, "read", json!({"path":"item.txt"}));
+    Client::reply_tool(stream, "write", json!({"path":"item.txt","content":"ok"}));
     let (stream, next) = c.accept();
     assert_eq!(next["model"], "deepseek-flash");
     assert_eq!(next["reasoning_effort"], "low");
+    assert_eq!(
+        fs::read_to_string(c.root.join("dag/item.txt")).unwrap(),
+        "ok"
+    );
     assert_eq!(
         next["messages"].as_array().unwrap().last().unwrap()["role"],
         "tool"
@@ -483,6 +487,39 @@ fn custom_kimi_model_uses_the_session_thinking_switch() {
     let body = c.ask_and_capture(&id);
     assert_eq!(body["model"], "custom-local");
     assert_eq!(body["thinking"]["type"], "enabled");
+}
+
+#[test]
+fn plan_revokes_a_workers_pending_edit_and_updates_its_next_request() {
+    let mut c = Client::new();
+    let id = c.agent_session("worker-mode");
+    c.prompt(3, &id, "delegate");
+    c.tool(
+        "spawn_agent",
+        json!({"description":"edit","prompt":"write file"}),
+    );
+    let (wait, worker, _) = c.wait_for_worker(&c.update("tool_call"));
+    Client::reply_tool(
+        worker,
+        "write",
+        json!({"path":"no.txt","content":"blocked"}),
+    );
+    let permission = c.recv();
+    assert_eq!(permission["method"], "session/request_permission");
+    c.select(&id, "mode", "plan");
+    c.send(json!({"jsonrpc":"2.0","id":permission["id"],
+        "result":{"outcome":{"outcome":"selected","optionId":"allow"}}}));
+    let (stream, next) = c.accept();
+    assert!(next["messages"].to_string().contains("计划模式"));
+    for name in ["write", "update", "shell", "web_search"] {
+        assert!(tool_schema(&next, name).is_none());
+    }
+    Client::reply(stream, "stopped");
+    c.update("agent_message_chunk");
+    c.status(&wait, "completed");
+    c.answer("done");
+    c.finished(3, "done");
+    assert!(!c.root.join("worker-mode/no.txt").exists());
 }
 
 #[test]

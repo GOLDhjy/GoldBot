@@ -4,7 +4,10 @@ use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 
-use super::Client;
+use super::{
+    Client,
+    activity::{child_message, launch, worker_request},
+};
 
 const COMMAND: &str = "echo '不应在本地运行' > accidental.txt";
 const TERMINAL: &str = "editor-transient-id";
@@ -293,6 +296,107 @@ fn rejected_commands_do_not_create_a_terminal() {
     c.permission(&call, "reject");
     c.status(&call, "failed");
     finish(&c, &id);
+}
+
+fn worker_permission(c: &mut Client, req: &Value, id: &str, decision: &str) {
+    assert_eq!(req["method"], "session/request_permission", "{req}");
+    assert_eq!(req["params"]["sessionId"], id);
+    assert_eq!(req["params"]["toolCall"]["rawInput"]["command"], COMMAND);
+    reply(
+        c,
+        req,
+        json!({"outcome":{"outcome":"selected","optionId":decision}}),
+    );
+}
+
+#[test]
+fn worker_without_subagent_support_uses_parent_permissions_and_never_replays_locally() {
+    let (mut c, id) = editor();
+    c.prompt(3, &id, "委派命令");
+    c.tool(
+        "spawn_agent",
+        json!({"description":"执行","prompt":"运行命令"}),
+    );
+    let (wait, worker, initial) = c.wait_for_worker(&c.update("tool_call"));
+    assert!(super::tool_schema(&initial, "shell").is_some());
+    Client::reply_tool(worker, "shell", json!({"command":COMMAND}));
+    let denied = c.recv();
+    worker_permission(&mut c, &denied, &id, "reject");
+    let messages = c.tool("shell", json!({"command":COMMAND}));
+    assert!(messages.to_string().contains("未获得用户授权"));
+    let approved = c.recv();
+    worker_permission(&mut c, &approved, &id, "allow");
+    let create = request(&c, &id, "terminal/create");
+    assert!(create["params"]["args"].to_string().contains(COMMAND));
+    // 客户端不展示子代理工具时无需关联终端，但仍由它负责执行和回收。
+    reply(&mut c, &create, json!({"terminalId":TERMINAL}));
+    let exit = request(&c, &id, "terminal/wait_for_exit");
+    fail(&mut c, &exit);
+    ack(&mut c, &id, "terminal/kill");
+    ack(&mut c, &id, "terminal/release");
+    let messages = c.answer("无法确认");
+    let result = messages.as_array().unwrap().last().unwrap();
+    assert!(
+        result["content"].as_str().unwrap().contains("编辑器"),
+        "{result}"
+    );
+    assert!(!messages.to_string().contains("private-editor-error"));
+    c.update("agent_message_chunk");
+    c.status(&wait, "completed");
+    finish(&c, &id);
+}
+
+#[test]
+fn worker_shell_uses_the_same_child_id_for_approval_and_terminal() {
+    let mut c = Client::new_with_capabilities(json!({"terminal":true, "subagents":{}}));
+    let id = c.agent_session("terminal");
+    let (child, wait, worker) = launch(&mut c, &id, 3);
+    Client::reply_tool(worker, "shell", json!({"command":COMMAND}));
+    let (call, approval) = worker_request(&c, &child, "shell");
+    let tool = &approval["params"]["toolCall"];
+    assert_eq!(tool["toolCallId"], call["toolCallId"]);
+    worker_permission(&mut c, &approval, &child, "allow");
+    let create = request(&c, &child, "terminal/create");
+    let exit = attach(&mut c, &child, &call, &create);
+    reply(&mut c, &exit, json!({"exitCode":0}));
+    let output = request(&c, &child, "terminal/output");
+    reply(
+        &mut c,
+        &output,
+        json!({"output":"worker-result","truncated":false}),
+    );
+    ack(&mut c, &child, "terminal/release");
+    let done = c.status(&call, "completed");
+    assert!(!done.to_string().contains("worker-result"));
+    assert!(c.answer("已执行").to_string().contains("worker-result"));
+    child_message(&c, &child, "已执行");
+    assert_eq!(c.update("subagent_update")["sessionId"], child);
+    c.status(&wait, "completed");
+    finish(&c, &id);
+    assert!(!c.history(&id).to_string().contains("worker-result"));
+}
+
+#[test]
+fn yolo_worker_cancellation_releases_the_editor_terminal_before_finishing() {
+    let mut c = Client::new_with_capabilities(json!({"terminal":true, "subagents":{}}));
+    let id = c.session("terminal");
+    let (child, wait, worker) = launch(&mut c, &id, 3);
+    Client::reply_tool(worker, "shell", json!({"command":COMMAND}));
+    let (call, create) = worker_request(&c, &child, "shell");
+    assert_eq!(create["method"], "terminal/create");
+    let exit = attach(&mut c, &child, &call, &create);
+    c.cancel(&id);
+    cancelled(&c, &exit);
+    ack(&mut c, &child, "terminal/kill");
+    ack(&mut c, &child, "terminal/release");
+    c.status(&call, "failed");
+    assert_eq!(
+        c.update("subagent_update")["state"]["stopReason"],
+        "cancelled"
+    );
+    c.status(&wait, "failed");
+    assert_eq!(c.result(3)["stopReason"], "cancelled");
+    assert!(!c.root.join("terminal/accidental.txt").exists());
 }
 
 #[test]

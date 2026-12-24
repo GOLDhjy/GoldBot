@@ -133,7 +133,7 @@ fn started_worker(c: &Client, id: &str, tool: &str) -> (String, TcpStream, TcpSt
     (child, parent, worker)
 }
 
-fn launch(c: &mut Client, id: &str, request: u64) -> (String, Value, TcpStream) {
+pub(super) fn launch(c: &mut Client, id: &str, request: u64) -> (String, Value, TcpStream) {
     c.prompt(request, id, "派发");
     let (child, parent, worker) = spawn_worker(c, id);
     Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
@@ -142,7 +142,20 @@ fn launch(c: &mut Client, id: &str, request: u64) -> (String, Value, TcpStream) 
     (child, wait, worker)
 }
 
-fn child_message(c: &Client, child: &str, text: &str) {
+// 宿主请求和活动通知可能按任意顺序送达，两者必须携带相同的子会话标识。
+pub(super) fn worker_request(c: &Client, child: &str, name: &str) -> (Value, Value) {
+    let mut pair = [c.recv(), c.recv()];
+    pair.sort_by_key(|m| m["method"] != "session/update");
+    let [event, req] = pair;
+    assert_eq!(event["params"]["sessionId"], child);
+    assert_eq!(req["params"]["sessionId"], child);
+    let call = &event["params"]["update"];
+    assert_eq!(call["sessionUpdate"], "tool_call");
+    assert_eq!(call["name"], name);
+    (call.clone(), req)
+}
+
+pub(super) fn child_message(c: &Client, child: &str, text: &str) {
     let msg = c.recv();
     assert_eq!(msg["params"]["sessionId"], child, "{msg}");
     let update = &msg["params"]["update"];

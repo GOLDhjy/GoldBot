@@ -1231,7 +1231,7 @@ fn acp_worker_identity_shares_project_rules_without_parent_history_or_extra_perm
     fs::create_dir_all(&templates).unwrap();
     fs::write(cwd.join("AGENTS.md"), "shared-project-rule").unwrap();
     fs::write(templates.join("audit.md"), "worker-only-template").unwrap();
-    let id = c.session("identity");
+    let id = c.session_with_mode("identity", Some("plan"));
     c.prompt(3, &id, "parent-only-question");
     c.answer("parent-only-answer");
     c.finished(3, "parent-only-answer");
@@ -1282,12 +1282,7 @@ fn acp_worker_identity_shares_project_rules_without_parent_history_or_extra_perm
     let retry = c.answer("只读检查完成");
     let denial = retry.as_array().unwrap().last().unwrap();
     assert_eq!(denial["role"], "tool");
-    assert!(
-        denial["content"]
-            .as_str()
-            .unwrap()
-            .contains("子代理只可读取")
-    );
+    assert!(denial["content"].as_str().unwrap().contains("计划模式"));
     assert!(!cwd.join("forbidden.txt").exists() && !c.root.join("forbidden.txt").exists());
     c.update("agent_message_chunk");
     c.status(&wait, "completed");
@@ -1401,9 +1396,9 @@ fn background_worker_retries_incomplete_and_invalid_calls_without_replaying_them
 }
 
 #[test]
-fn acp_background_agent_is_read_only_and_cancellation_clears_the_turn() {
+fn acp_plan_worker_is_read_only_and_cancellation_clears_the_turn() {
     let mut c = Client::new();
-    let id = c.session("background");
+    let id = c.session_with_mode("background", Some("plan"));
     c.prompt(3, &id, "delegate");
     c.tool(
         "spawn_agent",
@@ -1424,7 +1419,7 @@ fn acp_background_agent_is_read_only_and_cancellation_clears_the_turn() {
     // 即使模型伪造未声明的调用也必须拒绝，不能触发编辑器审批或实际写盘。
     Client::reply_tool(worker, "write", json!({"path":"bad.txt","content":"bad"}));
     let (pending, rejected) = c.accept();
-    assert!(rejected["messages"].to_string().contains("子代理只可读取"));
+    assert!(rejected["messages"].to_string().contains("计划模式"));
     assert!(!c.root.join("bad.txt").exists() && !c.root.join("background/bad.txt").exists());
 
     c.cancel(&id);

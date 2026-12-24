@@ -174,6 +174,17 @@ fn shell_choices_match_the_complete_command_and_never_override_plan_mode() {
     c.prompt(8, &id, "自动执行");
     shell(&mut c, rejected, None, false);
     shell(&mut c, other, None, true);
+    // 父会话记住的拒绝同样约束 Yolo 下的子代理。
+    c.tool(
+        "spawn_agent",
+        json!({"description":"执行命令","prompt":"检查授权范围"}),
+    );
+    let (wait, worker, _) = c.wait_for_worker(&c.update("tool_call"));
+    Client::reply_tool(worker, "shell", json!({"command":rejected}));
+    let messages = c.answer("已拒绝");
+    assert!(messages.to_string().contains("未获得用户授权"));
+    c.update("agent_message_chunk");
+    c.status(&wait, "completed");
     c.answer("完成");
     c.finished(8, "完成");
     assert!(!c.root.join("shell-choices/denied.txt").exists());

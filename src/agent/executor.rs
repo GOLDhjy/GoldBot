@@ -9,7 +9,7 @@ use crate::agent::dispatch::{self, Local, Observation, ReadBatch, ReadOutput, Sc
 use crate::agent::engine::{self, ModelRequest, Policy, Step};
 use crate::agent::provider::{Message, ThinkingDelta, Usage};
 use crate::agent::react::{reply_to_tool, skip_remaining_edits};
-use crate::agent::sub_agent::WorkerConfig;
+use crate::agent::sub_agent::{WorkerConfig, WorkerPermit};
 use crate::agent::verification;
 use crate::session::{ActivityState, HistoryEvent, TurnStatus};
 use crate::tools::safety::RiskLevel;
@@ -56,6 +56,20 @@ impl AgentState {
             Scope::Workspace
         } else {
             Scope::Main
+        }
+    }
+
+    pub(super) fn record_edit(&mut self, observed: &Observation) {
+        let Observation::Edited { target, .. } = observed else {
+            return;
+        };
+        // 未保存的新文件无法 canonicalize，沿用审批时已经解析的工作区路径。
+        if self.file_edits.editor_wrote(target) {
+            if let Ok(relative) = target.strip_prefix(&self.workspace) {
+                self.verification.record_paths(vec![relative.to_owned()]);
+            }
+        } else {
+            self.verification.record_file(&self.workspace, target);
         }
     }
 }
@@ -555,6 +569,20 @@ pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, rep
     if app.turn_cancel.is_cancelled() {
         return;
     }
+    if let Some(request) = app.subagents.pending_command.take() {
+        let result = match reply {
+            CommandReply::Run => Ok(WorkerPermit::Run {
+                terminal: None,
+                auto: false,
+            }),
+            CommandReply::Skip => Err(anyhow::anyhow!("用户拒绝执行命令")),
+            CommandReply::Revise(note) => {
+                Err(anyhow::anyhow!("用户拒绝执行命令，补充说明：{note}"))
+            }
+        };
+        let _ = request.reply.send((request.files, result));
+        return;
+    }
     let reason = match reply {
         CommandReply::Run => {
             let action = LlmAction::Shell {
@@ -851,21 +879,14 @@ fn finish_local(
             return (-1, reason);
         }
     };
+    app.record_edit(&observed);
     let display = match &observed {
         Observation::Text(_) => None,
         Observation::Edited {
-            target,
+            target: _,
             summary,
             diff,
         } => {
-            // 未保存的新文件无法 canonicalize，沿用审批时已经解析的工作区路径。
-            if app.file_edits.editor_wrote(target) {
-                if let Ok(relative) = target.strip_prefix(&app.workspace) {
-                    app.verification.record_paths(vec![relative.to_owned()]);
-                }
-            } else {
-                app.verification.record_file(&app.workspace, target);
-            }
             let mut display = format!("{summary}\nDiff {command}:\n");
             for line in diff.lines() {
                 display.push_str(&format!("  {line}\n"));
@@ -1462,7 +1483,7 @@ pub(crate) fn poll_subagents(app: &mut AgentState, out: &mut dyn EventSink) {
             &app.session,
             Arc::new(app.skills.clone()),
             app.file_edits.fork(),
-            app.profile.policy(),
+            app.profile,
         );
         config.additional_directories = app.additional_directories.clone();
         config.system_prompt_append = app.system_prompt_append.clone();
@@ -1486,6 +1507,36 @@ pub(crate) fn poll_subagents(app: &mut AgentState, out: &mut dyn EventSink) {
     }
     for text in notices {
         app.emit(out, AgentEvent::WorkerProgress(text));
+    }
+    // 子任务可能在等待用户确认期间超时。先关闭旧菜单，再在下一次轮询展示其他请求。
+    if app
+        .subagents
+        .pending_command
+        .as_ref()
+        .is_some_and(|request| request.expired())
+    {
+        app.subagents.pending_command = None;
+        app.pending_confirm = None;
+        app.emit(
+            out,
+            AgentEvent::Notice("子任务已结束，命令确认已失效。".into()),
+        );
+    } else if !app.profile.is_hosted()
+        && app.subagents.blocking()
+        && app.pending_confirm.is_none()
+        && let Some((_, request)) = app.subagents.manager.next_review()
+        && let LlmAction::Shell { command } = &request.action
+    {
+        let command = command.clone();
+        app.pending_confirm = Some(command.clone());
+        app.subagents.pending_command = Some(request);
+        app.emit(
+            out,
+            AgentEvent::NeedsConfirmation {
+                command,
+                reason: "子任务命令".into(),
+            },
+        );
     }
     if let Some(reply) = reply {
         if reply.automatic {

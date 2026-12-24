@@ -20,14 +20,17 @@ const CREATE_ERROR: &str = "无法确认编辑器终端是否已启动命令，�
 pub(super) fn host(
     client: &Client,
     id: &SessionId,
-    tool: &ToolCallId,
+    tool: &str,
+    worker: Option<uuid::Uuid>,
 ) -> Option<terminal::Terminal> {
     if !client.capabilities.terminal {
         return None;
     }
     let client = client.clone();
-    let id = id.clone();
-    let tool = tool.clone();
+    let id = client.tool_session(id, worker);
+    // 旧客户端不接收子代理工具详情，仍由其执行命令，但无需向父会话发送孤立的工具更新。
+    let tool = (worker.is_none() || client.capabilities.subagents.is_some())
+        .then(|| ToolCallId::new(tool.to_owned()));
     Some(Box::new(move |command| {
         // 与本地 shell 共用阻塞工作线程，等待期间不阻塞 ACP 的收发或其他会话。
         Handle::try_current()
@@ -119,7 +122,7 @@ impl Lease {
 async fn execute(
     client: Client,
     session: SessionId,
-    tool: ToolCallId,
+    tool: Option<ToolCallId>,
     command: Command,
 ) -> Result<(ShellExit, String)> {
     if command.cancel.is_cancelled() {
@@ -182,7 +185,7 @@ async fn execute(
     let wait = WaitForTerminalExitRequest::new(lease.session.clone(), lease.id.clone());
     let status = if command.cancel.is_cancelled() {
         Some(ShellExit::Canceled)
-    } else if lease.attach(&client, tool).is_err() {
+    } else if tool.is_some_and(|id| lease.attach(&client, id).is_err()) {
         None
     } else {
         tokio::select! {

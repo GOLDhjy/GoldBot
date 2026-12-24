@@ -2,7 +2,7 @@ use agent_client_protocol::{
     Result,
     v1::schema::{
         PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-        SessionUpdate, ToolCall, ToolCallId,
+        SessionUpdate, ToolCall,
     },
 };
 
@@ -13,7 +13,7 @@ use crate::{
     types::AgentEvent,
 };
 
-async fn request(turn: &Turn, call: ToolCall, scope: &Scope) -> Choice {
+async fn request(turn: &Turn, call: ToolCall, scope: &Scope, worker: Option<uuid::Uuid>) -> Choice {
     let label = match scope {
         Scope::Write(_) => "写入此文件",
         Scope::Update(_) => "按行修改此文件",
@@ -37,7 +37,8 @@ async fn request(turn: &Turn, call: ToolCall, scope: &Scope) -> Choice {
             PermissionOptionKind::RejectAlways,
         ),
     ];
-    let request = RequestPermissionRequest::new(turn.id.clone(), call.into(), options);
+    let session = turn.client.tool_session(&turn.id, worker);
+    let request = RequestPermissionRequest::new(session, call.into(), options);
     let response = turn.client.cx.send_request(request).block_task().await;
     if let Ok(RequestPermissionOutcome::Selected(s)) = response.map(|r| r.outcome) {
         match &*s.option_id.0 {
@@ -54,15 +55,24 @@ async fn request(turn: &Turn, call: ToolCall, scope: &Scope) -> Choice {
 impl Reviewer for Turn {
     type Error = agent_client_protocol::Error;
 
-    async fn choose(&mut self, event: HistoryEvent, scope: &Scope) -> Choice {
+    async fn choose(
+        &mut self,
+        event: HistoryEvent,
+        scope: &Scope,
+        worker: Option<uuid::Uuid>,
+    ) -> Choice {
         let Ok(SessionUpdate::ToolCall(call)) = history::update_for(event) else {
             return Choice::RejectOnce;
         };
-        request(self, call, scope).await
+        request(self, call, scope, worker).await
     }
 
-    fn terminal(&self, id: &str) -> Option<crate::tools::terminal::Terminal> {
-        super::terminal::host(&self.client, &self.id, &ToolCallId::new(id.to_owned()))
+    fn terminal(
+        &self,
+        id: &str,
+        worker: Option<uuid::Uuid>,
+    ) -> Option<crate::tools::terminal::Terminal> {
+        super::terminal::host(&self.client, &self.id, id, worker)
     }
 
     fn present_event(&mut self, event: AgentEvent) -> Result<()> {

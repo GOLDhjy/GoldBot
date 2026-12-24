@@ -1,7 +1,7 @@
 //! 各代理独立记录自己读取或写入的文件版本，共享单轮撤销记录。
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -23,7 +23,7 @@ pub(crate) enum BufferRead {
 
 type ReadFuture = Pin<Box<dyn Future<Output = Result<BufferRead>> + Send>>;
 type WriteFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
-type WriteFile = Arc<dyn Fn(PathBuf, String) -> WriteFuture + Send + Sync>;
+type WriteFile = Arc<dyn Fn(PathBuf, String, Option<uuid::Uuid>) -> WriteFuture + Send + Sync>;
 
 /// 读写能力独立协商，只在一次执行中持有宿主的请求通道。
 #[derive(Default, Clone)]
@@ -42,12 +42,14 @@ impl FileHost {
 
     pub(crate) fn with_writer<F>(
         mut self,
-        write: impl Fn(PathBuf, String) -> F + Send + Sync + 'static,
+        write: impl Fn(PathBuf, String, Option<uuid::Uuid>) -> F + Send + Sync + 'static,
     ) -> Self
     where
         F: Future<Output = Result<()>> + Send + 'static,
     {
-        self.writer = Some(Arc::new(move |path, text| Box::pin(write(path, text))));
+        self.writer = Some(Arc::new(move |path, text, worker| {
+            Box::pin(write(path, text, worker))
+        }));
         self
     }
 }
@@ -131,9 +133,15 @@ pub(crate) struct FileEdits {
     history: Arc<Mutex<Changes>>,
     host: FileHost,
     verified: Option<PathBuf>,
-    uncertain: HashSet<PathBuf>,
-    // 独立于读取缓存，避免后续 read 把外部改动当成本轮写入成功的版本。
-    editor_writes: HashMap<PathBuf, Arc<str>>,
+    worker: Option<uuid::Uuid>,
+    // 共享写入结果供主代理验证，各代理的读取版本和单次审批仍独立。
+    editor_writes: Arc<Mutex<HashMap<PathBuf, EditorWrite>>>,
+}
+
+enum EditorWrite {
+    Unknown,
+    Written(Arc<str>),
+    Changed,
 }
 
 /// 后台读取时保留与回执完全一致的版本，等宿主按调用顺序接收后才更新版本记录。
@@ -224,13 +232,13 @@ impl FileRead {
                 version,
                 text,
             } => {
-                files.uncertain.remove(&path);
+                files.observe_editor_version(&path, Some(&version.raw));
                 files.versions.insert(path, version);
                 Ok(text)
             }
             Self::Missing { path, error } => {
                 // 只有显式读取确认文件不存在后，才允许再次新建。
-                files.uncertain.remove(&path);
+                files.observe_editor_version(&path, None);
                 files.versions.remove(&path);
                 Err(error).context("无法读取 UTF-8 文件")
             }
@@ -243,7 +251,8 @@ impl FileEdits {
     pub(crate) fn fork(&self) -> Self {
         Self {
             history: Arc::clone(&self.history),
-            host: FileHost::new(self.reader()),
+            host: self.host.clone(),
+            editor_writes: self.editor_writes.clone(),
             ..Self::default()
         }
     }
@@ -253,7 +262,8 @@ impl FileEdits {
         self.host = host;
     }
 
-    pub(crate) fn scope_reader(&mut self, id: uuid::Uuid) {
+    pub(crate) fn scope_worker(&mut self, id: uuid::Uuid) {
+        self.worker = Some(id);
         if let Some(reader) = &mut self.host.reader {
             reader.worker = Some(id);
         }
@@ -264,17 +274,33 @@ impl FileEdits {
     }
 
     pub(crate) fn editor_wrote(&self, path: &Path) -> bool {
-        self.editor_writes.contains_key(path)
+        self.editor_writes().contains_key(path)
+    }
+
+    fn editor_writes(&self) -> MutexGuard<'_, HashMap<PathBuf, EditorWrite>> {
+        self.editor_writes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn observe_editor_version(&self, path: &Path, current: Option<&Arc<str>>) {
+        if let Some(state) = self.editor_writes().get_mut(path)
+            && !matches!(state, EditorWrite::Written(expected) if Some(&*expected) == current)
+        {
+            // 重新读取后可再次编辑，但不能把外部版本当成已确认的写入。
+            *state = EditorWrite::Changed;
+        }
     }
 
     /// 只有编辑器收到的最后版本确实落盘，磁盘上的检查结果才代表本次改动。
     pub(crate) fn has_unverified_editor_writes(&self, root: &Path) -> bool {
         // 请求失败也可能已经产生效果，不能仅检查获得成功回执的文件。
-        self.editor_writes.iter().any(|(path, expected)| {
+        self.editor_writes().iter().any(|(path, state)| {
             path.starts_with(root)
-                && (self.uncertain.contains(path)
-                    || self.versions.get(path).is_none_or(|v| v.raw != *expected)
-                    || !matches!(disk_version(path), Ok(Some(current)) if current == *expected))
+                && match state {
+                    EditorWrite::Written(expected) => {
+                        !matches!(disk_version(path), Ok(Some(current)) if current == *expected)
+                    }
+                    EditorWrite::Unknown | EditorWrite::Changed => true,
+                }
         })
     }
 
@@ -328,7 +354,7 @@ impl FileEdits {
 
     fn prepare_change(&self, path: &Path, edit: Edit<'_>) -> Result<(Change, Option<Arc<str>>)> {
         ensure!(
-            !self.uncertain.contains(path),
+            !matches!(self.editor_writes().get(path), Some(EditorWrite::Unknown)),
             "上次编辑器写入状态未知，请重新 read"
         );
         let before = self.versions.get(path);
@@ -386,10 +412,9 @@ impl FileEdits {
         // 编辑器自行维护撤销栈。旧的本地撤销也不能越过本次请求覆盖编辑器内容。
         self.changes()?.remove(&path);
         self.versions.remove(&path);
-        self.uncertain.insert(path.clone());
-        self.editor_writes
-            .insert(path.clone(), change.after.clone());
-        write(path.clone(), change.after.to_string()).await?;
+        self.editor_writes()
+            .insert(path.clone(), EditorWrite::Unknown);
+        write(path.clone(), change.after.to_string(), self.worker).await?;
 
         // 编辑器可能只更新了缓冲区，也可能已经保存。仅有写能力时必须能从磁盘确认写入。
         let current = disk_version(&path).context("无法确认编辑器写入状态，请重新 read")?;
@@ -410,7 +435,8 @@ impl FileEdits {
             ensure!(saved, "无法从磁盘确认编辑器写入结果，请先保存并重新 read");
             Origin::Disk
         };
-        self.uncertain.remove(&path);
+        self.editor_writes()
+            .insert(path.clone(), EditorWrite::Written(change.after.clone()));
         self.versions.insert(
             path,
             FileVersion {
@@ -425,7 +451,7 @@ impl FileEdits {
         ensure!(self.host.writer.is_none(), "文件修改必须由编辑器执行");
         let path = std::path::absolute(path)?;
         ensure!(
-            !self.uncertain.contains(&path),
+            !matches!(self.editor_writes().get(&path), Some(EditorWrite::Unknown)),
             "上次编辑器写入状态未知，请重新 read"
         );
         let version = self.versions.get(&path);
@@ -798,12 +824,17 @@ mod tests {
         let mut files = FileEdits::default();
         files.apply(&path, Edit::Write("first")).unwrap();
         files.apply(&local, Edit::Write("local")).unwrap();
-        files.set_host(FileHost::new(None).with_writer(|path, text| async move {
+        files.set_host(FileHost::new(None).with_writer(|path, text, _| async move {
             fs::write(path, text)?;
             Ok(())
         }));
-        // 未经复核，两个入口都不能写入。子代理不继承客户端写能力。
-        assert!(files.fork().host.writer.is_none());
+        // 子代理继承宿主写接口，不能跳过审批直接落盘。
+        let mut child = files.fork();
+        assert!(
+            child
+                .apply(&root.join("new.txt"), Edit::Write("bypass"))
+                .is_err()
+        );
         assert!(files.apply(&path, Edit::Write("bypass")).is_err());
         assert!(
             files
@@ -840,7 +871,7 @@ mod tests {
         let root = workspace().canonicalize().unwrap();
         let path = root.join("new.txt");
         let mut files = FileEdits::default();
-        files.set_host(FileHost::new(None).with_writer(|_, _| std::future::pending()));
+        files.set_host(FileHost::new(None).with_writer(|_, _, _| std::future::pending()));
         files.verify_buffer(&path).await.unwrap();
         let mut write = Box::pin(files.apply_approved(&path, Edit::Write("pending")));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -872,7 +903,9 @@ mod tests {
         protected.set_readonly(true);
         fs::set_permissions(&file, protected).unwrap();
         let mut files = FileEdits::default();
-        files.set_host(FileHost::new(None).with_writer(|_, _| async { panic!("不能发送写请求") }));
+        files.set_host(
+            FileHost::new(None).with_writer(|_, _, _| async { panic!("不能发送写请求") }),
+        );
         for path in [&file, &root] {
             FileRead::from_source(path, None, None, BufferRead::Editable("original".into()))
                 .unwrap()

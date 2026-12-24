@@ -4,7 +4,11 @@ use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 
-use super::{Client, function_call};
+use super::{
+    Client,
+    activity::{child_message, launch, worker_request},
+    function_call, tool_schema,
+};
 
 fn editor() -> (Client, String) {
     let mut c = Client::new_with_capabilities(json!({"fs":{"readTextFile":true}}));
@@ -361,6 +365,144 @@ fn a_single_worker_read_uses_the_same_editor_session() {
     c.status(&wait, "completed");
     c.answer("已完成");
     c.finished(3, "已完成");
+}
+
+#[test]
+fn worker_approval_previews_the_draft_and_rechecks_editor_and_disk_versions() {
+    let (mut c, id) = writable_editor(true);
+    let file = c.root.join("work/a.txt");
+    let draft = "甲\n草稿";
+    let updated = "甲\n新内容";
+    for (n, choice, buffer, disk, expected) in [
+        (3, "reject", draft, "磁盘原文", "未获得用户授权"),
+        (4, "allow", "并发编辑", "磁盘原文", "重新 read"),
+        (5, "allow", draft, "磁盘并发修改", "重新 read"),
+        (6, "allow", draft, "磁盘原文", "exit=0"),
+    ] {
+        fs::write(&file, "磁盘原文").unwrap();
+        c.prompt(n, &id, "请子代理编辑文件");
+        c.tool(
+            "spawn_agent",
+            json!({"description":"编辑","prompt":"修改 a.txt"}),
+        );
+        let (wait, worker, initial) = c.wait_for_worker(&c.update("tool_call"));
+        for name in ["write", "update"] {
+            assert!(tool_schema(&initial, name).is_some(), "{name}");
+        }
+        Client::reply_tool(worker, "read", json!({"path":"a.txt"}));
+        let read = request(&c, &id);
+        reply(&mut c, &read, draft);
+        let messages = c.tool(
+            "update",
+            json!({"path":"a.txt","line_start":2,"line_end":2,"new_string":"新内容"}),
+        );
+        assert!(messages.to_string().contains("草稿"));
+        let permission = c.recv();
+        assert_eq!(
+            permission["method"], "session/request_permission",
+            "{permission}"
+        );
+        assert_eq!(permission["params"]["sessionId"], id);
+        let diff = &permission["params"]["toolCall"]["content"][0];
+        assert_eq!(diff["oldText"], draft);
+        assert_eq!(diff["newText"], updated);
+        c.send(json!({"jsonrpc":"2.0","id":permission["id"],
+            "result":{"outcome":{"outcome":"selected","optionId":choice}}}));
+        if choice == "allow" {
+            let check = request(&c, &id);
+            fs::write(&file, disk).unwrap();
+            reply(&mut c, &check, buffer);
+            if expected == "exit=0" {
+                let write = write_request(&c, &id, updated);
+                acknowledge(&mut c, &write);
+            }
+        }
+        let messages = c.answer("已处理");
+        let result = messages.as_array().unwrap().last().unwrap();
+        assert!(
+            result["content"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+        c.update("agent_message_chunk");
+        c.status(&wait, "completed");
+        c.answer("已结束");
+        c.finished(n, "已结束");
+        assert_eq!(fs::read_to_string(&file).unwrap(), disk);
+    }
+}
+
+#[test]
+fn worker_write_does_not_advance_the_parents_read_version() {
+    let mut c =
+        Client::new_with_capabilities(json!({"fs":{"readTextFile":true,"writeTextFile":true}}));
+    let id = c.session("work");
+    c.prompt(3, &id, "检查同一文件的并发修改");
+    let (parent, read_request) = read(&c, &id);
+    reply(&mut c, &read_request, "a\nb");
+    c.status(&parent, "completed");
+    c.tool(
+        "spawn_agent",
+        json!({"description":"编辑","prompt":"修改 a.txt"}),
+    );
+    let (wait, worker, _) = c.wait_for_worker(&c.update("tool_call"));
+    Client::reply_tool(worker, "read", json!({"path":"a.txt"}));
+    let read_request = request(&c, &id);
+    reply(&mut c, &read_request, "a\nb");
+    c.tool("write", json!({"path":"a.txt","content":"child"}));
+    let check = request(&c, &id);
+    reply(&mut c, &check, "a\nb");
+    let write = write_request(&c, &id, "child");
+    acknowledge(&mut c, &write);
+    c.answer("已修改");
+    c.update("agent_message_chunk");
+    c.status(&wait, "completed");
+    let edit = start_update(&c);
+    let check = request(&c, &id);
+    reply(&mut c, &check, "child");
+    assert!(c.status(&edit, "failed").to_string().contains("重新 read"));
+    c.answer("需重新读取");
+    c.finished(3, "需重新读取");
+}
+
+#[test]
+fn yolo_worker_creates_through_the_editor_and_never_retries_unknown_writes_on_disk() {
+    let mut c = Client::new_with_capabilities(
+        json!({"subagents":{}, "fs":{"readTextFile":true,"writeTextFile":true}}),
+    );
+    let id = c.session("work");
+    for (n, status) in [(3, "failed"), (4, "completed")] {
+        if n == 4 {
+            let config = c.root.join("work/.goldbot");
+            fs::create_dir_all(&config).unwrap();
+            fs::write(config.join("verify.toml"), "commands = ['echo checked']").unwrap();
+        }
+        let (child, wait, worker) = launch(&mut c, &id, n);
+        Client::reply_tool(worker, "write", json!({"path":"a.txt","content":"新文件"}));
+        let (call, check) = worker_request(&c, &child, "write");
+        assert_eq!(check["method"], "fs/read_text_file");
+        fail(&mut c, &check, -32002, Value::Null);
+        let write = write_request(&c, &child, "新文件");
+        if status == "failed" {
+            fail(&mut c, &write, -32603, Value::Null);
+        } else {
+            acknowledge(&mut c, &write);
+        }
+        c.status(&call, status);
+        c.answer("已处理");
+        child_message(&c, &child, "已处理");
+        assert_eq!(c.update("subagent_update")["sessionId"], child);
+        c.status(&wait, "completed");
+        c.answer("已结束");
+        // 新文件只存在于编辑器，父会话不能在旧磁盘内容上报告验证通过。
+        let message = c.update("agent_message_chunk");
+        assert_eq!(
+            message.to_string().contains("请保存后重新验证"),
+            n == 4,
+            "{message}"
+        );
+        assert_eq!(c.result(n)["stopReason"], "end_turn");
+        assert!(!c.root.join("work/a.txt").exists());
+    }
 }
 
 #[test]

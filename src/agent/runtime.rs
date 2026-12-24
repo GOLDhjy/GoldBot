@@ -356,6 +356,8 @@ impl AgentRuntime {
             super::executor::resume_batch(app, out, ui, action, remaining).await?;
         } else if app.pending_confirm.is_some() {
             super::executor::review_verification(app, out, ui).await?;
+        } else if let Some((id, request)) = app.subagents.manager.next_review() {
+            app.review_worker(ui, id, *request).await;
         } else {
             return Ok(false);
         }
@@ -646,6 +648,7 @@ mod tests {
             &mut self,
             _: session::HistoryEvent,
             _: &crate::agent::approval::Scope,
+            _: Option<uuid::Uuid>,
         ) -> crate::agent::approval::Choice {
             crate::agent::approval::Choice::RejectOnce
         }

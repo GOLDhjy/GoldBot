@@ -3,14 +3,14 @@
 use std::{path::PathBuf, pin::pin, sync::Arc, time::Duration};
 
 use anyhow::{Result, bail, ensure};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
-use super::{Activity, SubAgentResult, SubAgentStatus, WorkerRequest};
+use super::{Activity, SubAgentResult, SubAgentStatus, WorkerPermit, WorkerRequest, WorkerReview};
 use crate::agent::{
     context,
     dispatch::{self, ReadBatch, Scope, Tool},
     engine::{self, ModelRequest, Policy, ReactEngine, Step},
-    profile::ExecutionPolicy,
+    profile::HostProfile,
     protocol,
     provider::Message,
     react::{
@@ -19,8 +19,11 @@ use crate::agent::{
     },
 };
 use crate::session::{Session, TurnCancel, WorkerEvent};
-use crate::tools::{AdditionalDirectories, file_edits::FileEdits, skills::Skill};
-use crate::types::{LlmAction, SessionSettings};
+use crate::tools::{
+    AdditionalDirectories, file_edits::FileEdits, safety::RiskLevel, skills::Skill,
+    terminal::Terminal,
+};
+use crate::types::{AssistMode, LlmAction, SessionSettings};
 
 const DEFAULT_SUBAGENT_TIMEOUT_SECS: u64 = 1_200;
 const DEFAULT_SUBAGENT_MAX_STEPS: usize = 100;
@@ -32,8 +35,8 @@ const SUMMARY_INSTRUCTION: &str = "\
 
 #[derive(Clone)]
 pub(crate) struct WorkerConfig {
-    file_edits: FileEdits,
-    policy: ExecutionPolicy,
+    pub(super) file_edits: FileEdits,
+    profile: HostProfile,
     workspace: PathBuf,
     pub additional_directories: AdditionalDirectories,
     pub system_prompt_append: String,
@@ -52,11 +55,11 @@ impl WorkerConfig {
         session: &Session,
         skills: Arc<Vec<Skill>>,
         file_edits: FileEdits,
-        policy: ExecutionPolicy,
+        profile: HostProfile,
     ) -> Self {
         Self {
             file_edits,
-            policy,
+            profile,
             workspace: session.cwd().to_owned(),
             additional_directories: AdditionalDirectories::default(),
             system_prompt_append: String::new(),
@@ -70,10 +73,6 @@ impl WorkerConfig {
         }
     }
 
-    pub(super) fn scope_reader(&mut self, id: uuid::Uuid) {
-        self.file_edits.scope_reader(id);
-    }
-
     fn initial_messages(&self, request: &mut WorkerRequest) -> Result<Vec<Message>> {
         let mut messages = std::mem::take(&mut request.job.context);
         // 恢复时保留原身份和对话，避免重复注入模板或技能。
@@ -81,7 +80,7 @@ impl WorkerConfig {
             let mode = self.session_settings.borrow().mode;
             let prompt = worker_prompt(
                 &self.workspace,
-                self.policy,
+                self.profile.policy(),
                 mode,
                 &self.skills,
                 &request.job.identity,
@@ -96,16 +95,6 @@ impl WorkerConfig {
         Ok(messages)
     }
 
-    fn prepare<'a>(&self, action: &'a LlmAction) -> Result<Tool<'a>> {
-        dispatch::prepare(
-            &self.workspace,
-            &self.additional_directories,
-            &self.session_settings.borrow(),
-            Scope::Worker(self.policy),
-            action,
-        )
-    }
-
     async fn read_batch(
         &mut self,
         request: &WorkerRequest,
@@ -116,7 +105,7 @@ impl WorkerConfig {
             workspace: self.workspace.clone(),
             additional_directories: self.additional_directories.clone(),
             settings: self.session_settings.clone(),
-            scope: Scope::Worker(self.policy),
+            scope: Scope::Worker(self.profile.policy()),
             cancel: request.cancel.clone(),
         };
         let id = request.id;
@@ -142,24 +131,96 @@ impl WorkerConfig {
         }
     }
 
-    /// 在阻塞线程中重新检查实时权限，只有实际获准执行的工具才计数。
+    /// 编辑器的副作用都需要经过主循环。终端只在命令需要确认时借用交互菜单。
+    async fn permit(
+        &mut self,
+        request: &WorkerRequest,
+        action: &LlmAction,
+        call: &str,
+    ) -> Result<WorkerPermit> {
+        let tool = self.prepare(action, false)?;
+        let name = tool.name();
+        let confirm = matches!(
+            tool,
+            Tool::Shell {
+                risk: RiskLevel::Confirm,
+                ..
+            }
+        );
+        let needs_review = if self.profile.is_hosted() {
+            action.is_file_edit() || matches!(tool, Tool::Shell { .. } | Tool::Web(_))
+        } else {
+            confirm && self.session_settings.borrow().mode != AssistMode::Yolo
+        };
+        let permit = if needs_review {
+            ensure!(
+                !self.profile.is_headless(),
+                "命令需要确认，未执行。请在交互模式中审核后重试。"
+            );
+            let (reply, rx) = oneshot::channel();
+            request.report(Activity::Review(Box::new(WorkerReview {
+                action: action.clone(),
+                call_id: call.to_owned(),
+                cancel: request.cancel.clone(),
+                files: std::mem::take(&mut self.file_edits),
+                reply,
+            })));
+            // 取消时主循环正在回收任务，不能继续等它发回审批。
+            let (files, result) = tokio::select! {
+                biased;
+                _ = request.cancel.cancelled() => bail!("子任务已取消"),
+                result = rx => result.map_err(|_| anyhow::anyhow!("审批已中止"))?,
+            };
+            self.file_edits = files;
+            result?
+        } else {
+            WorkerPermit::Run {
+                terminal: None,
+                auto: confirm,
+            }
+        };
+        request.report(Activity::Tool(name, activity_target(action)));
+        Ok(permit)
+    }
+
+    /// 审批期间和等待阻塞线程时用户都能切换模式，执行前再次核对。
+    fn prepare<'a>(&self, action: &'a LlmAction, auto: bool) -> Result<Tool<'a>> {
+        let settings = self.session_settings.borrow();
+        ensure!(
+            !auto || settings.mode == AssistMode::Yolo,
+            "已退出 Yolo 模式，自动批准已取消"
+        );
+        dispatch::prepare(
+            &self.workspace,
+            &self.additional_directories,
+            &settings,
+            Scope::Worker(self.profile.policy()),
+            action,
+        )
+    }
+
     fn local_tool(
         &mut self,
-        action: LlmAction,
+        action: &LlmAction,
         cancel: &TurnCancel,
-        report: impl Fn(&'static str),
+        terminal: Option<Terminal>,
+        auto: bool,
     ) -> Result<(i32, String)> {
         ensure!(!cancel.is_cancelled(), "子任务已取消");
-        let tool = self.prepare(&action)?;
-        report(tool.name());
-        match tool {
-            Tool::Local(local) => Ok(local.run(&mut self.file_edits, &self.skills)?.into_reply()),
-            Tool::Scan(scan) => Ok((0, scan.run(cancel)?)),
+        match self.prepare(action, auto)? {
+            Tool::Local(local) => {
+                ensure!(
+                    !self.profile.is_hosted() || !action.is_file_edit(),
+                    "文件修改必须由宿主审批"
+                );
+                Ok(local.run(&mut self.file_edits, &self.skills)?.into_reply())
+            }
             Tool::Shell { command, .. } => {
-                let result = dispatch::shell(&self.workspace, command, false, cancel, None, None)?;
+                let result =
+                    dispatch::shell(&self.workspace, command, false, cancel, None, terminal)?;
                 Ok((result.exit_code, result.output))
             }
-            Tool::Web(_) | Tool::MainOnly => bail!("不支持的本地工具"),
+            _ => bail!("不支持的子代理工具"),
         }
     }
 }
@@ -343,12 +404,12 @@ async fn run_loop(
         // 每轮继承当前会话的模型、推理级别和模式，节点模型覆盖由宿主策略独立控制。
         let settings = config.session_settings.borrow_and_update().clone();
         let mut backend = settings.backend;
-        if config.policy.allow_worker_model_override
+        if config.profile.policy().allow_worker_model_override
             && let Some(model) = &request.job.model
         {
             backend = backend.with_model(model);
         }
-        let read_only = config.policy.worker_read_only_in(settings.mode);
+        let read_only = settings.mode == AssistMode::Plan;
         sync_worker_access(&mut messages[0].content, read_only);
         // 剩余步数包含当前请求。最后一步留给汇报，即使上一步刚用完工具。
         let remaining = config.max_steps - engine.steps;
@@ -441,28 +502,26 @@ async fn run_loop(
                 return Ok(summary);
             }
             let call = request.tool_started(&action);
-            let result = match action {
-                action @ LlmAction::WebSearch { .. } => match config.prepare(&action) {
-                    Ok(Tool::Web(query)) => {
-                        request.report(Activity::Tool("web_search", None));
-                        tokio::select! {
+            let result = match config.permit(request, &action, &call).await {
+                Err(error) => Err(error),
+                Ok(WorkerPermit::Edited(result)) => Ok(result),
+                Ok(WorkerPermit::Run { auto, .. })
+                    if matches!(action, LlmAction::WebSearch { .. }) =>
+                {
+                    match config.prepare(&action, auto) {
+                        Ok(Tool::Web(query)) => tokio::select! {
+                            biased;
                             _ = request.cancel.cancelled() => return Err(SubAgentStatus::Cancelled),
                             result = dispatch::web(&config.http_client, query) => result.map(|body| (0, body)),
-                        }
+                        },
+                        Err(error) => Err(error),
+                        _ => unreachable!("网络搜索应由异步工具执行"),
                     }
-                    Err(error) => Err(error),
-                    _ => unreachable!("网络搜索应由异步工具执行"),
-                },
-                action => {
-                    let id = request.id;
-                    let events = request.events.clone();
+                }
+                Ok(WorkerPermit::Run { terminal, auto }) => {
                     let cancel = request.cancel.clone();
-                    // 同一子代理串行使用文件读版本，将所有权随工具交回，无需全局锁。
                     let (next, result) = tokio::task::spawn_blocking(move || {
-                        let target = activity_target(&action);
-                        let result = config.local_tool(action, &cancel, |name| {
-                            let _ = events.send((id, Activity::Tool(name, target.clone())));
-                        });
+                        let result = config.local_tool(&action, &cancel, terminal, auto);
                         (config, result)
                     })
                     .await
@@ -488,7 +547,6 @@ async fn run_loop(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
 
     use tokio::sync::mpsc;
 
@@ -496,7 +554,6 @@ mod tests {
     use crate::agent::provider::LlmBackend;
     use crate::agent::sub_agent::Mailbox;
     use crate::session::SessionManager;
-    use crate::types::AssistMode;
 
     fn config(mode: AssistMode) -> WorkerConfig {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -514,7 +571,7 @@ mod tests {
             &session,
             Arc::default(),
             FileEdits::default(),
-            ExecutionPolicy::LOCAL,
+            HostProfile::default(),
         )
     }
 
@@ -641,37 +698,31 @@ mod tests {
                     command: "diskpart".into(),
                 },
             ] {
-                assert!(worker.prepare(&action).is_err());
+                assert!(worker.prepare(&action, false).is_err());
             }
             let confirm = LlmAction::Shell {
                 command: "echo test > report.txt".into(),
             };
-            assert_eq!(worker.prepare(&confirm).is_ok(), mode == AssistMode::Yolo);
+            assert!(matches!(
+                worker.prepare(&confirm, false),
+                Ok(Tool::Shell {
+                    risk: RiskLevel::Confirm,
+                    ..
+                })
+            ));
         }
     }
 
-    #[test]
-    fn restricted_workers_report_only_permitted_tools() {
+    #[tokio::test]
+    async fn plan_and_headless_workers_cannot_bypass_approval() {
+        let (request, _) = request();
         for mode in [AssistMode::Off, AssistMode::Plan] {
             let mut config = config(mode);
-            if mode == AssistMode::Off {
-                config.policy = ExecutionPolicy::HOSTED;
-            }
-            let signal = TurnCancel::default();
-            let activity = Cell::new("");
-            let report = |name| activity.set(name);
+            config.profile = HostProfile::headless("");
             let shell = LlmAction::Shell {
-                command: "echo example".into(),
+                command: "echo test > report.txt".into(),
             };
-            assert!(config.local_tool(shell, &signal, report).is_err());
-            assert_eq!(activity.get(), "");
-            let read = LlmAction::ReadFile {
-                path: "Cargo.toml".into(),
-                offset: None,
-                limit: Some(1),
-            };
-            assert!(config.local_tool(read, &signal, report).is_ok());
-            assert_eq!(activity.get(), "read");
+            assert!(config.permit(&request, &shell, "test").await.is_err());
         }
     }
 }
