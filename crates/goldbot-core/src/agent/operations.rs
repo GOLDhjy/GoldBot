@@ -63,6 +63,21 @@ impl AgentState {
         Some((self.mcp_registry.startup_status(), warnings))
     }
 
+    /// 持久化信任项目级 MCP 配置并立即合并触发后台工具发现。
+    pub fn trust_and_load_project_mcp(
+        &mut self,
+        bundle: crate::tools::mcp::ProjectMcpBundle,
+    ) -> anyhow::Result<()> {
+        crate::tools::mcp::trust_project_mcp(
+            self.session.manager.data_dir(),
+            &bundle.workspace,
+            &bundle.fingerprint,
+        )?;
+        self.mcp_registry.merge_servers(bundle.servers);
+        self.discover_model_tools();
+        Ok(())
+    }
+
     pub fn can_interrupt(&self) -> bool {
         (self.compacting
             || (self.running

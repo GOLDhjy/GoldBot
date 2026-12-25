@@ -172,6 +172,7 @@ struct CoreInner {
     manager: SessionManager,
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
+    sessions: Mutex<Vec<tokio::sync::mpsc::WeakUnboundedSender<handle::SessionCommand>>>,
     _owned: Option<OwnedRuntime>,
 }
 
@@ -206,6 +207,7 @@ impl CoreEngine {
                 manager: SessionManager::new(config.data_dir),
                 http,
                 runtime: handle,
+                sessions: Mutex::new(Vec::new()),
                 _owned: Some(OwnedRuntime {
                     runtime: Mutex::new(Some(rt)),
                 }),
@@ -224,6 +226,7 @@ impl CoreEngine {
                 manager: SessionManager::new(config.data_dir),
                 http,
                 runtime,
+                sessions: Mutex::new(Vec::new()),
                 _owned: None,
             }),
         })
@@ -237,9 +240,18 @@ impl CoreEngine {
         ModelCatalog::current()
     }
 
-    /// 持久化并立即在进程内生效指定后端的 API Key（不使用 `unsafe set_var`）。
+    /// 持久化并立即在进程内生效指定后端的 API Key（不使用 `unsafe set_var`），并通知活动会话刷新内建 MCP 凭据。
     pub fn update_api_key(&self, key_name: &str, key_value: &str) -> Result<()> {
-        crate::agent::credentials::persist_api_key(self.data_dir(), key_name, key_value)
+        crate::agent::credentials::persist_api_key(self.data_dir(), key_name, key_value)?;
+        if let Ok(mut list) = self.inner.sessions.lock() {
+            list.retain(|weak| {
+                let Some(tx) = weak.upgrade() else {
+                    return false;
+                };
+                tx.send(handle::SessionCommand::RefreshCredentials).is_ok()
+            });
+        }
+        Ok(())
     }
 
     pub async fn list_sessions(
@@ -370,16 +382,21 @@ impl CoreEngine {
             let _ = state.sync_session_settings_inner(&mut sink, false);
         }
 
-        let (handle, snapshot, events) = handle::spawn_session_actor(handle::ActorConfig {
-            runtime,
-            state,
-            http,
-            bridges,
-            discover_local_mcp,
-            non_interactive,
-            pending_project_mcp,
-            startup_warnings,
-        });
+        let (handle, snapshot, events, weak_cmd) =
+            handle::spawn_session_actor(handle::ActorConfig {
+                runtime,
+                state,
+                http,
+                bridges,
+                discover_local_mcp,
+                non_interactive,
+                pending_project_mcp,
+                startup_warnings,
+            });
+        if let Ok(mut list) = self.inner.sessions.lock() {
+            list.retain(|weak| weak.strong_count() > 0);
+            list.push(weak_cmd);
+        }
         Ok(OpenedSession {
             handle,
             snapshot,

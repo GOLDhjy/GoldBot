@@ -424,18 +424,30 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
         }
         BuiltinCommand::Mcp => {
             let status = app.mcp_registry.startup_status();
+            let mut lines = Vec::new();
             if status.ok.is_empty() && status.failed.is_empty() {
-                screen.emit(&["  未配置任何 MCP 服务器。".to_string()]);
+                lines.push("  未配置任何已加载的 MCP 服务器。".to_string());
             } else {
-                let mut lines = vec!["  MCP 服务器：".to_string()];
+                lines.push("  MCP 服务器：".to_string());
                 for (server, tool_count) in &status.ok {
                     lines.push(format!("    ✓ {}  ({} 个工具)", server, tool_count));
                 }
                 for server in &status.failed {
                     lines.push(format!("    ✗ {}  (连接失败)", server));
                 }
-                screen.emit(&lines);
             }
+            if let Some(bundle) = &app.pending_project_mcp {
+                let names = bundle
+                    .servers
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "  待信任的项目 MCP：{names}（输入 /mcp trust 立即信任并加载）"
+                ));
+            }
+            screen.emit(&lines);
         }
         BuiltinCommand::Status => {
             let settings = app.session.settings();

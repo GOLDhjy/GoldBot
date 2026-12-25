@@ -83,7 +83,7 @@ pub(super) fn prepare<'a>(
                 .resolve(workspace, path)
                 .context("当前模式不能访问工作区外的路径")
         } else {
-            Ok(workspace.join(path))
+            crate::tools::resolve_unrestricted(workspace, path).context("目标路径无效或无法访问")
         }
     };
     Ok(match action {

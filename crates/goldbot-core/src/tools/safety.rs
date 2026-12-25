@@ -71,31 +71,33 @@ fn assess_command_depth(command: &str, depth: usize) -> (RiskLevel, String) {
             return (RiskLevel::Block, "已拦截：系统关键命令".into());
         }
 
-        if depth < MAX_NESTING_DEPTH
-            && let Some(nested) = extract_wrapped_command(&cmd, &tokens, cmd_index)
-        {
-            match nested {
-                WrappedCommand::Inline(sub) => {
-                    let (risk, reason) = assess_command_depth(&sub, depth + 1);
-                    match risk {
-                        RiskLevel::Block => return (RiskLevel::Block, reason),
-                        RiskLevel::Confirm => {
-                            should_confirm = true;
-                            if confirm_reason.is_none() {
-                                confirm_reason = Some(reason);
+        if depth < MAX_NESTING_DEPTH {
+            let wrapped = extract_wrapped_commands(&cmd, &tokens, cmd_index);
+            if !wrapped.is_empty() {
+                for nested in wrapped {
+                    match nested {
+                        WrappedCommand::Inline(sub) => {
+                            let (risk, reason) = assess_command_depth(&sub, depth + 1);
+                            match risk {
+                                RiskLevel::Block => return (RiskLevel::Block, reason),
+                                RiskLevel::Confirm => {
+                                    should_confirm = true;
+                                    if confirm_reason.is_none() {
+                                        confirm_reason = Some(reason);
+                                    }
+                                }
+                                RiskLevel::Safe => {}
                             }
                         }
-                        RiskLevel::Safe => {}
+                        WrappedCommand::Confirm(reason) => {
+                            should_confirm = true;
+                            if confirm_reason.is_none() {
+                                confirm_reason = Some(reason.into());
+                            }
+                        }
                     }
-                    continue;
                 }
-                WrappedCommand::Confirm(reason) => {
-                    should_confirm = true;
-                    if confirm_reason.is_none() {
-                        confirm_reason = Some(reason.into());
-                    }
-                    continue;
-                }
+                continue;
             }
         }
 
@@ -165,12 +167,9 @@ fn is_script_file_token(raw_token: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-fn extract_wrapped_command(
-    cmd: &str,
-    tokens: &[String],
-    cmd_index: usize,
-) -> Option<WrappedCommand> {
+fn extract_wrapped_commands(cmd: &str, tokens: &[String], cmd_index: usize) -> Vec<WrappedCommand> {
     let rest = &tokens[cmd_index + 1..];
+    let mut out = Vec::new();
     match cmd {
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => {
             let mut i = 0;
@@ -189,8 +188,10 @@ fn extract_wrapped_command(
                         && tok[1..].chars().all(|c| c.is_ascii_alphabetic())
                         && tok.contains('c'))
                 {
-                    let script = rest.get(i + 1)?;
-                    return Some(WrappedCommand::Inline(script.clone()));
+                    if let Some(script) = rest.get(i + 1) {
+                        out.push(WrappedCommand::Inline(script.clone()));
+                    }
+                    return out;
                 }
                 if tok == "-o" || tok == "+o" {
                     i += 2;
@@ -204,11 +205,10 @@ fn extract_wrapped_command(
                 break;
             }
             if has_script_file {
-                return Some(WrappedCommand::Confirm(
+                out.push(WrappedCommand::Confirm(
                     "需要确认：执行外部 Shell 脚本文件，无法静态审计",
                 ));
             }
-            None
         }
         "pwsh" | "powershell" => {
             let mut i = 0;
@@ -216,30 +216,43 @@ fn extract_wrapped_command(
             while i < rest.len() {
                 let lower = rest[i].to_ascii_lowercase();
                 if is_ps_param(&lower, "command", 1) {
-                    let body = rest.get(i + 1..)?.join(" ");
-                    return (!body.trim().is_empty()).then_some(WrappedCommand::Inline(body));
+                    if let Some(tail) = rest.get(i + 1..) {
+                        let body = tail.join(" ");
+                        if !body.trim().is_empty() {
+                            out.push(WrappedCommand::Inline(body));
+                        }
+                    }
+                    break;
                 }
                 if lower == "-ec"
                     || lower == "/ec"
                     || is_ps_param(&lower, "encodedcommand", 1)
                     || is_ps_param(&lower, "encodedarguments", 8)
                 {
-                    return Some(WrappedCommand::Confirm(
+                    out.push(WrappedCommand::Confirm(
                         "需要确认：编码后的 PowerShell 命令无法静态审计",
                     ));
+                    i += 2;
+                    continue;
                 }
                 if is_ps_param(&lower, "file", 1) {
-                    return Some(WrappedCommand::Confirm(
+                    out.push(WrappedCommand::Confirm(
                         "需要确认：执行 PowerShell 脚本文件，无法静态审计",
                     ));
+                    i += 2;
+                    continue;
                 }
                 if lower.starts_with('-') || lower.starts_with('/') {
-                    if is_ps_param(&lower, "executionpolicy", 2)
+                    if matches!(
+                        lower.as_str(),
+                        "-ep" | "/ep" | "-wd" | "/wd" | "-if" | "/if" | "-of" | "/of"
+                    ) || is_ps_param(&lower, "executionpolicy", 2)
                         || is_ps_param(&lower, "workingdirectory", 2)
-                        || is_ps_param(&lower, "windowstyle", 2)
+                        || is_ps_param(&lower, "windowstyle", 1)
                         || is_ps_param(&lower, "inputformat", 2)
                         || is_ps_param(&lower, "outputformat", 2)
                         || is_ps_param(&lower, "configurationname", 4)
+                        || is_ps_param(&lower, "custompipename", 4)
                     {
                         i += 2;
                     } else {
@@ -248,26 +261,23 @@ fn extract_wrapped_command(
                     continue;
                 }
                 has_script_file = true;
-                break;
+                i += 1;
             }
-            if has_script_file {
-                return Some(WrappedCommand::Confirm(
+            if has_script_file && out.is_empty() {
+                out.push(WrappedCommand::Confirm(
                     "需要确认：执行 PowerShell 脚本文件，无法静态审计",
                 ));
             }
-            None
         }
         "python" | "python3" | "py" | "node" | "deno" | "bun" | "ruby" | "php" | "lua" => {
             let safe_only = !rest.is_empty()
                 && rest
                     .iter()
                     .all(|t| matches!(t.as_str(), "-v" | "-V" | "--version" | "-h" | "--help"));
-            if rest.is_empty() || safe_only {
-                None
-            } else {
-                Some(WrappedCommand::Confirm(
+            if !rest.is_empty() && !safe_only {
+                out.push(WrappedCommand::Confirm(
                     "需要确认：脚本解释器会执行未审计的代码",
-                ))
+                ));
             }
         }
         "cmd" => {
@@ -275,16 +285,22 @@ fn extract_wrapped_command(
             while i < rest.len() {
                 let lower = rest[i].to_ascii_lowercase();
                 if matches!(lower.as_str(), "/c" | "/k") {
-                    let body = rest.get(i + 1..)?.join(" ");
-                    return (!body.trim().is_empty()).then_some(WrappedCommand::Inline(body));
+                    if let Some(tail) = rest.get(i + 1..) {
+                        let body = tail.join(" ");
+                        if !body.trim().is_empty() {
+                            out.push(WrappedCommand::Inline(body));
+                        }
+                    }
+                    break;
                 }
                 i += 1;
             }
-            None
         }
         "eval" => {
             let body = rest.join(" ");
-            (!body.trim().is_empty()).then_some(WrappedCommand::Inline(body))
+            if !body.trim().is_empty() {
+                out.push(WrappedCommand::Inline(body));
+            }
         }
         "xargs" => {
             let mut i = 0;
@@ -302,18 +318,20 @@ fn extract_wrapped_command(
                     continue;
                 }
                 let body = rest[i..].join(" ");
-                return Some(WrappedCommand::Inline(body));
+                out.push(WrappedCommand::Inline(body));
+                break;
             }
-            None
         }
         "find" => {
             let mut i = 0;
             while i < rest.len() {
                 let tok = &rest[i];
                 if tok == "-delete" {
-                    return Some(WrappedCommand::Confirm(
+                    out.push(WrappedCommand::Confirm(
                         "需要确认：find -delete 会删除匹配的文件",
                     ));
+                    i += 1;
+                    continue;
                 }
                 if matches!(tok.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
                     let start = i + 1;
@@ -322,15 +340,17 @@ fn extract_wrapped_command(
                         end += 1;
                     }
                     if end > start {
-                        return Some(WrappedCommand::Inline(rest[start..end].join(" ")));
+                        out.push(WrappedCommand::Inline(rest[start..end].join(" ")));
                     }
+                    i = (end + 1).min(rest.len());
+                    continue;
                 }
                 i += 1;
             }
-            None
         }
-        _ => None,
+        _ => {}
     }
+    out
 }
 
 fn is_confirm_command(cmd: &str, tokens: &[String], cmd_index: usize) -> bool {
@@ -1179,6 +1199,26 @@ mod tests {
             RiskLevel::Confirm
         );
         assert_eq!(assess_command("pwsh -comm 'format C:'").0, RiskLevel::Block);
+        assert_eq!(
+            assess_command("pwsh -ep Bypass -c 'format C:'").0,
+            RiskLevel::Block
+        );
+        assert_eq!(
+            assess_command("pwsh -w Hidden -c 'sudo id'").0,
+            RiskLevel::Block
+        );
+        assert_eq!(
+            assess_command(r"find . -exec echo {} \; -exec sudo rm -rf / \;").0,
+            RiskLevel::Block
+        );
+        assert_eq!(
+            assess_command("find . -exec echo {} + -exec sudo rm -rf / +").0,
+            RiskLevel::Block
+        );
+        assert_eq!(
+            assess_command(r"find . -exec echo {} \; -delete").0,
+            RiskLevel::Confirm
+        );
         assert_eq!(assess_command("python x.py").0, RiskLevel::Confirm);
         assert_eq!(
             assess_command("python3 -c 'import os'").0,

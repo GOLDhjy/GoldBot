@@ -157,11 +157,11 @@ pub struct SessionSnapshot {
 }
 
 /// 推送给宿主的统一核心事件流，不含终端渲染状态或协议特定字段。
+/// 助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共用同一结构。
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
     TurnStarted,
     TurnFinished { status: TurnStatus },
-    TextDelta(String),
     ThoughtSummary(String),
     HistoryAppended(HistoryItem),
     ShellOutput { id: String, text: String },

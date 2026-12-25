@@ -53,6 +53,8 @@ pub(crate) struct App {
     /// Session IDs shown in the /Session picker (None = picker not active).
     pub pending_session_list: Option<Vec<String>>,
     pub pending_session_delete: bool,
+    /// 项目仓库内尚未信任的 MCP 配置集合，用户可执行 `/mcp trust` 单独授权。
+    pub pending_project_mcp: Option<tools::mcp::ProjectMcpBundle>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,8 +152,7 @@ impl App {
         let _ = std::fs::create_dir_all(&dir);
         let cwd = session::workspace(&dir).unwrap();
         let manager = SessionManager::new(dir.join("data"));
-        let (app, _) = Self::terminal(cwd, manager, false, false).unwrap();
-        app
+        Self::terminal(cwd, manager, false, false).unwrap()
     }
 
     fn terminal(
@@ -159,7 +160,7 @@ impl App {
         manager: SessionManager,
         headless: bool,
         auto_trust_project_mcp: bool,
-    ) -> session::Result<(Self, Option<tools::mcp::ProjectMcpBundle>)> {
+    ) -> session::Result<Self> {
         let settings = SessionSettings::defaults();
         let (mut mcp_registry, pending_project_mcp, mcp_warnings) =
             goldbot_core::tools::mcp::McpRegistry::for_workspace(
@@ -172,10 +173,9 @@ impl App {
             eprintln!("[mcp] {warning}");
         }
         let session = manager.draft(workspace, settings)?;
-        Ok((
-            Self::for_session(session, terminal_profile(headless), mcp_registry)?,
-            pending_project_mcp,
-        ))
+        let mut app = Self::for_session(session, terminal_profile(headless), mcp_registry)?;
+        app.pending_project_mcp = pending_project_mcp;
+        Ok(app)
     }
 
     fn for_session(
@@ -199,6 +199,7 @@ impl App {
             model_picker: ModelPickerState::default(),
             pending_session_list: None,
             pending_session_delete: false,
+            pending_project_mcp: None,
         })
     }
 }
@@ -284,7 +285,7 @@ async fn main() -> anyhow::Result<()> {
     let workspace = terminal_workspace()?;
     let manager = SessionManager::default();
     std::env::set_current_dir(&workspace)?;
-    let (mut app, pending_project_mcp) = App::terminal(workspace, manager, headless, options.yes)?;
+    let mut app = App::terminal(workspace, manager, headless, options.yes)?;
     if let Some(id) = &options.session {
         ui::session::open(&mut app, id)?;
     }
@@ -322,7 +323,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Start MCP discovery in background; results arrive via channel in run_loop.
-    if let Some(bundle) = pending_project_mcp {
+    if let Some(bundle) = &app.pending_project_mcp {
         let names = bundle
             .servers
             .keys()
@@ -332,7 +333,7 @@ async fn main() -> anyhow::Result<()> {
         screen.emit(&[format!(
             "  {}",
             crossterm::style::Stylize::dark_yellow(format!(
-                "已跳过未信任的项目 MCP 配置（{names}）。如需启动，请确认仓库配置可信后使用 -y 启动。"
+                "已跳过未信任的项目 MCP 配置（{names}）。输入 /mcp trust 可信任并立即加载（无需开启 Yolo）。"
             ))
         )]);
     }
@@ -424,8 +425,9 @@ async fn run_loop(
         runtime.advance(&mut app.core, screen, &http_client).await;
 
         // 同步运行状态，每 400ms 推进一次 spinner 帧，避免频繁刷屏闪烁
-        screen.is_running = app.running;
-        if app.running && last_spinner_refresh.elapsed() >= Duration::from_millis(400) {
+        let busy = app.running || app.compacting;
+        screen.is_running = busy;
+        if busy && last_spinner_refresh.elapsed() >= Duration::from_millis(400) {
             screen.spinner_tick = screen.spinner_tick.wrapping_add(1);
             if app.llm_calling {
                 refresh_llm_status(&mut app.core, screen);

@@ -98,7 +98,7 @@ GoldBot/
 
 - **`CoreEvent`**：
   - 生命周期：`TurnStarted`、`TurnFinished { status }`、`Failed(String)`
-  - 实时流式：`TextDelta`、`ThoughtSummary`、`ShellOutput`、`WorkerProgress`
+  - 实时流式：`ThoughtSummary`、`ShellOutput`、`WorkerProgress`（助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共享同一模型）
   - 可回放领域事件：`HistoryAppended(HistoryItem)`
   - 交互请求：`ApprovalRequested`、`ApprovalCancelled`、`QuestionRequested`、`QuestionCancelled`、`McpConsentRequested`
   - 状态同步：`ContextUsage`、`SettingsChanged`、`TitleChanged`、`QueueChanged`、`QueuedMessagesReturned`、`McpStatusChanged`、`Notice`
@@ -107,6 +107,6 @@ GoldBot/
 ### 4.5 GPUI (`goldesk`) 接入约定
 
 - 全局初始化一次 `CoreEngine::start(...)` 并注册为 `gpui::Global`。
-- 每个会话标签页在 `cx.spawn` 中消费 `events.recv().await` 并用 `try_recv()` 批量合并同帧高频 `TextDelta` 后调用 `cx.notify()`。
+- 每个会话标签页在 `cx.spawn` 中消费 `events.recv().await` 并用 `try_recv()` 批量合并同帧高频 `HistoryAppended(HistoryItem::AssistantText { .. })` 后调用 `cx.notify()`。
 - 审批卡片、提问表单与项目 MCP 信任卡片均以非阻塞状态渲染，用户点击后调用 `handle.respond_*`。
 - 标签页关闭前建议调用 `handle.close().await`；即便意外丢弃句柄或接收端，核心仍会兜底取消并释放 `.lock`。

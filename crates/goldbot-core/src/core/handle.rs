@@ -62,13 +62,14 @@ impl EventReceiver {
     }
 }
 
-enum SessionCommand {
+pub(super) enum SessionCommand {
     SubmitTurn {
         input: TurnInput,
         cancel_rx: watch::Receiver<()>,
         ack: oneshot::Sender<session::Result<()>>,
     },
     SyncSettings,
+    RefreshCredentials,
     SetUseMemory {
         enabled: bool,
     },
@@ -76,6 +77,7 @@ enum SessionCommand {
         servers: std::collections::BTreeMap<String, ServerSpec>,
     },
     Compact {
+        cancel_rx: watch::Receiver<()>,
         reply: oneshot::Sender<session::Result<Option<(String, usize)>>>,
     },
     ClearContext {
@@ -327,7 +329,8 @@ impl SessionHandle {
     }
 
     /// 响应 `CoreEvent::McpConsentRequested`，确认是否信任并启动项目仓库内的 MCP 服务。
-    pub fn respond_mcp_consent(
+    /// 若 `remember` 为真，会先完成信任指纹落盘再通知 Actor 合并发现，避免立即重开会话读不到信任记录。
+    pub async fn respond_mcp_consent(
         &self,
         id: McpConsentId,
         approved: bool,
@@ -347,9 +350,12 @@ impl SessionHandle {
             let data_dir = self.control.session.manager.data_dir().to_path_buf();
             let workspace = bundle.workspace.clone();
             let fingerprint = bundle.fingerprint.clone();
-            self.control.runtime.spawn_blocking(move || {
-                let _ = trust_project_mcp(&data_dir, &workspace, &fingerprint);
-            });
+            self.control
+                .runtime
+                .spawn_blocking(move || trust_project_mcp(&data_dir, &workspace, &fingerprint))
+                .await
+                .map_err(super::map_join_error)?
+                .map_err(|_| SessionError::Storage)?;
         }
         self.cmd_tx
             .send(SessionCommand::MergeProjectMcp {
@@ -463,14 +469,38 @@ impl SessionHandle {
     }
 
     pub async fn compact(&self) -> session::Result<Option<(String, usize)>> {
-        if self.control.is_running() {
-            return Err(SessionError::Busy);
+        if self.control.closed.load(Ordering::Acquire) {
+            return Err(SessionError::NotFound);
         }
+        let cancel_rx = {
+            let mut state = self.control.run.lock().map_err(|_| SessionError::Storage)?;
+            if state.running {
+                return Err(SessionError::Busy);
+            }
+            let (cancel_tx, cancel_rx) = watch::channel(());
+            state.running = true;
+            state.cancel = Some(cancel_tx);
+            cancel_rx
+        };
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(SessionCommand::Compact { reply: tx })
-            .map_err(|_| SessionError::NotFound)?;
-        rx.await.map_err(|_| SessionError::NotFound)?
+        if self
+            .cmd_tx
+            .send(SessionCommand::Compact {
+                cancel_rx,
+                reply: tx,
+            })
+            .is_err()
+        {
+            self.reset_run_state();
+            return Err(SessionError::NotFound);
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                self.reset_run_state();
+                Err(SessionError::NotFound)
+            }
+        }
     }
 
     pub async fn clear_context(&self) -> session::Result<()> {
@@ -537,7 +567,12 @@ pub(super) struct ActorConfig {
 
 pub(super) fn spawn_session_actor(
     config: ActorConfig,
-) -> (SessionHandle, SessionSnapshot, EventReceiver) {
+) -> (
+    SessionHandle,
+    SessionSnapshot,
+    EventReceiver,
+    mpsc::WeakUnboundedSender<SessionCommand>,
+) {
     let ActorConfig {
         runtime,
         state,
@@ -631,6 +666,7 @@ pub(super) fn spawn_session_actor(
     };
     runtime.spawn(actor.run());
 
+    let weak_cmd = cmd_tx.downgrade();
     let lifetime = Arc::new(HandleLifetime {
         control: Arc::clone(&control),
     });
@@ -642,6 +678,7 @@ pub(super) fn spawn_session_actor(
         },
         snapshot,
         EventReceiver::new(events_rx),
+        weak_cmd,
     )
 }
 
@@ -689,6 +726,24 @@ impl SessionActor {
             SessionCommand::SyncSettings => {
                 self.sync_settings_from_session();
             }
+            SessionCommand::RefreshCredentials => {
+                if self.state.profile.policy().uses_local_mcp() {
+                    let prev: McpStatusSummary = self.state.mcp_registry.startup_status().into();
+                    let needs_discovery = self.state.prepare_model_tools_refresh();
+                    if needs_discovery {
+                        self.spawn_mcp_discovery();
+                    } else {
+                        let next: McpStatusSummary =
+                            self.state.mcp_registry.startup_status().into();
+                        if next != prev {
+                            self.control
+                                .update_snapshot(|s| s.mcp_status = next.clone());
+                            self.control.emit(CoreEvent::McpStatusChanged(next));
+                        }
+                    }
+                    self.sync_snapshot();
+                }
+            }
             SessionCommand::SetUseMemory { enabled } => {
                 self.state.set_use_memory(enabled);
                 self.control.update_snapshot(|s| s.use_memory = enabled);
@@ -697,10 +752,37 @@ impl SessionActor {
                 self.state.mcp_registry.merge_servers(servers);
                 self.spawn_mcp_discovery();
             }
-            SessionCommand::Compact { reply } => {
+            SessionCommand::Compact {
+                mut cancel_rx,
+                reply,
+            } => {
                 self.sync_settings_from_session();
+                self.control.update_snapshot(|s| s.running = true);
+                let events_tx = self.control.events_tx.clone();
                 let mut sink = ActorSink::new(&self.control, false);
-                let res = self.state.compact(&mut sink).await;
+                let cancelled = async move {
+                    if cancel_rx.has_changed().unwrap_or(false) || events_tx.is_closed() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = cancel_rx.changed() => {}
+                        _ = events_tx.closed() => {}
+                    }
+                };
+                let res = tokio::select! {
+                    biased;
+                    _ = cancelled => Ok(None),
+                    res = self.state.compact(&mut sink) => res,
+                };
+                {
+                    let mut state = self
+                        .control
+                        .run
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.running = false;
+                    state.cancel = None;
+                }
                 self.sync_snapshot();
                 let _ = reply.send(res);
             }
@@ -774,10 +856,18 @@ impl SessionActor {
     }
 
     fn sync_settings_from_session(&mut self) {
+        let prev_mcp: McpStatusSummary = self.state.mcp_registry.startup_status().into();
         let mut sink = ActorSink::new(&self.control, true);
         let needs_discovery = self.state.sync_session_settings_inner(&mut sink, false);
         if needs_discovery {
             self.spawn_mcp_discovery();
+        } else {
+            let next_mcp: McpStatusSummary = self.state.mcp_registry.startup_status().into();
+            if next_mcp != prev_mcp {
+                self.control
+                    .update_snapshot(|s| s.mcp_status = next_mcp.clone());
+                self.control.emit(CoreEvent::McpStatusChanged(next_mcp));
+            }
         }
         self.sync_snapshot();
     }
@@ -952,6 +1042,7 @@ impl SessionActor {
             )
         };
         let use_memory = self.control.use_memory.load(Ordering::Acquire);
+        let mcp_status: McpStatusSummary = self.state.mcp_registry.startup_status().into();
         self.control.update_snapshot(|s| {
             if let Some(title) = info.and_then(|i| i.title) {
                 s.title = Some(title);
@@ -962,6 +1053,7 @@ impl SessionActor {
             s.use_memory = use_memory;
             s.pending_question = self.state.pending_question.clone();
             s.queued_messages = queued_messages;
+            s.mcp_status = mcp_status;
         });
     }
 }
@@ -1160,7 +1252,6 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
         AgentEvent::History(item) => {
             control.emit(CoreEvent::HistoryAppended(HistoryItem::from_event(&item)))
         }
-        AgentEvent::TextDelta(text) => control.emit(CoreEvent::TextDelta(text)),
         AgentEvent::ThoughtSummary(text) => control.emit(CoreEvent::ThoughtSummary(text)),
         AgentEvent::ShellOutput { id, text } => control.emit(CoreEvent::ShellOutput { id, text }),
         AgentEvent::WorkerProgress(text) => control.emit(CoreEvent::WorkerProgress(text)),

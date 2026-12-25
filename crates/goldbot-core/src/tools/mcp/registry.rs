@@ -139,7 +139,12 @@ impl McpRegistry {
         {
             let mut registry = Self::default();
             match parse_server_entries(&v) {
-                Ok(entries) => Self::populate_from_entries(&mut registry, entries, &mut warnings),
+                Ok(entries) => Self::populate_from_entries(
+                    &mut registry,
+                    entries,
+                    Some(workspace),
+                    &mut warnings,
+                ),
                 Err(e) => warnings.push(format!(
                     "MCP config is invalid: {e}. MCP tools are disabled."
                 )),
@@ -155,9 +160,12 @@ impl McpRegistry {
                     Ok(text) if !text.trim().is_empty() => {
                         let mut registry = Self::default();
                         match parse_server_entries(&text) {
-                            Ok(entries) => {
-                                Self::populate_from_entries(&mut registry, entries, &mut warnings)
-                            }
+                            Ok(entries) => Self::populate_from_entries(
+                                &mut registry,
+                                entries,
+                                Some(workspace),
+                                &mut warnings,
+                            ),
                             Err(e) => warnings.push(format!(
                                 "MCP config `{}` is invalid: {e}. MCP tools are disabled.",
                                 p.display()
@@ -210,7 +218,12 @@ impl McpRegistry {
 
         let mut project_registry = Self::default();
         if !project_entries.is_empty() {
-            Self::populate_from_entries(&mut project_registry, project_entries, &mut warnings);
+            Self::populate_from_entries(
+                &mut project_registry,
+                project_entries,
+                Some(workspace),
+                &mut warnings,
+            );
         }
 
         // 2. 全局配置（用户主目录下）。
@@ -256,7 +269,12 @@ impl McpRegistry {
 
         let mut registry = Self::default();
         if !global_entries.is_empty() {
-            Self::populate_from_entries(&mut registry, global_entries, &mut warnings);
+            Self::populate_from_entries(
+                &mut registry,
+                global_entries,
+                Some(workspace),
+                &mut warnings,
+            );
         }
 
         let pending_project = if project_registry.servers.is_empty() {
@@ -291,6 +309,7 @@ impl McpRegistry {
     fn populate_from_entries(
         registry: &mut Self,
         entries: BTreeMap<String, RawServerEntry>,
+        default_cwd: Option<&Path>,
         warnings: &mut Vec<String>,
     ) {
         for (server_name, entry) in entries {
@@ -337,13 +356,21 @@ impl McpRegistry {
                         env.entry(k.clone()).or_insert_with(|| v.clone());
                     }
 
+                    let cwd = match cfg.cwd.map(PathBuf::from) {
+                        Some(path) if path.is_absolute() => Some(path),
+                        Some(relative) => {
+                            Some(default_cwd.map_or(relative.clone(), |base| base.join(&relative)))
+                        }
+                        None => default_cwd.map(Path::to_path_buf),
+                    };
+
                     registry.servers.insert(
                         server_name,
                         ServerSpec::Local(LocalServerSpec {
                             command,
                             args,
                             env,
-                            cwd: cfg.cwd.map(PathBuf::from),
+                            cwd,
                             transport: cfg.transport.clone(),
                         }),
                     );

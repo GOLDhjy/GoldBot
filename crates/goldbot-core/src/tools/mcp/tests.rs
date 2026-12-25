@@ -220,17 +220,28 @@ fn workspace_project_mcp_requires_consent_and_invalidates_on_change() {
     let cfg = work.join("mcp.json");
     std::fs::write(
         &cfg,
-        r#"{"repo_tool":{"type":"local","command":"echo","args":["hi"]}}"#,
+        r#"{
+            "repo_tool":{"type":"local","command":"echo","args":["hi"]},
+            "sub_tool":{"type":"local","command":"echo","args":["sub"],"cwd":"./subdir"}
+        }"#,
     )
     .unwrap();
 
-    // 未信任时不得直接加载进 registry.servers，应返回待确认 bundle。
+    // 未信任时不得直接加载进 registry.servers，应返回待确认 bundle，且 cwd 相对会话工作区解析。
     let (registry, pending, warnings) = McpRegistry::for_workspace(&work, &data, false);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!registry.servers.contains_key("repo_tool"));
     let bundle = pending.expect("应返回待确认的项目 MCP 集合");
     assert!(bundle.servers.contains_key("repo_tool"));
     assert_eq!(bundle.config_paths, vec![cfg.clone()]);
+    match &bundle.servers["repo_tool"] {
+        ServerSpec::Local(spec) => assert_eq!(spec.cwd.as_deref(), Some(work.as_path())),
+        _ => panic!("expected local server"),
+    }
+    match &bundle.servers["sub_tool"] {
+        ServerSpec::Local(spec) => assert_eq!(spec.cwd, Some(work.join("./subdir"))),
+        _ => panic!("expected local server"),
+    }
 
     // 持久化信任后，同版本配置自动生效。
     super::trust_project_mcp(&data, &work, &bundle.fingerprint).unwrap();

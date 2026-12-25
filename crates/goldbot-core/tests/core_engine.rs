@@ -653,7 +653,42 @@ fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
         opened
             .handle
             .respond_mcp_consent(consent_id, false, false)
+            .await
             .unwrap();
         opened.handle.close().await.unwrap();
+
+        // 再次打开并选择批准且记住，应同步落盘信任清单；第三次打开不再弹出确认。
+        let mut policy2 = SessionPolicy::desktop_local();
+        policy2.mcp = McpPolicy::Local;
+        let mut opened2 = engine
+            .create_session(OpenSessionRequest::desktop(env.cwd.clone()).with_policy(policy2))
+            .await
+            .unwrap();
+        let consent_id2 = loop {
+            if let CoreEvent::McpConsentRequested(req) = next_event(&mut opened2.events).await {
+                break req.id;
+            }
+        };
+        opened2
+            .handle
+            .respond_mcp_consent(consent_id2, true, true)
+            .await
+            .unwrap();
+        opened2.handle.close().await.unwrap();
+
+        let mut policy3 = SessionPolicy::desktop_local();
+        policy3.mcp = McpPolicy::Local;
+        let mut opened3 = engine
+            .create_session(OpenSessionRequest::desktop(env.cwd.clone()).with_policy(policy3))
+            .await
+            .unwrap();
+        // 已信任的同版本项目 MCP 不应再次弹出 McpConsentRequested。
+        while let Ok(ev) = opened3.events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::McpConsentRequested(_)),
+                "已记住信任的项目 MCP 不应重复弹窗"
+            );
+        }
+        opened3.handle.close().await.unwrap();
     });
 }

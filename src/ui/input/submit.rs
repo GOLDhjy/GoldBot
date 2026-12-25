@@ -99,6 +99,31 @@ fn try_submit_user_input(app: &mut App, screen: &mut Screen) -> session::Result<
     if events.is_empty() {
         return Ok(());
     }
+    if let [HistoryEvent::User { text }] = events.as_slice()
+        && !app.answering_question
+        && text.trim().eq_ignore_ascii_case("/mcp trust")
+    {
+        app.interjection_mode = false;
+        screen.status.clear();
+        cancel_at_file_mode(app, screen);
+        clear_input_buffer(app, screen);
+        if let Some(bundle) = app.pending_project_mcp.take() {
+            let names = bundle
+                .servers
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            match app.core.trust_and_load_project_mcp(bundle) {
+                Ok(()) => screen.emit(&[format!("  已信任并开始后台加载项目 MCP（{names}）。")]),
+                Err(error) => screen.emit(&[format!("  信任项目 MCP 失败，{error}")]),
+            }
+        } else {
+            screen.emit(&["  当前没有待信任的项目 MCP 配置。".to_string()]);
+        }
+        screen.refresh();
+        return Ok(());
+    }
     let answer = app.answering_question.then(|| {
         events
             .iter()

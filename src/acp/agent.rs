@@ -429,14 +429,16 @@ impl Sessions {
             .map_err(|error| session_error(id, error))
     }
 
-    async fn delete(&self, id: &SessionId) -> Result<DeleteSessionResponse> {
+    async fn delete(self: &Arc<Self>, id: &SessionId) -> Result<DeleteSessionResponse> {
         self.handshake.ready()?;
         self.handshake.require_root(id)?;
-        let active = {
-            let routes = self.lock_routes();
-            routes.idle(id)?;
-            routes.open.get(id).map(|slot| slot.handle.clone())
+        let (token, active) = {
+            let mut routes = self.lock_routes();
+            let (token, _cancel) = routes.reserve(id)?;
+            let active = routes.open.get(id).map(|slot| slot.handle.clone());
+            (token, active)
         };
+        let _guard = LoadingGuard::new(self.clone(), id.clone(), token);
         let result = match active {
             Some(handle) => handle.delete().await,
             None => self.engine.delete_session(id.0.to_string()).await,
