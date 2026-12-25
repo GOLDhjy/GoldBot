@@ -43,8 +43,7 @@ pub fn search_files(
         }
     };
 
-    let timeout_secs: u64 = std::env::var("GOLDBOT_SEARCH_TIMEOUT")
-        .ok()
+    let timeout_secs: u64 = crate::agent::credentials::resolve_env("GOLDBOT_SEARCH_TIMEOUT")
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_SEARCH_TIMEOUT_SECS);
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);

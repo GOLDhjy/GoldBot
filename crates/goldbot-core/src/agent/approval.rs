@@ -39,14 +39,23 @@ pub enum Scope {
 
 pub enum Choice {
     Yolo,
+    /// 由当前会话的 `ApprovalPolicy` 自动放行（不依赖 `AssistMode::Yolo`）。
+    PolicyAuto,
     AllowOnce,
     RejectOnce,
     AllowSession,
     RejectSession,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoApproval {
+    None,
+    Policy,
+    Yolo,
+}
+
 struct Review {
-    auto_approve: bool,
+    auto_approve: AutoApproval,
     pub change: Option<Change>,
     pub scope: Option<Scope>,
 }
@@ -84,7 +93,11 @@ impl AgentState {
             bail!(reason);
         }
         let approval = self.profile.policy().approval;
-        let mut auto_approve = settings.mode == AssistMode::Yolo;
+        let mut auto_approve = if settings.mode == AssistMode::Yolo {
+            AutoApproval::Yolo
+        } else {
+            AutoApproval::None
+        };
         let mut change = None;
         let scope = match action {
             LlmAction::ReadFile { path, .. }
@@ -105,7 +118,7 @@ impl AgentState {
                 };
                 change = Some(worker.unwrap_or(&self.file_edits).preview(&target, edit)?);
                 if !approval.file_edits {
-                    auto_approve = true;
+                    auto_approve = AutoApproval::Policy;
                 }
                 Some(if matches!(action, LlmAction::WriteFile { .. }) {
                     Scope::Write(target)
@@ -117,7 +130,9 @@ impl AgentState {
                 let (risk, reason) = assess_command(command);
                 ensure!(risk != RiskLevel::Block, reason);
                 Some(if worker.is_none() && self.verification.is_running() {
-                    auto_approve &= !self.verification.requires_confirmation(risk);
+                    if self.verification.requires_confirmation(risk) {
+                        auto_approve = AutoApproval::None;
+                    }
                     Scope::Verification(command.clone())
                 } else {
                     let requires_confirm = match risk {
@@ -126,20 +141,20 @@ impl AgentState {
                         RiskLevel::Block => true,
                     };
                     if !requires_confirm {
-                        auto_approve = true;
+                        auto_approve = AutoApproval::Policy;
                     }
                     Scope::Shell(command.clone())
                 })
             }
             LlmAction::WebSearch { query } => {
                 if !approval.web_search {
-                    auto_approve = true;
+                    auto_approve = AutoApproval::Policy;
                 }
                 Some(Scope::Search(query.clone()))
             }
             LlmAction::Memory { note } => {
                 if !approval.memory {
-                    auto_approve = true;
+                    auto_approve = AutoApproval::Policy;
                 }
                 Some(Scope::Memory(note.clone()))
             }
@@ -150,7 +165,7 @@ impl AgentState {
                     .context("未知的 MCP 工具")?;
                 *arguments = normalized;
                 if !approval.mcp {
-                    auto_approve = true;
+                    auto_approve = AutoApproval::Policy;
                 }
                 Some(Scope::Mcp(spec.action_name.clone(), arguments.clone()))
             }
@@ -206,16 +221,19 @@ impl AgentState {
         };
         let choice = match self.approvals.remembered(&scope) {
             Some(choice) => choice,
-            None if review.auto_approve => Choice::Yolo,
-            None => {
-                ui.choose(event, &scope, worker.as_ref().map(|(id, _)| *id))
-                    .await
-            }
+            None => match review.auto_approve {
+                AutoApproval::Yolo => Choice::Yolo,
+                AutoApproval::Policy => Choice::PolicyAuto,
+                AutoApproval::None => {
+                    ui.choose(event, &scope, worker.as_ref().map(|(id, _)| *id))
+                        .await
+                }
+            },
         };
         self.check_approval(action, &scope, &choice)?;
         let allowed = matches!(
             choice,
-            Choice::Yolo | Choice::AllowOnce | Choice::AllowSession
+            Choice::Yolo | Choice::PolicyAuto | Choice::AllowOnce | Choice::AllowSession
         );
         if allowed && let Scope::Write(path) | Scope::Update(path) = &scope {
             let files = worker

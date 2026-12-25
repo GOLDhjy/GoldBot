@@ -522,6 +522,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
     let config = CoreConfig {
         data_dir: goldbot_core::paths::data_dir(),
         http_client: Some(http),
+        load_dot_env: false,
     };
     let engine = CoreEngine::with_runtime(config, tokio::runtime::Handle::current())
         .map_err(|_| Error::internal_error())?;

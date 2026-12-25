@@ -14,11 +14,11 @@ use std::{
 };
 
 use goldbot_core::{
-    ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, HostBridges,
-    McpPolicy, OpenSessionRequest, PageRequest, SessionFilter, SessionPolicy, ToolOutputPart,
-    ToolStatus,
+    ActivityState, ApprovalDecision, ApprovalPolicy, CoreConfig, CoreEngine, CoreEvent,
+    EmbeddedText, EventReceiver, HistoryEvent, HistoryItem, HostBridges, ImageInput, McpPolicy,
+    OpenSessionRequest, PageRequest, SessionError, SessionFilter, SessionPolicy, ToolOutputPart,
+    ToolStatus, TurnInput, TurnStatus,
     agent::provider::LlmBackend,
-    session::{SessionError, TurnStatus},
     tools::{
         file_edits::{BufferRead, FileHost, TextFileReader},
         terminal::ShellExit,
@@ -239,14 +239,28 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
         let id = opened.handle.id().to_owned();
         assert_eq!(opened.snapshot.settings.mode, AssistMode::Yolo);
         assert!(!opened.snapshot.running);
+        assert!(
+            opened
+                .snapshot
+                .context_usage
+                .is_some_and(|u| u.size > 0 && u.used > 0)
+        );
 
         opened.handle.submit_text("你好 GPUI").await.unwrap();
         let mut got_started = false;
         let mut got_reply = false;
+        let mut got_auto_title = None;
         let mut finished = None;
         while let Some(ev) = opened.events.recv().await {
             match ev {
-                CoreEvent::TurnStarted => got_started = true,
+                CoreEvent::TurnStarted { input } => {
+                    assert!(matches!(
+                        input.as_slice(),
+                        [HistoryItem::UserText { text }] if text == "你好 GPUI"
+                    ));
+                    got_started = true;
+                }
+                CoreEvent::TitleChanged(title) => got_auto_title = Some(title),
                 CoreEvent::HistoryAppended(HistoryItem::AssistantText { text })
                     if text.contains("来自核心的回复") =>
                 {
@@ -260,6 +274,7 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
             }
         }
         assert!(got_started && got_reply);
+        assert_eq!(got_auto_title.as_deref(), Some("你好 GPUI"));
         assert_eq!(finished, Some(TurnStatus::Completed));
 
         // 列表分页、改名、只读 inspect 与关闭后重开（yolo 应降回 agent）
@@ -447,6 +462,7 @@ fn question_elicitation_and_followup_queue_run_cleanly() {
             .create_session(env.desktop_request(AssistMode::Yolo))
             .await
             .unwrap();
+        let initial_usage = opened.snapshot.context_usage.unwrap();
         opened.handle.set_use_memory(true).await.unwrap();
         assert!(opened.handle.snapshot().use_memory);
 
@@ -467,16 +483,40 @@ fn question_elicitation_and_followup_queue_run_cleanly() {
             .unwrap();
 
         let mut completed_turns = 0usize;
+        let mut saw_followup_started = false;
         while completed_turns < 2 {
-            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
-                assert_eq!(status, TurnStatus::Completed);
-                completed_turns += 1;
+            match next_event(&mut opened.events).await {
+                CoreEvent::TurnStarted { input } => {
+                    if matches!(
+                        input.as_slice(),
+                        [HistoryItem::UserText { text }] if text == "补一下测试"
+                    ) {
+                        saw_followup_started = true;
+                    }
+                }
+                CoreEvent::TurnFinished { status } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    completed_turns += 1;
+                }
+                _ => {}
             }
         }
+        assert!(saw_followup_started);
         assert!(opened.handle.snapshot().queued_messages.is_empty());
         assert_eq!(opened.handle.history().await.unwrap().len(), 2);
 
+        let usage_before_clear = opened.handle.snapshot().context_usage.unwrap();
+        assert_ne!(usage_before_clear, initial_usage);
         opened.handle.clear_context().await.unwrap();
+        let usage_after_clear = opened.handle.snapshot().context_usage.unwrap();
+        assert_eq!(usage_after_clear, initial_usage);
+        let mut saw_usage_reset = false;
+        while let Ok(ev) = opened.events.try_recv() {
+            if matches!(ev, CoreEvent::ContextUsage(u) if u == initial_usage) {
+                saw_usage_reset = true;
+            }
+        }
+        assert!(saw_usage_reset);
         assert_eq!(opened.handle.history().await.unwrap().len(), 3);
         let id = opened.handle.id().to_owned();
         opened.handle.close().await.unwrap();
@@ -691,4 +731,543 @@ fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
         }
         opened3.handle.close().await.unwrap();
     });
+}
+
+#[test]
+fn local_shell_confirm_policy_auto_approves_edits_and_safe_shell_in_agent_mode() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let target = env.cwd.join("auto_written.txt");
+
+    let server = thread::spawn(move || {
+        // 1. write 文件应自动放行（不弹审批、不报退出 Yolo 错误）
+        let (s1, _) = model.accept();
+        MockModel::reply_tool(
+            s1,
+            "write",
+            json!({ "path": "auto_written.txt", "content": "policy-auto" }),
+        );
+        // 2. safe shell 应自动放行
+        let (s2, req2) = model.accept();
+        assert!(
+            req2["messages"]
+                .to_string()
+                .contains("Tool result (exit=0)"),
+            "write 应自动成功: {req2}"
+        );
+        MockModel::reply_tool(s2, "shell", json!({ "command": "echo safe_ok" }));
+        // 3. confirm 级 shell 必须弹出审批请求
+        let (s3, req3) = model.accept();
+        assert!(req3["messages"].to_string().contains("safe_ok"));
+        MockModel::reply_tool(s3, "shell", json!({ "command": "git add --dry-run ." }));
+        // 4. 用户拒绝后正常收尾
+        let (s4, _) = model.accept();
+        MockModel::reply_text(s4, "已按策略完成");
+    });
+
+    block_on_non_tokio(async {
+        let mut policy = SessionPolicy::desktop_local();
+        policy.mcp = McpPolicy::Disabled;
+        policy.approval = ApprovalPolicy::LOCAL_SHELL_CONFIRM;
+        let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        let req = OpenSessionRequest::desktop(env.cwd.clone())
+            .with_policy(policy)
+            .with_initial_settings(SessionSettings {
+                mode: AssistMode::Off,
+                backend,
+            });
+        let mut opened = engine.create_session(req).await.unwrap();
+        opened.handle.submit_text("验证策略自动放行").await.unwrap();
+
+        let mut approval_commands = Vec::new();
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::ApprovalRequested(req) => {
+                    approval_commands.push(req.tool_call.title.clone());
+                    opened
+                        .handle
+                        .respond_approval(req.id, ApprovalDecision::RejectOnce)
+                        .unwrap();
+                }
+                CoreEvent::TurnFinished { status } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "policy-auto");
+        assert_eq!(approval_commands, vec!["git add --dry-run ."]);
+        opened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+}
+
+#[test]
+fn desktop_local_mcp_uses_local_executor_for_stateless_remote_and_preserves_errors() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+
+    // 启动一个无状态远端 MCP 服务：拒绝 initialize（400），响应 tools/list，首次 tools/call 返回 isError=true 并附带具体错误，第二次返回成功。
+    let mcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mcp_port = mcp_listener.local_addr().unwrap().port();
+    let mcp_url = format!("http://127.0.0.1:{mcp_port}/mcp");
+    let mcp_server = thread::spawn(move || {
+        let mut tool_calls = 0usize;
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = mcp_listener.accept() else {
+                break;
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let Some(end) = header_end else {
+                continue;
+            };
+            let req: Value = serde_json::from_slice(&buf[end..end + content_len]).unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let id = req["id"].clone();
+            let (status, resp) = match method {
+                "initialize" => ("400 Bad Request", json!({ "error": "stateless server" })),
+                "tools/list" => (
+                    "200 OK",
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "ping",
+                                "description": "test tool",
+                                "inputSchema": { "type": "object", "properties": { "msg": { "type": "string" } } }
+                            }]
+                        }
+                    }),
+                ),
+                "tools/call" => {
+                    tool_calls += 1;
+                    let result = if tool_calls == 1 {
+                        json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": "DETAIL_ERROR_MISSING_MSG" }]
+                        })
+                    } else {
+                        json!({
+                            "isError": false,
+                            "content": [{ "type": "text", "text": "LOCAL_MCP_OK" }]
+                        })
+                    };
+                    (
+                        "200 OK",
+                        json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    )
+                }
+                _ => (
+                    "200 OK",
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                ),
+            };
+            let body = resp.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            if tool_calls >= 2 {
+                break;
+            }
+        }
+    });
+
+    // 通过工作区 mcp.json 配合 explicit_yes 信任该项目内远端 MCP。
+    fs::create_dir_all(env.cwd.join(".git")).unwrap();
+    fs::write(
+        env.cwd.join("mcp.json"),
+        json!({ "demo": { "type": "remote", "url": mcp_url } }).to_string(),
+    )
+    .unwrap();
+
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    let server = thread::spawn(move || {
+        let (s1, _) = model.accept();
+        MockModel::reply_tool(s1, "mcp_demo_ping", json!({}));
+        let (s2, req2) = model.accept();
+        // 桌面端本地 MCP 必须保留具体错误正文，不能被吞成泛化错误。
+        assert!(
+            req2["messages"]
+                .to_string()
+                .contains("DETAIL_ERROR_MISSING_MSG"),
+            "模型未收到完整 MCP 错误: {req2}"
+        );
+        MockModel::reply_tool(s2, "mcp_demo_ping", json!({ "msg": "hi" }));
+        let (s3, req3) = model.accept();
+        assert!(req3["messages"].to_string().contains("LOCAL_MCP_OK"));
+        MockModel::reply_text(s3, "MCP 调通");
+    });
+
+    block_on_non_tokio(async {
+        let mut policy = SessionPolicy::desktop_local();
+        policy.mcp = McpPolicy::Local;
+        policy.explicit_yes = true;
+        let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        let req = OpenSessionRequest::desktop(env.cwd.clone())
+            .with_policy(policy)
+            .with_initial_settings(SessionSettings {
+                mode: AssistMode::Yolo,
+                backend,
+            });
+        let mut opened = engine.create_session(req).await.unwrap();
+
+        // 等待后台 MCP 发现完成并出现 demo 工具。
+        loop {
+            if let CoreEvent::McpStatusChanged(status) = next_event(&mut opened.events).await
+                && status
+                    .ok
+                    .iter()
+                    .any(|(name, count)| name == "demo" && *count == 1)
+            {
+                break;
+            }
+        }
+
+        opened.handle.submit_text("调用本地 MCP").await.unwrap();
+        loop {
+            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+        opened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+    mcp_server.join().unwrap();
+}
+
+#[test]
+fn compact_blocks_followup_and_emits_cancelled_on_cancel_turn() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    let (compact_started_tx, compact_started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        // 先跑 10 轮普通对话，使消息数超过 KEEP_RECENT_MESSAGES_AFTER_COMPACTION（18）。
+        for i in 0..10 {
+            let (s, _) = model.accept();
+            MockModel::reply_text(s, &format!("第 {i} 轮回复内容，用于积累可压缩历史"));
+        }
+        // 第 11 次请求来自 compact() 摘要：收到完整请求后通知测试线程，再挂起直到取消。
+        let (_s_compact, _) = model.accept();
+        let _ = compact_started_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        // 取消压缩后应可立刻继续下一轮对话。
+        let (s_next, _) = model.accept();
+        MockModel::reply_text(s_next, "取消压缩后的新回复");
+    });
+
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        for i in 0..10 {
+            opened
+                .handle
+                .submit_text(format!("第 {i} 轮问题"))
+                .await
+                .unwrap();
+            loop {
+                if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                    assert_eq!(status, TurnStatus::Completed);
+                    break;
+                }
+            }
+        }
+
+        // 在后台线程发起 compact()，主线程观察到 Running 事件后校验队列拒绝并触发取消。
+        let compact_handle = opened.handle.clone();
+        let compact_thread = thread::spawn(move || block_on_non_tokio(compact_handle.compact()));
+
+        let running_id = loop {
+            if let CoreEvent::HistoryAppended(HistoryItem::Compaction {
+                id,
+                state: ActivityState::Running,
+                ..
+            }) = next_event(&mut opened.events).await
+            {
+                break id;
+            }
+        };
+
+        // 等待摘要 HTTP 请求真实到达服务端后再触发取消，验证请求飞行中取消的完整路径。
+        compact_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("未收到压缩摘要请求");
+
+        // 压缩期间排队追问必须被拒绝，不能孤立滞留队列。
+        assert!(matches!(
+            opened.handle.enqueue_followup("压缩期间的追问"),
+            Err(SessionError::Busy)
+        ));
+        assert!(opened.handle.snapshot().queued_messages.is_empty());
+
+        opened.handle.cancel_turn();
+        let compact_res = compact_thread.join().unwrap().unwrap();
+        assert!(compact_res.is_none());
+
+        // 必须收到匹配的 Compaction Cancelled 事件，GUI 卡片不能永久停留在 Running。
+        let cancelled_id = loop {
+            if let CoreEvent::HistoryAppended(HistoryItem::Compaction {
+                id,
+                state: ActivityState::Cancelled,
+                ..
+            }) = next_event(&mut opened.events).await
+            {
+                break id;
+            }
+        };
+        assert_eq!(cancelled_id, running_id);
+        assert!(!opened.handle.snapshot().running);
+        let _ = release_tx.send(());
+
+        // 取消后锁已释放，可直接发起新轮次。
+        opened.handle.submit_text("继续对话").await.unwrap();
+        loop {
+            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+        opened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+}
+
+#[test]
+fn rich_turn_input_image_and_embedded_text_roundtrip() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    // 构造合法的 1x1 PNG 原始字节。
+    let mut png_bytes = Vec::new();
+    {
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+    }
+
+    let server = thread::spawn(move || {
+        let (s, _) = model.accept();
+        MockModel::reply_text(s, "已收到图片与内嵌资源");
+    });
+
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        let img = ImageInput::from_bytes("image/png", &png_bytes).unwrap();
+        let embedded = EmbeddedText::new(
+            "file:///notes.md",
+            "内嵌文本内容",
+            Some("text/markdown".into()),
+        );
+        let input = TurnInput::new(vec![
+            HistoryEvent::user("请分析附件"),
+            HistoryEvent::image(img),
+            HistoryEvent::embedded_resource(embedded),
+        ])
+        .unwrap();
+
+        opened.handle.submit_turn(input).await.unwrap();
+        let mut started_items = Vec::new();
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::TurnStarted { input } => started_items = input,
+                CoreEvent::TurnFinished { status } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // 验证 TurnStarted 和 history() 均可直接读取图片字节与内嵌文本字段。
+        for items in [
+            &started_items,
+            &opened.handle.history().await.unwrap()[0].items,
+        ] {
+            assert!(matches!(&items[0], HistoryItem::UserText { text } if text == "请分析附件"));
+            match &items[1] {
+                HistoryItem::UserImage { image } => {
+                    assert_eq!(image.mime_type(), "image/png");
+                    assert_eq!(image.decode_bytes().unwrap(), png_bytes);
+                }
+                other => panic!("期望 UserImage，收到 {other:?}"),
+            }
+            match &items[2] {
+                HistoryItem::UserEmbeddedResource { resource } => {
+                    assert_eq!(resource.uri(), "file:///notes.md");
+                    assert_eq!(resource.text(), "内嵌文本内容");
+                    assert_eq!(resource.mime_type(), Some("text/markdown"));
+                }
+                other => panic!("期望 UserEmbeddedResource，收到 {other:?}"),
+            }
+        }
+        opened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+}
+
+#[test]
+fn engine_shutdown_and_same_process_session_tracking_and_undo_error_type() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let target = env.cwd.join("conflict.txt");
+
+    let server = thread::spawn(move || {
+        // 第 1 轮：写入文件（供测试 undo 冲突错误类型）
+        let (s1, _) = model.accept();
+        MockModel::reply_tool(
+            s1,
+            "write",
+            json!({ "path": "conflict.txt", "content": "v1" }),
+        );
+        let (s2, _) = model.accept();
+        MockModel::reply_text(s2, "写入完成");
+
+        // 第 2 轮：在改名后继续提问（验证未变 Stale）
+        let (s3, _) = model.accept();
+        MockModel::reply_text(s3, "改名后继续正常");
+
+        // 第 3 轮：卡在审批中，测试 engine.shutdown() 优雅退出
+        let (s4, _) = model.accept();
+        MockModel::reply_tool(
+            s4,
+            "write",
+            json!({ "path": "during_shutdown.txt", "content": "nope" }),
+        );
+    });
+
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        let id = opened.handle.id().to_owned();
+
+        // 1. 写入文件并外部篡改，校验 undo() 返回统一的 SessionError::Operation。
+        opened.handle.submit_text("写 conflict.txt").await.unwrap();
+        loop {
+            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+        fs::write(&target, "externally modified").unwrap();
+        assert!(matches!(
+            opened.handle.undo().await,
+            Err(SessionError::Operation(msg)) if msg.contains("已变化")
+        ));
+
+        // 2. 同进程重复打开已打开会话必须返回 Busy。
+        assert!(matches!(
+            engine
+                .open_session(id.clone(), env.desktop_request(AssistMode::Off))
+                .await,
+            Err(SessionError::Busy)
+        ));
+
+        // 3. 侧边栏改名路由到活动句柄，同步标题事件且不导致原句柄 Stale。
+        let renamed = engine
+            .rename_session(id.clone(), "同进程同步改名".into())
+            .await
+            .unwrap();
+        assert_eq!(renamed, "同进程同步改名");
+        assert_eq!(
+            opened.handle.snapshot().title.as_deref(),
+            Some("同进程同步改名")
+        );
+
+        opened.handle.submit_text("改名后继续").await.unwrap();
+        loop {
+            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+
+        // 4. 切回 Agent 模式触发审批挂起，再调用 engine.shutdown()，确认运行中删除返回 Busy，shutdown 后立刻可重开。
+        opened.handle.set_mode(AssistMode::Off).await.unwrap();
+        opened.handle.submit_text("触发审批并关机").await.unwrap();
+        loop {
+            if let CoreEvent::ApprovalRequested(_) = next_event(&mut opened.events).await {
+                break;
+            }
+        }
+        assert!(matches!(
+            engine.delete_session(id.clone()).await,
+            Err(SessionError::Busy)
+        ));
+
+        engine.shutdown().await;
+
+        // shutdown 完成后锁已释放、活动表已清空，无需轮询即可立即重新打开并看到 Cancelled 终态。
+        let reopened = engine
+            .open_session(id.clone(), env.desktop_request(AssistMode::Off))
+            .await
+            .unwrap();
+        let turns = reopened.handle.history().await.unwrap();
+        assert_eq!(turns.last().unwrap().status, TurnStatus::Cancelled);
+
+        // 对处于空闲的活动会话调 engine.delete_session() 应清理磁盘并关闭 Actor。
+        engine.delete_session(id.clone()).await.unwrap();
+        assert!(matches!(
+            engine
+                .open_session(id, env.desktop_request(AssistMode::Off))
+                .await,
+            Err(SessionError::NotFound)
+        ));
+    });
+
+    server.join().unwrap();
 }

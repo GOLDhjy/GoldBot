@@ -28,7 +28,7 @@ pub(super) fn map_session_error(error: SessionError) -> Error {
         NotFound => -32002,
         Busy | Stale => -32600,
         Invalid(_) => -32602,
-        Storage | Corrupt | NotReady(_) => -32603,
+        Storage | Corrupt | NotReady(_) | Operation(_) => -32603,
     };
     Error::new(code, error.to_string())
 }

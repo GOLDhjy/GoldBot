@@ -93,8 +93,7 @@ pub(super) fn call_tool_once(
 }
 
 pub(super) fn tool_timeout() -> Duration {
-    std::env::var("API_TIMEOUT_MS")
-        .ok()
+    crate::agent::credentials::resolve_env("API_TIMEOUT_MS")
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(30))

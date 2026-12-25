@@ -158,9 +158,10 @@ pub struct SessionSnapshot {
 
 /// 推送给宿主的统一核心事件流，不含终端渲染状态或协议特定字段。
 /// 助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共用同一结构。
+/// 每轮开始时通过 `TurnStarted { input }` 携带本轮用户输入（含手动提交与自动出队的排队追问）。
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
-    TurnStarted,
+    TurnStarted { input: Vec<HistoryItem> },
     TurnFinished { status: TurnStatus },
     ThoughtSummary(String),
     HistoryAppended(HistoryItem),

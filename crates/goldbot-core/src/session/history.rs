@@ -45,6 +45,29 @@ pub struct EmbeddedText {
     extra: Map<String, Value>,
 }
 
+impl EmbeddedText {
+    pub fn new(uri: impl Into<String>, text: impl Into<String>, mime_type: Option<String>) -> Self {
+        Self {
+            uri: uri.into(),
+            text: text.into(),
+            mime_type,
+            extra: Map::new(),
+        }
+    }
+
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn mime_type(&self) -> Option<&str> {
+        self.mime_type.as_deref()
+    }
+}
+
 /// 子任务拥有独立时间线。仅保留公开结果、工具摘要和预算，不保存子代理的提示、原始思考或文件内容。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -200,6 +223,28 @@ impl HistoryEvent {
 
     pub fn user(text: impl Into<String>) -> Self {
         Self::User { text: text.into() }
+    }
+
+    pub fn image(image: ImageInput) -> Self {
+        Self::Image {
+            image,
+            extra: Map::new(),
+        }
+    }
+
+    pub fn resource(name: impl Into<String>, uri: impl Into<String>) -> Self {
+        Self::Resource {
+            name: name.into(),
+            uri: uri.into(),
+            extra: Map::new(),
+        }
+    }
+
+    pub fn embedded_resource(resource: EmbeddedText) -> Self {
+        Self::EmbeddedResource {
+            resource,
+            extra: Map::new(),
+        }
     }
 
     pub fn assistant(text: impl Into<String>) -> Self {

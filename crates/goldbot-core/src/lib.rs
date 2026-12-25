@@ -9,6 +9,7 @@ pub mod session;
 pub mod tools;
 pub mod types;
 
+pub use crate::agent::provider::{ImageError, ImageInput, ImageLimits};
 pub use crate::core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, ContextUsage,
     CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff, HistoryItem, HostBridges,
@@ -18,4 +19,8 @@ pub use crate::core::{
     SessionHandle, SessionPage, SessionPolicy, SessionSnapshot, SessionTerminalFactory,
     SettingsOverride, TerminalFactory, ToolCallRecord, ToolOutputPart, ToolStatus,
     ToolUpdateRecord, TurnHistory,
+};
+pub use crate::session::{
+    ActivityState, EmbeddedText, HistoryEvent, SessionError, SessionInfo, TurnInput, TurnStatus,
+    WorkerEvent,
 };

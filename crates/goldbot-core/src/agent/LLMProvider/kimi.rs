@@ -18,7 +18,7 @@ fn kimi_params(model: &str, enabled: bool, coding: bool) -> GenerationParams {
 }
 
 pub(super) fn base_url_from_env() -> String {
-    std::env::var("KIMI_BASE_URL").unwrap_or_else(|_| {
+    crate::agent::credentials::resolve_env("KIMI_BASE_URL").unwrap_or_else(|| {
         if crate::agent::credentials::resolve_key("KIMI_API_KEY")
             .is_some_and(|key| key.starts_with("sk-kimi-"))
         {

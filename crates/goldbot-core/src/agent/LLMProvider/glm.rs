@@ -16,7 +16,7 @@ pub(super) fn request_params(model: &str, thinking: RequestThinking) -> Generati
 }
 
 pub(crate) fn base_url_from_env() -> String {
-    if let Ok(value) = std::env::var("BIGMODEL_CODING_BASE_URL")
+    if let Some(value) = crate::agent::credentials::resolve_env("BIGMODEL_CODING_BASE_URL")
         && !value.trim().is_empty()
     {
         return value;

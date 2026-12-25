@@ -240,13 +240,17 @@ pub(super) async fn resume_batch<R: Reviewer>(
         }
         app.needs_agent_executor = true;
     } else if let LlmAction::Mcp { tool, arguments } = action {
-        app.verification.before_external(&app.workspace);
-        let result = app
-            .mcp_registry
-            .call_client_tool(&tool, arguments)
-            .await
-            .map_err(|_| anyhow::anyhow!("MCP 工具执行失败或超时"));
-        finish_mcp_tool(app, out, result);
+        if app.profile.policy().uses_local_mcp() {
+            execute_mcp_tool(app, out, &tool, &arguments);
+        } else {
+            app.verification.before_external(&app.workspace);
+            let result = app
+                .mcp_registry
+                .call_client_tool(&tool, arguments)
+                .await
+                .map_err(|_| anyhow::anyhow!("MCP 工具执行失败或超时"));
+            finish_mcp_tool(app, out, result);
+        }
     } else {
         execute_batch(app, out, Some(action));
     }
@@ -1173,6 +1177,17 @@ pub(super) fn current_context_budget(app: &AgentState) -> ContextBudget {
     app.engine
         .meter
         .budget(&app.messages, app.backend.context_window_tokens())
+}
+
+/// 供核心门面构造实时上下文占用快照，避免向 `agent` 外部暴露内部预算类型。
+pub(crate) fn current_context_usage(app: &AgentState) -> (u32, u32, u32, bool) {
+    let budget = current_context_budget(app);
+    (
+        budget.used_prompt_tokens,
+        app.backend.context_window_tokens(),
+        budget.hard_left_tokens,
+        budget.should_compact,
+    )
 }
 
 pub(super) fn should_auto_compact(app: &AgentState) -> bool {

@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -87,15 +87,22 @@ pub(super) enum SessionCommand {
         reply: oneshot::Sender<session::Result<Vec<(PathBuf, bool)>>>,
     },
     Undo {
-        reply: oneshot::Sender<anyhow::Result<String>>,
+        reply: oneshot::Sender<session::Result<String>>,
     },
     Close {
         reply: oneshot::Sender<session::Result<()>>,
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveWork {
+    Idle,
+    Turn,
+    Compacting,
+}
+
 struct RunState {
-    running: bool,
+    active: ActiveWork,
     cancel: Option<watch::Sender<()>>,
     followups: VecDeque<String>,
 }
@@ -129,7 +136,8 @@ impl TurnControl {
         self.run
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .running
+            .active
+            != ActiveWork::Idle
     }
 
     fn cancel_active(&self) {
@@ -156,6 +164,109 @@ impl TurnControl {
         self.update_snapshot(|s| s.queued_messages.clear());
         self.emit(CoreEvent::QueuedMessagesReturned(unsent));
         self.emit(CoreEvent::QueueChanged(Vec::new()));
+    }
+}
+
+/// 供 `CoreEngine` 跟踪同进程活动会话的弱引用句柄，不延长 `SessionActor` 生命周期。
+#[derive(Clone)]
+pub(super) struct ActorRef {
+    cmd_tx: mpsc::WeakUnboundedSender<SessionCommand>,
+    control: Weak<TurnControl>,
+}
+
+impl ActorRef {
+    pub(super) fn same_actor(&self, other: &Self) -> bool {
+        self.control.ptr_eq(&other.control)
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        let Some(control) = self.control.upgrade() else {
+            return false;
+        };
+        if control.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cmd_tx.upgrade().is_some_and(|tx| !tx.is_closed())
+    }
+
+    pub(super) fn notify_credentials_refreshed(&self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        let Some(tx) = self.cmd_tx.upgrade() else {
+            return false;
+        };
+        tx.send(SessionCommand::RefreshCredentials).is_ok()
+    }
+
+    pub(super) fn begin_shutdown(&self) -> Option<oneshot::Receiver<session::Result<()>>> {
+        let control = self.control.upgrade()?;
+        if control.closed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        control.cancel_active();
+        let tx = self.cmd_tx.upgrade()?;
+        let (reply, rx) = oneshot::channel();
+        tx.send(SessionCommand::Close { reply }).ok()?;
+        Some(rx)
+    }
+
+    /// 若会话仍在同进程打开，则经活动 `Session` 改名以同步修订号与快照，避免标签页 `Stale`。
+    pub(super) async fn rename(&self, title: String) -> Option<session::Result<String>> {
+        let control = self.control.upgrade()?;
+        if control.closed.load(Ordering::Acquire)
+            || self.cmd_tx.upgrade().is_none_or(|tx| tx.is_closed())
+        {
+            return None;
+        }
+        let session = control.session.clone();
+        let saved = match control
+            .runtime
+            .spawn_blocking(move || session.set_title(&title))
+            .await
+            .map_err(super::map_join_error)
+        {
+            Ok(Ok(saved)) => saved,
+            Ok(Err(err)) => return Some(Err(err)),
+            Err(err) => return Some(Err(err)),
+        };
+        control.update_snapshot(|s| s.title = Some(saved.clone()));
+        control.emit(CoreEvent::TitleChanged(saved.clone()));
+        Some(Ok(saved))
+    }
+
+    /// 若会话仍在同进程打开，则校验空闲后经活动 `Session` 删除并关闭对应 Actor。
+    pub(super) async fn delete(&self) -> Option<session::Result<()>> {
+        let control = self.control.upgrade()?;
+        if control.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let tx = self.cmd_tx.upgrade()?;
+        if tx.is_closed() {
+            return None;
+        }
+        if control.is_running() {
+            return Some(Err(SessionError::Busy));
+        }
+        let session = control.session.clone();
+        match control
+            .runtime
+            .spawn_blocking(move || session.delete())
+            .await
+            .map_err(super::map_join_error)
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Some(Err(err)),
+            Err(err) => return Some(Err(err)),
+        }
+        if !control.closed.swap(true, Ordering::AcqRel) {
+            control.cancel_active();
+            let (reply, rx) = oneshot::channel();
+            if tx.send(SessionCommand::Close { reply }).is_ok() {
+                let _ = rx.await;
+            }
+        }
+        Some(Ok(()))
     }
 }
 
@@ -227,11 +338,11 @@ impl SessionHandle {
         }
         let cancel_rx = {
             let mut state = self.control.run.lock().map_err(|_| SessionError::Storage)?;
-            if state.running {
+            if state.active != ActiveWork::Idle {
                 return Err(SessionError::Busy);
             }
             let (cancel_tx, cancel_rx) = watch::channel(());
-            state.running = true;
+            state.active = ActiveWork::Turn;
             state.cancel = Some(cancel_tx);
             cancel_rx
         };
@@ -267,7 +378,7 @@ impl SessionHandle {
             .run
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.running = false;
+        state.active = ActiveWork::Idle;
         state.cancel = None;
     }
 
@@ -277,6 +388,7 @@ impl SessionHandle {
     }
 
     /// 在任务运行期间排队追问；当前轮次成功提交 `Completed` 后自动继续执行。
+    /// 独立压缩期间不允许排队追问（避免压缩结束后队列孤立滞留）。
     pub fn enqueue_followup(&self, text: impl Into<String>) -> session::Result<usize> {
         if self.control.closed.load(Ordering::Acquire) {
             return Err(SessionError::NotFound);
@@ -287,7 +399,7 @@ impl SessionHandle {
         }
         let list = {
             let mut state = self.control.run.lock().map_err(|_| SessionError::Storage)?;
-            if !state.running {
+            if state.active != ActiveWork::Turn {
                 return Err(SessionError::Busy);
             }
             state.followups.push_back(text);
@@ -474,11 +586,11 @@ impl SessionHandle {
         }
         let cancel_rx = {
             let mut state = self.control.run.lock().map_err(|_| SessionError::Storage)?;
-            if state.running {
+            if state.active != ActiveWork::Idle {
                 return Err(SessionError::Busy);
             }
             let (cancel_tx, cancel_rx) = watch::channel(());
-            state.running = true;
+            state.active = ActiveWork::Compacting;
             state.cancel = Some(cancel_tx);
             cancel_rx
         };
@@ -525,9 +637,9 @@ impl SessionHandle {
         rx.await.map_err(|_| SessionError::NotFound)?
     }
 
-    pub async fn undo(&self) -> anyhow::Result<String> {
+    pub async fn undo(&self) -> session::Result<String> {
         if self.control.is_running() {
-            return Err(SessionError::Busy.into());
+            return Err(SessionError::Busy);
         }
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -563,16 +675,22 @@ pub(super) struct ActorConfig {
     pub non_interactive: bool,
     pub pending_project_mcp: Option<ProjectMcpBundle>,
     pub startup_warnings: Vec<String>,
+    pub registry: Arc<Mutex<HashMap<String, ActorRef>>>,
+}
+
+fn compute_context_usage(state: &AgentState) -> ContextUsage {
+    let (used, size, left, should_compact) = crate::agent::executor::current_context_usage(state);
+    ContextUsage {
+        used,
+        size,
+        left,
+        should_compact,
+    }
 }
 
 pub(super) fn spawn_session_actor(
     config: ActorConfig,
-) -> (
-    SessionHandle,
-    SessionSnapshot,
-    EventReceiver,
-    mpsc::WeakUnboundedSender<SessionCommand>,
-) {
+) -> (SessionHandle, SessionSnapshot, EventReceiver, ActorRef) {
     let ActorConfig {
         runtime,
         state,
@@ -582,6 +700,7 @@ pub(super) fn spawn_session_actor(
         non_interactive,
         pending_project_mcp,
         startup_warnings,
+        registry,
     } = config;
     let info = state.session.info().ok();
     let settings = state.session.settings();
@@ -596,7 +715,7 @@ pub(super) fn spawn_session_actor(
         use_memory: state.use_memory,
         pending_question: state.pending_question.clone(),
         queued_messages: Vec::new(),
-        context_usage: None,
+        context_usage: Some(compute_context_usage(&state)),
         skills: state.skills.iter().map(|s| s.name.clone()).collect(),
         commands: state.user_commands.clone(),
         mcp_status: state.mcp_registry.startup_status().into(),
@@ -617,7 +736,7 @@ pub(super) fn spawn_session_actor(
         use_memory: AtomicBool::new(state.use_memory),
         non_interactive,
         run: Mutex::new(RunState {
-            running: false,
+            active: ActiveWork::Idle,
             cancel: None,
             followups: VecDeque::new(),
         }),
@@ -655,6 +774,10 @@ pub(super) fn spawn_session_actor(
         });
     }
 
+    let actor_ref = ActorRef {
+        cmd_tx: cmd_tx.downgrade(),
+        control: Arc::downgrade(&control),
+    };
     let actor = SessionActor {
         state,
         http,
@@ -663,10 +786,11 @@ pub(super) fn spawn_session_actor(
         cmd_rx,
         mcp_tx,
         mcp_rx,
+        registry,
+        self_ref: actor_ref.clone(),
     };
     runtime.spawn(actor.run());
 
-    let weak_cmd = cmd_tx.downgrade();
     let lifetime = Arc::new(HandleLifetime {
         control: Arc::clone(&control),
     });
@@ -678,7 +802,7 @@ pub(super) fn spawn_session_actor(
         },
         snapshot,
         EventReceiver::new(events_rx),
-        weak_cmd,
+        actor_ref,
     )
 }
 
@@ -690,9 +814,24 @@ struct SessionActor {
     cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
     mcp_tx: mpsc::UnboundedSender<(crate::tools::mcp::McpRegistry, Vec<String>)>,
     mcp_rx: mpsc::UnboundedReceiver<(crate::tools::mcp::McpRegistry, Vec<String>)>,
+    registry: Arc<Mutex<HashMap<String, ActorRef>>>,
+    self_ref: ActorRef,
 }
 
 impl SessionActor {
+    fn unregister(&self) {
+        let mut map = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map
+            .get(&self.control.id)
+            .is_some_and(|entry| entry.same_actor(&self.self_ref))
+        {
+            map.remove(&self.control.id);
+        }
+    }
+
     async fn run(mut self) {
         loop {
             tokio::select! {
@@ -705,13 +844,15 @@ impl SessionActor {
                         break;
                     };
                     if !self.handle_command(cmd).await {
+                        self.unregister();
                         return;
                     }
                 }
             }
         }
         self.control.drain_followups();
-        let _ = self.state.session.close();
+        let _ = crate::agent::executor::run_blocking_compat(|| self.state.session.close());
+        self.unregister();
     }
 
     async fn handle_command(&mut self, cmd: SessionCommand) -> bool {
@@ -769,41 +910,55 @@ impl SessionActor {
                         _ = events_tx.closed() => {}
                     }
                 };
-                let res = tokio::select! {
+                let (res, aborted) = tokio::select! {
                     biased;
-                    _ = cancelled => Ok(None),
-                    res = self.state.compact(&mut sink) => res,
+                    _ = cancelled => (Ok(None), true),
+                    res = self.state.compact(&mut sink) => (res, false),
                 };
+                if aborted && let Some(id) = sink.running_compaction.take() {
+                    self.control
+                        .emit(CoreEvent::HistoryAppended(HistoryItem::Compaction {
+                            id,
+                            state: crate::session::ActivityState::Cancelled,
+                            dropped: 0,
+                        }));
+                }
                 {
                     let mut state = self
                         .control
                         .run
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.running = false;
+                    state.active = ActiveWork::Idle;
                     state.cancel = None;
                 }
+                self.control.drain_followups();
                 self.sync_snapshot();
                 let _ = reply.send(res);
             }
             SessionCommand::ClearContext { reply } => {
                 self.sync_settings_from_session();
-                let res = self.state.clear_context();
+                let res =
+                    crate::agent::executor::run_blocking_compat(|| self.state.clear_context());
                 self.sync_snapshot();
                 let _ = reply.send(res);
             }
             SessionCommand::UndoPreview { reply } => {
-                let _ = reply.send(self.state.undo_preview());
+                let res = crate::agent::executor::run_blocking_compat(|| self.state.undo_preview());
+                let _ = reply.send(res);
             }
             SessionCommand::Undo { reply } => {
                 let mut sink = ActorSink::new(&self.control, false);
-                let res = self.state.undo(&mut sink);
+                let res =
+                    crate::agent::executor::run_blocking_compat(|| self.state.undo(&mut sink));
                 self.sync_snapshot();
                 let _ = reply.send(res);
             }
             SessionCommand::Close { reply } => {
                 self.control.drain_followups();
-                let res = self.state.session.close();
+                let res =
+                    crate::agent::executor::run_blocking_compat(|| self.state.session.close());
+                self.unregister();
                 let _ = reply.send(res);
                 return false;
             }
@@ -888,7 +1043,7 @@ impl SessionActor {
                 .run
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.running = false;
+            state.active = ActiveWork::Idle;
             state.cancel = None;
             drop(state);
             self.sync_snapshot();
@@ -941,7 +1096,7 @@ impl SessionActor {
                         }
                         Err(error) => {
                             let unsent = state.followups.drain(..).collect();
-                            state.running = false;
+                            state.active = ActiveWork::Idle;
                             state.cancel = None;
                             StepOutcome::Stop {
                                 unsent,
@@ -951,7 +1106,7 @@ impl SessionActor {
                     }
                 } else {
                     let unsent = state.followups.drain(..).collect();
-                    state.running = false;
+                    state.active = ActiveWork::Idle;
                     state.cancel = None;
                     StepOutcome::Stop {
                         unsent,
@@ -1001,8 +1156,9 @@ impl SessionActor {
         input: TurnInput,
         mut cancel_rx: watch::Receiver<()>,
     ) -> TurnStatus {
+        let items: Vec<HistoryItem> = input.events().iter().map(HistoryItem::from_event).collect();
         self.control.update_snapshot(|s| s.running = true);
-        self.control.emit(CoreEvent::TurnStarted);
+        self.control.emit(CoreEvent::TurnStarted { input: items });
         let mut host = ActorHost {
             control: Arc::clone(&self.control),
             bridges: self.bridges.clone(),
@@ -1037,15 +1193,25 @@ impl SessionActor {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (
-                state.running,
+                state.active != ActiveWork::Idle,
                 state.followups.iter().cloned().collect::<Vec<_>>(),
             )
         };
         let use_memory = self.control.use_memory.load(Ordering::Acquire);
         let mcp_status: McpStatusSummary = self.state.mcp_registry.startup_status().into();
+        let usage = compute_context_usage(&self.state);
+        let mut new_title: Option<String> = None;
+        let mut new_usage: Option<ContextUsage> = None;
         self.control.update_snapshot(|s| {
-            if let Some(title) = info.and_then(|i| i.title) {
+            if let Some(title) = info.and_then(|i| i.title)
+                && s.title.as_deref() != Some(title.as_str())
+            {
+                new_title = Some(title.clone());
                 s.title = Some(title);
+            }
+            if s.context_usage != Some(usage) {
+                new_usage = Some(usage);
+                s.context_usage = Some(usage);
             }
             s.supports_images = settings.backend.supports_images();
             s.settings = settings;
@@ -1055,12 +1221,19 @@ impl SessionActor {
             s.queued_messages = queued_messages;
             s.mcp_status = mcp_status;
         });
+        if let Some(title) = new_title {
+            self.control.emit(CoreEvent::TitleChanged(title));
+        }
+        if let Some(usage) = new_usage {
+            self.control.emit(CoreEvent::ContextUsage(usage));
+        }
     }
 }
 
 struct ActorSink<'a> {
     control: &'a Arc<TurnControl>,
     suppress_mode_event: bool,
+    running_compaction: Option<String>,
 }
 
 impl<'a> ActorSink<'a> {
@@ -1068,6 +1241,7 @@ impl<'a> ActorSink<'a> {
         Self {
             control,
             suppress_mode_event,
+            running_compaction: None,
         }
     }
 }
@@ -1076,6 +1250,20 @@ impl EventSink for ActorSink<'_> {
     fn on_event(&mut self, _state: &AgentState, event: AgentEvent) {
         if self.suppress_mode_event && matches!(event, AgentEvent::ModeChanged(_)) {
             return;
+        }
+        if let AgentEvent::History(HistoryEvent::Compaction { id, state, .. }) = &event {
+            match state {
+                crate::session::ActivityState::Running => {
+                    self.running_compaction = Some(id.clone());
+                }
+                crate::session::ActivityState::Completed
+                | crate::session::ActivityState::Failed
+                | crate::session::ActivityState::Cancelled => {
+                    if self.running_compaction.as_deref() == Some(id.as_str()) {
+                        self.running_compaction = None;
+                    }
+                }
+            }
         }
         forward_agent_event(self.control, event);
     }

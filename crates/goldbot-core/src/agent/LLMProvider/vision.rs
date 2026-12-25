@@ -49,6 +49,39 @@ impl std::fmt::Debug for ImageInput {
 impl ImageInput {
     pub const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+
+    pub fn base64_data(&self) -> &str {
+        &self.data
+    }
+
+    /// 将内部 Base64 数据解码为原始图片文件字节（PNG / JPEG / WebP），供 GUI 直接渲染。
+    pub fn decode_bytes(&self) -> Result<Vec<u8>, ImageError> {
+        STANDARD
+            .decode(self.data.as_bytes())
+            .map_err(|_| ImageError::Corrupt)
+    }
+
+    /// 直接从压缩图片字节（PNG / JPEG / WebP）构造并校验尺寸与格式，无需经 RGBA 重编码。
+    pub fn from_bytes(mime_type: impl Into<String>, bytes: &[u8]) -> Result<Self, ImageError> {
+        use ImageError::Invalid;
+        let mime_type = mime_type.into().trim().to_ascii_lowercase();
+        let format = parse_image_format(&mime_type)?;
+        if bytes.is_empty() {
+            return Err(Invalid("图片数据不能为空"));
+        }
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(Invalid("单张图片不能超过 4 MiB，请缩小图片后重试"));
+        }
+        decode_checked(bytes, format)?;
+        Ok(Self {
+            mime_type,
+            data: STANDARD.encode(bytes).into(),
+        })
+    }
+
     pub fn rgba_len(width: usize, height: usize) -> Result<usize, ImageError> {
         use ImageError::Invalid;
         let side = 1..=MAX_SIDE as usize;
@@ -124,27 +157,36 @@ impl ImageLimits {
     fn accept(&mut self, mime: &str, data: &str) -> Result<(), ImageError> {
         use ImageError::Invalid;
         let next = self.including(data)?;
-        let format = match mime {
-            "image/png" => ImageFormat::Png,
-            "image/jpeg" => ImageFormat::Jpeg,
-            "image/webp" => ImageFormat::WebP,
-            _ => return Err(Invalid("仅支持 PNG、JPEG 和 WebP 图片")),
-        };
+        let format = parse_image_format(mime)?;
         let bytes = STANDARD
             .decode(data)
             .map_err(|_| Invalid("图片 Base64 无效"))?;
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_SIDE);
-        limits.max_image_height = Some(MAX_SIDE);
-        limits.max_alloc = Some(ImageInput::MAX_DECODE_BYTES as u64);
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        reader.limits(limits);
-        reader
-            .decode()
-            .map_err(|_| Invalid("图片损坏、格式与 MIME 不符或尺寸过大，请缩小图片后重试"))?;
+        decode_checked(&bytes, format)?;
         *self = next;
         Ok(())
     }
+}
+
+fn parse_image_format(mime: &str) -> Result<ImageFormat, ImageError> {
+    match mime {
+        "image/png" => Ok(ImageFormat::Png),
+        "image/jpeg" => Ok(ImageFormat::Jpeg),
+        "image/webp" => Ok(ImageFormat::WebP),
+        _ => Err(ImageError::Invalid("仅支持 PNG、JPEG 和 WebP 图片")),
+    }
+}
+
+fn decode_checked(bytes: &[u8], format: ImageFormat) -> Result<(), ImageError> {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(ImageInput::MAX_DECODE_BYTES as u64);
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader.decode().map_err(|_| {
+        ImageError::Invalid("图片损坏、格式与 MIME 不符或尺寸过大，请缩小图片后重试")
+    })?;
+    Ok(())
 }
 
 /// 偏移量只指向程序插入的占位符，用户正文中同样的字样始终保留为文本。
@@ -216,7 +258,9 @@ impl Message {
 
 impl LlmBackend {
     pub fn supports_images(&self) -> bool {
-        self.image_model_allowed(std::env::var("GOLDBOT_IMAGE_MODELS").ok().as_deref())
+        self.image_model_allowed(
+            crate::agent::credentials::resolve_env("GOLDBOT_IMAGE_MODELS").as_deref(),
+        )
     }
 
     fn image_model_allowed(&self, configured: Option<&str>) -> bool {
@@ -252,6 +296,26 @@ impl LlmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_bytes_validates_and_exposes_getters() {
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let raw = png.into_inner();
+
+        let img = ImageInput::from_bytes("IMAGE/PNG", &raw).unwrap();
+        assert_eq!(img.mime_type(), "image/png");
+        assert!(!img.base64_data().is_empty());
+        assert_eq!(img.decode_bytes().unwrap(), raw);
+        ImageLimits::default().check(&img).unwrap();
+
+        // MIME 与内容不匹配或空数据必须拒绝。
+        assert!(ImageInput::from_bytes("image/jpeg", &raw).is_err());
+        assert!(ImageInput::from_bytes("image/png", &[]).is_err());
+        assert!(ImageInput::from_bytes("image/gif", &raw).is_err());
+    }
 
     #[test]
     fn rgba_input_preserves_pixels_and_passes_submission_checks() {

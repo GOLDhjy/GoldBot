@@ -57,4 +57,44 @@ fn model_catalog_lists_configured_and_unconfigured_models() {
     assert!(!catalog.models.is_empty());
     assert!(catalog.models.iter().any(|m| m.id.starts_with("deepseek/")));
     assert!(catalog.models.iter().any(|m| m.supports_images));
+    for entry in &catalog.models {
+        assert!(
+            entry.required_key_name.ends_with("_API_KEY"),
+            "{}: {}",
+            entry.id,
+            entry.required_key_name
+        );
+    }
+    let deepseek = catalog
+        .models
+        .iter()
+        .find(|m| m.id.starts_with("deepseek/"))
+        .unwrap();
+    assert_eq!(deepseek.required_key_name, "DEEPSEEK_API_KEY");
+}
+
+#[test]
+fn builtin_minimax_mcp_receives_runtime_api_key() {
+    let _guard = crate::agent::provider::ENV_LOCK.lock().unwrap();
+    let prev = std::env::var_os("MINIMAX_API_KEY");
+    unsafe {
+        std::env::remove_var("MINIMAX_API_KEY");
+    }
+    crate::agent::credentials::set_runtime_key("MINIMAX_API_KEY", "sk-minimax-runtime");
+    let mut registry = crate::tools::mcp::McpRegistry::default();
+    registry.inject_builtin_for_backend("MiniMax");
+    // 通过工具发现配置间接验证（无需实际拉起 uvx）：检查 builtin_minimax 已注册且启动状态可见。
+    assert!(
+        registry
+            .startup_status()
+            .ok
+            .iter()
+            .any(|(name, _)| name == "builtin_minimax")
+    );
+    crate::agent::credentials::set_runtime_key("MINIMAX_API_KEY", "");
+    unsafe {
+        if let Some(v) = prev {
+            std::env::set_var("MINIMAX_API_KEY", v);
+        }
+    }
 }

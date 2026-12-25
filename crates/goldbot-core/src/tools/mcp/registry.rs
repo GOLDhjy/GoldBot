@@ -134,7 +134,7 @@ impl McpRegistry {
         let mut warnings = Vec::new();
 
         // Explicit env override: inline JSON string.
-        if let Ok(v) = std::env::var(ENV_MCP_SERVERS)
+        if let Some(v) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS)
             && !v.trim().is_empty()
         {
             let mut registry = Self::default();
@@ -153,7 +153,7 @@ impl McpRegistry {
         }
 
         // Explicit env override: single file path.
-        if let Some(path) = std::env::var_os(ENV_MCP_SERVERS_FILE) {
+        if let Some(path) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS_FILE) {
             let p = PathBuf::from(path);
             if !p.as_os_str().is_empty() {
                 match fs::read_to_string(&p) {
@@ -394,6 +394,9 @@ impl McpRegistry {
         match backend_label {
             "MiniMax" => {
                 let mut env = HashMap::new();
+                if let Some(key) = crate::agent::credentials::resolve_key("MINIMAX_API_KEY") {
+                    env.insert("MINIMAX_API_KEY".to_string(), key);
+                }
                 env.insert(
                     "MINIMAX_API_HOST".to_string(),
                     "https://api.minimaxi.com".to_string(),

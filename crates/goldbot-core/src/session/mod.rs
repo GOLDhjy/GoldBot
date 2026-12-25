@@ -40,6 +40,7 @@ pub enum SessionError {
     Corrupt,
     Invalid(&'static str),
     NotReady(String),
+    Operation(String),
 }
 
 impl std::fmt::Display for SessionError {
@@ -52,6 +53,7 @@ impl std::fmt::Display for SessionError {
             Self::Corrupt => "会话格式损坏或版本不受支持，已保留原文件",
             Self::Invalid(message) => message,
             Self::NotReady(message) => message,
+            Self::Operation(message) => message,
         })
     }
 }

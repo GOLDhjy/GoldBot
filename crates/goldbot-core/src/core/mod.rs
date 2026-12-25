@@ -9,6 +9,7 @@ mod policy;
 mod tests;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -55,6 +56,10 @@ use crate::{
 pub struct CoreConfig {
     pub data_dir: PathBuf,
     pub http_client: Option<reqwest::Client>,
+    /// 是否在启动引擎时从 `<data_dir>/.env` 线程安全加载配置与密钥。
+    /// `CoreConfig::default()` 默认为 `true`（供独立桌面端直接复用本机 `.env`）；
+    /// `CoreConfig::with_data_dir()` 默认为 `false`（便于测试隔离），可按需用 `.with_dot_env(true)` 开启。
+    pub load_dot_env: bool,
 }
 
 impl Default for CoreConfig {
@@ -62,6 +67,7 @@ impl Default for CoreConfig {
         Self {
             data_dir: paths::data_dir(),
             http_client: None,
+            load_dot_env: true,
         }
     }
 }
@@ -71,7 +77,13 @@ impl CoreConfig {
         Self {
             data_dir: data_dir.into(),
             http_client: None,
+            load_dot_env: false,
         }
+    }
+
+    pub fn with_dot_env(mut self, load: bool) -> Self {
+        self.load_dot_env = load;
+        self
     }
 }
 
@@ -98,6 +110,8 @@ pub struct ModelEntry {
     pub id: String,
     pub provider: &'static str,
     pub model: String,
+    /// 该模型所属后端所需的 API Key 环境变量名（可直接传给 `CoreEngine::update_api_key`）。
+    pub required_key_name: &'static str,
     pub thought_levels: &'static [&'static str],
     pub supports_images: bool,
     pub configured: bool,
@@ -116,6 +130,7 @@ impl ModelCatalog {
                 id: model_id(&backend),
                 provider: backend.backend_label(),
                 model: backend.model_name().to_owned(),
+                required_key_name: backend.required_key_name(),
                 thought_levels: backend.thought_levels(),
                 supports_images: backend.supports_images(),
                 configured: configured(&backend),
@@ -172,7 +187,7 @@ struct CoreInner {
     manager: SessionManager,
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
-    sessions: Mutex<Vec<tokio::sync::mpsc::WeakUnboundedSender<handle::SessionCommand>>>,
+    sessions: Arc<Mutex<HashMap<String, handle::ActorRef>>>,
     _owned: Option<OwnedRuntime>,
 }
 
@@ -193,6 +208,9 @@ pub struct CoreEngine {
 impl CoreEngine {
     /// 启动独立 Tokio 后台运行时，供 GPUI 等非 Tokio 前端直接调用。
     pub fn start(config: CoreConfig) -> Result<Self> {
+        if config.load_dot_env {
+            crate::agent::credentials::load_dotenv(&config.data_dir.join(".env"));
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("goldbot-core")
@@ -207,7 +225,7 @@ impl CoreEngine {
                 manager: SessionManager::new(config.data_dir),
                 http,
                 runtime: handle,
-                sessions: Mutex::new(Vec::new()),
+                sessions: Arc::new(Mutex::new(HashMap::new())),
                 _owned: Some(OwnedRuntime {
                     runtime: Mutex::new(Some(rt)),
                 }),
@@ -217,6 +235,9 @@ impl CoreEngine {
 
     /// 复用调用方已有的 Tokio 运行时（适合 TUI / ACP / 异步测试）。
     pub fn with_runtime(config: CoreConfig, runtime: tokio::runtime::Handle) -> Result<Self> {
+        if config.load_dot_env {
+            crate::agent::credentials::load_dotenv(&config.data_dir.join(".env"));
+        }
         let http = match config.http_client {
             Some(client) => client,
             None => build_http_client()?,
@@ -226,7 +247,7 @@ impl CoreEngine {
                 manager: SessionManager::new(config.data_dir),
                 http,
                 runtime,
-                sessions: Mutex::new(Vec::new()),
+                sessions: Arc::new(Mutex::new(HashMap::new())),
                 _owned: None,
             }),
         })
@@ -240,17 +261,47 @@ impl CoreEngine {
         ModelCatalog::current()
     }
 
+    /// 优雅关闭全部活动会话：并行取消运行中轮次、等待子代理与工具回收并释放全部 `.lock` 文件锁。
+    /// 适合桌面端退出窗口前调用，不要求调用线程处于 Tokio 上下文。
+    pub async fn shutdown(&self) {
+        let actors: Vec<handle::ActorRef> = {
+            let mut map = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.drain().map(|(_, actor)| actor).collect()
+        };
+        let mut pending = Vec::new();
+        for actor in actors {
+            if let Some(rx) = actor.begin_shutdown() {
+                pending.push(rx);
+            }
+        }
+        for rx in pending {
+            let _ = rx.await;
+        }
+    }
+
+    fn active_actor(&self, id: &str) -> Option<handle::ActorRef> {
+        let mut map = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, actor| actor.is_alive());
+        map.get(id).cloned()
+    }
+
     /// 持久化并立即在进程内生效指定后端的 API Key（不使用 `unsafe set_var`），并通知活动会话刷新内建 MCP 凭据。
     pub fn update_api_key(&self, key_name: &str, key_value: &str) -> Result<()> {
         crate::agent::credentials::persist_api_key(self.data_dir(), key_name, key_value)?;
-        if let Ok(mut list) = self.inner.sessions.lock() {
-            list.retain(|weak| {
-                let Some(tx) = weak.upgrade() else {
-                    return false;
-                };
-                tx.send(handle::SessionCommand::RefreshCredentials).is_ok()
-            });
-        }
+        let mut map = self
+            .inner
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, actor| actor.notify_credentials_refreshed());
         Ok(())
     }
 
@@ -312,6 +363,11 @@ impl CoreEngine {
     }
 
     pub async fn rename_session(&self, id: String, title: String) -> session::Result<String> {
+        if let Some(actor) = self.active_actor(&id)
+            && let Some(result) = actor.rename(title.clone()).await
+        {
+            return result;
+        }
         let manager = self.inner.manager.clone();
         self.inner
             .runtime
@@ -321,6 +377,11 @@ impl CoreEngine {
     }
 
     pub async fn delete_session(&self, id: String) -> session::Result<()> {
+        if let Some(actor) = self.active_actor(&id)
+            && let Some(result) = actor.delete().await
+        {
+            return result;
+        }
         let manager = self.inner.manager.clone();
         self.inner
             .runtime
@@ -353,10 +414,16 @@ impl CoreEngine {
     }
 
     /// 阶段 2：将已准备好的会话激活（如需落盘）并启动 `SessionActor`。
+    /// 同一进程内若该会话 ID 仍有活动句柄未关闭，返回 `SessionError::Busy`，防止双标签互相写脏。
     pub async fn activate_prepared(
         &self,
         prepared: PreparedSession,
     ) -> session::Result<OpenedSession> {
+        let session_id = prepared.state.session.id().to_owned();
+        if self.active_actor(&session_id).is_some() {
+            return Err(SessionError::Busy);
+        }
+
         let runtime = self.inner.runtime.clone();
         let http = self.inner.http.clone();
         let PreparedSession {
@@ -382,7 +449,7 @@ impl CoreEngine {
             let _ = state.sync_session_settings_inner(&mut sink, false);
         }
 
-        let (handle, snapshot, events, weak_cmd) =
+        let (handle, snapshot, events, actor_ref) =
             handle::spawn_session_actor(handle::ActorConfig {
                 runtime,
                 state,
@@ -392,10 +459,25 @@ impl CoreEngine {
                 non_interactive,
                 pending_project_mcp,
                 startup_warnings,
+                registry: Arc::clone(&self.inner.sessions),
             });
-        if let Ok(mut list) = self.inner.sessions.lock() {
-            list.retain(|weak| weak.strong_count() > 0);
-            list.push(weak_cmd);
+        let duplicated = {
+            let mut map = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.retain(|_, actor| actor.is_alive());
+            if map.contains_key(&session_id) {
+                true
+            } else {
+                map.insert(session_id, actor_ref);
+                false
+            }
+        };
+        if duplicated {
+            let _ = handle.close().await;
+            return Err(SessionError::Busy);
         }
         Ok(OpenedSession {
             handle,

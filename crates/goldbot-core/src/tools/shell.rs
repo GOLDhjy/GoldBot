@@ -136,8 +136,7 @@ pub(crate) fn run_for_session(
     let capture = if verify { Capture::Tail } else { Capture::Head };
     let before_compare = (capture == Capture::Head).then(|| capture_before_compare(root, cmd));
     let before = WorkspaceSnapshot::capture(root);
-    let timeout_secs: u64 = std::env::var("GOLDBOT_CMD_TIMEOUT")
-        .ok()
+    let timeout_secs: u64 = crate::agent::credentials::resolve_env("GOLDBOT_CMD_TIMEOUT")
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS);
     let timeout = Duration::from_secs(timeout_secs);

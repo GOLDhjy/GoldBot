@@ -62,7 +62,7 @@ GoldBot/
 | **核心门面 (`core/`)** | `CoreEngine`、`PreparedSession`、`SessionHandle`、`EventReceiver`、`CoreEvent`、`HistoryItem`、`SessionPolicy`、`ApprovalPolicy`、`McpPolicy`、`HostBridges`；ACP 生产入口已接入。 | TUI 迁入 `SessionHandle`（最终淘汰终端 10ms 轮询双轨）；按需补充 `interject` 与细粒度 `ThoughtDelta` / `CompactionState` 事件。 |
 | **策略与审批 (`agent/profile.rs`, `approval.rs`)** | `ExecutionPolicy` 与 `SessionPolicy` 显式携带 `ApprovalPolicy`（`HOSTED_STRICT` / `LOCAL_SHELL_CONFIRM`）、`restrict_files`、`project_scope` 与 `non_interactive`；非限制模式下写前仍做路径规范化与防漂移复核。 | 在 `goldesk` 中开放可视化的分类审批配置。 |
 | **历史与存储 (`session/`, `core/history.rs`)** | 磁盘存储当前版本为 `FORMAT_VERSION = 1`（SHA-256 哈希版本、`.lock` 跨进程锁、元数据侧车索引、原子替换）；`HistoryItem` 在读取/推送边界解析 `HistoryEvent` 提供强类型视图；稳定项目记忆哈希。 | 如升级 `FORMAT_VERSION = 2`，拆分图片 Blob 存储与原生强类型持久化，同时保持 v1 只读导入兼容；进一步将核心轮内磁盘 IO 全面移至 `spawn_blocking`。 |
-| **凭据与重试 (`agent/credentials.rs`, `engine.rs`)** | 线程安全进程内凭据覆盖表 + `CoreEngine::update_api_key`，全仓生产代码已清零运行期 `unsafe { std::env::set_var }`。 | 将 `engine.rs` 中基于错误文案子串的 HTTP 重试收敛为结构化错误枚举。 |
+| **凭据与重试 (`agent/credentials.rs`, `engine.rs`)** | 线程安全进程内凭据覆盖表 + `.env` 无 `unsafe` 加载（`CoreConfig::load_dot_env`）+ `CoreEngine::update_api_key`，全仓生产代码已清零运行期 `unsafe { std::env::set_var }`。 | 将 `engine.rs` 中基于错误文案子串的 HTTP 重试收敛为结构化错误枚举。 |
 | **Shell 与 MCP (`tools/safety.rs`, `tools/mcp/`)** | `safety.rs` 覆盖命令替换、分组、Shell/PowerShell 包装与缩写、脚本文件/解释器与常见 Windows 写命令；MCP 严格按会话 `cwd` 发现，项目内 MCP 需显式信任确认（SHA-256 指纹）；本地 stdio 发现与调用均具备超时、取消与进程组/线程回收。 | stdio MCP 演进为会话级常驻连接池（复用进程与握手）。 |
 | **运行时 (`agent/runtime.rs`, `core/handle.rs`)** | 异步宿主路径基于 `tokio::select!` 事件驱动；`SessionActor` 监听 `events_tx.closed()` 与最后句柄 `Drop` 防锁泄漏，原子维护运行态/取消/追问队列，并即时同步设置与 MCP 发现；TUI 压缩与本地 MCP 已改为后台可取消。 | 将 `TUI` 事件循环统一到 `SessionHandle` 事件流，消除 `poll`/`advance` 维护成本。 |
 
@@ -72,11 +72,11 @@ GoldBot/
 
 ### 4.1 引擎入口：`CoreEngine`（`crates/goldbot-core/src/core/mod.rs`）
 
-- 进程级可 `Clone` 句柄，内部持有 Tokio Runtime Handle、HTTP 连接池与 `SessionManager`；支持 `CoreEngine::start`（自建后台 Tokio 运行时，供 GPUI 等非 Tokio 执行器调用）和 `CoreEngine::with_runtime`（复用已有运行时，ACP 正在使用）。
+- 进程级可 `Clone` 句柄，内部持有 Tokio Runtime Handle、HTTP 连接池、活动会话表与 `SessionManager`；支持 `CoreEngine::start`（自建后台 Tokio 运行时，默认自动从 `<data_dir>/.env` 线程安全加载配置与密钥，供 GPUI 等非 Tokio 执行器调用）和 `CoreEngine::with_runtime`（复用已有运行时，ACP 正在使用）。
 - 已提供方法：
-  - 目录与查询：`data_dir()`、`catalog()`、`list_sessions(filter, page)`、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`delete_session(id)`
-  - 凭据管理：`update_api_key(key_name, key_value)`（原子写入 `.env` 并写入进程内凭据表）
-  - 会话生命周期：`create_session(OpenSessionRequest)`、`open_session(id, OpenSessionRequest)`，以及供可取消预加载宿主使用的两阶段接口 `prepare_open_session(id, OpenSessionRequest)` + `activate_prepared(PreparedSession)`。
+  - 目录与查询：`data_dir()`、`catalog()`（含每个模型的 `required_key_name`）、`list_sessions(filter, page)`、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`delete_session(id)`（已打开的同进程会话会自动路由，避免活动标签页变 `Stale`）
+  - 凭据管理：`update_api_key(key_name, key_value)`（原子写入 `.env` 并写入进程内凭据表，自动通知活动会话刷新内置 MCP 凭据）
+  - 会话生命周期：`create_session(OpenSessionRequest)`、`open_session(id, OpenSessionRequest)`（同进程重复打开同一会话 ID 返回 `SessionError::Busy`）、两阶段接口 `prepare_open_session` + `activate_prepared`，以及应用退出前的 `shutdown().await`（并行取消并等待全部活动标签页落盘释放 `.lock`）。
 
 ### 4.2 策略与桥接：`SessionPolicy` 与 `HostBridges`（`crates/goldbot-core/src/core/policy.rs`）
 
@@ -97,16 +97,16 @@ GoldBot/
 ### 4.4 强类型事件流：`CoreEvent` 与 `HistoryItem`（`core/events.rs`, `core/history.rs`）
 
 - **`CoreEvent`**：
-  - 生命周期：`TurnStarted`、`TurnFinished { status }`、`Failed(String)`
+  - 生命周期：`TurnStarted { input: Vec<HistoryItem> }`（同时覆盖手动提交与排队追问自动出队）、`TurnFinished { status }`、`Failed(String)`
   - 实时流式：`ThoughtSummary`、`ShellOutput`、`WorkerProgress`（助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共享同一模型）
   - 可回放领域事件：`HistoryAppended(HistoryItem)`
   - 交互请求：`ApprovalRequested`、`ApprovalCancelled`、`QuestionRequested`、`QuestionCancelled`、`McpConsentRequested`
-  - 状态同步：`ContextUsage`、`SettingsChanged`、`TitleChanged`、`QueueChanged`、`QueuedMessagesReturned`、`McpStatusChanged`、`Notice`
-- **`HistoryItem`**：强类型枚举（`UserText` / `UserImage` / `UserResource` / `UserEmbeddedResource` / `AssistantText` / `ToolCall(ToolCallRecord)` / `ToolUpdate(ToolUpdateRecord)` / `Plan` / `Compaction` / `Worker` / `WorkerDetail`），当前由 `FORMAT_VERSION = 1` 的 `HistoryEvent` 无损转换。
+  - 状态同步：`ContextUsage`、`SettingsChanged`、`TitleChanged`（含首轮自动标题）、`QueueChanged`、`QueuedMessagesReturned`、`McpStatusChanged`、`Notice`
+- **`HistoryItem`**：强类型枚举（`UserText` / `UserImage` / `UserResource` / `UserEmbeddedResource` / `AssistantText` / `ToolCall(ToolCallRecord)` / `ToolUpdate(ToolUpdateRecord)` / `Plan` / `Compaction` / `Worker` / `WorkerDetail`），当前由 `FORMAT_VERSION = 1` 的 `HistoryEvent` 无损转换；`ImageInput` 提供 `from_bytes` / `from_rgba` / `mime_type` / `decode_bytes`，`EmbeddedText` 提供 `new` / `uri` / `text` / `mime_type`。
 
 ### 4.5 GPUI (`goldesk`) 接入约定
 
-- 全局初始化一次 `CoreEngine::start(...)` 并注册为 `gpui::Global`。
+- 全局初始化一次 `CoreEngine::start(CoreConfig::default())` 并注册为 `gpui::Global`；应用退出前调用 `engine.shutdown().await`。
 - 每个会话标签页在 `cx.spawn` 中消费 `events.recv().await` 并用 `try_recv()` 批量合并同帧高频 `HistoryAppended(HistoryItem::AssistantText { .. })` 后调用 `cx.notify()`。
 - 审批卡片、提问表单与项目 MCP 信任卡片均以非阻塞状态渲染，用户点击后调用 `handle.respond_*`。
 - 标签页关闭前建议调用 `handle.close().await`；即便意外丢弃句柄或接收端，核心仍会兜底取消并释放 `.lock`。

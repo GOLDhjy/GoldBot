@@ -193,12 +193,12 @@ impl AgentState {
     }
 
     /// 只撤销当前运行时记录的磁盘编辑。编辑器缓冲区沿用宿主自己的撤销栈。
-    pub fn undo(&mut self, out: &mut dyn EventSink) -> anyhow::Result<String> {
+    pub fn undo(&mut self, out: &mut dyn EventSink) -> Result<String> {
         self.ensure_idle()?;
         self.session.begin_edit(vec![HistoryEvent::user("/undo")])?;
         let result = executor::run_blocking_compat(|| self.file_edits.undo())
             .map(|count| format!("已撤销本轮原生文件工具对 {count} 个文件的修改。"))
-            .map_err(|error| anyhow::anyhow!("撤销未完成，{error:#}"));
+            .map_err(|error| SessionError::Operation(format!("撤销未完成，{error:#}")));
         let (status, notice) = match &result {
             Ok(notice) => (TurnStatus::Completed, notice.clone()),
             Err(error) => (TurnStatus::Failed, error.to_string()),

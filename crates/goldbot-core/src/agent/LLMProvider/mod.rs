@@ -20,7 +20,7 @@ pub use vision::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits};
 /// 若 `GOLDBOT_DEBUG_LOG` 非空，则将每次 LLM 调用前的完整消息列表追加写入
 /// `~/.goldbot/llm_context.log`，方便排查 Sub-Agent / skill 上下文传递问题。
 fn maybe_write_debug_log(messages: &[Message]) {
-    if std::env::var("GOLDBOT_DEBUG_LOG")
+    if crate::agent::credentials::resolve_env("GOLDBOT_DEBUG_LOG")
         .unwrap_or_default()
         .is_empty()
     {
@@ -258,11 +258,13 @@ impl Utf8StreamDecoder {
 pub fn build_http_client() -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
 
-    if let Ok(proxy_url) = std::env::var("HTTP_PROXY") {
+    if let Some(proxy_url) = crate::agent::credentials::resolve_env("HTTP_PROXY")
+        && !proxy_url.trim().is_empty()
+    {
         builder = builder.proxy(reqwest::Proxy::all(&proxy_url)?);
     }
 
-    if let Ok(ms) = std::env::var("API_TIMEOUT_MS")
+    if let Some(ms) = crate::agent::credentials::resolve_env("API_TIMEOUT_MS")
         && let Ok(ms) = ms.parse::<u64>()
     {
         builder = builder
@@ -320,9 +322,8 @@ fn default_kimi_model() -> String {
 }
 
 fn default_glm_model() -> String {
-    std::env::var("BIGMODEL_MODEL")
-        .or_else(|_| std::env::var("BIGMODEL_CODING_MODEL"))
-        .ok()
+    crate::agent::credentials::resolve_env("BIGMODEL_MODEL")
+        .or_else(|| crate::agent::credentials::resolve_env("BIGMODEL_CODING_MODEL"))
         .and_then(|model| normalize_glm_model_name(&model))
         .unwrap_or_else(|| "glm-5.4".to_string())
 }
@@ -336,22 +337,21 @@ fn normalize_glm_model_name(model: &str) -> Option<String> {
 }
 
 fn default_mimo_model() -> String {
-    std::env::var("MIMO_MODEL")
-        .ok()
+    crate::agent::credentials::resolve_env("MIMO_MODEL")
         .map(|model| normalize_mimo_model_name(&model))
         .unwrap_or_else(|| DEFAULT_MIMO_MODEL.to_string())
 }
 
 /// DeepSeek 默认模型：`DEEPSEEK_MODEL` 或最新版 Flash（当前为 V4.1-Flash-1017）。
 pub(crate) fn default_deepseek_model() -> String {
-    std::env::var("DEEPSEEK_MODEL")
-        .ok()
+    crate::agent::credentials::resolve_env("DEEPSEEK_MODEL")
         .and_then(|model| normalize_deepseek_model_name(&model))
         .unwrap_or_else(|| DEFAULT_DEEPSEEK_MODEL.to_string())
 }
 
 pub(crate) fn deepseek_base_url() -> String {
-    std::env::var("DEEPSEEK_BASE_URL").unwrap_or_else(|_| "https://api.deepseek.com".to_string())
+    crate::agent::credentials::resolve_env("DEEPSEEK_BASE_URL")
+        .unwrap_or_else(|| "https://api.deepseek.com".to_string())
 }
 
 fn normalize_deepseek_model_name(model: &str) -> Option<String> {
@@ -404,7 +404,7 @@ impl Provider {
     }
 
     fn from_env() -> Self {
-        let provider = std::env::var("LLM_PROVIDER")
+        let provider = crate::agent::credentials::resolve_env("LLM_PROVIDER")
             .unwrap_or_default()
             .to_lowercase();
         match provider.as_str() {
@@ -429,12 +429,12 @@ impl Provider {
     fn default_model(self) -> String {
         match self {
             Self::Glm => default_glm_model(),
-            Self::Kimi => std::env::var("KIMI_MODEL").unwrap_or_else(|_| default_kimi_model()),
+            Self::Kimi => crate::agent::credentials::resolve_env("KIMI_MODEL")
+                .unwrap_or_else(default_kimi_model),
             Self::Mimo => default_mimo_model(),
             Self::DeepSeek => default_deepseek_model(),
-            Self::MiniMax => {
-                std::env::var("MINIMAX_MODEL").unwrap_or_else(|_| DEFAULT_MINIMAX_MODEL.into())
-            }
+            Self::MiniMax => crate::agent::credentials::resolve_env("MINIMAX_MODEL")
+                .unwrap_or_else(|| DEFAULT_MINIMAX_MODEL.into()),
         }
     }
 }
@@ -673,10 +673,10 @@ impl LlmBackend {
         match self.provider {
             Provider::Glm => glm::base_url_from_env(),
             Provider::Kimi => kimi::base_url_from_env(),
-            Provider::MiniMax => std::env::var("MINIMAX_BASE_URL")
-                .unwrap_or_else(|_| "https://api.minimaxi.com/v1".to_string()),
-            Provider::Mimo => std::env::var("MIMO_BASE_URL")
-                .unwrap_or_else(|_| "https://api.xiaomimimo.com/v1".to_string()),
+            Provider::MiniMax => crate::agent::credentials::resolve_env("MINIMAX_BASE_URL")
+                .unwrap_or_else(|| "https://api.minimaxi.com/v1".to_string()),
+            Provider::Mimo => crate::agent::credentials::resolve_env("MIMO_BASE_URL")
+                .unwrap_or_else(|| "https://api.xiaomimimo.com/v1".to_string()),
             Provider::DeepSeek => deepseek_base_url(),
         }
     }
@@ -708,12 +708,14 @@ impl LlmBackend {
 }
 
 fn env_u32(name: &str) -> Option<u32> {
-    std::env::var(name).ok()?.trim().parse::<u32>().ok()
+    crate::agent::credentials::resolve_env(name)?
+        .trim()
+        .parse::<u32>()
+        .ok()
 }
 
 fn effort_from_env(name: &str, allow_off: bool) -> Option<&'static str> {
-    match std::env::var(name)
-        .ok()?
+    match crate::agent::credentials::resolve_env(name)?
         .trim()
         .to_ascii_lowercase()
         .as_str()

@@ -31,7 +31,7 @@ impl SessionSettings {
         backend.use_session_defaults();
         // 模板中的占位密钥不应盖过用户实际配置的其他后端。
         if !configured(&backend)
-            && std::env::var("LLM_PROVIDER")
+            && crate::agent::credentials::resolve_env("LLM_PROVIDER")
                 .unwrap_or_default()
                 .trim()
                 .is_empty()

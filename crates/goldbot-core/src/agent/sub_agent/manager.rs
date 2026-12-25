@@ -181,7 +181,7 @@ pub(crate) struct Manager {
 
 impl Default for Manager {
     fn default() -> Self {
-        let value = std::env::var("GOLDBOT_MAX_PARALLEL_AGENTS").ok();
+        let value = crate::agent::credentials::resolve_env("GOLDBOT_MAX_PARALLEL_AGENTS");
         Self::with_parallel_limit(value.as_deref())
     }
 }
