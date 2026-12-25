@@ -99,7 +99,8 @@ fn assess_command_depth(command: &str, depth: usize) -> (RiskLevel, String) {
             }
         }
 
-        if is_confirm_command(&cmd, &tokens, cmd_index) {
+        if is_confirm_command(&cmd, &tokens, cmd_index) || is_script_file_token(&tokens[cmd_index])
+        {
             should_confirm = true;
             if confirm_reason.is_none() {
                 confirm_reason = Some("需要确认：该命令可能会修改文件或系统状态".to_string());
@@ -142,6 +143,28 @@ enum WrappedCommand {
     Confirm(&'static str),
 }
 
+fn is_ps_param(token_lower: &str, full_name: &str, min_prefix: usize) -> bool {
+    let Some(name) = token_lower
+        .strip_prefix('-')
+        .or_else(|| token_lower.strip_prefix('/'))
+    else {
+        return false;
+    };
+    name.len() >= min_prefix && full_name.starts_with(name)
+}
+
+fn is_script_file_token(raw_token: &str) -> bool {
+    let lower = raw_token
+        .trim_start_matches('&')
+        .trim()
+        .to_ascii_lowercase();
+    [
+        ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".vbs", ".js",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 fn extract_wrapped_command(
     cmd: &str,
     tokens: &[String],
@@ -151,8 +174,15 @@ fn extract_wrapped_command(
     match cmd {
         "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" => {
             let mut i = 0;
+            let mut has_script_file = false;
             while i < rest.len() {
                 let tok = &rest[i];
+                if tok == "--" {
+                    if i + 1 < rest.len() {
+                        has_script_file = true;
+                    }
+                    break;
+                }
                 if tok == "-c"
                     || (tok.starts_with('-')
                         && !tok.starts_with("--")
@@ -162,29 +192,83 @@ fn extract_wrapped_command(
                     let script = rest.get(i + 1)?;
                     return Some(WrappedCommand::Inline(script.clone()));
                 }
-                i += 1;
+                if tok == "-o" || tok == "+o" {
+                    i += 2;
+                    continue;
+                }
+                if tok.starts_with('-') || tok.starts_with('+') {
+                    i += 1;
+                    continue;
+                }
+                has_script_file = true;
+                break;
+            }
+            if has_script_file {
+                return Some(WrappedCommand::Confirm(
+                    "需要确认：执行外部 Shell 脚本文件，无法静态审计",
+                ));
             }
             None
         }
         "pwsh" | "powershell" => {
             let mut i = 0;
+            let mut has_script_file = false;
             while i < rest.len() {
                 let lower = rest[i].to_ascii_lowercase();
-                if matches!(lower.as_str(), "-c" | "-command" | "/c") {
+                if is_ps_param(&lower, "command", 1) {
                     let body = rest.get(i + 1..)?.join(" ");
                     return (!body.trim().is_empty()).then_some(WrappedCommand::Inline(body));
                 }
-                if matches!(
-                    lower.as_str(),
-                    "-e" | "-ec" | "-enc" | "-encodedcommand" | "-encodedarguments"
-                ) {
+                if lower == "-ec"
+                    || lower == "/ec"
+                    || is_ps_param(&lower, "encodedcommand", 1)
+                    || is_ps_param(&lower, "encodedarguments", 8)
+                {
                     return Some(WrappedCommand::Confirm(
                         "需要确认：编码后的 PowerShell 命令无法静态审计",
                     ));
                 }
-                i += 1;
+                if is_ps_param(&lower, "file", 1) {
+                    return Some(WrappedCommand::Confirm(
+                        "需要确认：执行 PowerShell 脚本文件，无法静态审计",
+                    ));
+                }
+                if lower.starts_with('-') || lower.starts_with('/') {
+                    if is_ps_param(&lower, "executionpolicy", 2)
+                        || is_ps_param(&lower, "workingdirectory", 2)
+                        || is_ps_param(&lower, "windowstyle", 2)
+                        || is_ps_param(&lower, "inputformat", 2)
+                        || is_ps_param(&lower, "outputformat", 2)
+                        || is_ps_param(&lower, "configurationname", 4)
+                    {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+                has_script_file = true;
+                break;
+            }
+            if has_script_file {
+                return Some(WrappedCommand::Confirm(
+                    "需要确认：执行 PowerShell 脚本文件，无法静态审计",
+                ));
             }
             None
+        }
+        "python" | "python3" | "py" | "node" | "deno" | "bun" | "ruby" | "php" | "lua" => {
+            let safe_only = !rest.is_empty()
+                && rest
+                    .iter()
+                    .all(|t| matches!(t.as_str(), "-v" | "-V" | "--version" | "-h" | "--help"));
+            if rest.is_empty() || safe_only {
+                None
+            } else {
+                Some(WrappedCommand::Confirm(
+                    "需要确认：脚本解释器会执行未审计的代码",
+                ))
+            }
         }
         "cmd" => {
             let mut i = 0;
@@ -258,12 +342,28 @@ fn is_confirm_command(cmd: &str, tokens: &[String], cmd_index: usize) -> bool {
     if matches!(
         cmd,
         "rm" | "del"
+            | "erase"
             | "rmdir"
+            | "rd"
             | "mv"
+            | "move"
             | "ren"
             | "cp"
+            | "copy"
+            | "xcopy"
+            | "robocopy"
             | "chmod"
             | "chown"
+            | "icacls"
+            | "takeown"
+            | "attrib"
+            | "reg"
+            | "net"
+            | "schtasks"
+            | "wmic"
+            | "cscript"
+            | "wscript"
+            | "mshta"
             | "perl"
             | "tee"
             | "curl"
@@ -1063,5 +1163,47 @@ mod tests {
             assess_command("cat <<< \"hello\"\nsudo id").0,
             RiskLevel::Block
         );
+    }
+
+    #[test]
+    fn script_interpreters_ps_abbreviations_and_windows_mutators_require_confirmation() {
+        // 脚本文件与解释器不能当作低风险只读命令放行。
+        assert_eq!(assess_command("bash x.sh").0, RiskLevel::Confirm);
+        assert_eq!(assess_command("sh ./deploy.sh").0, RiskLevel::Confirm);
+        assert_eq!(assess_command("pwsh -File x.ps1").0, RiskLevel::Confirm);
+        assert_eq!(assess_command("pwsh -fi x.ps1").0, RiskLevel::Confirm);
+        assert_eq!(assess_command("pwsh x.ps1").0, RiskLevel::Confirm);
+        assert_eq!(assess_command("pwsh -enco dGVzdA==").0, RiskLevel::Confirm);
+        assert_eq!(
+            assess_command("powershell -encodedc dGVzdA==").0,
+            RiskLevel::Confirm
+        );
+        assert_eq!(assess_command("pwsh -comm 'format C:'").0, RiskLevel::Block);
+        assert_eq!(assess_command("python x.py").0, RiskLevel::Confirm);
+        assert_eq!(
+            assess_command("python3 -c 'import os'").0,
+            RiskLevel::Confirm
+        );
+        assert_eq!(assess_command("node script.js").0, RiskLevel::Confirm);
+        assert_eq!(assess_command("python --version").0, RiskLevel::Safe);
+        assert_eq!(assess_command("node -v").0, RiskLevel::Safe);
+        assert_eq!(assess_command("./run.sh").0, RiskLevel::Confirm);
+        assert_eq!(assess_command(r".\setup.bat").0, RiskLevel::Confirm);
+
+        // Windows 常见写/删/同步命令必须确认。
+        for cmd in [
+            "move a.txt b.txt",
+            "copy a.txt b.txt",
+            "rd /s /q build",
+            "erase secret.txt",
+            "robocopy src dst /mir",
+            "xcopy a b /e",
+        ] {
+            assert_eq!(
+                assess_command(cmd).0,
+                RiskLevel::Confirm,
+                "expected Confirm for `{cmd}`"
+            );
+        }
     }
 }

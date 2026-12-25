@@ -29,6 +29,15 @@ impl ToolStatus {
             _ => None,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +72,7 @@ pub struct ToolUpdateRecord {
     pub outputs: Vec<ToolOutputPart>,
     pub exit_code: Option<i32>,
     pub timing: Option<CommandTiming>,
+    pub raw_output: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -199,18 +209,137 @@ fn parse_tool_update(id: &str, fields: &Map<String, Value>) -> ToolUpdateRecord 
         .and_then(Value::as_str)
         .and_then(ToolStatus::parse);
     let outputs = parse_outputs(fields);
-    let raw = fields.get("rawOutput");
-    let exit_code = raw
+    let raw_output = fields.get("rawOutput").cloned();
+    let exit_code = raw_output
+        .as_ref()
         .and_then(|v| v.get("exitCode"))
         .and_then(Value::as_i64)
         .and_then(|code| i32::try_from(code).ok());
-    let timing = raw.and_then(|v| serde_json::from_value::<CommandTiming>(v.clone()).ok());
+    let timing = raw_output
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<CommandTiming>(v.clone()).ok());
     ToolUpdateRecord {
         id: id.to_owned(),
         status,
         outputs,
         exit_code,
         timing,
+        raw_output,
+    }
+}
+
+fn encode_outputs(outputs: &[ToolOutputPart]) -> Value {
+    let items: Vec<Value> = outputs
+        .iter()
+        .map(|part| match part {
+            ToolOutputPart::Text(text) => serde_json::json!({
+                "type": "content",
+                "content": { "type": "text", "text": text }
+            }),
+            ToolOutputPart::Diff(diff) => {
+                let mut obj = serde_json::json!({
+                    "type": "diff",
+                    "path": crate::paths::display_path(&diff.path),
+                    "newText": diff.new_text,
+                });
+                if let Some(old_text) = &diff.old_text {
+                    obj["oldText"] = serde_json::json!(old_text);
+                }
+                obj
+            }
+        })
+        .collect();
+    Value::Array(items)
+}
+
+impl ToolCallRecord {
+    pub fn to_history_event(&self) -> HistoryEvent {
+        let mut extra = Map::new();
+        if let Some(name) = &self.name {
+            extra.insert("name".into(), serde_json::json!(name));
+        }
+        extra.insert("status".into(), serde_json::json!(self.status.as_str()));
+        if let Some(category) = self.category {
+            extra.insert("kind".into(), serde_json::json!(category));
+        }
+        if let Some(input) = &self.input {
+            extra.insert("rawInput".into(), input.clone());
+        }
+        if !self.locations.is_empty() {
+            let locs: Vec<Value> = self
+                .locations
+                .iter()
+                .map(|path| serde_json::json!({ "path": crate::paths::display_path(path) }))
+                .collect();
+            extra.insert("locations".into(), Value::Array(locs));
+        }
+        if !self.outputs.is_empty() {
+            extra.insert("content".into(), encode_outputs(&self.outputs));
+        }
+        HistoryEvent::Tool {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            extra,
+        }
+    }
+}
+
+impl ToolUpdateRecord {
+    pub fn to_history_event(&self) -> HistoryEvent {
+        let mut fields = Map::new();
+        if let Some(status) = self.status {
+            fields.insert("status".into(), serde_json::json!(status.as_str()));
+        }
+        if !self.outputs.is_empty() {
+            fields.insert("content".into(), encode_outputs(&self.outputs));
+        }
+        if let Some(raw_output) = &self.raw_output {
+            fields.insert("rawOutput".into(), raw_output.clone());
+        }
+        HistoryEvent::ToolUpdate {
+            id: self.id.clone(),
+            fields,
+        }
+    }
+}
+
+impl HistoryItem {
+    /// 转换回 `HistoryEvent`（供 ACP 等兼容层转发实时事件）。
+    pub fn to_history_event(&self) -> HistoryEvent {
+        match self {
+            Self::UserText { text } => HistoryEvent::User { text: text.clone() },
+            Self::UserImage { image } => HistoryEvent::Image {
+                image: image.clone(),
+                extra: Map::new(),
+            },
+            Self::UserResource { name, uri } => HistoryEvent::Resource {
+                name: name.clone(),
+                uri: uri.clone(),
+                extra: Map::new(),
+            },
+            Self::UserEmbeddedResource { resource } => HistoryEvent::EmbeddedResource {
+                resource: resource.clone(),
+                extra: Map::new(),
+            },
+            Self::AssistantText { text } => HistoryEvent::Assistant { text: text.clone() },
+            Self::ToolCall(record) => record.to_history_event(),
+            Self::ToolUpdate(record) => record.to_history_event(),
+            Self::Plan { items } => HistoryEvent::plan(items),
+            Self::Compaction { id, state, dropped } => HistoryEvent::Compaction {
+                id: id.clone(),
+                state: *state,
+                dropped: *dropped,
+            },
+            Self::Worker { id, title, state } => HistoryEvent::Worker {
+                id: id.clone(),
+                title: title.clone(),
+                state: *state,
+            },
+            Self::WorkerDetail { id, detail } => HistoryEvent::WorkerDetail {
+                id: id.clone(),
+                detail: detail.clone(),
+            },
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::Duration,
@@ -21,13 +21,45 @@ use super::{
     executor::{call_tool_once, call_tool_remote, tool_timeout},
     types::{
         DiscoveredTool, LocalServerSpec, McpCallResult, McpRegistry, McpStartupStatus, McpToolSpec,
-        RemoteServerSpec, ServerSpec,
+        ProjectMcpBundle, RemoteServerSpec, ServerSpec,
     },
     util::{
         normalize_action_name_for_lookup, normalize_arguments_for_tool, resolve_env_var_refs,
         unique_action_name,
     },
 };
+
+const TRUSTED_MCP_FILENAME: &str = "trusted_mcp.json";
+
+fn canonical_workspace_key(workspace: &Path) -> String {
+    let canonical = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    canonical.to_string_lossy().into_owned()
+}
+
+fn read_trusted_mcp(data_dir: &Path) -> BTreeMap<String, String> {
+    let path = data_dir.join(TRUSTED_MCP_FILENAME);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn is_project_mcp_trusted(data_dir: &Path, workspace: &Path, fingerprint: &str) -> bool {
+    let key = canonical_workspace_key(workspace);
+    read_trusted_mcp(data_dir)
+        .get(&key)
+        .is_some_and(|saved| saved == fingerprint)
+}
+
+/// 将指定工作区当前版本的项目级 MCP 配置摘要写入本机信任清单（配置变更后需重新确认）。
+pub fn trust_project_mcp(data_dir: &Path, workspace: &Path, fingerprint: &str) -> Result<()> {
+    let mut map = read_trusted_mcp(data_dir);
+    map.insert(canonical_workspace_key(workspace), fingerprint.to_owned());
+    let path = data_dir.join(TRUSTED_MCP_FILENAME);
+    let content = serde_json::to_string_pretty(&map)?;
+    crate::tools::atomic_file::write_overwrite(&path, &content, true)?;
+    Ok(())
+}
 
 impl McpRegistry {
     /// 编辑器只授权了本会话传入的服务，不在这里扫描项目或环境中的 MCP 配置。
@@ -85,22 +117,34 @@ impl McpRegistry {
     }
 
     pub fn from_env() -> (Self, Vec<String>) {
+        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let data_dir = crate::paths::data_dir();
+        let (registry, _pending, warnings) = Self::for_workspace(&workspace, &data_dir, false);
+        (registry, warnings)
+    }
+
+    /// 按显式工作区与数据目录加载本地 MCP 配置，不依赖进程当前目录。
+    /// 全局及显式环境变量配置默认信任；项目仓库内发现的 MCP 配置未经确认不会自动拉起进程，
+    /// 而是通过第二个返回值交由宿主请求用户授权。
+    pub fn for_workspace(
+        workspace: &Path,
+        data_dir: &Path,
+        auto_trust_project: bool,
+    ) -> (Self, Option<ProjectMcpBundle>, Vec<String>) {
         let mut warnings = Vec::new();
 
         // Explicit env override: inline JSON string.
-        if let Ok(v) = std::env::var(ENV_MCP_SERVERS) {
-            if !v.trim().is_empty() {
-                let mut registry = Self::default();
-                match parse_server_entries(&v) {
-                    Ok(entries) => {
-                        Self::populate_from_entries(&mut registry, entries, &mut warnings)
-                    }
-                    Err(e) => warnings.push(format!(
-                        "MCP config is invalid: {e}. MCP tools are disabled."
-                    )),
-                }
-                return (registry, warnings);
+        if let Ok(v) = std::env::var(ENV_MCP_SERVERS)
+            && !v.trim().is_empty()
+        {
+            let mut registry = Self::default();
+            match parse_server_entries(&v) {
+                Ok(entries) => Self::populate_from_entries(&mut registry, entries, &mut warnings),
+                Err(e) => warnings.push(format!(
+                    "MCP config is invalid: {e}. MCP tools are disabled."
+                )),
             }
+            return (registry, None, warnings);
         }
 
         // Explicit env override: single file path.
@@ -119,91 +163,129 @@ impl McpRegistry {
                                 p.display()
                             )),
                         }
-                        return (registry, warnings);
+                        return (registry, None, warnings);
                     }
-                    Ok(_) => return (Self::default(), warnings),
+                    Ok(_) => return (Self::default(), None, warnings),
                     Err(e) => {
                         warnings.push(format!("failed to read MCP config `{}`: {e}", p.display()));
-                        return (Self::default(), warnings);
+                        return (Self::default(), None, warnings);
                     }
                 }
             }
         }
 
-        // Multi-file discovery: merge all found entries, first-server-name-wins.
-        let mut merged: BTreeMap<String, RawServerEntry> = BTreeMap::new();
-
-        // Project-local: walk from cwd up to git root.
-        if let Ok(cwd) = std::env::current_dir() {
-            for dir in walk_to_git_root_mcp(&cwd) {
-                for &sub in LOCAL_MCP_CONFIG_FILES {
-                    let path = dir.join(sub);
-                    if let Ok(text) = fs::read_to_string(&path) {
-                        if !text.trim().is_empty() {
-                            match parse_server_entries(&text) {
-                                Ok(entries) => {
-                                    for (k, v) in entries {
-                                        merged.entry(k).or_insert(v);
-                                    }
-                                }
-                                Err(e) => warnings.push(format!(
-                                    "MCP config `{}` is invalid: {e}. Skipped.",
-                                    path.display()
-                                )),
+        // 1. 项目内配置：严格按会话工作区向上查找到 Git 根目录，单独收集以便确认后再启动。
+        let mut project_entries: BTreeMap<String, RawServerEntry> = BTreeMap::new();
+        let mut project_paths: Vec<PathBuf> = Vec::new();
+        let mut fingerprint_buf = Vec::new();
+        for dir in walk_to_git_root_mcp(workspace) {
+            for &sub in LOCAL_MCP_CONFIG_FILES {
+                let path = dir.join(sub);
+                if let Ok(text) = fs::read_to_string(&path)
+                    && !text.trim().is_empty()
+                {
+                    match parse_server_entries(&text) {
+                        Ok(entries) => {
+                            let added = !entries.is_empty();
+                            for (k, v) in entries {
+                                project_entries.entry(k).or_insert(v);
+                            }
+                            if added {
+                                project_paths.push(path.clone());
+                                fingerprint_buf
+                                    .extend_from_slice(path.to_string_lossy().as_bytes());
+                                fingerprint_buf.push(0);
+                                fingerprint_buf.extend_from_slice(text.as_bytes());
+                                fingerprint_buf.push(0);
                             }
                         }
+                        Err(e) => warnings.push(format!(
+                            "MCP config `{}` is invalid: {e}. Skipped.",
+                            path.display()
+                        )),
                     }
                 }
             }
         }
 
-        // Global: under home directory.
+        let mut project_registry = Self::default();
+        if !project_entries.is_empty() {
+            Self::populate_from_entries(&mut project_registry, project_entries, &mut warnings);
+        }
+
+        // 2. 全局配置（用户主目录下）。
+        let mut global_entries: BTreeMap<String, RawServerEntry> = BTreeMap::new();
         if let Some(home) = crate::paths::home_dir() {
             for &sub in GLOBAL_MCP_CONFIG_FILES {
                 let path = home.join(sub);
-                if let Ok(text) = fs::read_to_string(&path) {
-                    if !text.trim().is_empty() {
-                        match parse_server_entries(&text) {
-                            Ok(entries) => {
-                                for (k, v) in entries {
-                                    merged.entry(k).or_insert(v);
-                                }
+                if let Ok(text) = fs::read_to_string(&path)
+                    && !text.trim().is_empty()
+                {
+                    match parse_server_entries(&text) {
+                        Ok(entries) => {
+                            for (k, v) in entries {
+                                global_entries.entry(k).or_insert(v);
                             }
-                            Err(e) => warnings.push(format!(
-                                "MCP config `{}` is invalid: {e}. Skipped.",
-                                path.display()
-                            )),
                         }
+                        Err(e) => warnings.push(format!(
+                            "MCP config `{}` is invalid: {e}. Skipped.",
+                            path.display()
+                        )),
                     }
                 }
             }
             for &sub in GLOBAL_TOML_CONFIG_FILES {
                 let path = home.join(sub);
-                if let Ok(text) = fs::read_to_string(&path) {
-                    if !text.trim().is_empty() {
-                        match parse_toml_mcp_servers(&text) {
-                            Ok(entries) => {
-                                for (k, v) in entries {
-                                    merged.entry(k).or_insert(v);
-                                }
+                if let Ok(text) = fs::read_to_string(&path)
+                    && !text.trim().is_empty()
+                {
+                    match parse_toml_mcp_servers(&text) {
+                        Ok(entries) => {
+                            for (k, v) in entries {
+                                global_entries.entry(k).or_insert(v);
                             }
-                            Err(e) => warnings.push(format!(
-                                "MCP config `{}` is invalid: {e}. Skipped.",
-                                path.display()
-                            )),
                         }
+                        Err(e) => warnings.push(format!(
+                            "MCP config `{}` is invalid: {e}. Skipped.",
+                            path.display()
+                        )),
                     }
                 }
             }
         }
 
-        if merged.is_empty() {
-            return (Self::default(), warnings);
+        let mut registry = Self::default();
+        if !global_entries.is_empty() {
+            Self::populate_from_entries(&mut registry, global_entries, &mut warnings);
         }
 
-        let mut registry = Self::default();
-        Self::populate_from_entries(&mut registry, merged, &mut warnings);
-        (registry, warnings)
+        let pending_project = if project_registry.servers.is_empty() {
+            None
+        } else {
+            let fingerprint = crate::paths::sha256_hex(&fingerprint_buf);
+            if auto_trust_project || is_project_mcp_trusted(data_dir, workspace, &fingerprint) {
+                for (name, spec) in project_registry.servers {
+                    registry.servers.insert(name, spec);
+                }
+                None
+            } else {
+                Some(ProjectMcpBundle {
+                    workspace: workspace.to_path_buf(),
+                    fingerprint,
+                    servers: project_registry.servers,
+                    config_paths: project_paths,
+                })
+            }
+        };
+
+        (registry, pending_project, warnings)
+    }
+
+    /// 合并经用户确认的项目级 MCP 服务（不覆盖内建项以外的既有同名服务，项目项优先）。
+    pub fn merge_servers(&mut self, servers: BTreeMap<String, ServerSpec>) {
+        for (name, spec) in servers {
+            self.servers.insert(name, spec);
+        }
     }
 
     fn populate_from_entries(
@@ -302,8 +384,9 @@ impl McpRegistry {
             }
             "GLM" => {
                 let mut env = HashMap::new();
-                if let Ok(key) = std::env::var("BIGMODEL_API_KEY") {
-                    env.insert("Z_AI_API_KEY".to_string(), key);
+                let glm_key = crate::agent::credentials::resolve_key("BIGMODEL_API_KEY");
+                if let Some(key) = &glm_key {
+                    env.insert("Z_AI_API_KEY".to_string(), key.clone());
                 }
                 env.insert("Z_AI_MODE".to_string(), "ZHIPU".to_string());
                 self.servers.insert(
@@ -318,7 +401,7 @@ impl McpRegistry {
                 );
 
                 let mut headers = HashMap::new();
-                if let Ok(key) = std::env::var("BIGMODEL_API_KEY") {
+                if let Some(key) = &glm_key {
                     headers.insert("Authorization".to_string(), format!("Bearer {key}"));
                 }
                 self.servers.insert(
@@ -402,10 +485,19 @@ impl McpRegistry {
     }
 
     pub fn execute_tool(&self, action_name: &str, arguments: &Value) -> Result<McpCallResult> {
+        self.execute_tool_with_cancel(action_name, arguments, None)
+    }
+
+    pub fn execute_tool_with_cancel(
+        &self,
+        action_name: &str,
+        arguments: &Value,
+        cancel: Option<&crate::session::TurnCancel>,
+    ) -> Result<McpCallResult> {
         let (tool, args) = self.prepare_call(action_name, arguments)?;
         match &self.servers[&tool.server_name] {
-            ServerSpec::Local(server) => call_tool_once(server, &tool.tool_name, &args),
-            ServerSpec::Remote(server) => call_tool_remote(server, &tool.tool_name, &args),
+            ServerSpec::Local(server) => call_tool_once(server, &tool.tool_name, &args, cancel),
+            ServerSpec::Remote(server) => call_tool_remote(server, &tool.tool_name, &args, cancel),
         }
     }
 
@@ -478,6 +570,8 @@ impl McpRegistry {
     }
 
     fn discover_tools(&mut self, timeout: Duration) -> Vec<String> {
+        self.tools.clear();
+        self.failed.clear();
         let server_entries: Vec<(String, ServerSpec)> = self
             .servers
             .iter()

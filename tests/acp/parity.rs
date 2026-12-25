@@ -319,3 +319,43 @@ fn acp_stops_at_the_turn_limit_and_can_resume() {
     assert_eq!(c.result(3)["stopReason"], "max_turn_requests");
     check_limit_and_resume(&mut c, &id, &cwd);
 }
+
+#[test]
+fn terminal_allows_outside_read_while_acp_enforces_workspace_boundary() {
+    let mut c = Client::new();
+    let cwd = c.root.join("child");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(c.root.join("outside.txt"), "outside-secret").unwrap();
+
+    // 终端本地模式（restrict_files=false）在非 Plan 模式下允许读取工作区外文件（用于项目记忆等本机路径）。
+    let terminal = c
+        .terminal(&cwd)
+        .args(["-p", "read outside"])
+        .spawn()
+        .unwrap();
+    Client::reply_tool(c.accept().0, "read", json!({"path":"../outside.txt"}));
+    let local_msgs = c.answer("local-ok");
+    terminal_done(terminal, "local-ok");
+    assert!(
+        local_msgs.as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("outside-secret")
+    );
+
+    // 同一工作区下 ACP（restrict_files=true）拒绝访问工作区外路径。
+    let id = only_session(&mut c, &cwd);
+    c.reload(&id, &cwd);
+    c.prompt(3, &id, "read outside again");
+    Client::reply_tool(c.accept().0, "read", json!({"path":"../outside.txt"}));
+    let read = c.update("tool_call");
+    c.status(&read, "failed");
+    let acp_msgs = c.answer("acp-blocked");
+    c.finished(3, "acp-blocked");
+    assert!(
+        !acp_msgs.as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("outside-secret")
+    );
+}

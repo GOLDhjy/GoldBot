@@ -22,26 +22,6 @@ use goldbot_core::{paths::display_path as protocol_path, session::SessionError};
 
 type Connection = ConnectionTo<Client>;
 
-pub(super) struct AcpError(pub Error);
-
-impl From<SessionError> for AcpError {
-    fn from(error: SessionError) -> Self {
-        Self(map_session_error(error))
-    }
-}
-
-impl From<Error> for AcpError {
-    fn from(error: Error) -> Self {
-        Self(error)
-    }
-}
-
-impl From<AcpError> for Error {
-    fn from(error: AcpError) -> Self {
-        error.0
-    }
-}
-
 pub(super) fn map_session_error(error: SessionError) -> Error {
     use SessionError::*;
     let code = match error {

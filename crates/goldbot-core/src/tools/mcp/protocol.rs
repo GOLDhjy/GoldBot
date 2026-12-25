@@ -83,6 +83,52 @@ impl StdioMcpSession {
         })
     }
 
+    /// 在后台线程执行单次 stdio 请求；超时或取消时先终止进程组以唤醒阻塞读取并回收线程。
+    pub(super) fn blocking_request_with_cancel(
+        spec: &LocalServerSpec,
+        method: &'static str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&crate::session::TurnCancel>,
+    ) -> Result<Value> {
+        let mut session = Self::spawn(spec)?;
+        let child = session.child.take();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = session
+                .initialize()
+                .and_then(|()| session.request(method, params));
+            let _ = tx.send(result);
+        });
+
+        let deadline = std::time::Instant::now() + timeout;
+        let outcome = loop {
+            if cancel.is_some_and(crate::session::TurnCancel::is_cancelled) {
+                break Err(anyhow::anyhow!("MCP 请求已取消"));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break Err(anyhow::anyhow!(
+                    "MCP stdio `{method}` timed out after {}ms",
+                    timeout.as_millis()
+                ));
+            }
+            let slice = (deadline - now).min(Duration::from_millis(50));
+            match rx.recv_timeout(slice) {
+                Ok(result) => break result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(anyhow::anyhow!("MCP worker terminated unexpectedly"));
+                }
+            }
+        };
+
+        // 先终止子进程组使管道立即 EOF，再等待工作线程退出，杜绝线程与子进程泄漏。
+        drop(child);
+        let _ = worker.join();
+        outcome
+    }
+
     /// 由等待方持有进程。超时、会话取消或断开连接时，先终止进程再释放管道。
     pub(super) async fn client_request(
         spec: &LocalServerSpec,
@@ -403,20 +449,32 @@ impl RemoteMcpSession {
         })
     }
 
-    /// 终端的同步入口已在阻塞线程中执行，沿用对无状态服务的兼容处理。
+    /// 终端的同步入口已在阻塞线程中执行，沿用对无状态服务的兼容处理，并支持超时与取消。
     pub(super) fn blocking_request(
         spec: &RemoteServerSpec,
         method: &str,
         params: Value,
         timeout: Duration,
+        cancel: Option<&crate::session::TurnCancel>,
     ) -> Result<Value> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
                 let mut session = Self::new(spec, false)?;
-                let _ = tokio::time::timeout(timeout, session.initialize()).await;
-                tokio::time::timeout(timeout, session.request(method, params)).await?
+                let run = async {
+                    let _ = tokio::time::timeout(timeout, session.initialize()).await;
+                    tokio::time::timeout(timeout, session.request(method, params)).await?
+                };
+                if let Some(cancel) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => bail!("MCP 请求已取消"),
+                        result = run => result,
+                    }
+                } else {
+                    run.await
+                }
             })
     }
 

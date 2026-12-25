@@ -76,6 +76,15 @@ pub enum ServerSpec {
     Remote(RemoteServerSpec),
 }
 
+/// 项目工作区内发现、尚未获得本机信任授权的 MCP 服务集合。
+#[derive(Debug, Clone)]
+pub struct ProjectMcpBundle {
+    pub workspace: PathBuf,
+    pub fingerprint: String,
+    pub servers: BTreeMap<String, ServerSpec>,
+    pub config_paths: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DiscoveredTool {
     pub(super) tool_name: String,

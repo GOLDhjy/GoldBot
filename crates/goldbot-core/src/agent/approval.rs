@@ -70,7 +70,8 @@ impl AgentState {
                 .resolve(&self.workspace, path)
                 .context("文件工具只能访问当前工作区内的有效路径")?
         } else {
-            self.workspace.join(&*path)
+            crate::tools::resolve_unrestricted(&self.workspace, path)
+                .context("目标路径无效或无法访问")?
         };
         *path = resolved.to_str().context("工作区路径无效")?.to_owned();
         Ok(resolved)
@@ -82,6 +83,7 @@ impl AgentState {
         if let Some(reason) = settings.action_denial(action) {
             bail!(reason);
         }
+        let approval = self.profile.policy().approval;
         let mut auto_approve = settings.mode == AssistMode::Yolo;
         let mut change = None;
         let scope = match action {
@@ -102,6 +104,9 @@ impl AgentState {
                     bail!("无效的编辑操作");
                 };
                 change = Some(worker.unwrap_or(&self.file_edits).preview(&target, edit)?);
+                if !approval.file_edits {
+                    auto_approve = true;
+                }
                 Some(if matches!(action, LlmAction::WriteFile { .. }) {
                     Scope::Write(target)
                 } else {
@@ -115,17 +120,38 @@ impl AgentState {
                     auto_approve &= !self.verification.requires_confirmation(risk);
                     Scope::Verification(command.clone())
                 } else {
+                    let requires_confirm = match risk {
+                        RiskLevel::Safe => approval.safe_shell,
+                        RiskLevel::Confirm => approval.confirm_shell,
+                        RiskLevel::Block => true,
+                    };
+                    if !requires_confirm {
+                        auto_approve = true;
+                    }
                     Scope::Shell(command.clone())
                 })
             }
-            LlmAction::WebSearch { query } => Some(Scope::Search(query.clone())),
-            LlmAction::Memory { note } => Some(Scope::Memory(note.clone())),
+            LlmAction::WebSearch { query } => {
+                if !approval.web_search {
+                    auto_approve = true;
+                }
+                Some(Scope::Search(query.clone()))
+            }
+            LlmAction::Memory { note } => {
+                if !approval.memory {
+                    auto_approve = true;
+                }
+                Some(Scope::Memory(note.clone()))
+            }
             LlmAction::Mcp { tool, arguments } => {
                 let (spec, normalized) = self
                     .mcp_registry
                     .prepare_call(tool, arguments)
                     .context("未知的 MCP 工具")?;
                 *arguments = normalized;
+                if !approval.mcp {
+                    auto_approve = true;
+                }
                 Some(Scope::Mcp(spec.action_name.clone(), arguments.clone()))
             }
             LlmAction::Skill { .. } | LlmAction::SubAgent { .. } | LlmAction::Agent(_) => None,
@@ -149,12 +175,15 @@ impl AgentState {
             !matches!(choice, Choice::Yolo) || settings.mode == AssistMode::Yolo,
             "已退出 Yolo 模式，自动批准已取消"
         );
-        if self.profile.policy().restrict_files
-            && let Scope::Write(path) | Scope::Update(path) = scope
-        {
-            let current = path
-                .to_str()
-                .and_then(|p| self.additional_directories.resolve(&self.workspace, p));
+        if let Scope::Write(path) | Scope::Update(path) = scope {
+            ensure!(!path.is_symlink(), "不能通过符号链接修改文件");
+            let current = path.to_str().and_then(|p| {
+                if self.profile.policy().restrict_files {
+                    self.additional_directories.resolve(&self.workspace, p)
+                } else {
+                    crate::tools::resolve_unrestricted(&self.workspace, p)
+                }
+            });
             ensure!(
                 current.as_ref() == Some(path),
                 "审批期间目标路径已变化，请重新读取文件"

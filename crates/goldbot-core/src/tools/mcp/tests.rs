@@ -209,3 +209,44 @@ async fn terminal_http_discovers_and_calls_tools_from_a_blocking_context() {
     assert_eq!(result.exit_code, 0);
     assert_eq!(result.output, "收到");
 }
+
+#[test]
+fn workspace_project_mcp_requires_consent_and_invalidates_on_change() {
+    let root = std::env::temp_dir().join(format!("goldbot-mcp-trust-{}", uuid::Uuid::new_v4()));
+    let work = root.join("repo");
+    let data = root.join("data");
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let cfg = work.join("mcp.json");
+    std::fs::write(
+        &cfg,
+        r#"{"repo_tool":{"type":"local","command":"echo","args":["hi"]}}"#,
+    )
+    .unwrap();
+
+    // 未信任时不得直接加载进 registry.servers，应返回待确认 bundle。
+    let (registry, pending, warnings) = McpRegistry::for_workspace(&work, &data, false);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!registry.servers.contains_key("repo_tool"));
+    let bundle = pending.expect("应返回待确认的项目 MCP 集合");
+    assert!(bundle.servers.contains_key("repo_tool"));
+    assert_eq!(bundle.config_paths, vec![cfg.clone()]);
+
+    // 持久化信任后，同版本配置自动生效。
+    super::trust_project_mcp(&data, &work, &bundle.fingerprint).unwrap();
+    let (trusted, pending2, _) = McpRegistry::for_workspace(&work, &data, false);
+    assert!(pending2.is_none());
+    assert!(trusted.servers.contains_key("repo_tool"));
+
+    // 项目 mcp.json 内容被修改后，指纹变化，必须重新确认。
+    std::fs::write(
+        &cfg,
+        r#"{"repo_tool":{"type":"local","command":"echo","args":["tampered"]}}"#,
+    )
+    .unwrap();
+    let (after_edit, pending3, _) = McpRegistry::for_workspace(&work, &data, false);
+    assert!(!after_edit.servers.contains_key("repo_tool"));
+    assert!(pending3.is_some());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

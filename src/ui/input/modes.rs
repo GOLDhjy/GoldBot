@@ -483,8 +483,14 @@ pub(super) fn handle_idle_mode(
             }
             KeyCode::Enter => submit_user_input(app, screen),
             KeyCode::Esc if modifiers.is_empty() => {
-                if app.at_file.query.is_some() {
+                if app.compacting {
+                    app.core.request_cancel();
+                } else if app.at_file.query.is_some() {
                     cancel_at_file_mode(app, screen);
+                } else if app.interjection_mode {
+                    app.interjection_mode = false;
+                    screen.status.clear();
+                    screen.emit(&["  已退出插话模式。".to_string()]);
                 } else {
                     screen.input_focused = false;
                 }

@@ -12,4 +12,4 @@ pub mod web_search;
 mod workspace;
 
 pub use workspace::AdditionalDirectories;
-pub(crate) use workspace::workspace_path;
+pub(crate) use workspace::{resolve_unrestricted, workspace_path};

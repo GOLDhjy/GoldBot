@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    agent::profile::{ExecutionPolicy, HostProfile, McpSource, ProjectScope},
+    agent::profile::{ApprovalPolicy, ExecutionPolicy, HostProfile, McpSource, ProjectScope},
     tools::{file_edits::FileHost, mcp::ServerSpec, terminal::Terminal},
     types::SessionSettings,
 };
@@ -13,10 +13,20 @@ use crate::{
 /// 宿主自定义命令执行桥接（默认使用本机终端执行器）。
 pub type TerminalFactory = Arc<dyn Fn(&str, Option<Uuid>) -> Option<Terminal> + Send + Sync>;
 
+/// 按会话 ID 延迟构造文件宿主桥接（适合新建会话前尚未生成会话 ID 的宿主，如 ACP）。
+pub type SessionFileHostFactory = Arc<dyn Fn(&str) -> FileHost + Send + Sync>;
+
+/// 按会话 ID 延迟构造终端桥接。
+pub type SessionTerminalFactory =
+    Arc<dyn Fn(&str, &str, Option<Uuid>) -> Option<Terminal> + Send + Sync>;
+
+/// 会话配置覆盖回调（例如 ACP 在恢复历史会话后叠加 `configOptions`）。
+pub type SettingsOverride = Arc<dyn Fn(&mut SessionSettings) + Send + Sync>;
+
 /// 会话 MCP 来源策略。
 #[derive(Debug, Clone, Default)]
 pub enum McpPolicy {
-    /// 发现本机配置的 MCP 服务（并随后端注入内置服务）。
+    /// 发现本机配置的 MCP 服务（并随后端注入内置服务）；项目内未信任 MCP 会先请求确认。
     #[default]
     Local,
     /// 仅连接宿主显式传入的 MCP 服务列表（用于 ACP 等外部宿主）。
@@ -33,11 +43,16 @@ pub struct SessionPolicy {
     pub allow_model_mode_change: bool,
     pub allow_worker_model_override: bool,
     pub allow_mcp_setup: bool,
+    pub approval: ApprovalPolicy,
     pub mcp: McpPolicy,
     pub use_memory_by_default: bool,
     pub explicit_yes: bool,
+    /// `true` 表示无交互模式：遇到需人工审批的操作直接拒绝，提问回退为待文本回答。
+    pub non_interactive: bool,
     /// `false` 表示新建会话先以草稿存在，首轮提交时再落盘；`true` 表示立即创建会话文件。
     pub eager_persist: bool,
+    pub image_enabled_hint: &'static str,
+    pub image_disabled_hint: &'static str,
 }
 
 impl SessionPolicy {
@@ -49,14 +64,18 @@ impl SessionPolicy {
             allow_model_mode_change: false,
             allow_worker_model_override: true,
             allow_mcp_setup: false,
+            approval: ApprovalPolicy::HOSTED_STRICT,
             mcp: McpPolicy::Local,
             use_memory_by_default: false,
             explicit_yes: false,
+            non_interactive: false,
             eager_persist: false,
+            image_enabled_hint: "This model accepts image attachments provided by the client.",
+            image_disabled_hint: "This model cannot accept images. Select a vision model before attaching images.",
         }
     }
 
-    /// 外部编辑器 / ACP 宿主策略。
+    /// 外部编辑器 / ACP 宿主策略（唯一真相来源，供 `src/acp/` 直接复用）。
     pub fn acp_hosted(servers: BTreeMap<String, ServerSpec>) -> Self {
         Self {
             project_scope: ProjectScope::WorkspaceOnly,
@@ -64,10 +83,14 @@ impl SessionPolicy {
             allow_model_mode_change: false,
             allow_worker_model_override: false,
             allow_mcp_setup: false,
+            approval: ApprovalPolicy::HOSTED_STRICT,
             mcp: McpPolicy::HostProvided(servers),
             use_memory_by_default: false,
             explicit_yes: false,
-            eager_persist: false,
+            non_interactive: false,
+            eager_persist: true,
+            image_enabled_hint: "This model accepts image blocks sent by the ACP client. Attachment controls depend on the client.",
+            image_disabled_hint: "This model cannot accept images. Select a vision model in the ACP client before attaching images.",
         }
     }
 
@@ -79,10 +102,14 @@ impl SessionPolicy {
             allow_model_mode_change: true,
             allow_worker_model_override: true,
             allow_mcp_setup: explicit_yes,
+            approval: ApprovalPolicy::LOCAL_SHELL_CONFIRM,
             mcp: McpPolicy::Local,
             use_memory_by_default: false,
             explicit_yes,
+            non_interactive: true,
             eager_persist: false,
+            image_enabled_hint: "Headless mode accepts only text for new input.",
+            image_disabled_hint: "Headless mode accepts only text for new input.",
         }
     }
 
@@ -99,14 +126,15 @@ impl SessionPolicy {
             allow_model_mode_change: self.allow_model_mode_change,
             mcp_source,
             allow_worker_model_override: self.allow_worker_model_override,
+            approval: self.approval,
         }
     }
 
     pub(crate) fn to_host_profile(&self) -> HostProfile {
         HostProfile::with_hosted_policy(
             self.to_execution_policy(),
-            "This model accepts image attachments provided by the client.",
-            "This model cannot accept images. Select a vision model before attaching images.",
+            self.image_enabled_hint,
+            self.image_disabled_hint,
         )
     }
 }
@@ -122,6 +150,39 @@ impl Default for SessionPolicy {
 pub struct HostBridges {
     pub fs: Option<FileHost>,
     pub terminal: Option<TerminalFactory>,
+    pub fs_for_session: Option<SessionFileHostFactory>,
+    pub terminal_for_session: Option<SessionTerminalFactory>,
+}
+
+impl HostBridges {
+    pub fn with_session_fs(mut self, factory: SessionFileHostFactory) -> Self {
+        self.fs_for_session = Some(factory);
+        self
+    }
+
+    pub fn with_session_terminal(mut self, factory: SessionTerminalFactory) -> Self {
+        self.terminal_for_session = Some(factory);
+        self
+    }
+
+    pub(crate) fn bind_session(self, session_id: &str) -> Self {
+        let fs = self
+            .fs
+            .or_else(|| self.fs_for_session.as_ref().map(|f| f(session_id)));
+        let terminal = self.terminal.or_else(|| {
+            self.terminal_for_session.map(|factory| {
+                let sid = session_id.to_owned();
+                Arc::new(move |tool_id: &str, worker: Option<Uuid>| factory(&sid, tool_id, worker))
+                    as TerminalFactory
+            })
+        });
+        Self {
+            fs,
+            terminal,
+            fs_for_session: None,
+            terminal_for_session: None,
+        }
+    }
 }
 
 /// 创建或重新打开会话的参数。附加目录、追加指令与策略仅在本次打开期间生效。
@@ -129,6 +190,7 @@ pub struct HostBridges {
 pub struct OpenSessionRequest {
     pub cwd: PathBuf,
     pub initial_settings: Option<SessionSettings>,
+    pub settings_override: Option<SettingsOverride>,
     pub additional_directories: Vec<PathBuf>,
     pub system_prompt_append: Option<String>,
     pub policy: SessionPolicy,
@@ -140,6 +202,7 @@ impl OpenSessionRequest {
         Self {
             cwd: cwd.into(),
             initial_settings: None,
+            settings_override: None,
             additional_directories: Vec::new(),
             system_prompt_append: None,
             policy: SessionPolicy::desktop_local(),
@@ -149,6 +212,11 @@ impl OpenSessionRequest {
 
     pub fn with_initial_settings(mut self, settings: SessionSettings) -> Self {
         self.initial_settings = Some(settings);
+        self
+    }
+
+    pub fn with_settings_override(mut self, override_fn: SettingsOverride) -> Self {
+        self.settings_override = Some(override_fn);
         self
     }
 

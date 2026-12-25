@@ -413,11 +413,15 @@ impl Provider {
             "mimo" => Self::Mimo,
             "deepseek" => Self::DeepSeek,
             "minimax" => Self::MiniMax,
-            _ if std::env::var("KIMI_API_KEY").is_ok() => Self::Kimi,
-            _ if std::env::var("BIGMODEL_API_KEY").is_ok() => Self::Glm,
-            _ if std::env::var("DEEPSEEK_API_KEY").is_ok() => Self::DeepSeek,
-            _ if std::env::var("MINIMAX_API_KEY").is_ok() => Self::MiniMax,
-            _ if std::env::var("MIMO_API_KEY").is_ok() => Self::Mimo,
+            _ if crate::agent::credentials::resolve_key("KIMI_API_KEY").is_some() => Self::Kimi,
+            _ if crate::agent::credentials::resolve_key("BIGMODEL_API_KEY").is_some() => Self::Glm,
+            _ if crate::agent::credentials::resolve_key("DEEPSEEK_API_KEY").is_some() => {
+                Self::DeepSeek
+            }
+            _ if crate::agent::credentials::resolve_key("MINIMAX_API_KEY").is_some() => {
+                Self::MiniMax
+            }
+            _ if crate::agent::credentials::resolve_key("MIMO_API_KEY").is_some() => Self::Mimo,
             _ => Self::Glm,
         }
     }
@@ -637,9 +641,8 @@ impl LlmBackend {
         self.check_image_context(messages)?;
         maybe_write_debug_log(messages);
         let key = self.required_key_name();
-        let raw_key = std::env::var(key).with_context(|| format!("{key} env var not set"))?;
-        let api_key = crate::agent::credentials::normalize_api_key_value(key, &raw_key)
-            .with_context(|| format!("{key} env var is empty or placeholder"))?;
+        let api_key = crate::agent::credentials::resolve_key(key)
+            .with_context(|| format!("{key} is not configured or is a placeholder"))?;
         let base_url = self.base_url();
         let mut request = client
             .post(format!("{base_url}/chat/completions"))

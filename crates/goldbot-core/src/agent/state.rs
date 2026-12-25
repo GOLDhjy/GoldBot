@@ -51,6 +51,7 @@ pub struct AgentState {
     /// 上一任务的总耗时。
     pub last_task_elapsed: Option<std::time::Duration>,
     pub needs_agent_executor: bool,
+    pub compacting: bool,
     pub shell_task_running: bool,
     pub(crate) shell_exec_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ShellExecResult>>,
     pub(crate) buffered_shell: Option<ShellExecResult>,
@@ -143,6 +144,7 @@ impl AgentState {
             task_started_at: None,
             last_task_elapsed: None,
             needs_agent_executor: false,
+            compacting: false,
             shell_task_running: false,
             shell_exec_rx: None,
             buffered_shell: None,
@@ -222,15 +224,27 @@ impl AgentState {
     }
 
     pub fn refresh_model_tools(&mut self) {
+        if self.prepare_model_tools_refresh() && self.http_client.is_some() {
+            self.discover_model_tools();
+        }
+    }
+
+    /// 刷新内置 MCP 注册表并重建系统提示，返回是否需要异步触发本地 MCP 工具发现。
+    pub(crate) fn prepare_model_tools_refresh(&mut self) -> bool {
         if self.profile.policy().uses_local_mcp() {
             self.mcp_registry
                 .inject_builtin_for_backend(self.backend.backend_label());
         }
         self.rebuild_system_message();
         self.mcp_discovery_rx = None;
-        if self.http_client.is_some() {
-            self.discover_model_tools();
-        }
+        self.profile.policy().uses_local_mcp() && self.mcp_registry.has_servers()
+    }
+
+    /// 取出尚未消费的本地 MCP 发现通道（供非轮询宿主接管）。
+    pub(crate) fn take_mcp_discovery_rx(
+        &mut self,
+    ) -> Option<std::sync::mpsc::Receiver<(crate::tools::mcp::McpRegistry, Vec<String>)>> {
+        self.mcp_discovery_rx.take()
     }
 
     pub fn discover_model_tools(&mut self) {

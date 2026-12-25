@@ -1,4 +1,4 @@
-use std::{sync::mpsc, thread, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -72,42 +72,31 @@ pub(super) fn parse_discovered_tools_response(response: &Value) -> Result<Vec<Di
     Ok(discovered)
 }
 
-pub(super) fn list_tools_once(spec: &LocalServerSpec) -> Result<Vec<DiscoveredTool>> {
-    let mut session = StdioMcpSession::spawn(spec)?;
-    session.initialize()?;
-
-    let response = session.request("tools/list", json!({}))?;
-    parse_discovered_tools_response(&response)
-}
-
 pub(super) fn list_tools_with_timeout(
     spec: &LocalServerSpec,
     timeout: Duration,
 ) -> Result<Vec<DiscoveredTool>> {
-    let spec = spec.clone();
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || {
-        let _ = tx.send(list_tools_once(&spec));
-    });
-
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
-        Err(mpsc::RecvTimeoutError::Timeout) => bail!(
-            "discovery timed out after {}ms (set {} to increase)",
-            timeout.as_millis(),
-            ENV_MCP_DISCOVERY_TIMEOUT_MS
-        ),
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            bail!("discovery worker terminated unexpectedly")
-        }
-    }
+    let response =
+        StdioMcpSession::blocking_request_with_cancel(spec, "tools/list", json!({}), timeout, None)
+            .map_err(|err| {
+                if err.to_string().contains("timed out") {
+                    anyhow::anyhow!(
+                        "discovery timed out after {}ms (set {} to increase)",
+                        timeout.as_millis(),
+                        ENV_MCP_DISCOVERY_TIMEOUT_MS
+                    )
+                } else {
+                    err
+                }
+            })?;
+    parse_discovered_tools_response(&response)
 }
 
 pub(super) fn list_tools_remote(
     spec: &RemoteServerSpec,
     timeout: Duration,
 ) -> Result<Vec<DiscoveredTool>> {
-    let response = RemoteMcpSession::blocking_request(spec, "tools/list", json!({}), timeout)?;
+    let response =
+        RemoteMcpSession::blocking_request(spec, "tools/list", json!({}), timeout, None)?;
     parse_discovered_tools_response(&response)
 }

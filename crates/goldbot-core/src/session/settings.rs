@@ -2,7 +2,7 @@
 
 use super::{Result, SessionError, SessionInfo};
 use crate::{
-    agent::{credentials::normalize_api_key_value, provider::LlmBackend},
+    agent::{credentials::resolve_key, provider::LlmBackend},
     types::{AssistMode, LlmAction, SessionSettings},
 };
 
@@ -15,8 +15,7 @@ pub fn model_id(backend: &LlmBackend) -> String {
 }
 
 pub fn configured(backend: &LlmBackend) -> bool {
-    let key = backend.required_key_name();
-    std::env::var(key).is_ok_and(|value| normalize_api_key_value(key, &value).is_some())
+    resolve_key(backend.required_key_name()).is_some()
 }
 
 pub fn available_models() -> Vec<LlmBackend> {

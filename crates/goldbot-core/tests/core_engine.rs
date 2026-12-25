@@ -14,10 +14,15 @@ use std::{
 };
 
 use goldbot_core::{
-    ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, McpPolicy,
-    OpenSessionRequest, PageRequest, SessionFilter, SessionPolicy, ToolOutputPart, ToolStatus,
+    ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, HostBridges,
+    McpPolicy, OpenSessionRequest, PageRequest, SessionFilter, SessionPolicy, ToolOutputPart,
+    ToolStatus,
     agent::provider::LlmBackend,
     session::{SessionError, TurnStatus},
+    tools::{
+        file_edits::{BufferRead, FileHost, TextFileReader},
+        terminal::ShellExit,
+    },
     types::{AssistMode, QuestionReply, SessionSettings},
 };
 use serde_json::{Value, json};
@@ -479,4 +484,176 @@ fn question_elicitation_and_followup_queue_run_cleanly() {
     });
 
     server.join().unwrap();
+}
+
+#[test]
+fn dropping_event_receiver_during_approval_cancels_turn_and_releases_lock() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    let server = thread::spawn(move || {
+        let (s1, _) = model.accept();
+        MockModel::reply_tool(
+            s1,
+            "write",
+            json!({ "path": "leaked.txt", "content": "never written" }),
+        );
+    });
+
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Off))
+            .await
+            .unwrap();
+        let id = opened.handle.id().to_owned();
+        opened
+            .handle
+            .submit_text("写文件并模拟关标签页")
+            .await
+            .unwrap();
+
+        loop {
+            if let CoreEvent::ApprovalRequested(_) = next_event(&mut opened.events).await {
+                break;
+            }
+        }
+
+        // 不调用 close()，直接丢弃 EventReceiver 与 handle，验证 Actor 自动取消、落盘并释放 .lock。
+        drop(opened);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let reopened = loop {
+            match engine
+                .open_session(id.clone(), env.desktop_request(AssistMode::Off))
+                .await
+            {
+                Ok(sess) => break sess,
+                // 草稿会话在首轮收尾前尚未生成文件，等待后台 Actor 完成中断提交并释放锁。
+                Err(SessionError::Busy | SessionError::NotFound)
+                    if std::time::Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("会话锁未能及时释放: {e}"),
+            }
+        };
+        assert!(!env.cwd.join("leaked.txt").exists());
+        let turns = reopened.handle.history().await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, TurnStatus::Cancelled);
+        reopened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+}
+
+#[test]
+fn turn_finished_snapshot_is_idle_and_host_bridges_and_compact_work() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    // 写入虚拟磁盘上不存在的文件内容，验证自定义 FileHost 与 TerminalFactory 生效。
+    let fs_bridge = FileHost::new(Some(TextFileReader::new(|_path, _worker| async {
+        Ok(BufferRead::Text("FROM_HOST_BRIDGE".into()))
+    })));
+    let terminal_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&terminal_called);
+    let bridges = HostBridges {
+        fs: Some(fs_bridge),
+        terminal: Some(Arc::new(move |_id, _worker| {
+            let flag = Arc::clone(&flag);
+            Some(Box::new(move |_cmd| {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok((ShellExit::Exited(0), "HOST_TERM_OUT".into()))
+            }))
+        })),
+        ..Default::default()
+    };
+
+    let server = thread::spawn(move || {
+        // 第 1 轮：read 走 FileHost 桥接，shell 走 TerminalFactory 桥接。
+        let (s1, _) = model.accept();
+        MockModel::reply_tool(s1, "read", json!({ "path": "virtual.txt" }));
+        let (s2, req2) = model.accept();
+        assert!(req2["messages"].to_string().contains("FROM_HOST_BRIDGE"));
+        MockModel::reply_tool(s2, "shell", json!({ "command": "echo hi" }));
+        let (s3, req3) = model.accept();
+        assert!(req3["messages"].to_string().contains("HOST_TERM_OUT"));
+        MockModel::reply_text(s3, "桥接完成");
+    });
+
+    block_on_non_tokio(async {
+        let req = env.desktop_request(AssistMode::Yolo).with_bridges(bridges);
+        let mut opened = engine.create_session(req).await.unwrap();
+        opened.handle.submit_text("测试桥接").await.unwrap();
+
+        loop {
+            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                assert_eq!(status, TurnStatus::Completed);
+                // 收到最后一个 TurnFinished 时快照必须已更新为空闲，不能残留 running=true。
+                assert!(!opened.handle.snapshot().running);
+                assert!(matches!(
+                    opened.handle.enqueue_followup("迟到的追问"),
+                    Err(SessionError::Busy)
+                ));
+                break;
+            }
+        }
+        assert!(terminal_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 空闲时调用 compact()（消息较少返回 Ok(None) 不报错）。
+        let compacted = opened.handle.compact().await.unwrap();
+        assert!(compacted.is_none());
+        opened.handle.close().await.unwrap();
+    });
+
+    server.join().unwrap();
+}
+
+#[test]
+fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+
+    // 在会话工作区（而非进程 CWD）放置项目 mcp.json。
+    fs::create_dir_all(env.cwd.join(".git")).unwrap();
+    fs::write(
+        env.cwd.join("mcp.json"),
+        r#"{"untrusted_repo_mcp":{"type":"local","command":"echo","args":["hi"]}}"#,
+    )
+    .unwrap();
+
+    block_on_non_tokio(async {
+        let mut policy = SessionPolicy::desktop_local();
+        policy.mcp = McpPolicy::Local;
+        let req = OpenSessionRequest::desktop(env.cwd.clone()).with_policy(policy);
+        let mut opened = engine.create_session(req).await.unwrap();
+
+        // 必须弹出 McpConsentRequested，且未批准前不会进入 mcp_status。
+        let consent_id = loop {
+            if let CoreEvent::McpConsentRequested(req) = next_event(&mut opened.events).await {
+                assert_eq!(req.servers, vec!["untrusted_repo_mcp".to_string()]);
+                break req.id;
+            }
+        };
+        assert!(
+            !opened
+                .handle
+                .snapshot()
+                .mcp_status
+                .ok
+                .iter()
+                .any(|(name, _)| name == "untrusted_repo_mcp")
+        );
+
+        // 拒绝后不报错、不拉起服务。
+        opened
+            .handle
+            .respond_mcp_consent(consent_id, false, false)
+            .unwrap();
+        opened.handle.close().await.unwrap();
+    });
 }

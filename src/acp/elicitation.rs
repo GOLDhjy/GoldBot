@@ -4,15 +4,19 @@ use agent_client_protocol::{
     ErrorCode,
     v1::schema::{
         CreateElicitationRequest, ElicitationAction, ElicitationContentValue, ElicitationFormMode,
-        ElicitationSchema, ElicitationSessionScope, StringPropertySchema,
+        ElicitationSchema, ElicitationSessionScope, SessionId, StringPropertySchema,
     },
 };
 
-use super::events::Turn;
+use super::capabilities::Client;
 use goldbot_core::types::{Question, QuestionReply};
 
-pub(super) async fn ask(turn: &Turn, question: &Question) -> QuestionReply {
-    let capabilities = &turn.client.capabilities;
+pub(super) async fn ask(
+    client: &Client,
+    session_id: &SessionId,
+    question: &Question,
+) -> QuestionReply {
+    let capabilities = &client.capabilities;
     if capabilities
         .elicitation
         .as_ref()
@@ -39,9 +43,9 @@ pub(super) async fn ask(turn: &Turn, question: &Question) -> QuestionReply {
             false,
         );
     }
-    let mode = ElicitationFormMode::new(ElicitationSessionScope::new(turn.id.clone()), schema);
+    let mode = ElicitationFormMode::new(ElicitationSessionScope::new(session_id.clone()), schema);
     let request = CreateElicitationRequest::new(mode, &question.text);
-    let response = turn.client.cx.send_request(request).block_task().await;
+    let response = client.cx.send_request(request).block_task().await;
     match response.map(|r| r.action) {
         Ok(ElicitationAction::Accept(accepted)) => {
             let Some(mut fields) = accepted.content else {

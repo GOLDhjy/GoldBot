@@ -9,7 +9,10 @@ use goldbot_core::session::{HistoryEvent, TurnInput};
 
 use super::{
     modes::begin_confirm_note_mode,
-    pickers::{attach_files_to_task, cancel_at_file_mode, cancel_command_mode, exact_template},
+    pickers::{
+        attach_files_to_task, cancel_at_file_mode, cancel_command_mode, dispatch_builtin_command,
+        exact_template,
+    },
 };
 
 pub(crate) fn submit_question_answer(app: &mut App, screen: &mut Screen, answer: String) {
@@ -106,6 +109,16 @@ fn try_submit_user_input(app: &mut App, screen: &mut Screen) -> session::Result<
         let [HistoryEvent::User { text }] = events.as_slice() else {
             return Err(session::SessionError::Invalid("插话只接收文字"));
         };
+        // 允许在中断后的插话态直接输入 /undo、/model 等内置命令，避免清空撤销栈或当成普通文本发给模型。
+        if let Some(builtin) = goldbot_core::tools::command::match_builtin(text) {
+            app.interjection_mode = false;
+            screen.status.clear();
+            cancel_at_file_mode(app, screen);
+            clear_input_buffer(app, screen);
+            dispatch_builtin_command(app, screen, builtin);
+            screen.refresh();
+            return Ok(());
+        }
         app.core.submit_interjection(screen, text)?;
         app.interjection_mode = false;
     } else {
@@ -361,6 +374,30 @@ mod tests {
         assert_eq!(app.cmd_picker.candidates[0], "commit");
         clear_input_buffer(&mut app, &mut screen);
         assert!(app.cmd_picker.query.is_none() && screen.command_labels.is_empty());
+    }
+
+    #[test]
+    fn interjection_mode_exits_on_esc_and_allows_builtin_undo_without_wiping_edits() {
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().unwrap();
+        let file = app.workspace.join("interrupted.txt");
+        app.core
+            .file_edits
+            .apply(&file, goldbot_core::tools::file_edits::Edit::Write("draft"))
+            .unwrap();
+
+        // Esc 退出插话态
+        app.interjection_mode = true;
+        handle_key(&mut app, &mut screen, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!app.interjection_mode);
+
+        // 插话态直接输入 /undo 会退出插话态并进入撤销确认菜单，保留中断轮次的编辑栈。
+        app.interjection_mode = true;
+        type_text(&mut app, &mut screen, "/undo");
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!app.interjection_mode);
+        assert!(screen.pending_undo);
+        assert_eq!(app.undo_preview().unwrap().len(), 1);
     }
 
     #[test]

@@ -19,6 +19,18 @@ pub struct ApprovalId(pub Uuid);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QuestionId(pub Uuid);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct McpConsentId(pub Uuid);
+
+/// 项目工作区内发现、需宿主显式授权后才允许启动的 MCP 服务清单。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpConsentRequest {
+    pub id: McpConsentId,
+    pub workspace: PathBuf,
+    pub servers: Vec<String>,
+    pub config_paths: Vec<PathBuf>,
+}
+
 /// 供界面展示与分组的审批范围摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalKind {
@@ -130,6 +142,7 @@ impl From<McpStartupStatus> for McpStatusSummary {
 pub struct SessionSnapshot {
     pub id: String,
     pub cwd: PathBuf,
+    pub additional_directories: Vec<PathBuf>,
     pub title: Option<String>,
     pub settings: SessionSettings,
     pub running: bool,
@@ -138,6 +151,7 @@ pub struct SessionSnapshot {
     pub queued_messages: Vec<String>,
     pub context_usage: Option<ContextUsage>,
     pub skills: Vec<String>,
+    pub commands: Vec<crate::tools::command::Command>,
     pub mcp_status: McpStatusSummary,
     pub supports_images: bool,
 }
@@ -161,6 +175,7 @@ pub enum CoreEvent {
     ApprovalCancelled { id: ApprovalId },
     QuestionRequested(QuestionRequest),
     QuestionCancelled { id: QuestionId },
+    McpConsentRequested(McpConsentRequest),
     McpStatusChanged(McpStatusSummary),
     Notice { level: NoticeLevel, message: String },
     Failed(String),

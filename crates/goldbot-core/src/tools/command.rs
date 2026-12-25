@@ -103,6 +103,18 @@ const BUNDLED_COMMANDS: &[(&str, &str)] = &[(
     include_str!("../../../../builtin-commands/commit.md"),
 )];
 
+/// 精确匹配不含参数的内置斜杠命令（如 `/undo`、`/model`），供插话态安全逃逸。
+pub fn match_builtin(input: &str) -> Option<BuiltinCommand> {
+    let name = input.trim().strip_prefix('/')?;
+    if name.contains(char::is_whitespace) {
+        return None;
+    }
+    BUILTIN_COMMANDS
+        .iter()
+        .find(|(_, cmd_name, _)| cmd_name.eq_ignore_ascii_case(name))
+        .map(|(cmd, _, _)| *cmd)
+}
+
 /// 命令优先级为 GoldBot 用户模板、Claude 模板、随程序分发的模板、会话可见技能。
 pub fn discover_commands(skills: &[Skill]) -> Vec<Command> {
     let mut commands = Vec::new();

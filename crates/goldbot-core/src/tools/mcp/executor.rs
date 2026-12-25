@@ -77,16 +77,17 @@ pub(super) fn call_tool_once(
     spec: &LocalServerSpec,
     tool_name: &str,
     arguments: &Value,
+    cancel: Option<&crate::session::TurnCancel>,
 ) -> Result<McpCallResult> {
-    let mut session = StdioMcpSession::spawn(spec)?;
-    session.initialize()?;
-
-    let response = session.request(
+    let response = StdioMcpSession::blocking_request_with_cancel(
+        spec,
         "tools/call",
         json!({
             "name": tool_name,
             "arguments": arguments
         }),
+        tool_timeout(),
+        cancel,
     )?;
     parse_tool_call_response(&response)
 }
@@ -103,6 +104,7 @@ pub(super) fn call_tool_remote(
     spec: &RemoteServerSpec,
     tool_name: &str,
     arguments: &Value,
+    cancel: Option<&crate::session::TurnCancel>,
 ) -> Result<McpCallResult> {
     let response = RemoteMcpSession::blocking_request(
         spec,
@@ -112,6 +114,7 @@ pub(super) fn call_tool_remote(
             "arguments": arguments
         }),
         tool_timeout(),
+        cancel,
     )?;
 
     parse_tool_call_response(&response)

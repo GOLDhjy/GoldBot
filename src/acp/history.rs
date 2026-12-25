@@ -11,8 +11,9 @@ use agent_client_protocol::{
 };
 use serde_json::{Value, json};
 
-use goldbot_core::session::{
-    ActivityState, HistoryEvent, Session, SessionManager, TurnInput, WorkerEvent, workspace,
+use goldbot_core::{
+    CoreEngine, PageRequest, SessionFilter,
+    session::{ActivityState, HistoryEvent, Turn, TurnInput, WorkerEvent, workspace},
 };
 
 use super::{capabilities::Client, invalid, map_session_error, protocol_path};
@@ -195,16 +196,15 @@ pub(super) fn send_event(parent: &SessionId, client: &Client, event: HistoryEven
     client.send(parent, update_for(event)?)
 }
 
-pub(super) fn replay(session: &Session, client: &Client) -> Result<()> {
-    let id = SessionId::new(session.id().to_owned());
-    for turn in session.history().map_err(map_session_error)? {
+pub(super) fn replay(id: &SessionId, turns: Vec<Turn>, client: &Client) -> Result<()> {
+    for turn in turns {
         for event in turn.events {
-            send_event(&id, client, event)?;
+            send_event(id, client, event)?;
         }
         // 重新加载时客户端收不到原 prompt 的停止原因，补充标记以区分部分输出和完整答复。
         if let Some(reason) = turn.status.interruption() {
             let status = HistoryEvent::assistant(format!("\n\n[{reason}]"));
-            client.send(&id, update_for(status)?)?;
+            client.send(id, update_for(status)?)?;
         }
     }
     Ok(())
@@ -232,15 +232,15 @@ fn parse_cursor(cursor: Option<&str>) -> Result<usize> {
     }
 }
 
-pub(super) fn list(
-    manager: &SessionManager,
+pub(super) async fn list(
+    engine: &CoreEngine,
     req: ListSessionsRequest,
 ) -> Result<ListSessionsResponse> {
-    list_with_page_size(manager, req, list_page_size())
+    list_with_page_size(engine, req, list_page_size()).await
 }
 
-fn list_with_page_size(
-    manager: &SessionManager,
+async fn list_with_page_size(
+    engine: &CoreEngine,
     req: ListSessionsRequest,
     page_size: usize,
 ) -> Result<ListSessionsResponse> {
@@ -251,12 +251,19 @@ fn list_with_page_size(
         .map(workspace)
         .transpose()
         .map_err(map_session_error)?;
-    let all = manager.list(cwd.as_deref());
-    let total = all.len();
-    let sessions = all
+    let page = engine
+        .list_sessions(
+            SessionFilter { cwd },
+            PageRequest {
+                offset,
+                limit: Some(page_size.max(1)),
+            },
+        )
+        .await
+        .map_err(map_session_error)?;
+    let sessions = page
+        .sessions
         .into_iter()
-        .skip(offset)
-        .take(page_size.max(1))
         .map(|s| {
             SessionInfo::new(SessionId::new(s.id), protocol_path(&s.cwd))
                 .title(s.title)
@@ -264,7 +271,7 @@ fn list_with_page_size(
         })
         .collect::<Vec<_>>();
     let next_offset = offset.saturating_add(sessions.len());
-    let next_cursor = (next_offset < total).then(|| format!("v1:{next_offset}"));
+    let next_cursor = page.has_more.then(|| format!("v1:{next_offset}"));
     Ok(ListSessionsResponse::new(sessions).next_cursor(next_cursor))
 }
 

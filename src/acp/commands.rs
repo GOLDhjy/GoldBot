@@ -5,11 +5,10 @@ use agent_client_protocol::v1::schema::{
     UnstructuredCommandInput,
 };
 
-use goldbot_core::{agent::state::AgentState, tools::command::CommandAction};
+use goldbot_core::tools::command::{Command, CommandAction};
 
-pub(super) fn available(app: &AgentState) -> SessionUpdate {
-    let commands = app
-        .user_commands
+pub(super) fn available(user_commands: &[Command]) -> SessionUpdate {
+    let commands = user_commands
         .iter()
         .filter(|cmd| matches!(cmd.action, CommandAction::Template(_)))
         .map(|cmd| {

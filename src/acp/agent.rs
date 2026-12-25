@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex as StdMutex, MutexGuard},
     time::Duration,
 };
@@ -21,7 +22,8 @@ use agent_client_protocol::{
 use tokio::sync::{Mutex, watch};
 
 use goldbot_core::{
-    session::{Session, SessionError, SessionManager, workspace},
+    CoreConfig, CoreEngine, SessionHandle,
+    session::{SessionError, workspace},
     tools::AdditionalDirectories,
     types::SessionSettings as Settings,
 };
@@ -31,17 +33,17 @@ use super::{
     capabilities::{Client, Handshake},
     config::SessionSettingsExt,
     history, invalid, map_session_error, missing_session,
-    session::{Conversation, Ready},
+    session::{Conversation, Ready, build_open_request},
     session_error,
 };
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-// 这里只管理本连接的任务、取消通知和路由。持久化与写入互斥统一交给会话核心。
+// 这里只管理本连接的任务、取消通知和路由。持久化、执行与写入互斥统一交给 CoreEngine。
 struct Slot {
-    additional_directories: AdditionalDirectories,
+    additional_directories: Vec<PathBuf>,
     conversation: Arc<Mutex<Conversation>>,
-    session: Session,
+    handle: SessionHandle,
     cancel: watch::Sender<()>,
 }
 
@@ -59,37 +61,23 @@ struct Routes {
 }
 
 impl Routes {
-    fn insert(
-        &mut self,
-        conversation: Conversation,
-        settings: Settings,
-        replay: Option<&Client>,
-    ) -> Result<SessionId> {
-        let session = conversation.session().clone();
+    /// 注册已激活会话并返回被替换的旧 `Slot`，由调用方在锁外关闭和释放。
+    fn insert(&mut self, conversation: Conversation) -> Result<(SessionId, Option<Slot>)> {
+        let handle = conversation.handle().clone();
         if self.closing {
-            let _ = session.close();
             return Err(Error::internal_error());
         }
-        let id = SessionId::new(session.id().to_owned());
-        session
-            .activate(settings)
-            .map_err(|error| session_error(&id, error))?;
-        if let Some(client) = replay {
-            history::replay(&session, client)?;
-        }
-        if let Some(previous) = self.open.get(&id) {
-            previous.session.close().map_err(map_session_error)?;
-        }
-        self.open.insert(
+        let id = SessionId::new(handle.id().to_owned());
+        let previous = self.open.insert(
             id.clone(),
             Slot {
-                additional_directories: conversation.additional_directories().clone(),
-                session,
+                additional_directories: conversation.additional_directories().to_vec(),
+                handle,
                 conversation: Arc::new(Mutex::new(conversation)),
                 cancel: watch::channel(()).0,
             },
         );
-        Ok(id)
+        Ok((id, previous))
     }
 
     fn idle(&self, id: &SessionId) -> Result<()> {
@@ -128,10 +116,9 @@ impl Routes {
     }
 }
 
-#[derive(Default)]
 struct Sessions {
     handshake: Handshake,
-    manager: SessionManager,
+    engine: CoreEngine,
     routes: StdMutex<Routes>,
 }
 
@@ -192,6 +179,14 @@ impl RestoreReply {
 }
 
 impl Sessions {
+    fn new(engine: CoreEngine) -> Self {
+        Self {
+            handshake: Handshake::default(),
+            engine,
+            routes: StdMutex::default(),
+        }
+    }
+
     fn lock_routes(&self) -> MutexGuard<'_, Routes> {
         self.routes
             .lock()
@@ -220,6 +215,7 @@ impl Sessions {
         }
         for slot in &open {
             slot.cancel.send_replace(());
+            slot.handle.cancel_turn();
         }
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async move {
             for stop in loading {
@@ -227,7 +223,7 @@ impl Sessions {
             }
             for slot in open {
                 drop(slot.conversation.lock().await);
-                let _ = slot.session.close();
+                let _ = slot.handle.close().await;
             }
         })
         .await;
@@ -236,13 +232,27 @@ impl Sessions {
     async fn new_session(
         &self,
         req: NewSessionRequest,
-        http: reqwest::Client,
+        client: Client,
     ) -> Result<(NewSessionResponse, Ready)> {
-        let (conversation, settings, ready) =
-            Conversation::open(&self.manager, req, None, http).await?;
-        let id = self
-            .lock_routes()
-            .insert(conversation, settings.clone(), None)?;
+        let (open_req, unsupported) = build_open_request(req, client)?;
+        let opened = self
+            .engine
+            .create_session(open_req)
+            .await
+            .map_err(map_session_error)?;
+        let (conversation, settings, ready) = Conversation::from_opened(opened, unsupported);
+        let handle = conversation.handle().clone();
+        let inserted = self.lock_routes().insert(conversation);
+        let (id, previous) = match inserted {
+            Ok(pair) => pair,
+            Err(error) => {
+                let _ = handle.close().await;
+                return Err(error);
+            }
+        };
+        if let Some(previous) = previous {
+            let _ = previous.handle.close().await;
+        }
         let response = NewSessionResponse::new(id)
             .modes(settings.modes())
             .config_options(settings.options());
@@ -255,7 +265,6 @@ impl Sessions {
         setup: NewSessionRequest,
         reply: RestoreReply,
         cx: &Connection,
-        http: &reqwest::Client,
     ) -> Result<()> {
         let client = match self.handshake.client(cx) {
             Ok(client) => client,
@@ -271,11 +280,10 @@ impl Sessions {
         };
         let guard = LoadingGuard::new(self.clone(), id.clone(), token);
         let sessions = self.clone();
-        let http = http.clone();
         cx.spawn(async move {
-            let replay = matches!(reply, RestoreReply::Load(_)).then_some(&client);
+            let do_replay = matches!(reply, RestoreReply::Load(_));
             match sessions
-                .restore(&id, setup, http, replay, cancel, guard)
+                .restore(&id, setup, client.clone(), do_replay, cancel, guard)
                 .await
             {
                 Ok((settings, ready)) => {
@@ -295,25 +303,76 @@ impl Sessions {
         &self,
         id: &SessionId,
         setup: NewSessionRequest,
-        http: reqwest::Client,
-        replay: Option<&Client>,
+        client: Client,
+        do_replay: bool,
         mut cancel: watch::Receiver<()>,
         mut guard: LoadingGuard,
     ) -> Result<(Settings, Ready)> {
-        let result = tokio::select! {
+        let (open_req, unsupported) = build_open_request(setup, client.clone())?;
+        let prepared = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(missing_session(id)),
-            opened = Conversation::open(&self.manager, setup, Some(id.clone()), http) => opened,
+            res = self.engine.prepare_open_session(id.0.to_string(), open_req) => {
+                res.map_err(|error| session_error(id, error))?
+            }
         };
-        // close 与异步初始化同时完成时，只有最初预留的加载任务仍有效才可回放、写盘或注册。
-        let mut routes = self.lock_routes();
-        if cancel.has_changed().unwrap_or(true) {
-            return Err(missing_session(id));
+
+        // 激活落盘前再次核对取消与关闭状态，并在锁外关闭同 ID 旧句柄，防止在锁内阻塞或丢弃资源。
+        let previous = {
+            let mut routes = self.lock_routes();
+            if cancel.has_changed().unwrap_or(true) || routes.closing {
+                return Err(missing_session(id));
+            }
+            routes.open.remove(id)
+        };
+        if let Some(previous) = previous {
+            drop(previous.conversation.lock().await);
+            let _ = previous.handle.close().await;
         }
-        routes.remove_loading(id, guard.token);
-        guard.disarm();
-        let (conversation, settings, ready) = result?;
-        routes.insert(conversation, settings.clone(), replay)?;
+
+        let opened = self
+            .engine
+            .activate_prepared(prepared)
+            .await
+            .map_err(|error| session_error(id, error))?;
+        let (conversation, settings, ready) = Conversation::from_opened(opened, unsupported);
+        let handle = conversation.handle().clone();
+
+        if do_replay {
+            let turns = handle
+                .raw_history()
+                .await
+                .map_err(|error| session_error(id, error))?;
+            if cancel.has_changed().unwrap_or(true) {
+                let _ = handle.close().await;
+                return Err(missing_session(id));
+            }
+            if let Err(error) = history::replay(id, turns, &client) {
+                let _ = handle.close().await;
+                return Err(error);
+            }
+        }
+
+        let insert_result = {
+            let mut routes = self.lock_routes();
+            if cancel.has_changed().unwrap_or(true) || routes.closing {
+                Err(missing_session(id))
+            } else {
+                routes.remove_loading(id, guard.token);
+                guard.disarm();
+                routes.insert(conversation).map(|(_, previous)| previous)
+            }
+        };
+        let previous = match insert_result {
+            Ok(previous) => previous,
+            Err(error) => {
+                let _ = handle.close().await;
+                return Err(error);
+            }
+        };
+        if let Some(previous) = previous {
+            let _ = previous.handle.close().await;
+        }
         Ok((settings, ready))
     }
 
@@ -325,14 +384,20 @@ impl Sessions {
         self.handshake.ready()?;
         let id = req.session_id;
         self.handshake.require_root(&id)?;
-        let routes = self.lock_routes();
-        if routes.loading.contains_key(&id) {
-            return Err(busy());
-        }
-        let active = routes.open.get(&id);
-        let title = match active {
-            Some(slot) => slot.session.set_title(&req.title),
-            None => self.manager.set_title(&id.0, &req.title),
+        let active = {
+            let routes = self.lock_routes();
+            if routes.loading.contains_key(&id) {
+                return Err(busy());
+            }
+            routes.open.get(&id).map(|slot| slot.handle.clone())
+        };
+        let title = match &active {
+            Some(handle) => handle.set_title(req.title).await,
+            None => {
+                self.engine
+                    .rename_session(id.0.to_string(), req.title)
+                    .await
+            }
         }
         .map_err(|error| session_error(&id, error))?;
         if active.is_some() {
@@ -347,28 +412,39 @@ impl Sessions {
     async fn change(&self, id: &SessionId, key: &str, value: &str) -> Result<Settings> {
         self.handshake.ready()?;
         self.handshake.require_root(id)?;
-        let routes = self.lock_routes();
-        if routes.loading.contains_key(id) {
-            return Err(busy());
-        }
-        let slot = routes.open.get(id).ok_or_else(|| missing_session(id))?;
-        slot.session
-            .change(|settings| settings.set(key, value))
+        let handle = {
+            let routes = self.lock_routes();
+            if routes.loading.contains_key(id) {
+                return Err(busy());
+            }
+            routes
+                .open
+                .get(id)
+                .map(|slot| slot.handle.clone())
+                .ok_or_else(|| missing_session(id))?
+        };
+        handle
+            .set_option(key, value)
+            .await
             .map_err(|error| session_error(id, error))
     }
 
     async fn delete(&self, id: &SessionId) -> Result<DeleteSessionResponse> {
         self.handshake.ready()?;
         self.handshake.require_root(id)?;
-        let mut routes = self.lock_routes();
-        routes.idle(id)?;
-        let result = match routes.open.get(id) {
-            Some(slot) => slot.session.delete(),
-            None => self.manager.delete(&id.0),
+        let active = {
+            let routes = self.lock_routes();
+            routes.idle(id)?;
+            routes.open.get(id).map(|slot| slot.handle.clone())
+        };
+        let result = match active {
+            Some(handle) => handle.delete().await,
+            None => self.engine.delete_session(id.0.to_string()).await,
         };
         match result {
             Ok(()) | Err(SessionError::NotFound) => {
-                routes.open.remove(id);
+                let removed = self.lock_routes().open.remove(id);
+                drop(removed);
                 Ok(DeleteSessionResponse::new())
             }
             Err(error) => Err(map_session_error(error)),
@@ -390,15 +466,15 @@ impl Sessions {
                     .lock_routes()
                     .open
                     .get(&id)
-                    .map(|slot| slot.session.clone());
+                    .map(|slot| slot.handle.clone());
                 match active {
-                    Some(session) if session.cwd() == cwd => session.settings(),
+                    Some(handle) if handle.cwd() == cwd => handle.snapshot().settings,
                     Some(_) => return Err(missing_session(&id)),
                     None => self
-                        .manager
-                        .inspect(&cwd, &id.0)
-                        .map_err(|error| session_error(&id, error))?
-                        .settings(),
+                        .engine
+                        .inspect_session_settings(cwd, id.0.to_string())
+                        .await
+                        .map_err(|error| session_error(&id, error))?,
                 }
             }
             None => Settings::defaults(),
@@ -441,7 +517,13 @@ fn busy() -> Error {
 }
 
 pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
-    let sessions = Arc::new(Sessions::default());
+    let config = CoreConfig {
+        data_dir: goldbot_core::paths::data_dir(),
+        http_client: Some(http),
+    };
+    let engine = CoreEngine::with_runtime(config, tokio::runtime::Handle::current())
+        .map_err(|_| Error::internal_error())?;
+    let sessions = Arc::new(Sessions::new(engine));
     let drain = sessions.clone();
     let result = Agent
         .v1()
@@ -471,9 +553,8 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                     Err(e) => return reply.respond_with_error(e),
                 };
                 let sessions = sessions.clone();
-                let http = http.clone();
                 cx.spawn(async move {
-                    let (response, ready) = match sessions.new_session(req, http).await {
+                    let (response, ready) = match sessions.new_session(req, client.clone()).await {
                         Ok(opened) => opened,
                         Err(error) => {
                             let _ = reply.respond_with_error(error);
@@ -497,7 +578,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                     .additional_directories(req.additional_directories)
                     .system_prompt(req.system_prompt);
                 sessions
-                    .start_restore(req.session_id, setup, RestoreReply::Load(reply), &cx, &http)
+                    .start_restore(req.session_id, setup, RestoreReply::Load(reply), &cx)
                     .await
             },
             on_receive_request!(),
@@ -510,13 +591,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                     .additional_directories(req.additional_directories)
                     .system_prompt(req.system_prompt);
                 sessions
-                    .start_restore(
-                        req.session_id,
-                        setup,
-                        RestoreReply::Resume(reply),
-                        &cx,
-                        &http,
-                    )
+                    .start_restore(req.session_id, setup, RestoreReply::Resume(reply), &cx)
                     .await
             },
             on_receive_request!(),
@@ -532,20 +607,16 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                 if let Err(e) = sessions.handshake.ready() {
                     return reply.respond_with_error(e);
                 }
-                let manager = sessions.manager.clone();
+                let engine = sessions.engine.clone();
                 let sessions = sessions.clone();
                 cx.spawn(async move {
-                    let mut result =
-                        tokio::task::spawn_blocking(move || history::list(&manager, req))
-                            .await
-                            .unwrap_or_else(|_| Err(Error::internal_error()));
+                    let mut result = history::list(&engine, req).await;
                     if let Ok(list) = &mut result {
                         let routes = sessions.lock_routes();
                         for info in &mut list.sessions {
                             if let Some(slot) = routes.open.get(&info.session_id) {
                                 info.additional_directories = slot
                                     .additional_directories
-                                    .paths()
                                     .iter()
                                     .map(|path| super::protocol_path(path))
                                     .collect();
@@ -607,6 +678,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                 // 目前子会话不声明独立取消能力，通知只匹配已打开的根会话。
                 if let Some(slot) = sessions.lock_routes().open.get(&req.session_id) {
                     slot.cancel.send_replace(());
+                    slot.handle.cancel_turn();
                 }
                 Ok(())
             },
@@ -635,6 +707,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                     }
                     if let Some(slot) = &slot {
                         slot.cancel.send_replace(());
+                        slot.handle.cancel_turn();
                     }
                     (slot, loading)
                 };
@@ -644,7 +717,7 @@ pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
                     }
                     if let Some(slot) = slot {
                         drop(slot.conversation.lock().await);
-                        if let Err(error) = slot.session.close().map_err(map_session_error) {
+                        if let Err(error) = slot.handle.close().await.map_err(map_session_error) {
                             let _ = reply.respond_with_error(error);
                             return Ok(());
                         }

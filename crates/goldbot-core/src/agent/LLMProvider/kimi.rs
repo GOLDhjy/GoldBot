@@ -19,7 +19,9 @@ fn kimi_params(model: &str, enabled: bool, coding: bool) -> GenerationParams {
 
 pub(super) fn base_url_from_env() -> String {
     std::env::var("KIMI_BASE_URL").unwrap_or_else(|_| {
-        if std::env::var("KIMI_API_KEY").is_ok_and(|key| key.starts_with("sk-kimi-")) {
+        if crate::agent::credentials::resolve_key("KIMI_API_KEY")
+            .is_some_and(|key| key.starts_with("sk-kimi-"))
+        {
             "https://api.kimi.com/coding/v1".to_string()
         } else {
             "https://api.moonshot.cn/v1".to_string()

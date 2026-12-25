@@ -9,7 +9,8 @@ mod types;
 mod util;
 
 pub use self::config::create_mcp_server;
-pub use self::types::{LocalServerSpec, RemoteServerSpec, ServerSpec};
+pub use self::registry::trust_project_mcp;
+pub use self::types::{LocalServerSpec, ProjectMcpBundle, RemoteServerSpec, ServerSpec};
 #[allow(unused_imports)]
 pub use self::types::{McpCallResult, McpRegistry, McpStartupStatus, McpToolSpec};
 

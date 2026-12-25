@@ -17,15 +17,22 @@ use anyhow::Result;
 
 pub use events::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreEvent,
-    McpStatusSummary, NoticeLevel, QuestionId, QuestionRequest, SessionSnapshot,
+    McpConsentId, McpConsentRequest, McpStatusSummary, NoticeLevel, QuestionId, QuestionRequest,
+    SessionSnapshot,
 };
 pub use handle::{EventReceiver, SessionHandle};
 pub use history::{
     FileDiff, HistoryItem, ToolCallRecord, ToolOutputPart, ToolStatus, ToolUpdateRecord,
     TurnHistory,
 };
-pub use policy::{HostBridges, McpPolicy, OpenSessionRequest, SessionPolicy, TerminalFactory};
+pub use policy::{
+    HostBridges, McpPolicy, OpenSessionRequest, SessionFileHostFactory, SessionPolicy,
+    SessionTerminalFactory, SettingsOverride, TerminalFactory,
+};
+pub use reqwest::Client as HttpClient;
+pub use tokio::runtime::Handle as RuntimeHandle;
 
+pub use crate::agent::profile::ApprovalPolicy;
 use crate::{
     agent::{
         provider::{LlmBackend, build_http_client},
@@ -37,7 +44,10 @@ use crate::{
         settings::{configured, model_id},
         workspace,
     },
-    tools::{AdditionalDirectories, mcp::McpRegistry},
+    tools::{
+        AdditionalDirectories,
+        mcp::{McpRegistry, ProjectMcpBundle},
+    },
     types::SessionSettings,
 };
 
@@ -121,6 +131,28 @@ pub struct OpenedSession {
     pub events: EventReceiver,
 }
 
+/// 预加载完成的会话（尚未激活或落盘），供需要可取消两阶段接管的宿主（如 ACP）使用。
+pub struct PreparedSession {
+    state: AgentState,
+    pending_settings: SessionSettings,
+    bridges: HostBridges,
+    discover_local_mcp: bool,
+    non_interactive: bool,
+    pending_project_mcp: Option<ProjectMcpBundle>,
+    startup_warnings: Vec<String>,
+    eager_persist: bool,
+}
+
+impl PreparedSession {
+    pub fn id(&self) -> &str {
+        self.state.session.id()
+    }
+
+    pub fn settings(&self) -> &SessionSettings {
+        &self.pending_settings
+    }
+}
+
 struct OwnedRuntime {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
 }
@@ -141,6 +173,14 @@ struct CoreInner {
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
     _owned: Option<OwnedRuntime>,
+}
+
+pub(super) fn map_join_error(error: tokio::task::JoinError) -> SessionError {
+    if error.is_panic() {
+        SessionError::Invalid("核心后台任务异常中止")
+    } else {
+        SessionError::Storage
+    }
 }
 
 /// 进程级可 `Clone` 引擎单例（适合注册到 GPUI `Global`）。
@@ -197,6 +237,11 @@ impl CoreEngine {
         ModelCatalog::current()
     }
 
+    /// 持久化并立即在进程内生效指定后端的 API Key（不使用 `unsafe set_var`）。
+    pub fn update_api_key(&self, key_name: &str, key_value: &str) -> Result<()> {
+        crate::agent::credentials::persist_api_key(self.data_dir(), key_name, key_value)
+    }
+
     pub async fn list_sessions(
         &self,
         filter: SessionFilter,
@@ -221,7 +266,7 @@ impl CoreEngine {
                 }
             })
             .await
-            .map_err(|_| SessionError::Storage)
+            .map_err(map_join_error)
     }
 
     pub async fn inspect_session(
@@ -238,7 +283,20 @@ impl CoreEngine {
                 Ok((session.info()?, turns))
             })
             .await
-            .map_err(|_| SessionError::Storage)?
+            .map_err(map_join_error)?
+    }
+
+    pub async fn inspect_session_settings(
+        &self,
+        cwd: PathBuf,
+        id: String,
+    ) -> session::Result<SessionSettings> {
+        let manager = self.inner.manager.clone();
+        self.inner
+            .runtime
+            .spawn_blocking(move || Ok(manager.inspect(&cwd, &id)?.settings()))
+            .await
+            .map_err(map_join_error)?
     }
 
     pub async fn rename_session(&self, id: String, title: String) -> session::Result<String> {
@@ -247,7 +305,7 @@ impl CoreEngine {
             .runtime
             .spawn_blocking(move || manager.set_title(&id, &title))
             .await
-            .map_err(|_| SessionError::Storage)?
+            .map_err(map_join_error)?
     }
 
     pub async fn delete_session(&self, id: String) -> session::Result<()> {
@@ -256,11 +314,12 @@ impl CoreEngine {
             .runtime
             .spawn_blocking(move || manager.delete(&id))
             .await
-            .map_err(|_| SessionError::Storage)?
+            .map_err(map_join_error)?
     }
 
     pub async fn create_session(&self, req: OpenSessionRequest) -> session::Result<OpenedSession> {
-        self.open_internal(None, req).await
+        let prepared = self.prepare_internal(None, req).await?;
+        self.activate_prepared(prepared).await
     }
 
     pub async fn open_session(
@@ -268,70 +327,158 @@ impl CoreEngine {
         id: String,
         req: OpenSessionRequest,
     ) -> session::Result<OpenedSession> {
-        self.open_internal(Some(id), req).await
+        let prepared = self.prepare_internal(Some(id), req).await?;
+        self.activate_prepared(prepared).await
     }
 
-    async fn open_internal(
+    /// 阶段 1：校验工作区/附加目录、检查会话空闲并连接 MCP，但不修改磁盘或激活会话。
+    pub async fn prepare_open_session(
+        &self,
+        id: String,
+        req: OpenSessionRequest,
+    ) -> session::Result<PreparedSession> {
+        self.prepare_internal(Some(id), req).await
+    }
+
+    /// 阶段 2：将已准备好的会话激活（如需落盘）并启动 `SessionActor`。
+    pub async fn activate_prepared(
+        &self,
+        prepared: PreparedSession,
+    ) -> session::Result<OpenedSession> {
+        let runtime = self.inner.runtime.clone();
+        let http = self.inner.http.clone();
+        let PreparedSession {
+            mut state,
+            pending_settings,
+            bridges,
+            discover_local_mcp,
+            non_interactive,
+            pending_project_mcp,
+            startup_warnings,
+            eager_persist,
+        } = prepared;
+
+        if eager_persist {
+            let session = state.session.clone();
+            let settings = pending_settings.clone();
+            runtime
+                .spawn_blocking(move || session.activate(settings))
+                .await
+                .map_err(map_join_error)??;
+            // 激活后可能更新了初始模式或模型，同步到运行时状态。
+            let mut sink = std::collections::VecDeque::new();
+            let _ = state.sync_session_settings_inner(&mut sink, false);
+        }
+
+        let (handle, snapshot, events) = handle::spawn_session_actor(handle::ActorConfig {
+            runtime,
+            state,
+            http,
+            bridges,
+            discover_local_mcp,
+            non_interactive,
+            pending_project_mcp,
+            startup_warnings,
+        });
+        Ok(OpenedSession {
+            handle,
+            snapshot,
+            events,
+        })
+    }
+
+    async fn prepare_internal(
         &self,
         id: Option<String>,
         req: OpenSessionRequest,
-    ) -> session::Result<OpenedSession> {
+    ) -> session::Result<PreparedSession> {
         let manager = self.inner.manager.clone();
+        let data_dir = manager.data_dir().to_path_buf();
         let http = self.inner.http.clone();
         let runtime = self.inner.runtime.clone();
         let OpenSessionRequest {
             cwd,
             initial_settings,
+            settings_override,
             additional_directories,
             system_prompt_append,
             policy,
             bridges,
         } = req;
 
-        let (mcp_registry, discover_local_mcp) = match &policy.mcp {
-            McpPolicy::Local => {
-                let (registry, _warnings) = runtime
-                    .spawn_blocking(McpRegistry::from_env)
-                    .await
-                    .map_err(|_| SessionError::Storage)?;
-                (registry, true)
-            }
-            McpPolicy::HostProvided(specs) => {
-                let specs = specs.clone();
-                let (registry, _) = runtime
-                    .spawn(async move { McpRegistry::for_client(specs).await })
-                    .await
-                    .map_err(|_| SessionError::Storage)?;
-                (registry, false)
-            }
-            McpPolicy::Disabled => (McpRegistry::default(), false),
-        };
+        let opening_existing = id.is_some();
+        // 预先验证工作区、附加目录和历史会话空闲状态，避免在无效或占用会话上启动 MCP。
+        let (cwd, extra_dirs, session, pending_settings) = runtime
+            .spawn_blocking(move || -> session::Result<_> {
+                let cwd = workspace(&cwd)?;
+                let extra_dirs = AdditionalDirectories::new(&cwd, &additional_directories)?;
+                let session = match id {
+                    Some(id) => {
+                        let session = manager.inspect(&cwd, &id)?;
+                        session.check_idle()?;
+                        session
+                    }
+                    None => {
+                        let mut settings =
+                            initial_settings.unwrap_or_else(SessionSettings::defaults);
+                        if let Some(override_fn) = &settings_override {
+                            override_fn(&mut settings);
+                        }
+                        manager.draft(cwd.clone(), settings)?
+                    }
+                };
+                let mut pending_settings = session.settings();
+                if let Some(override_fn) = &settings_override {
+                    override_fn(&mut pending_settings);
+                }
+                Ok((cwd, extra_dirs, session, pending_settings))
+            })
+            .await
+            .map_err(map_join_error)??;
+
+        let (mcp_registry, pending_project_mcp, startup_warnings, discover_local_mcp) =
+            match &policy.mcp {
+                McpPolicy::Local => {
+                    let cwd_for_mcp = cwd.clone();
+                    let data_dir_for_mcp = data_dir.clone();
+                    let auto_trust = policy.explicit_yes;
+                    let (registry, pending, warnings) = runtime
+                        .spawn_blocking(move || {
+                            McpRegistry::for_workspace(&cwd_for_mcp, &data_dir_for_mcp, auto_trust)
+                        })
+                        .await
+                        .map_err(map_join_error)?;
+                    (registry, pending, warnings, true)
+                }
+                McpPolicy::HostProvided(specs) => {
+                    let specs = specs.clone();
+                    let (registry, failed) = runtime
+                        .spawn(async move { McpRegistry::for_client(specs).await })
+                        .await
+                        .map_err(map_join_error)?;
+                    let warnings = if failed > 0 {
+                        vec![format!("无法获取 {failed} 个 MCP 服务的工具列表，已跳过。")]
+                    } else {
+                        Vec::new()
+                    };
+                    (registry, None, warnings, false)
+                }
+                McpPolicy::Disabled => (McpRegistry::default(), None, Vec::new(), false),
+            };
 
         let profile = policy.to_host_profile();
         let use_memory = policy.use_memory_by_default;
         let explicit_yes = policy.explicit_yes;
-        let eager_persist = policy.eager_persist;
+        let non_interactive = policy.non_interactive;
+        let eager_persist = policy.eager_persist || opening_existing;
         let http_for_state = http.clone();
+        let settings_label = pending_settings.backend.backend_label().to_owned();
 
         let state = runtime
             .spawn_blocking(move || -> session::Result<AgentState> {
-                let cwd = workspace(&cwd)?;
-                let extra_dirs = AdditionalDirectories::new(&cwd, &additional_directories)?;
-                let session = match id {
-                    Some(id) => manager.open(&cwd, &id)?,
-                    None => {
-                        let settings = initial_settings.unwrap_or_else(SessionSettings::defaults);
-                        if eager_persist {
-                            manager.create(cwd.clone(), settings)?
-                        } else {
-                            manager.draft(cwd.clone(), settings)?
-                        }
-                    }
-                };
                 let mut registry = mcp_registry;
                 if discover_local_mcp {
-                    let label = session.settings().backend.backend_label();
-                    registry.inject_builtin_for_backend(label);
+                    registry.inject_builtin_for_backend(&settings_label);
                 }
                 let mut state = AgentState::for_session(session, registry, profile)?;
                 state.set_http_client(http_for_state);
@@ -341,14 +488,17 @@ impl CoreEngine {
                 Ok(state)
             })
             .await
-            .map_err(|_| SessionError::Storage)??;
+            .map_err(map_join_error)??;
 
-        let (handle, snapshot, events) =
-            handle::spawn_session_actor(runtime, state, http, bridges, discover_local_mcp);
-        Ok(OpenedSession {
-            handle,
-            snapshot,
-            events,
+        Ok(PreparedSession {
+            state,
+            pending_settings,
+            bridges,
+            discover_local_mcp,
+            non_interactive,
+            pending_project_mcp,
+            startup_warnings,
+            eager_persist,
         })
     }
 }

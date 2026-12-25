@@ -1,15 +1,19 @@
 use std::collections::VecDeque;
 
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
+use super::context::{Compaction, MIN_RECENT_MESSAGES_AFTER_COMPACTION};
 use super::executor::{
-    LlmWorkerEvent, ShellExecResult, execute_batch, interrupt_active_llm_loop,
-    poll_shell_exec_result, poll_subagents, process_llm_result, report_context_budget,
-    shutdown_background_work, spawn_llm_worker,
+    LlmWorkerEvent, ShellExecResult, can_update_context, current_context_budget, execute_batch,
+    interrupt_active_llm_loop, poll_shell_exec_result, poll_subagents, process_llm_result,
+    report_context_budget, should_auto_compact, shutdown_background_work, spawn_llm_worker,
 };
 use crate::{
     agent::{approval::Reviewer, events::EventSink, state::AgentState},
-    session::{self, TurnStatus},
+    session::{self, ActivityState, CompactionGuard, HistoryEvent, TurnStatus},
     types::{AgentEvent, LlmAction, Question, QuestionReply, SessionSettings},
 };
 
@@ -30,6 +34,7 @@ impl AgentState {
             && self.needs_agent_executor
             && !self.turn_cancel.is_cancelled()
             && !self.llm_calling
+            && !self.compacting
             && !self.shell_task_running
             && self.pending_confirm.is_none()
             && self.pending_mcp.is_none()
@@ -77,8 +82,18 @@ impl AgentState {
 
     /// 执行中的请求保留原配置，在下一次模型调用前同步本会话最新的选择。
     pub(crate) fn sync_session_settings(&mut self, out: &mut dyn EventSink) {
+        let _ = self.sync_session_settings_inner(out, true);
+    }
+
+    /// 同步会话配置到运行态，返回是否需要重新执行本地 MCP 发现。
+    pub(crate) fn sync_session_settings_inner(
+        &mut self,
+        out: &mut dyn EventSink,
+        spawn_local_mcp: bool,
+    ) -> bool {
         let next = self.session.settings();
         let mode = next.mode;
+        let mut needs_mcp_discovery = false;
         if self.backend != next.backend {
             let changed_model = self.backend.backend_label() != next.backend.backend_label()
                 || self.backend.model_name() != next.backend.model_name();
@@ -88,7 +103,11 @@ impl AgentState {
                 self.previous_effort = None;
                 self.engine.meter.scale = 1.0;
                 self.engine.meter.recent = 0;
-                self.refresh_model_tools();
+                if spawn_local_mcp {
+                    self.refresh_model_tools();
+                } else {
+                    needs_mcp_discovery = self.prepare_model_tools_refresh();
+                }
                 report_context_budget(self, out);
             }
         }
@@ -97,6 +116,7 @@ impl AgentState {
             self.emit(out, AgentEvent::ModeChanged(mode));
             self.rebuild_system_message();
         }
+        needs_mcp_discovery
     }
 }
 
@@ -141,12 +161,22 @@ where
     }
 }
 
+struct PendingCompaction {
+    id: String,
+    plan: Compaction,
+    standalone: Option<CompactionGuard>,
+    auto_then_llm: bool,
+    rx: oneshot::Receiver<String>,
+    worker: JoinHandle<()>,
+}
+
 /// 一个执行循环拥有自己的模型消息通道，取消后不能把旧回复带入下一轮。
 pub struct AgentRuntime {
     tx: mpsc::Sender<LlmWorkerEvent>,
     rx: mpsc::Receiver<LlmWorkerEvent>,
     buffered_llm: Option<LlmWorkerEvent>,
     worker: Option<JoinHandle<()>>,
+    compaction: Option<PendingCompaction>,
 }
 
 impl AgentRuntime {
@@ -343,14 +373,178 @@ impl AgentRuntime {
             rx,
             buffered_llm: None,
             worker: None,
+            compaction: None,
         }
     }
 
     pub fn interrupt(&mut self, app: &mut AgentState, out: &mut dyn EventSink) {
+        if let Some(pending) = self.compaction.take() {
+            pending.worker.abort();
+            app.compacting = false;
+            let cancelled = HistoryEvent::Compaction {
+                id: pending.id,
+                state: ActivityState::Cancelled,
+                dropped: 0,
+            };
+            if pending.standalone.is_some() {
+                app.emit(out, AgentEvent::History(cancelled));
+            } else {
+                app.record_activity(out, cancelled);
+            }
+            app.emit(out, AgentEvent::Status(String::new()));
+            drop(pending.standalone);
+            if !app.session.is_active() {
+                app.interrupt_llm_loop_requested = false;
+                return;
+            }
+        }
         interrupt_active_llm_loop(app, out, &mut self.worker);
         // 已排队的回复也属于被取消的轮次。换掉通道，防止旧工具调用在新会话中执行。
         (self.tx, self.rx) = mpsc::channel(64);
         self.buffered_llm = None;
+    }
+
+    fn start_polled_compaction(
+        &mut self,
+        app: &mut AgentState,
+        out: &mut dyn EventSink,
+        manual: bool,
+    ) -> bool {
+        app.sync_session_settings(out);
+        if manual {
+            app.pending_manual_compact = false;
+            if let Err(error) = app.backend.check_image_context(&app.messages) {
+                let error: session::SessionError = error.into();
+                app.report_session_error(out, &error);
+                return false;
+            }
+            if app.messages.len() <= 1 + MIN_RECENT_MESSAGES_AFTER_COMPACTION {
+                app.emit(out, AgentEvent::Notice("当前消息较少，无需压缩。".into()));
+                return false;
+            }
+        }
+        let Some(plan) = current_context_budget(app).plan(&app.messages, 1) else {
+            return false;
+        };
+        let standalone = if app.session.is_active() {
+            None
+        } else {
+            match app.session.begin_compaction(app.http_client.is_some()) {
+                Ok(guard) => {
+                    app.turn_cancel = guard.cancel.clone();
+                    Some(guard)
+                }
+                Err(error) => {
+                    app.report_session_error(out, &error);
+                    return false;
+                }
+            }
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        app.record_activity(
+            out,
+            HistoryEvent::Compaction {
+                id: id.clone(),
+                state: ActivityState::Running,
+                dropped: 0,
+            },
+        );
+        app.emit(out, AgentEvent::Status("🧠 compacting context...".into()));
+        app.compacting = true;
+        let older = plan.slice(&app.messages);
+        let client = app.http_client.clone();
+        let backend = app.backend.clone();
+        let (tx, rx) = oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let summary = Compaction::summarize_slice(older, client, backend).await;
+            let _ = tx.send(summary);
+        });
+        self.compaction = Some(PendingCompaction {
+            id,
+            plan,
+            standalone,
+            auto_then_llm: !manual,
+            rx,
+            worker,
+        });
+        true
+    }
+
+    fn poll_compaction(&mut self, app: &mut AgentState, out: &mut dyn EventSink) {
+        let Some(pending) = self.compaction.as_mut() else {
+            return;
+        };
+        let summary = match pending.rx.try_recv() {
+            Ok(summary) => summary,
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => {
+                let pending = self.compaction.take().unwrap();
+                app.compacting = false;
+                app.emit(out, AgentEvent::Status(String::new()));
+                drop(pending.standalone);
+                return;
+            }
+        };
+        let mut pending = self.compaction.take().unwrap();
+        app.sync_session_settings(out);
+        let budget = current_context_budget(app);
+        let Some(messages_dropped) = pending.plan.commit(&mut app.messages, &summary, budget)
+        else {
+            // 窗口变小需要扩大摘要范围时，继续以非阻塞方式再摘要一次。
+            let older = pending.plan.slice(&app.messages);
+            let client = app.http_client.clone();
+            let backend = app.backend.clone();
+            let (tx, rx) = oneshot::channel();
+            pending.worker = tokio::spawn(async move {
+                let summary = Compaction::summarize_slice(older, client, backend).await;
+                let _ = tx.send(summary);
+            });
+            pending.rx = rx;
+            self.compaction = Some(pending);
+            return;
+        };
+        app.compacting = false;
+        let completed = HistoryEvent::Compaction {
+            id: pending.id.clone(),
+            state: ActivityState::Completed,
+            dropped: messages_dropped,
+        };
+        if pending.standalone.is_some() {
+            if let Err(error) = app
+                .session
+                .record(completed.clone())
+                .and_then(|()| app.commit_context(TurnStatus::Completed))
+            {
+                app.emit(
+                    out,
+                    AgentEvent::History(HistoryEvent::Compaction {
+                        id: pending.id,
+                        state: ActivityState::Failed,
+                        dropped: 0,
+                    }),
+                );
+                app.emit(out, AgentEvent::Status(String::new()));
+                app.report_session_error(out, &error);
+                drop(pending.standalone);
+                return;
+            }
+            app.emit(out, AgentEvent::History(completed));
+        } else {
+            app.record_activity(out, completed);
+        }
+        drop(pending.standalone);
+        report_context_budget(app, out);
+        app.task_event(
+            out,
+            AgentEvent::ConversationCompacted {
+                summary,
+                messages_dropped,
+            },
+        );
+        app.emit(out, AgentEvent::Status("🧠 context compacted".into()));
+        if pending.auto_then_llm && !app.turn_cancel.is_cancelled() {
+            app.needs_agent_executor = true;
+        }
     }
 
     fn handle_llm_event(
@@ -394,6 +588,7 @@ impl AgentRuntime {
         if app.interrupt_llm_loop_requested {
             self.interrupt(app, out);
         }
+        self.poll_compaction(app, out);
         if !app.batch.is_empty() && app.ready_to_advance() {
             execute_batch(app, out, None);
         }
@@ -414,6 +609,16 @@ impl AgentRuntime {
         out: &mut dyn EventSink,
         http: &reqwest::Client,
     ) -> Option<TurnStatus> {
+        if self.compaction.is_some() {
+            return None;
+        }
+        if !app.profile.is_hosted()
+            && app.pending_manual_compact
+            && can_update_context(app)
+            && self.start_polled_compaction(app, out, true)
+        {
+            return None;
+        }
         app.process_pending_operations(out).await;
         if !app.batch.is_empty() || !app.ready_to_advance() {
             return None;
@@ -429,6 +634,12 @@ impl AgentRuntime {
                 );
             }
             return Some(status);
+        }
+        if !app.profile.is_hosted()
+            && should_auto_compact(app)
+            && self.start_polled_compaction(app, out, false)
+        {
+            return None;
         }
         self.worker = spawn_llm_worker(app, out, &self.tx, http).await;
         None
@@ -455,6 +666,11 @@ impl AgentRuntime {
     }
 
     pub async fn shutdown(&mut self, app: &mut AgentState, out: &mut dyn EventSink) {
+        if let Some(pending) = self.compaction.take() {
+            pending.worker.abort();
+            app.compacting = false;
+            drop(pending.standalone);
+        }
         shutdown_background_work(app, out, &mut self.worker).await;
     }
 
@@ -499,6 +715,9 @@ impl Drop for AgentRuntime {
     fn drop(&mut self) {
         if let Some(worker) = self.worker.take() {
             worker.abort();
+        }
+        if let Some(pending) = self.compaction.take() {
+            pending.worker.abort();
         }
     }
 }

@@ -1,25 +1,21 @@
 use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-    SessionUpdate, ToolCall,
+    SessionId, SessionUpdate,
 };
-use goldbot_core::{
-    agent::approval::{Choice, Reviewer, Scope},
-    session::HistoryEvent,
-    types::AgentEvent,
-};
+use goldbot_core::{ApprovalDecision, ApprovalRequest};
 
-use super::{AcpError, events::Turn, history};
+use super::{capabilities::Client, history};
 
-async fn request(turn: &Turn, call: ToolCall, scope: &Scope, worker: Option<uuid::Uuid>) -> Choice {
-    let label = match scope {
-        Scope::Write(_) => "写入此文件",
-        Scope::Update(_) => "按行修改此文件",
-        Scope::Shell(_) => "执行完全相同的命令",
-        Scope::Verification(_) => "执行完全相同的项目验证命令",
-        Scope::Mcp(..) => "以相同参数调用此工具",
-        Scope::Search(_) => "搜索相同内容",
-        Scope::Memory(_) => "保存相同记忆",
+pub(super) async fn request(
+    client: &Client,
+    session_id: &SessionId,
+    req: ApprovalRequest,
+) -> ApprovalDecision {
+    let Ok(SessionUpdate::ToolCall(call)) = history::update_for(req.tool_call.to_history_event())
+    else {
+        return ApprovalDecision::RejectOnce;
     };
+    let label = req.kind.session_scope_label();
     let options = vec![
         PermissionOption::new("allow", "允许本次", PermissionOptionKind::AllowOnce),
         PermissionOption::new("reject", "拒绝本次", PermissionOptionKind::RejectOnce),
@@ -34,45 +30,17 @@ async fn request(turn: &Turn, call: ToolCall, scope: &Scope, worker: Option<uuid
             PermissionOptionKind::RejectAlways,
         ),
     ];
-    let session = turn.client.tool_session(&turn.id, worker);
+    let session = client.tool_session(session_id, req.worker_id);
     let request = RequestPermissionRequest::new(session, call.into(), options);
-    let response = turn.client.cx.send_request(request).block_task().await;
+    let response = client.cx.send_request(request).block_task().await;
     if let Ok(RequestPermissionOutcome::Selected(s)) = response.map(|r| r.outcome) {
         match &*s.option_id.0 {
-            "allow" => Choice::AllowOnce,
-            "allow_always" => Choice::AllowSession,
-            "reject_always" => Choice::RejectSession,
-            _ => Choice::RejectOnce,
+            "allow" => ApprovalDecision::AllowOnce,
+            "allow_always" => ApprovalDecision::AllowSession,
+            "reject_always" => ApprovalDecision::RejectSession,
+            _ => ApprovalDecision::RejectOnce,
         }
     } else {
-        Choice::RejectOnce
-    }
-}
-
-impl Reviewer for Turn {
-    type Error = AcpError;
-
-    async fn choose(
-        &mut self,
-        event: HistoryEvent,
-        scope: &Scope,
-        worker: Option<uuid::Uuid>,
-    ) -> Choice {
-        let Ok(SessionUpdate::ToolCall(call)) = history::update_for(event) else {
-            return Choice::RejectOnce;
-        };
-        request(self, call, scope, worker).await
-    }
-
-    fn terminal(
-        &self,
-        id: &str,
-        worker: Option<uuid::Uuid>,
-    ) -> Option<goldbot_core::tools::terminal::Terminal> {
-        super::terminal::host(&self.client, &self.id, id, worker)
-    }
-
-    fn present_event(&mut self, event: AgentEvent) -> std::result::Result<(), AcpError> {
-        self.send(event).map_err(Into::into)
+        ApprovalDecision::RejectOnce
     }
 }

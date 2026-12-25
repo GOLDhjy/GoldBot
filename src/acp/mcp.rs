@@ -3,12 +3,13 @@ use std::{collections::BTreeMap, path::Path};
 use agent_client_protocol::{Result, v1::schema::McpServer};
 
 use super::invalid;
-use goldbot_core::tools::mcp::{LocalServerSpec, McpRegistry, RemoteServerSpec, ServerSpec};
+use goldbot_core::tools::mcp::{LocalServerSpec, RemoteServerSpec, ServerSpec};
 
-pub(super) async fn connect(
+/// 校验客户端传入的 MCP 配置列表并转为核心 `ServerSpec` 映射，返回被跳过的非支持传输数。
+pub(super) fn parse_servers(
     cwd: &Path,
     input: Vec<McpServer>,
-) -> Result<(McpRegistry, Option<String>)> {
+) -> Result<(BTreeMap<String, ServerSpec>, usize)> {
     let mut specs = BTreeMap::new();
     let mut unsupported = 0;
     for item in input {
@@ -50,18 +51,5 @@ pub(super) async fn connect(
             return Err(invalid("MCP 服务名必须唯一且非空"));
         }
     }
-
-    // 全部本地配置校验通过后才启动进程。提示中不回显服务名、地址、请求头或启动参数。
-    let (registry, failed) = McpRegistry::for_client(specs).await;
-    let mut warnings = Vec::new();
-    if unsupported > 0 {
-        warnings.push(format!(
-            "当前支持 stdio 和 HTTP，已跳过 {unsupported} 个使用其他传输方式的 MCP 服务。"
-        ));
-    }
-    if failed > 0 {
-        warnings.push(format!("无法获取 {failed} 个 MCP 服务的工具列表，已跳过。"));
-    }
-    let warning = (!warnings.is_empty()).then(|| warnings.concat());
-    Ok((registry, warning))
+    Ok((specs, unsupported))
 }

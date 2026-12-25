@@ -20,6 +20,40 @@ pub enum McpSource {
     HostProvided,
 }
 
+/// `AssistMode::Off`（Agent 模式）下需要人工审批的工具类别。
+/// 通过策略显式声明，避免同一种会话模式因交互形态不同而隐式分叉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApprovalPolicy {
+    pub file_edits: bool,
+    pub safe_shell: bool,
+    pub confirm_shell: bool,
+    pub web_search: bool,
+    pub memory: bool,
+    pub mcp: bool,
+}
+
+impl ApprovalPolicy {
+    /// 异步托管宿主默认策略（ACP / GPUI 桌面端）：Agent 模式下所有变更与外部工具逐项审批。
+    pub const HOSTED_STRICT: Self = Self {
+        file_edits: true,
+        safe_shell: true,
+        confirm_shell: true,
+        web_search: true,
+        memory: true,
+        mcp: true,
+    };
+
+    /// 本地终端策略（TUI / `-p`）：Agent 模式下仅拦截需确认的 Shell 命令，其余常规操作直接执行。
+    pub const LOCAL_SHELL_CONFIRM: Self = Self {
+        file_edits: false,
+        safe_shell: false,
+        confirm_shell: true,
+        web_search: false,
+        memory: false,
+        mcp: false,
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionPolicy {
     pub project_scope: ProjectScope,
@@ -27,6 +61,7 @@ pub struct ExecutionPolicy {
     pub allow_model_mode_change: bool,
     pub mcp_source: McpSource,
     pub allow_worker_model_override: bool,
+    pub approval: ApprovalPolicy,
 }
 
 impl ExecutionPolicy {
@@ -36,6 +71,7 @@ impl ExecutionPolicy {
         allow_model_mode_change: true,
         mcp_source: McpSource::Local { allow_setup: true },
         allow_worker_model_override: true,
+        approval: ApprovalPolicy::LOCAL_SHELL_CONFIRM,
     };
 
     pub const HOSTED: Self = Self {
@@ -44,6 +80,7 @@ impl ExecutionPolicy {
         allow_model_mode_change: false,
         mcp_source: McpSource::HostProvided,
         allow_worker_model_override: false,
+        approval: ApprovalPolicy::HOSTED_STRICT,
     };
 
     /// 本机桌面客户端（如 GPUI）默认策略：异步统一审批 + 限制文件越界 + 保留 Git 根目录发现与子代理模型覆写。
@@ -53,6 +90,7 @@ impl ExecutionPolicy {
         allow_model_mode_change: false,
         mcp_source: McpSource::Local { allow_setup: false },
         allow_worker_model_override: true,
+        approval: ApprovalPolicy::HOSTED_STRICT,
     };
 
     pub fn uses_local_mcp(self) -> bool {
@@ -106,10 +144,6 @@ impl HostProfile {
             image_enabled,
             image_disabled,
         }
-    }
-
-    pub const fn desktop(image_enabled: &'static str, image_disabled: &'static str) -> Self {
-        Self::with_hosted_policy(ExecutionPolicy::DESKTOP, image_enabled, image_disabled)
     }
 
     pub fn policy(self) -> ExecutionPolicy {

@@ -3,7 +3,9 @@ use crossterm::style::Stylize;
 use crate::ui::screen::Screen;
 use crate::ui::session;
 use crate::{App, AtFileChunk};
-use goldbot_core::agent::credentials::normalize_api_key_value;
+use goldbot_core::agent::credentials::{
+    normalize_api_key_value, persist_api_key, resolve_key, set_runtime_key,
+};
 use goldbot_core::agent::provider::{BACKEND_PRESETS, LlmBackend};
 use goldbot_core::tools::command::{
     BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
@@ -46,9 +48,7 @@ fn parse_api_key_input(raw: &str, key_name: &str) -> String {
 }
 
 pub(super) fn resolve_valid_api_key(key_name: &str) -> Option<String> {
-    if let Ok(value) = std::env::var(key_name)
-        && let Some(valid) = normalize_api_key_value(key_name, &value)
-    {
+    if let Some(valid) = resolve_key(key_name) {
         return Some(valid);
     }
 
@@ -484,29 +484,7 @@ pub(super) fn toggle_thinking(
 }
 
 fn persist_api_key_to_env(key_name: &str, key_value: &str) {
-    let env_path = goldbot_core::paths::data_dir().join(".env");
-    let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
-
-    let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-    let mut found = false;
-    for line in &mut lines {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with(&format!("{key_name}="))
-            || trimmed.starts_with(&format!("{key_name} ="))
-        {
-            *line = format!("{key_name}={key_value}");
-            found = true;
-        }
-    }
-    if !found {
-        lines.push(format!("{key_name}={key_value}"));
-    }
-
-    let content = lines.join("\n") + "\n";
-    let _ = std::fs::write(&env_path, content);
-    unsafe {
-        std::env::set_var(key_name, key_value);
-    }
+    let _ = persist_api_key(&goldbot_core::paths::data_dir(), key_name, key_value);
 }
 
 pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Screen) {
@@ -690,9 +668,7 @@ fn apply_model_selection(
     screen.status.clear();
     let key_name = app.backend.required_key_name().to_string();
     if let Some(key_value) = resolve_valid_api_key(&key_name) {
-        unsafe {
-            std::env::set_var(&key_name, &key_value);
-        }
+        set_runtime_key(&key_name, &key_value);
     } else {
         let env_path = goldbot_core::paths::data_dir().join(".env");
         app.pending_api_key_name = Some(key_name.clone());

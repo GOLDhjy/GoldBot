@@ -15,6 +15,7 @@ impl AgentState {
         if self.session.is_active()
             || self.running
             || self.llm_calling
+            || self.compacting
             || self.shell_task_running
             || self.subagents.busy()
             || self.interrupt_llm_loop_requested
@@ -63,11 +64,12 @@ impl AgentState {
     }
 
     pub fn can_interrupt(&self) -> bool {
-        self.running
-            && (self.llm_calling
-                || self.needs_agent_executor
-                || self.shell_task_running
-                || self.subagents.busy())
+        (self.compacting
+            || (self.running
+                && (self.llm_calling
+                    || self.needs_agent_executor
+                    || self.shell_task_running
+                    || self.subagents.busy())))
             && self.pending_confirm.is_none()
             && self.pending_mcp.is_none()
             && self.pending_question.is_none()
@@ -128,7 +130,9 @@ impl AgentState {
         if !executor::can_update_context(self) {
             return;
         }
-        if self.pending_manual_compact
+        // 非托管终端走 AgentRuntime 的后台非阻塞压缩，确保压缩期间可按 Esc 取消。
+        if self.profile.is_hosted()
+            && self.pending_manual_compact
             && let Err(error) = self.compact(out).await
         {
             self.report_session_error(out, &error);

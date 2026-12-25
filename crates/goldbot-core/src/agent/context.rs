@@ -233,6 +233,21 @@ impl ContextBudget {
 }
 
 impl Compaction {
+    pub fn slice(&self, messages: &[Message]) -> Vec<Message> {
+        messages[self.prefix_end..self.split].to_vec()
+    }
+
+    pub async fn summarize_slice(
+        older: Vec<Message>,
+        client: Option<reqwest::Client>,
+        backend: LlmBackend,
+    ) -> String {
+        match client {
+            Some(client) => llm_summarize_for_compaction(&older, &client, &backend).await,
+            None => summarize_for_compaction_fallback(&older),
+        }
+    }
+
     pub async fn summarize(
         &self,
         messages: &[Message],

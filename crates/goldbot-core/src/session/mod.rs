@@ -426,6 +426,23 @@ impl Session {
         Ok(())
     }
 
+    /// 预检本轮输入、图片模型兼容性、密钥配置及会话空闲状态（不修改状态或获取写锁）。
+    pub fn check_turn_ready(&self, input: &TurnInput) -> Result<()> {
+        if input.is_blank() {
+            return Err(SessionError::Invalid("请输入任务内容"));
+        }
+        let state = self.state()?;
+        state.runtime.ensure_idle()?;
+        let settings = self.settings();
+        state
+            .record
+            .context
+            .check_images(&settings, input.events())?;
+        settings.check_ready()?;
+        self.manager.store.checkout(&self.id, &state.revision)?;
+        Ok(())
+    }
+
     pub fn begin(&self, events: Vec<HistoryEvent>) -> Result<TurnCancel> {
         self.start_locked(events, true)
     }

@@ -146,27 +146,36 @@ fn terminal_profile(headless: bool) -> HostProfile {
 impl App {
     #[cfg(test)]
     fn new() -> Self {
-        Self::terminal(
-            terminal_workspace().unwrap(),
-            SessionManager::default(),
-            false,
-        )
-        .unwrap()
+        let dir = std::env::temp_dir().join(format!("goldbot-ui-test-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cwd = session::workspace(&dir).unwrap();
+        let manager = SessionManager::new(dir.join("data"));
+        let (app, _) = Self::terminal(cwd, manager, false, false).unwrap();
+        app
     }
 
     fn terminal(
         workspace: std::path::PathBuf,
         manager: SessionManager,
         headless: bool,
-    ) -> session::Result<Self> {
+        auto_trust_project_mcp: bool,
+    ) -> session::Result<(Self, Option<tools::mcp::ProjectMcpBundle>)> {
         let settings = SessionSettings::defaults();
-        let (mut mcp_registry, mcp_warnings) = goldbot_core::tools::mcp::McpRegistry::from_env();
+        let (mut mcp_registry, pending_project_mcp, mcp_warnings) =
+            goldbot_core::tools::mcp::McpRegistry::for_workspace(
+                &workspace,
+                manager.data_dir(),
+                auto_trust_project_mcp,
+            );
         mcp_registry.inject_builtin_for_backend(settings.backend.backend_label());
         for warning in mcp_warnings {
             eprintln!("[mcp] {warning}");
         }
         let session = manager.draft(workspace, settings)?;
-        Self::for_session(session, terminal_profile(headless), mcp_registry)
+        Ok((
+            Self::for_session(session, terminal_profile(headless), mcp_registry)?,
+            pending_project_mcp,
+        ))
     }
 
     fn for_session(
@@ -201,6 +210,33 @@ fn configured_http_client() -> anyhow::Result<reqwest::Client> {
     cli::ensure_dot_env();
     let _ = dotenvy::from_path(goldbot_core::paths::data_dir().join(".env"));
     build_http_client()
+}
+
+struct RawModeGuard {
+    active: bool,
+}
+
+impl RawModeGuard {
+    fn enable() -> anyhow::Result<Self> {
+        enable_raw_mode()?;
+        let guard = Self { active: true };
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        Ok(guard)
+    }
+
+    fn inactive() -> Self {
+        Self { active: false }
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            let _ = disable_raw_mode();
+            let _ = execute!(io::stdout(), crossterm::cursor::Show, Print("\r\n"));
+        }
+    }
 }
 
 #[tokio::main]
@@ -248,16 +284,17 @@ async fn main() -> anyhow::Result<()> {
     let workspace = terminal_workspace()?;
     let manager = SessionManager::default();
     std::env::set_current_dir(&workspace)?;
-    let mut app = App::terminal(workspace, manager, headless)?;
+    let (mut app, pending_project_mcp) = App::terminal(workspace, manager, headless, options.yes)?;
     if let Some(id) = &options.session {
         ui::session::open(&mut app, id)?;
     }
     app.core.set_http_client(http_client.clone());
 
-    if !headless {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnableBracketedPaste)?;
-    }
+    let raw_mode = if !headless {
+        RawModeGuard::enable()?
+    } else {
+        RawModeGuard::inactive()
+    };
     let mut screen = if headless {
         Screen::new_headless()?
     } else {
@@ -285,6 +322,20 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Start MCP discovery in background; results arrive via channel in run_loop.
+    if let Some(bundle) = pending_project_mcp {
+        let names = bundle
+            .servers
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        screen.emit(&[format!(
+            "  {}",
+            crossterm::style::Stylize::dark_yellow(format!(
+                "已跳过未信任的项目 MCP 配置（{names}）。如需启动，请确认仓库配置可信后使用 -y 启动。"
+            ))
+        )]);
+    }
     app.core.discover_model_tools();
 
     app.core.set_use_memory(options.use_memory);
@@ -297,11 +348,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
 
-    if !headless {
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), crossterm::cursor::Show, Print("\r\n"));
-    }
+    drop(raw_mode);
     // headless 模式：直接把最终答案打印到 stdout
     if app.profile.is_headless() {
         if let Some(error) = screen.task_error.take() {

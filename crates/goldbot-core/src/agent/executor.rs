@@ -37,6 +37,7 @@ pub(crate) enum ShellExecResult {
         result: Result<String, String>,
     },
     Read(anyhow::Result<ReadOutput>),
+    Mcp(anyhow::Result<crate::tools::mcp::McpCallResult>),
 }
 
 impl AgentState {
@@ -686,10 +687,22 @@ pub(crate) fn execute_mcp_tool(
         multiline: false,
     };
     app.task_event(out, call_ev);
+    app.emit(out, AgentEvent::Status(format!("Running MCP: {tool}")));
 
     app.verification.before_external(&app.workspace);
-    let result = run_blocking_compat(|| app.mcp_registry.execute_tool(tool, arguments));
-    finish_mcp_tool(app, out, result);
+    let registry = app.mcp_registry.clone();
+    let tool = tool.to_owned();
+    let arguments = arguments.clone();
+    let cancel = app.turn_cancel.clone();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    app.shell_exec_rx = Some(rx);
+    app.shell_task_running = true;
+    app.needs_agent_executor = false;
+
+    tokio::task::spawn_blocking(move || {
+        let result = registry.execute_tool_with_cancel(&tool, &arguments, Some(&cancel));
+        let _ = tx.send(ShellExecResult::Mcp(result));
+    });
 }
 
 fn finish_mcp_tool(
@@ -760,6 +773,9 @@ pub(crate) fn handle_shell_exec_result(
         ShellExecResult::Read(result) => {
             let (code, body) = dispatch::read_reply(&mut app.file_edits, result);
             record_tool_result(app, out, &format!("Tool result (exit={code}):"), code, body);
+        }
+        ShellExecResult::Mcp(result) => {
+            finish_mcp_tool(app, out, result);
         }
     }
 
@@ -1153,10 +1169,14 @@ pub(super) fn report_context_budget(app: &mut AgentState, out: &mut dyn EventSin
     emit_budget(app, out, budget);
 }
 
-fn current_context_budget(app: &AgentState) -> ContextBudget {
+pub(super) fn current_context_budget(app: &AgentState) -> ContextBudget {
     app.engine
         .meter
         .budget(&app.messages, app.backend.context_window_tokens())
+}
+
+pub(super) fn should_auto_compact(app: &AgentState) -> bool {
+    current_context_budget(app).should_compact
 }
 
 /// 轮内压缩由原轮次提交。空闲时单独持锁，只有摘要保存成功后才报告完成。
@@ -1285,7 +1305,9 @@ pub(super) async fn spawn_llm_worker(
     http_client: &reqwest::Client,
 ) -> Option<tokio::task::JoinHandle<()>> {
     app.sync_session_settings(out);
-    maybe_flush_and_compact_before_call(app, out).await;
+    if app.profile.is_hosted() {
+        maybe_flush_and_compact_before_call(app, out).await;
+    }
     if app.turn_cancel.is_cancelled() {
         app.needs_agent_executor = false;
         return None;
@@ -1466,6 +1488,7 @@ pub(crate) fn poll_subagents(app: &mut AgentState, out: &mut dyn EventSink) {
 
 pub(crate) fn can_update_context(app: &AgentState) -> bool {
     !app.interrupt_llm_loop_requested
+        && !app.compacting
         && app
             .client_run
             .as_ref()

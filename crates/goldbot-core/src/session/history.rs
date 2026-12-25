@@ -172,6 +172,14 @@ impl TurnInput {
     pub fn into_parts(self) -> (Vec<HistoryEvent>, Message) {
         (self.events, self.message)
     }
+
+    pub fn is_blank(&self) -> bool {
+        self.message.content.trim().is_empty()
+    }
+
+    pub fn events(&self) -> &[HistoryEvent] {
+        &self.events
+    }
 }
 
 impl HistoryEvent {

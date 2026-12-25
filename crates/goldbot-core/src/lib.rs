@@ -10,10 +10,12 @@ pub mod tools;
 pub mod types;
 
 pub use crate::core::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreConfig,
-    CoreEngine, CoreEvent, EventReceiver, FileDiff, HistoryItem, HostBridges, McpPolicy,
-    McpStatusSummary, ModelCatalog, ModelEntry, NoticeLevel, OpenSessionRequest, OpenedSession,
-    PageRequest, QuestionId, QuestionRequest, SessionFilter, SessionHandle, SessionPage,
-    SessionPolicy, SessionSnapshot, TerminalFactory, ToolCallRecord, ToolOutputPart, ToolStatus,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, ContextUsage,
+    CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff, HistoryItem, HostBridges,
+    HttpClient, McpConsentId, McpConsentRequest, McpPolicy, McpStatusSummary, ModelCatalog,
+    ModelEntry, NoticeLevel, OpenSessionRequest, OpenedSession, PageRequest, PreparedSession,
+    QuestionId, QuestionRequest, RuntimeHandle, SessionFileHostFactory, SessionFilter,
+    SessionHandle, SessionPage, SessionPolicy, SessionSnapshot, SessionTerminalFactory,
+    SettingsOverride, TerminalFactory, ToolCallRecord, ToolOutputPart, ToolStatus,
     ToolUpdateRecord, TurnHistory,
 };
