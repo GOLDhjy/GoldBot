@@ -276,8 +276,8 @@ impl Conversation {
                         task.abort();
                     }
                 }
-                CoreEvent::Failed(reason) => {
-                    failure_reason.get_or_insert(reason);
+                CoreEvent::Failed { message, .. } => {
+                    failure_reason.get_or_insert(message);
                 }
                 CoreEvent::TurnFinished { status } => break status,
                 other => {

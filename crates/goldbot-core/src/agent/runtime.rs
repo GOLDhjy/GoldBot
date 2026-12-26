@@ -64,7 +64,7 @@ impl AgentState {
         }
         if self.session.record(event.clone()).is_err() {
             self.turn_cancel.cancel();
-            self.emit(out, AgentEvent::Failed("无法记录任务状态".into()));
+            self.emit(out, AgentEvent::failed("无法记录任务状态"));
         } else {
             self.emit(out, AgentEvent::History(event));
         }
@@ -292,7 +292,7 @@ impl AgentRuntime {
                         finished = true;
                         break;
                     }
-                    AgentEvent::Failed(_) => {
+                    AgentEvent::Failed { .. } => {
                         host.present_event(event)?;
                         return Ok(TurnStatus::Failed);
                     }
@@ -730,10 +730,7 @@ impl AgentRuntime {
             super::executor::stop_progress(app, out);
             if !app.profile.is_hosted() {
                 app.finish_polled_turn(out, status, None);
-                app.emit(
-                    out,
-                    AgentEvent::Failed(status.interruption().unwrap().into()),
-                );
+                app.emit(out, AgentEvent::failed(status.interruption().unwrap()));
             }
             return Some(status);
         }

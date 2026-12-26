@@ -1,3 +1,4 @@
+use goldbot_core::{NoticeKind, refresh_failure_notice};
 use gpui_kit::{
     component::{
         input::{Input, InputState},
@@ -168,6 +169,23 @@ pub(crate) fn refresh_models_button(
         .test_support()
 }
 
+fn format_refresh_failure(
+    name: &str,
+    structured: Option<(NoticeKind, String)>,
+    fallback: &str,
+) -> (NoticeKind, String) {
+    match structured {
+        Some((kind, detail)) => (
+            kind,
+            format!("刷新 {name} 模型目录失败（内置目录仍可用）：{detail}"),
+        ),
+        None => (
+            NoticeKind::General,
+            format!("刷新 {name} 模型失败，{fallback}"),
+        ),
+    }
+}
+
 fn refresh_models(desk: &mut Goldesk, name: &'static str, cx: &mut Context<Goldesk>) {
     if desk.ui.picker.refreshing.is_some() || desk.ui.settings.as_ref().is_some_and(Settings::busy)
     {
@@ -181,7 +199,7 @@ fn refresh_models(desk: &mut Goldesk, name: &'static str, cx: &mut Context<Golde
         let result = engine.refresh_models(name).await;
         let _ = this.update(cx, |desk, cx| {
             desk.ui.picker.refreshing = None;
-            let notice = match result {
+            let (kind, notice) = match result {
                 Ok(count) => {
                     if desk.ui.menu == Some(Menu::Model) {
                         desk.start_picker(Menu::Model);
@@ -192,16 +210,22 @@ fn refresh_models(desk: &mut Goldesk, name: &'static str, cx: &mut Context<Golde
                         // 不重填表单，保留尚未保存的地址、模型和密钥。
                         s.providers = desk.engine.provider_settings();
                     }
-                    format!("已刷新 {name} 模型列表，发现 {count} 个模型。")
+                    (
+                        NoticeKind::General,
+                        format!("已刷新 {name} 模型列表，发现 {count} 个模型。"),
+                    )
                 }
-                Err(e) => format!("刷新 {name} 模型失败，{e}"),
+                Err(e) => {
+                    let fallback = format!("{e:#}");
+                    format_refresh_failure(name, refresh_failure_notice(&e), &fallback)
+                }
             };
             if let Some(s) = &mut desk.ui.settings
                 && s.page == super::Page::Models
             {
                 s.notice = Some(notice);
             } else {
-                desk.ui.notice = Some(notice);
+                desk.ui.set_notice(kind, notice);
             }
             cx.notify();
         });
@@ -303,4 +327,32 @@ pub(super) fn save_provider(
     })
     .detach();
     cx.notify();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use goldbot_core::{CoreConfig, CoreEngine};
+
+    #[tokio::test]
+    async fn refresh_failure_routes_typed_error_to_model_catalog_refresh_failed() {
+        let dir =
+            std::env::temp_dir().join(format!("goldesk-refresh-notice-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let engine = CoreEngine::start(CoreConfig::with_data_dir(&dir)).unwrap();
+        let err = engine.refresh_models("unknown-provider").await.unwrap_err();
+        let fallback = format!("{err:#}");
+        let (kind, message) =
+            format_refresh_failure("unknown-provider", refresh_failure_notice(&err), &fallback);
+        assert_eq!(kind, NoticeKind::ModelCatalogRefreshFailed);
+        assert!(message.contains("内置目录仍可用"), "{message}");
+
+        // 非 ModelRefreshError 仍回落到 General。
+        let (plain_kind, plain_msg) = format_refresh_failure("GLM", None, "任务中止");
+        assert_eq!(plain_kind, NoticeKind::General);
+        assert!(plain_msg.contains("任务中止"), "{plain_msg}");
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

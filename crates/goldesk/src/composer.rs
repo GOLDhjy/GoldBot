@@ -358,14 +358,21 @@ impl Goldesk {
                 true
             });
         if let Some(msg) = &chat.history.notice {
+            let soft =
+                chat.history.notice_kind == goldbot_core::NoticeKind::ModelCatalogRefreshFailed;
+            let (bg, tone) = if soft {
+                (p.accent.opacity(0.08), p.accent)
+            } else {
+                (p.warn.opacity(0.08), p.warn)
+            };
             panel = panel.child(
                 row()
                     .w_full()
                     .gap_2()
-                    .bg(p.warn.opacity(0.08))
+                    .bg(bg)
                     .px_3()
                     .py_1()
-                    .child(icon("circle-alert", 15.).text_color(p.warn))
+                    .child(icon("circle-alert", 15.).text_color(tone))
                     .rounded_lg()
                     .child(
                         div()
@@ -382,6 +389,7 @@ impl Goldesk {
                                 this.active.as_ref().and_then(|id| this.chats.get_mut(id))
                             {
                                 chat.history.notice = None;
+                                chat.history.notice_kind = goldbot_core::NoticeKind::General;
                             }
                             cx.notify()
                         },

@@ -13,7 +13,7 @@ use super::history::{HistoryItem, ToolCallRecord};
 use crate::{
     agent::{
         approval::{Choice, Scope},
-        provider::Usage,
+        provider::{LlmError, Usage},
         sub_agent::AgentView,
     },
     session::TurnStatus,
@@ -284,5 +284,8 @@ pub enum CoreEvent {
         kind: NoticeKind,
         message: String,
     },
-    Failed(String),
+    Failed {
+        message: String,
+        llm_error: Option<LlmError>,
+    },
 }

@@ -16,7 +16,7 @@ use crate::{
     composer::Menu,
     projects::Popup,
     style::*,
-    timeline::{Line, Timeline},
+    timeline::{FailureLevel, Line, Timeline},
 };
 
 pub fn copy_button(id: impl Into<ElementId>, text: String, p: Palette) -> Stateful<Div> {
@@ -396,7 +396,32 @@ impl Goldesk {
                 .text_color(p.muted)
                 .text_size(px(13.))
                 .child(message.clone()),
-            Line::Error(message) => block.py_2().text_color(p.bad).child(message.clone()),
+            Line::Error(failure) => {
+                let (color, bg, glyph) = match failure.level {
+                    FailureLevel::ActionRequired => (p.bad, p.bad.opacity(0.08), "circle-alert"),
+                    FailureLevel::Transient => (p.warn, p.warn.opacity(0.08), "triangle-alert"),
+                };
+                let mut content = col()
+                    .flex_1()
+                    .gap_1()
+                    .child(div().text_color(color).child(failure.message.clone()));
+                if let Some(meta) = failure.metadata_line() {
+                    content =
+                        content.child(div().text_size(px(12.)).text_color(p.muted).child(meta));
+                }
+                block.py_2().child(
+                    row()
+                        .w_full()
+                        .items_start()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(bg)
+                        .child(div().pt(px(2.)).child(icon(glyph, 15.).text_color(color)))
+                        .child(content),
+                )
+            }
         }
     }
 

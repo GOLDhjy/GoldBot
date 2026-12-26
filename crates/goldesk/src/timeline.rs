@@ -8,9 +8,9 @@ use std::{
 use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 
 use goldbot_core::{
-    ActivityState, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, McpConsentRequest,
-    NoticeKind, QuestionRequest, ToolCallRecord, ToolStatus, TurnHistory, TurnStatus, WorkerEvent,
-    types::TodoItem,
+    ActivityState, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, LlmError,
+    McpConsentRequest, NoticeKind, QuestionRequest, ToolCallRecord, ToolStatus, TurnHistory,
+    TurnStatus, WorkerEvent, types::TodoItem,
 };
 
 // 核心保存压缩图片。只有进入可见范围的附件才需要解码，重复渲染复用同一个句柄。
@@ -38,6 +38,133 @@ impl Picture {
     }
 }
 
+/// 模型或轮次失败的提示级别：区分"重试无用 / 需用户处理"与"瞬时 / 可重试"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureLevel {
+    ActionRequired,
+    Transient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureDisplay {
+    pub level: FailureLevel,
+    pub message: String,
+    pub retry_after_secs: Option<u64>,
+    pub request_id: Option<String>,
+}
+
+impl FailureDisplay {
+    pub fn from_event(message: String, llm_error: Option<LlmError>) -> Self {
+        let Some(err) = llm_error else {
+            return Self {
+                level: FailureLevel::ActionRequired,
+                message,
+                retry_after_secs: None,
+                request_id: None,
+            };
+        };
+        let level = match &err {
+            LlmError::MissingCredential { .. }
+            | LlmError::InvalidCredential { .. }
+            | LlmError::QuotaExhausted { .. }
+            | LlmError::ContextWindowExceeded { .. }
+            | LlmError::UnknownModel { .. } => FailureLevel::ActionRequired,
+            LlmError::RateLimited { .. }
+            | LlmError::Transport { .. }
+            | LlmError::StreamRead { .. }
+            | LlmError::EmptyResponse { .. }
+            | LlmError::Incomplete(_) => FailureLevel::Transient,
+            LlmError::Http { .. } if err.is_retryable() => FailureLevel::Transient,
+            LlmError::Http { .. } => FailureLevel::ActionRequired,
+        };
+        let retry_after_secs = err.retry_after().map(|d| d.as_secs());
+        let request_id = err.request_id().map(str::to_owned);
+        let detail_suffix = |detail: &str| {
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!("：{detail}")
+            }
+        };
+        let text = match &err {
+            LlmError::MissingCredential { provider, env_var } => {
+                format!("需要配置凭据：{provider} 的 {env_var} 未配置或仍是占位符")
+            }
+            LlmError::InvalidCredential { provider, detail } => {
+                format!(
+                    "鉴权失败：{provider} 拒绝了当前密钥，请检查或更新凭据{}",
+                    detail_suffix(detail)
+                )
+            }
+            LlmError::QuotaExhausted { detail } => {
+                format!(
+                    "账户额度已耗尽，重试无法恢复，请检查余额或配额{}",
+                    detail_suffix(detail)
+                )
+            }
+            LlmError::ContextWindowExceeded { detail } => {
+                format!(
+                    "上下文超出模型窗口上限，请压缩上下文、新建会话或更换模型{}",
+                    detail_suffix(detail)
+                )
+            }
+            LlmError::UnknownModel {
+                provider,
+                model,
+                detail,
+            } => {
+                format!(
+                    "模型不可用：{provider} 服务端不认识模型 {model}，请切换或核对模型 ID{}",
+                    detail_suffix(detail)
+                )
+            }
+            LlmError::RateLimited { detail, .. } => {
+                format!("请求被限流，可稍后重试{}", detail_suffix(detail))
+            }
+            LlmError::Transport { kind, message } => {
+                format!("{}（{message}），可稍后重试", kind.as_str())
+            }
+            LlmError::Http { status, detail, .. } if err.is_retryable() => {
+                format!(
+                    "服务端瞬时异常（HTTP {status}），可稍后重试{}",
+                    detail_suffix(detail)
+                )
+            }
+            LlmError::Http { status, detail, .. } => {
+                format!("服务端拒绝请求（HTTP {status}）{}", detail_suffix(detail))
+            }
+            LlmError::StreamRead { message } => {
+                format!("流式响应中断（{message}），可稍后重试")
+            }
+            LlmError::EmptyResponse { reason } | LlmError::Incomplete(reason) => {
+                format!("模型回复不完整（{reason}），可稍后重试")
+            }
+        };
+        Self {
+            level,
+            message: if text.is_empty() { message } else { text },
+            retry_after_secs,
+            request_id,
+        }
+    }
+
+    /// 展示结构化诊断元数据（如 `retry_after` 与 `request_id`）。
+    pub fn metadata_line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(secs) = self.retry_after_secs {
+            if secs == 0 {
+                parts.push("服务端建议可立即重试".to_owned());
+            } else {
+                parts.push(format!("建议 {secs} 秒后重试"));
+            }
+        }
+        if let Some(id) = &self.request_id {
+            parts.push(format!("request_id: {id}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
 pub enum Line {
     Picture(Picture),
     Resource(String),
@@ -52,7 +179,7 @@ pub enum Line {
         view: WorkerView,
     },
     Note(String),
-    Error(String),
+    Error(FailureDisplay),
 }
 
 /// 历史事件没有时间戳，仅在本窗口实际观察到运行时计时。恢复同一子任务时跳过空闲时间。
@@ -133,6 +260,7 @@ pub struct Timeline {
     pub question: Option<QuestionRequest>,
     pub consent: Option<McpConsentRequest>,
     pub notice: Option<String>,
+    pub notice_kind: NoticeKind,
     pub submitting: bool,
     pub started: Option<Instant>,
 }
@@ -194,6 +322,7 @@ impl Timeline {
         self.stop_workers(TurnStatus::Cancelled);
         self.summary.clear();
         self.notice = None;
+        self.notice_kind = NoticeKind::General;
     }
 
     // 旧历史或被中断的轮次可能没有最后一条子任务回执，不能留下永远运行的行。
@@ -419,13 +548,27 @@ impl Timeline {
                     step.preview = text;
                 }
             }
-            CoreEvent::Failed(text) => self.lines.push(Line::Error(text)),
+            CoreEvent::Failed { message, llm_error } => {
+                self.lines
+                    .push(Line::Error(FailureDisplay::from_event(message, llm_error)));
+            }
             // 连接失败已经由快照的 mcp_status 逐项呈现。不要把服务启动命令和参数回显到输入区。
             CoreEvent::Notice {
                 kind: NoticeKind::McpDiscoveryFailed,
                 ..
             } => {}
-            CoreEvent::Notice { message, .. } => self.notice = Some(message),
+            CoreEvent::Notice {
+                kind: NoticeKind::ModelCatalogRefreshFailed,
+                message,
+                ..
+            } => {
+                self.notice_kind = NoticeKind::ModelCatalogRefreshFailed;
+                self.notice = Some(message);
+            }
+            CoreEvent::Notice { kind, message, .. } => {
+                self.notice_kind = kind;
+                self.notice = Some(message);
+            }
             CoreEvent::ApprovalRequested(req) => self.approvals.push(req),
             CoreEvent::ApprovalCancelled { id } => self.approvals.retain(|r| r.id != id),
             CoreEvent::QuestionRequested(req) => self.question = Some(req),
@@ -742,5 +885,130 @@ mod tests {
             log.notice.as_deref(),
             Some("Failed to load MCP tools from `demo`")
         );
+        assert_eq!(log.notice_kind, NoticeKind::General);
+    }
+
+    #[test]
+    fn model_catalog_refresh_failure_notice_routes_to_structured_kind() {
+        let mut log = Timeline::default();
+        log.apply(CoreEvent::Notice {
+            level: NoticeLevel::Warning,
+            kind: NoticeKind::ModelCatalogRefreshFailed,
+            message: "刷新 GLM 模型目录失败，内置目录仍可用".into(),
+        });
+        assert_eq!(log.notice_kind, NoticeKind::ModelCatalogRefreshFailed);
+        assert_eq!(
+            log.notice.as_deref(),
+            Some("刷新 GLM 模型目录失败，内置目录仍可用")
+        );
+    }
+
+    #[test]
+    fn structured_llm_errors_distinguish_severity_and_surface_metadata() {
+        use goldbot_core::TransportKind;
+
+        let action_required = [
+            LlmError::MissingCredential {
+                provider: "GLM".into(),
+                env_var: "BIGMODEL_API_KEY".into(),
+            },
+            LlmError::InvalidCredential {
+                provider: "Kimi".into(),
+                detail: "invalid api key".into(),
+            },
+            LlmError::QuotaExhausted {
+                detail: "insufficient_quota".into(),
+            },
+            LlmError::ContextWindowExceeded {
+                detail: "max context exceeded".into(),
+            },
+            LlmError::UnknownModel {
+                provider: "GLM".into(),
+                model: "glm-99".into(),
+                detail: "not found".into(),
+            },
+            LlmError::Http {
+                status: 400,
+                detail: "bad request".into(),
+                request_id: Some("req-400".into()),
+            },
+        ];
+        for err in action_required {
+            let mut log = Timeline::default();
+            log.apply(CoreEvent::Failed {
+                message: "fallback".into(),
+                llm_error: Some(err),
+            });
+            let Some(Line::Error(display)) = log.lines.pop() else {
+                panic!("expected Line::Error");
+            };
+            assert_eq!(display.level, FailureLevel::ActionRequired);
+        }
+
+        let transient = [
+            LlmError::RateLimited {
+                retry_after: Some(Duration::from_secs(15)),
+                request_id: Some("req-rate-1".into()),
+                detail: "slow down".into(),
+            },
+            LlmError::Transport {
+                kind: TransportKind::Timeout,
+                message: "timed out".into(),
+            },
+            LlmError::Http {
+                status: 503,
+                detail: "upstream busy".into(),
+                request_id: Some("req-503".into()),
+            },
+            LlmError::StreamRead {
+                message: "reset".into(),
+            },
+            LlmError::Incomplete("流中断"),
+        ];
+        for err in transient {
+            let mut log = Timeline::default();
+            log.apply(CoreEvent::Failed {
+                message: "fallback".into(),
+                llm_error: Some(err),
+            });
+            let Some(Line::Error(display)) = log.lines.pop() else {
+                panic!("expected Line::Error");
+            };
+            assert_eq!(display.level, FailureLevel::Transient);
+        }
+
+        // 验证 retry_after 与 request_id 展示以及纯字符串回退。
+        let rate_limited = FailureDisplay::from_event(
+            "fallback".into(),
+            Some(LlmError::RateLimited {
+                retry_after: Some(Duration::from_secs(20)),
+                request_id: Some("req-abc".into()),
+                detail: "too many requests".into(),
+            }),
+        );
+        assert_eq!(rate_limited.level, FailureLevel::Transient);
+        assert_eq!(rate_limited.retry_after_secs, Some(20));
+        assert_eq!(rate_limited.request_id.as_deref(), Some("req-abc"));
+        let meta = rate_limited.metadata_line().unwrap();
+        assert!(meta.contains("20 秒") && meta.contains("req-abc"), "{meta}");
+
+        let http_502 = FailureDisplay::from_event(
+            "fallback".into(),
+            Some(LlmError::Http {
+                status: 502,
+                detail: "bad gateway".into(),
+                request_id: Some("req-gw".into()),
+            }),
+        );
+        assert_eq!(http_502.retry_after_secs, None);
+        assert_eq!(
+            http_502.metadata_line().as_deref(),
+            Some("request_id: req-gw")
+        );
+
+        let plain = FailureDisplay::from_event("纯文本失败".into(), None);
+        assert_eq!(plain.level, FailureLevel::ActionRequired);
+        assert_eq!(plain.message, "纯文本失败");
+        assert_eq!(plain.metadata_line(), None);
     }
 }

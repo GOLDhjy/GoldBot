@@ -198,7 +198,10 @@ pub enum AgentEvent {
     WorkerProgress(String),
 
     Cancelled,
-    Failed(String),
+    Failed {
+        message: String,
+        llm_error: Option<crate::agent::provider::LlmError>,
+    },
 
     /// 用户输入与模型收到的展开文本分开保存。
     UserTask {
@@ -232,6 +235,15 @@ pub enum AgentEvent {
         summary: String,
         messages_dropped: usize,
     },
+}
+
+impl AgentEvent {
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
+        Self::Failed {
+            message: message.into(),
+            llm_error: None,
+        }
+    }
 }
 
 pub enum CommandReply {

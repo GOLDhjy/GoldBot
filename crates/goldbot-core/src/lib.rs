@@ -13,7 +13,7 @@ pub use crate::agent::credentials::{
     create_template as ensure_dot_env_template, normalize_api_key_value,
 };
 pub use crate::agent::provider::{
-    IMAGE_LABEL, ImageError, ImageInput, ImageLimits, LlmBackend, LlmError, Usage,
+    IMAGE_LABEL, ImageError, ImageInput, ImageLimits, LlmBackend, LlmError, TransportKind, Usage,
     model_display_name,
 };
 pub use crate::agent::sub_agent::AgentView;

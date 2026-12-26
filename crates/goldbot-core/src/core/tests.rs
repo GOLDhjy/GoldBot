@@ -572,3 +572,105 @@ fn tool_call_record_preserves_structured_origin_and_falls_back_for_legacy_histor
     assert_eq!(legacy_record.origin, ToolOrigin::Mcp);
     assert!(legacy_record.is_mcp());
 }
+
+// 全程持锁：避免其他测试在请求完成前修改进程内 .env 凭据覆盖。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn core_event_failed_preserves_structured_llm_error_and_fallback_message() {
+    use std::io::{Read, Write};
+
+    use crate::agent::provider::{ENV_LOCK, LlmError};
+    use crate::session::TurnStatus;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let body = r#"{"error":{"message":"Invalid API key provided"}}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\nx-request-id: req-core-401\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let workspace = dir.path().join("work");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let env_text = format!(
+        "LLM_PROVIDER=glm\nBIGMODEL_API_KEY=test-key-123456\nBIGMODEL_CODING_BASE_URL=http://{addr}\n"
+    );
+    std::fs::write(data.join(".env"), env_text).unwrap();
+
+    let mut config = CoreConfig::with_data_dir(&data).with_dot_env(true);
+    config.http_client = Some(reqwest::Client::builder().no_proxy().build().unwrap());
+    let engine = CoreEngine::with_runtime(config, RuntimeHandle::current()).unwrap();
+    let mut opened = engine
+        .create_session(OpenSessionRequest::interactive_local(workspace))
+        .await
+        .unwrap();
+
+    opened.handle.submit_text("hello").await.unwrap();
+    let mut failed = None;
+    while let Some(event) = opened.events.recv().await {
+        match event {
+            CoreEvent::Failed { message, llm_error } => {
+                failed = Some((message, llm_error));
+            }
+            CoreEvent::TurnFinished { status } => {
+                assert_eq!(status, TurnStatus::Failed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let _ = server.join();
+    engine.shutdown().await;
+    // 清理进程内 .env 覆盖，避免污染同进程其余用例。
+    let empty_env = dir.path().join("empty.env");
+    std::fs::write(&empty_env, "").unwrap();
+    crate::agent::credentials::load_dotenv(&empty_env);
+
+    let (message, llm_error) = failed.expect("应收到 CoreEvent::Failed");
+    assert!(!message.is_empty(), "应保留字符串错误兜底文案");
+    assert!(
+        matches!(
+            llm_error,
+            Some(LlmError::InvalidCredential { ref provider, .. }) if provider == "GLM"
+        ),
+        "应透传结构化 LlmError，实际：{llm_error:?}"
+    );
+}

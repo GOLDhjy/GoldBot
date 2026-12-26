@@ -386,7 +386,11 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             };
             screen.emit(&[line]);
         }
-        CoreEvent::Failed(reason) => {
+        CoreEvent::Failed { message, llm_error } => {
+            let reason = match llm_error {
+                Some(err) => format!("模型请求失败：{err}"),
+                None => message,
+            };
             if app.headless {
                 screen.task_error.get_or_insert(reason);
             } else {

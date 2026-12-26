@@ -322,7 +322,7 @@ impl AgentState {
     ) {
         let message = format!("会话操作失败，{error}");
         if self.profile.is_headless() || self.profile.is_hosted() {
-            self.emit(out, AgentEvent::Failed(message));
+            self.emit(out, AgentEvent::failed(message));
         } else {
             self.emit(out, AgentEvent::Notice(message));
         }

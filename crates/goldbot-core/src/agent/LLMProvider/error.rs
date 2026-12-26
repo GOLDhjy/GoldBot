@@ -36,7 +36,7 @@ impl TransportKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmError {
     /// 当前后端所需的密钥未配置或仍是占位符。
     MissingCredential { provider: String, env_var: String },
@@ -102,6 +102,16 @@ impl LlmError {
         }
     }
 
+    /// 服务端返回的请求追踪 ID（如有），便于定位网关或上游故障。
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::RateLimited { request_id, .. } | Self::Http { request_id, .. } => {
+                request_id.as_deref().filter(|id| !id.is_empty())
+            }
+            _ => None,
+        }
+    }
+
     /// 仅返回解析器标注的固定原因，供纠错重试向模型说明；不暴露底层网络错误。
     pub fn incomplete_reason(&self) -> Option<&'static str> {
         match self {
@@ -141,7 +151,7 @@ impl fmt::Display for LlmError {
             } => {
                 f.write_str("请求被限流")?;
                 if let Some(duration) = retry_after {
-                    write!(f, "，服务端建议 {:?} 后重试", duration.as_secs())?;
+                    write!(f, "，服务端建议 {} 秒后重试", duration.as_secs())?;
                 }
                 write_request_id(f, request_id)?;
                 write_detail(f, detail)

@@ -135,7 +135,7 @@ fn stop_invalid_response(app: &mut AgentState, out: &mut dyn EventSink, reason: 
         app.record_history(out, HistoryEvent::assistant(&reason));
         app.finish_polled_turn(out, TurnStatus::Failed, None);
     }
-    app.emit(out, AgentEvent::Failed(reason));
+    app.emit(out, AgentEvent::failed(reason));
 }
 
 pub fn process_llm_result(
@@ -175,17 +175,25 @@ pub fn process_llm_result(
                 return;
             }
             stop_progress(app, out);
+            let llm_error = e.downcast_ref::<super::provider::LlmError>().cloned();
             if app.profile.is_hosted() {
                 app.emit(
                     out,
-                    AgentEvent::Failed(
-                        "模型请求失败，请检查 GoldBot 的模型、密钥及网络配置".into(),
-                    ),
+                    AgentEvent::Failed {
+                        message: "模型请求失败，请检查 GoldBot 的模型、密钥及网络配置".into(),
+                        llm_error,
+                    },
                 );
                 return;
             }
             if app.profile.is_headless() {
-                app.emit(out, AgentEvent::Failed(format!("模型请求失败：{e}")));
+                app.emit(
+                    out,
+                    AgentEvent::Failed {
+                        message: format!("模型请求失败：{e}"),
+                        llm_error,
+                    },
+                );
             }
             let ev = AgentEvent::Thinking {
                 text: format!("[LLM error] {e}"),
@@ -309,7 +317,7 @@ pub(super) fn execute_batch(
         {
             let Some(run) = &mut app.client_run else {
                 app.running = false;
-                app.emit(out, AgentEvent::Failed("当前轮次缺少宿主审批接口".into()));
+                app.emit(out, AgentEvent::failed("当前轮次缺少宿主审批接口"));
                 return;
             };
             run.pending = Some(action);
@@ -1830,7 +1838,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, crate::types::AgentEvent::Failed(_)))
+                .any(|e| matches!(e, crate::types::AgentEvent::Failed { .. }))
         );
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
         fs::remove_dir_all(root).unwrap();
@@ -1965,6 +1973,31 @@ mod tests {
         );
         app.session.check_idle().unwrap();
         other.check_idle().unwrap();
+        std::fs::remove_dir_all(app.session.manager.data_dir()).unwrap();
+    }
+
+    #[test]
+    fn process_llm_result_preserves_structured_llm_error_with_retry_after_and_request_id() {
+        use std::time::Duration;
+
+        use crate::agent::provider::LlmError;
+
+        let mut app = compactable_session();
+        app.profile = crate::agent::profile::HostProfile::hosted("img", "no-img");
+        let mut events = std::collections::VecDeque::new();
+        let err = LlmError::RateLimited {
+            retry_after: Some(Duration::from_secs(12)),
+            request_id: Some("req-exec-1".into()),
+            detail: "slow down".into(),
+        };
+        super::process_llm_result(&mut app, &mut events, Err(anyhow::Error::new(err.clone())));
+        let found = events.into_iter().find_map(|ev| match ev {
+            AgentEvent::Failed { message, llm_error } => Some((message, llm_error)),
+            _ => None,
+        });
+        let (message, llm_error) = found.expect("hosted 模式下应发出 AgentEvent::Failed");
+        assert!(!message.is_empty());
+        assert_eq!(llm_error, Some(err));
         std::fs::remove_dir_all(app.session.manager.data_dir()).unwrap();
     }
 }

@@ -1301,7 +1301,10 @@ impl SessionActor {
         {
             Ok(status) => status,
             Err(error) => {
-                self.control.emit(CoreEvent::Failed(error.to_string()));
+                self.control.emit(CoreEvent::Failed {
+                    message: error.to_string(),
+                    llm_error: None,
+                });
                 TurnStatus::Failed
             }
         }
@@ -1612,7 +1615,9 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
             kind: NoticeKind::General,
             message,
         }),
-        AgentEvent::Failed(message) => control.emit(CoreEvent::Failed(message)),
+        AgentEvent::Failed { message, llm_error } => {
+            control.emit(CoreEvent::Failed { message, llm_error })
+        }
         _ => {}
     }
 }
