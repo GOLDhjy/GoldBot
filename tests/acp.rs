@@ -771,7 +771,10 @@ fn local_mcp_fixture() {
 #[test]
 fn streams_clean_text_before_provider_eof_and_fills_in_buffered_tail() {
     let mut c = Client::new();
-    let id = c.session("stream");
+    // 会话会保存 cwd，模拟 macOS 的 /private/...，用专属标记检查推理内容。
+    let id = c.session("private/stream");
+    let first_reasoning = "acp-stream-reasoning-first";
+    let second_reasoning = "acp-stream-reasoning-second";
     c.prompt(3, &id, "stream");
     let (mut stream, _) = c.accept();
     write!(
@@ -780,8 +783,8 @@ fn streams_clean_text_before_provider_eof_and_fills_in_buffered_tail() {
     )
     .unwrap();
     for delta in [
-        json!({"role":"assistant","reasoning_content":"private"}),
-        json!({"content":"测试","reasoning_content":"secret"}),
+        json!({"role":"assistant","reasoning_content":first_reasoning}),
+        json!({"content":"测试","reasoning_content":second_reasoning}),
     ] {
         let event = json!({"choices":[{"delta":delta}]});
         write!(stream, "data: {event}\n\n").unwrap();
@@ -807,7 +810,8 @@ fn streams_clean_text_before_provider_eof_and_fills_in_buffered_tail() {
     assert_eq!(answer, "测试 hello <x> world");
     let history = fs::read_to_string(c.root.join(format!("home/sessions/{id}.json"))).unwrap();
     assert!(history.contains(&answer));
-    assert!(!history.contains("secret") && !history.contains("private"));
+    assert!(!history.contains(first_reasoning));
+    assert!(!history.contains(second_reasoning));
 }
 
 #[test]

@@ -1728,17 +1728,21 @@ fn interrupted_streams_fall_back_once_without_replaying_tools_or_saving_retry_hi
 #[test]
 fn duplicate_fields_retry_one_call_without_executing_or_saving_the_rejected_batch() {
     let mut c = Client::new();
-    let id = c.session("retry-duplicate");
+    let folder = "private/retry-duplicate";
+    let id = c.session(folder);
+    let marker = "acp-rejected-write";
+    let path = format!("{marker}.txt");
     c.prompt(3, &id, "inspect");
     let (mut stream, first) = c.accept();
-    let mut valid = function_call("write", json!({"path":"private.txt","content":"draft"}));
+    let mut valid = function_call("write", json!({"path":path,"content":"draft"}));
     valid["index"] = json!(0);
     let mut invalid = function_call("write", json!({}));
     invalid["index"] = json!(1);
-    invalid["function"]["arguments"] = json!(r#"{"path":"private-a","content":"draft","#);
+    invalid["function"]["arguments"] =
+        json!(format!(r#"{{"path":"{marker}-a","content":"draft","#));
     let start = json!({"choices":[{"delta":{"tool_calls":[valid,invalid]}}]});
     let end = json!({"choices":[{"delta":{"tool_calls":[
-        {"index":1,"function":{"arguments":r#""\u0070ath":"private-b"}"#}}
+        {"index":1,"function":{"arguments":format!(r#""\u0070ath":"{marker}-b"}}"#)}}
     ]},"finish_reason":"tool_calls"}]});
     write!(
         stream,
@@ -1753,8 +1757,8 @@ fn duplicate_fields_retry_one_call_without_executing_or_saving_the_rejected_batc
     assert_eq!(history, first["messages"].as_array().unwrap().as_slice());
     let text = hint["content"].as_str().unwrap();
     assert!(text.contains("第 2 个调用") && text.contains("write 参数 path 重复"));
-    assert!(text.contains("只发一个") && !text.contains("private"));
-    assert!(!c.root.join("retry-duplicate/private.txt").exists());
+    assert!(text.contains("只发一个") && !text.contains(marker));
+    assert!(!c.root.join(folder).join(path).exists());
 
     Client::reply_tool(stream, "glob", json!({"pattern":"*.txt"}));
     let call = c.update("tool_call");
@@ -1773,7 +1777,7 @@ fn duplicate_fields_retry_one_call_without_executing_or_saving_the_rejected_batc
     Client::reply(stream, "done");
     c.finished(3, "done");
     let saved = c.history(&id).to_string();
-    assert!(!saved.contains("private") && !saved.contains("write 参数 path 重复"));
+    assert!(!saved.contains(marker) && !saved.contains("write 参数 path 重复"));
     let log = c.retry_log();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0]["session_id"], id);
@@ -1785,17 +1789,18 @@ fn duplicate_fields_retry_one_call_without_executing_or_saving_the_rejected_batc
         log[0]["error"],
         json!({"call":2,"tool":"write","kind":"duplicate_field","field":"path"})
     );
-    assert!(!log[0].to_string().contains("private"));
+    assert!(!log[0].to_string().contains(marker));
 }
 
 #[test]
 fn identical_bad_json_stops_after_one_retry_even_with_a_new_call_id() {
+    let command = "acp-rejected-command";
     for args in [
-        r#"{"command":"private","command":"other"}"#,
-        r#"{"command":"private"#,
+        format!(r#"{{"command":"{command}","command":"other"}}"#),
+        format!(r#"{{"command":"{command}"#),
     ] {
         let mut c = Client::new();
-        let id = c.session("repeat");
+        let id = c.session("private/repeat");
         c.prompt(3, &id, "inspect");
         for streaming in [true, false] {
             let (stream, request) = c.accept();
@@ -1807,9 +1812,9 @@ fn identical_bad_json_stops_after_one_retry_even_with_a_new_call_id() {
         let response = c.recv();
         let reason = response["error"]["message"].as_str().unwrap();
         assert!(reason.contains("连续两次收到相同") && reason.contains("停止重试"));
-        assert!(!reason.contains("private"));
+        assert!(!reason.contains(command));
         assert_eq!(c.retry_log().len(), 1);
-        assert!(!c.history(&id).to_string().contains("private"));
+        assert!(!c.history(&id).to_string().contains(command));
     }
 }
 

@@ -15,7 +15,7 @@ GoldBot 是一个产品。每个平台的同一个发行包包含 `goldbot`（�
 Windows x64 压缩包包含终端、桌面端、安装脚本、许可及离线文档。解压到临时目录，在该目录打开 PowerShell 并执行 `.\install.ps1`。它默认安装到 `%USERPROFILE%\.goldbot\bin`，更新当前用户的 PATH，创建开始菜单里的 Goldesk 快捷方式。新开一个终端以使用新的 PATH。已有压缩包时也可以直接从仓库安装。
 
 ```powershell
-.\scripts\install.ps1 -ArchivePath .\target\dist\goldbot-v1.1.0-windows-x86_64.zip
+.\scripts\install.ps1 -ArchivePath .\target\dist\goldbot-v1.2.0-windows-x86_64.zip
 ```
 
 需要指定目录时用 `-InstallDir`。临时体验可以直接运行解压目录下的两个程序，或者给安装脚本加上 `-NoPath -NoShortcut`。Windows 安装器校验线上压缩包的 SHA-256，升级失败时尝试一起恢复两个旧文件。macOS 和 Linux 在解压后的顶层目录运行 `bash ./install.sh`，默认安装到 `~/.local/bin`，可用 `INSTALL_BIN_DIR` 指定目录。在线安装命令依赖已发布的对应平台双入口包。
@@ -179,7 +179,7 @@ P0 至 P6 已按下表顺序落到源码。Windows 可本地构建和打包，ma
 
 ## 源码构建与验证
 
-GoldBot 和 Goldesk 共用工作区版本。当前为 `1.1.0`。桌面依赖锁定 [GPUI Kit 1.1.0](https://gpui-kit.com/zh-CN/docs/installation/)，对应 GPUI 0.3.0，完整工作区使用 Rust 1.100.0。仅开发终端和核心时，仓库根目录的 `cargo run`、`cargo test --locked` 仍走默认成员。
+GoldBot 和 Goldesk 共用工作区版本。当前为 `1.2.0`。桌面依赖锁定 [GPUI Kit 1.1.0](https://gpui-kit.com/zh-CN/docs/installation/)，对应 GPUI 0.3.0，完整工作区使用 Rust 1.100.0。仅开发终端和核心时，仓库根目录的 `cargo run`、`cargo test --locked` 仍走默认成员。
 
 Windows 使用 x64 MSVC Rust 工具链、Visual Studio C++ Build Tools 和 Windows SDK。macOS 需要 Xcode 及相应的构建工具。Linux 需要图形和字体开发包，Ubuntu 的安装命令见 [发布工作流](https://github.com/GOLDhjy/GoldBot/blob/master/.github/workflows/release.yml) 和 [GPUI Linux 构建指南](https://github.com/zed-industries/gpui/blob/main/docs/src/platforms/linux.md)。Git 审查与工作树功能需要 PATH 中有 Git。
 
@@ -197,7 +197,7 @@ Windows 在仓库根目录执行下列命令生成压缩包。自定义了 `CARG
 
 ```powershell
 .\scripts\package.ps1
-.\scripts\test-install.ps1 -ArchivePath .\target\dist\goldbot-v1.1.0-windows-x86_64.zip
+.\scripts\test-install.ps1 -ArchivePath .\target\dist\goldbot-v1.2.0-windows-x86_64.zip
 ```
 
 Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/install.sh --source`。运行 `bash scripts/test-install.sh` 测试安装和回滚，也可以传入发布构建的 tar.gz 路径。发布工作流面向 Windows x64、Linux x64、macOS Intel 与 Apple Silicon，在对应系统构建并校验双入口。只有发布标签与工作区版本一致才可发布。

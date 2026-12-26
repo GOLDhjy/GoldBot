@@ -38,7 +38,10 @@ fn plan_format_follows_the_current_connection_on_live_updates_and_replay() {
 #[test]
 fn thought_summaries_stream_separately_and_never_replay() {
     let mut c = Client::new_with_capabilities(json!({"session":{"notices":{}}}));
-    let id = c.session("thought");
+    let folder = "private/thought";
+    let id = c.session(folder);
+    let reasoning = "acp-thought-raw-reasoning";
+    let detail = "acp-thought-raw-detail";
     c.prompt(3, &id, "check");
     let (mut stream, _) = c.accept();
     write!(
@@ -47,7 +50,7 @@ fn thought_summaries_stream_separately_and_never_replay() {
     )
     .unwrap();
     let first = json!({"choices":[{"delta":{
-        "reasoning_content":"private", "reasoning_summary":"公开摘要"
+        "reasoning_content":reasoning, "reasoning_summary":"公开摘要"
     }}]});
     write!(stream, "data: {first}\n\n").unwrap();
     stream.flush().unwrap();
@@ -60,7 +63,7 @@ fn thought_summaries_stream_separately_and_never_replay() {
     call["index"] = json!(0);
     let last = json!({"choices":[{"delta":{
         "content":"检查文件", "tool_calls":[call],
-        "reasoning_details":[{"type":"reasoning.summary","summary":"第二段","text":"hidden"}]
+        "reasoning_details":[{"type":"reasoning.summary","summary":"第二段","text":detail}]
     },"finish_reason":"tool_calls"}]});
     write!(stream, "data: {last}\n\ndata: [DONE]\n\n").unwrap();
     drop(stream);
@@ -88,10 +91,10 @@ fn thought_summaries_stream_separately_and_never_replay() {
     c.finished(3, "完成");
 
     let snapshot = c.history(&id).to_string();
-    for marker in ["公开摘要", "第二段", "非流式摘要", "private", "hidden"] {
-        assert!(!snapshot.contains(marker));
+    for marker in ["公开摘要", "第二段", "非流式摘要", reasoning, detail] {
+        assert!(!snapshot.contains(marker), "会话中出现了 {marker}");
     }
-    let (_, replay) = c.reload(&id, &c.root.join("thought"));
+    let (_, replay) = c.reload(&id, &c.root.join(folder));
     assert!(
         !replay
             .iter()
