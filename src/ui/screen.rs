@@ -12,10 +12,9 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::ui::agents::AgentPanel;
 use crate::ui::symbols::Symbols;
-use goldbot_core::agent::provider::{IMAGE_LABEL, ImageInput};
-use goldbot_core::agent::sub_agent::AgentView;
-use goldbot_core::session::Session;
-use goldbot_core::types::{AssistMode, TodoItem, TodoStatus};
+use goldbot_core::{
+    AgentView, AssistMode, IMAGE_LABEL, ImageInput, SessionSnapshot, TodoItem, TodoStatus,
+};
 
 const TITLE_BORDER_COLOR: Color = Color::Rgb {
     r: 221,
@@ -235,13 +234,13 @@ impl Screen {
         })
     }
 
-    pub(crate) fn new(session: &Session) -> io::Result<Self> {
+    pub(crate) fn new(snapshot: &SessionSnapshot) -> io::Result<Self> {
         let mut s = Self::new_headless()?;
         s.headless = false;
         let cols = crossterm::terminal::size()
             .map(|(c, _)| c.max(1) as usize)
             .unwrap_or(80);
-        let subtitle_lines = startup_subtitle_lines(session);
+        let subtitle_lines = startup_subtitle_lines(&snapshot.settings.backend, &snapshot.cwd);
         queue!(s.stdout, cursor::MoveToColumn(0), Print("\r\n"))?;
         for line in render_title_banner_lines(cols, &subtitle_lines) {
             queue!(
@@ -1068,11 +1067,14 @@ impl Screen {
     }
 }
 
-fn startup_subtitle_lines(session: &Session) -> Vec<String> {
+fn startup_subtitle_lines(
+    backend: &goldbot_core::LlmBackend,
+    cwd: &std::path::Path,
+) -> Vec<String> {
     let version = env!("CARGO_PKG_VERSION");
-    let (model, base_url) = session.settings().backend.display_info();
+    let (model, base_url) = backend.display_info();
     let provider = extract_host_from_url(&base_url).unwrap_or_else(|| "本地配置".into());
-    let cwd = goldbot_core::paths::display_path(session.cwd())
+    let cwd = goldbot_core::paths::display_path(cwd)
         .to_string_lossy()
         .replace('\\', "/");
 
@@ -1400,28 +1402,15 @@ mod tests {
 
     #[test]
     fn title_reads_the_session_model_effort_and_directory() {
-        use goldbot_core::{
-            agent::provider::LlmBackend,
-            session::SessionManager,
-            types::{AssistMode, SessionSettings},
-        };
-        let mut backend = LlmBackend::from_label("DeepSeek", "deepseek-v4-pro").unwrap();
+        let mut backend =
+            goldbot_core::LlmBackend::from_label("DeepSeek", "deepseek-v4-pro").unwrap();
         backend.set_thought_level("max");
         let dir = std::env::temp_dir();
-        let session = SessionManager::new(dir.clone())
-            .draft(
-                dir,
-                SessionSettings {
-                    backend,
-                    mode: AssistMode::Off,
-                },
-            )
-            .unwrap();
-        let lines = startup_subtitle_lines(&session);
+        let lines = startup_subtitle_lines(&backend, &dir);
         assert!(lines[1].starts_with("deepseek-v4-pro · max · "));
         assert_eq!(
             lines[2],
-            goldbot_core::paths::display_path(session.cwd())
+            goldbot_core::paths::display_path(&dir)
                 .to_string_lossy()
                 .replace('\\', "/")
         );

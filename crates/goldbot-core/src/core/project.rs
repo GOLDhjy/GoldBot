@@ -167,6 +167,11 @@ impl ProjectConfiguration {
         ProjectStore::new(&self.data, &self.root)
     }
 
+    /// 返回当前项目的可读记忆摘要文本（供前端 `/memory` 等命令展示）。
+    pub fn memory_message(&self) -> Option<String> {
+        self.memory().build_memory_message(None)
+    }
+
     fn server_file(&self) -> Result<ServerFile> {
         let path = managed_path(&self.root, "mcp_servers.json")?;
         let raw = read_config(&path)?;

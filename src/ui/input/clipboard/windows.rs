@@ -5,10 +5,7 @@ use std::num::NonZeroU32;
 
 use clipboard_win::{Clipboard, formats, is_format_avail, raw, seq_num};
 
-use goldbot_core::{
-    ImageInput,
-    session::{Result, SessionError::Invalid},
-};
+use goldbot_core::{ImageInput, SessionError::Invalid, SessionResult as Result};
 
 pub(super) fn read_bitmap(sequence: Option<NonZeroU32>) -> Result<Option<ImageInput>> {
     let clipboard =

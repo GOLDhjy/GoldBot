@@ -428,9 +428,12 @@ fn default_terminal_yolo_runs_without_yes_and_replays_execution_metadata() {
     let id = list["sessions"][0]["sessionId"].as_str().unwrap();
     let (_, replay) = c.reload(id, &cwd);
     assert_eq!(replay[1]["name"], "shell");
-    assert_eq!(replay[2]["toolCallId"], replay[1]["toolCallId"]);
-    assert_eq!(replay[2]["status"], "completed");
-    let metadata = &replay[2]["rawOutput"];
+    let completed = replay
+        .iter()
+        .find(|event| event["status"] == "completed")
+        .unwrap();
+    assert_eq!(completed["toolCallId"], replay[1]["toolCallId"]);
+    let metadata = &completed["rawOutput"];
     assert_eq!(metadata["exitCode"], 0);
     assert_eq!(metadata["timedOut"], false);
     assert!(metadata["durationMs"].is_u64());

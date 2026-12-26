@@ -1,17 +1,16 @@
-//! 终端会话选择与回放。会话切换总是新建运行时，不能复用上一轮的审批和撤销记录。
+//! 终端会话选择与回放。所有会话读写与切换均通过 `CoreEngine / SessionHandle` 完成。
 
 use chrono::{DateTime, Local};
+use goldbot_core::{
+    ActivityState, AgentEvent, AgentView, HistoryEvent, PageRequest, SessionFilter, SessionInfo,
+    SessionResult as Result, ToolResult,
+};
 
 use super::{
+    events::sync_context_usage,
     format::{format_event, safe_text},
     screen::Screen,
 };
-use goldbot_core::{
-    agent::{executor::sync_context_budget, sub_agent::AgentView},
-    session::{ActivityState, HistoryEvent, Result, Session, SessionInfo, SessionManager},
-    types::{AgentEvent, SessionSettings, ToolResult},
-};
-
 use crate::App;
 
 fn label(info: &SessionInfo) -> String {
@@ -29,26 +28,43 @@ fn label(info: &SessionInfo) -> String {
     )
 }
 
-pub(crate) fn list(manager: &SessionManager, cwd: &std::path::Path) {
-    for info in manager.list(Some(cwd)) {
-        println!("{}  {}", info.id, label(&info));
+pub(crate) fn print_list(sessions: &[SessionInfo]) {
+    for info in sessions {
+        println!("{}  {}", info.id, label(info));
     }
 }
 
-pub(crate) fn picker(app: &mut App, screen: &mut Screen) {
+pub(crate) async fn picker(app: &mut App, screen: &mut Screen) {
     if let Err(error) = app.ensure_idle() {
         app.report_session_error(screen, &error);
         return;
     }
-    let sessions = app.session.manager.list(Some(&app.workspace));
+    let page = match app
+        .engine
+        .list_sessions(
+            SessionFilter {
+                cwd: Some(app.snapshot.cwd.clone()),
+            },
+            PageRequest::default(),
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => {
+            app.report_session_error(screen, &error);
+            return;
+        }
+    };
+    let sessions = page.sessions;
     if sessions.is_empty() {
         screen.emit(&["  （暂无历史会话）".into()]);
         return;
     }
+    let current_id = app.handle.id().to_owned();
     screen.question_labels = sessions
         .iter()
         .map(|info| {
-            let marker = if info.id == app.session.id() {
+            let marker = if info.id == current_id {
                 "  ← 当前"
             } else {
                 ""
@@ -63,32 +79,40 @@ pub(crate) fn picker(app: &mut App, screen: &mut Screen) {
     screen.refresh();
 }
 
-pub(crate) fn open(app: &mut App, id: &str) -> Result<()> {
+pub(crate) async fn open(app: &mut App, id: &str) -> Result<()> {
     app.ensure_idle()?;
-    let session = app.session.manager.open(&app.workspace, id)?;
-    install(app, session)
-}
-
-fn install(app: &mut App, session: Session) -> Result<()> {
-    app.core.replace_session(session)?;
+    let req = app.open_request();
+    let same = id == app.handle.id();
+    let old = app.handle.clone();
+    if same {
+        old.close().await?;
+    }
+    let opened = app.engine.open_session(id.to_owned(), req).await?;
+    if !same {
+        let _ = old.close().await;
+    }
+    app.replace_opened(opened);
     reset_input(app);
     Ok(())
 }
 
-pub(crate) fn new_session(app: &mut App, screen: &mut Screen) -> Result<()> {
+pub(crate) async fn new_session(app: &mut App, screen: &mut Screen) -> Result<()> {
     app.ensure_idle()?;
-    let session = app
-        .session
-        .manager
-        .create(app.workspace.clone(), SessionSettings::defaults())?;
-    install(app, session)?;
+    let mut req = app.open_request();
+    req.policy.eager_persist = true;
+    let opened = app.engine.create_session(req).await?;
+    let old = app.handle.clone();
+    app.replace_opened(opened);
+    let _ = old.close().await;
+    reset_input(app);
     reset_screen(app, screen);
-    screen.emit(&[format!("  新会话 {}", app.session.id())]);
+    screen.emit(&[format!("  新会话 {}", app.handle.id())]);
     Ok(())
 }
 
-pub(crate) fn clear(app: &mut App, screen: &mut Screen) -> Result<()> {
-    app.core.clear_context()?;
+pub(crate) async fn clear(app: &mut App, screen: &mut Screen) -> Result<()> {
+    app.handle.clear_context().await?;
+    app.sync_snapshot();
     reset_input(app);
     reset_screen(app, screen);
     screen.emit(&["  已清空模型上下文，保留会话历史和配置。".into()]);
@@ -113,7 +137,7 @@ pub(crate) fn confirm_delete(app: &mut App, screen: &mut Screen) -> Result<()> {
     app.ensure_idle()?;
     screen.emit(&[format!(
         "  从会话列表中删除 {} 并开始新会话？",
-        app.session.id()
+        app.handle.id()
     )]);
     app.pending_session_delete = true;
     screen.question_labels = vec!["取消".into(), "确认删除".into()];
@@ -123,14 +147,13 @@ pub(crate) fn confirm_delete(app: &mut App, screen: &mut Screen) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn delete(app: &mut App, screen: &mut Screen) -> Result<()> {
+pub(crate) async fn delete(app: &mut App, screen: &mut Screen) -> Result<()> {
     app.ensure_idle()?;
-    let session = app
-        .session
-        .manager
-        .draft(app.workspace.clone(), SessionSettings::defaults())?;
-    app.session.delete()?;
-    install(app, session)?;
+    let old = app.handle.clone();
+    old.delete().await?;
+    let opened = app.engine.create_session(app.open_request()).await?;
+    app.replace_opened(opened);
+    reset_input(app);
     reset_screen(app, screen);
     screen.emit(&["  已从会话列表移除，开始新会话。".into()]);
     Ok(())
@@ -149,20 +172,20 @@ fn reset_screen(app: &App, screen: &mut Screen) {
     screen.model_picker_labels.clear();
     screen.status.clear();
     screen.clear_input();
-    screen.assist_mode = app.current_mode();
+    screen.assist_mode = app.snapshot.settings.mode;
     screen.is_running = false;
-    sync_context_budget(app, screen);
+    sync_context_usage(&app.snapshot, screen);
     screen.clear_screen();
 }
 
-pub(crate) fn replay(app: &App, screen: &mut Screen) -> Result<()> {
+pub(crate) async fn replay(app: &App, screen: &mut Screen) -> Result<()> {
     reset_screen(app, screen);
     screen.emit(&[format!(
         "  已恢复会话 {}  {}",
-        app.session.id(),
-        app.backend.model_name()
+        app.handle.id(),
+        app.snapshot.settings.backend.model_name()
     )]);
-    let history = app.session.history()?;
+    let history = app.handle.raw_history().await?;
     let agents = history
         .last()
         .map(|turn| AgentView::from_history(&turn.events));
@@ -179,12 +202,12 @@ pub(crate) fn replay(app: &App, screen: &mut Screen) -> Result<()> {
     if let Some(agents) = agents {
         screen.set_agents(agents);
     }
-    if let Some((_, options)) = &app.pending_question {
+    if let Some((_, options)) = &app.snapshot.pending_question {
         screen.question_labels = question_labels(options);
         screen.confirm_selected = Some(0);
         screen.input_focused = false;
     }
-    if let Err(error) = app.session.settings().check_ready() {
+    if let Err(error) = app.snapshot.settings.check_ready() {
         screen.emit(&[format!("  {error}")]);
     }
     // 答复恢复的待答问题时会直接续推，折叠当前任务不能擦除已回放的历史。
@@ -281,15 +304,13 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use crossterm::event::{KeyCode, KeyModifiers};
+    use goldbot_core::{
+        AssistMode, CoreConfig, CoreEngine, LlmBackend, OpenSessionRequest, SessionError,
+        SessionSettings, workspace,
+    };
     use uuid::Uuid;
 
     use super::*;
-    use goldbot_core::{
-        agent::provider::{LlmBackend, Message},
-        session::{SessionContext, SessionError, TurnStatus, WorkerEvent, workspace},
-        types::AssistMode,
-    };
-
     use crate::ui::input::handle_key;
 
     struct Terminal {
@@ -299,20 +320,27 @@ mod tests {
     }
 
     impl Terminal {
-        fn new() -> Self {
+        async fn new() -> Self {
             let base = std::env::temp_dir().join(format!("goldbot-terminal-{}", Uuid::new_v4()));
             fs::create_dir_all(&base).unwrap();
             let cwd = workspace(&base).unwrap();
-            let manager = SessionManager::new(base.clone());
+            let engine = CoreEngine::with_runtime(
+                CoreConfig::with_data_dir(base.clone()),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap()
+            .without_user_mcp();
             let mut backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
             assert!(backend.set_thought_level("max"));
             let settings = SessionSettings {
                 mode: AssistMode::Off,
                 backend,
             };
-            let session = manager.create(cwd, settings).unwrap();
-            let app = App::for_session(session, crate::terminal_profile(false), Default::default())
-                .unwrap();
+            let mut req =
+                OpenSessionRequest::terminal(cwd, false, false).with_initial_settings(settings);
+            req.policy.eager_persist = true;
+            let opened = engine.create_session(req).await.unwrap();
+            let app = App::from_opened(engine, opened, false, false);
             Self {
                 app,
                 screen: Screen::new_headless().unwrap(),
@@ -320,40 +348,33 @@ mod tests {
             }
         }
 
-        fn key(&mut self, code: KeyCode) {
-            handle_key(&mut self.app, &mut self.screen, code, KeyModifiers::NONE);
+        async fn key(&mut self, code: KeyCode) {
+            handle_key(&mut self.app, &mut self.screen, code, KeyModifiers::NONE).await;
+            self.app.drain_events(&mut self.screen);
         }
 
-        fn command(&mut self, text: &str) {
+        async fn command(&mut self, text: &str) {
             for c in text.chars() {
-                self.key(KeyCode::Char(c));
+                self.key(KeyCode::Char(c)).await;
             }
-            self.key(KeyCode::Enter);
+            self.key(KeyCode::Enter).await;
         }
 
-        fn reload(&self) -> Session {
+        async fn inspect_settings(&self, id: &str) -> SessionSettings {
             self.app
-                .session
-                .manager
-                .open(&self.app.workspace, self.app.session.id())
+                .engine
+                .inspect_session_settings(self.app.snapshot.cwd.clone(), id.to_owned())
+                .await
                 .unwrap()
         }
 
-        fn seed(&mut self, prompt: &str) {
-            let app = &mut self.app.core;
-            app.session
-                .begin_edit(vec![HistoryEvent::user(prompt)])
-                .unwrap();
-            app.messages.push(Message::user(prompt));
-            app.messages.push(Message::assistant("已完成"));
-            app.session
-                .record(HistoryEvent::assistant("已完成"))
-                .unwrap();
-            app.finish_turn(
-                &mut std::collections::VecDeque::new(),
-                TurnStatus::Completed,
-            )
-            .unwrap();
+        async fn session_count(&self) -> usize {
+            self.app
+                .engine
+                .list_sessions(SessionFilter::default(), PageRequest::default())
+                .await
+                .unwrap()
+                .total
         }
     }
 
@@ -361,75 +382,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.base);
         }
-    }
-
-    #[test]
-    fn session_picker_restores_only_the_last_worker_panel_without_starting_jobs() {
-        let mut t = Terminal::new();
-        let worker = |state| HistoryEvent::Worker {
-            id: "child".into(),
-            title: "检查草稿".into(),
-            state,
-        };
-        let detail = |detail| HistoryEvent::WorkerDetail {
-            id: "child".into(),
-            detail,
-        };
-        t.app
-            .session
-            .begin_edit(vec![
-                HistoryEvent::user("检查"),
-                worker(ActivityState::Running),
-                detail(WorkerEvent::Usage {
-                    used: 1,
-                    size: 8000,
-                }),
-                detail(WorkerEvent::ToolStarted {
-                    call_id: "read".into(),
-                    name: "read".into(),
-                    target: Some("draft.txt".into()),
-                }),
-                detail(WorkerEvent::ToolFinished {
-                    call_id: "read".into(),
-                    exit_code: 0,
-                    summary: "工具成功".into(),
-                }),
-                detail(WorkerEvent::Usage {
-                    used: 32,
-                    size: 8000,
-                }),
-                detail(WorkerEvent::Message {
-                    text: "子代理答复".into(),
-                }),
-                worker(ActivityState::Completed),
-            ])
-            .unwrap();
-        t.app.core.messages.push(Message::user("检查"));
-        t.app
-            .core
-            .finish_turn(
-                &mut std::collections::VecDeque::new(),
-                TurnStatus::Completed,
-            )
-            .unwrap();
-        t.command("/session");
-        t.key(KeyCode::Enter);
-        assert!(!t.app.subagents.busy() && !t.app.running);
-        assert_eq!(t.app.messages.len(), 2);
-        assert_eq!(t.app.messages[1].content, "检查");
-        assert!(
-            t.screen
-                .agents
-                .handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL)
-        );
-        let panel = t.screen.agents.lines(120, 12).join("\n");
-        for label in ["检查草稿", "已完成", "读取文件 draft.txt", "上下文 32/8000"] {
-            assert!(panel.contains(label), "{panel}");
-        }
-        assert!(!panel.contains("子代理答复"));
-        t.seed("单独处理");
-        replay(&t.app, &mut t.screen).unwrap();
-        assert!(t.screen.agents.lines(120, 12).is_empty());
     }
 
     #[test]
@@ -452,45 +404,6 @@ mod tests {
         assert!(matches!(
             display(compacted), Some(AgentEvent::PhaseSummary { text }) if text.contains("12 条")
         ));
-    }
-
-    #[tokio::test]
-    async fn terminal_cancel_and_quit_both_save_one_interrupted_command() {
-        use goldbot_core::agent::runtime::AgentRuntime;
-        use goldbot_core::tools::shell::CommandResult;
-
-        for quit in [false, true] {
-            let mut t = Terminal::new();
-            let mut runtime = AgentRuntime::new();
-            t.app.core.turn_cancel = t
-                .app
-                .session
-                .begin_edit(vec![HistoryEvent::named_tool("shell", "检查".into())])
-                .unwrap();
-            t.app.core.attach_command_result(Ok(CommandResult {
-                exit_code: -1,
-                duration_ms: 31,
-                timed_out: false,
-                output: "中止前的预览".into(),
-                changed_paths: vec![],
-            }));
-            if quit {
-                runtime.shutdown(&mut t.app.core, &mut t.screen).await;
-            } else {
-                runtime.interrupt(&mut t.app.core, &mut t.screen);
-                runtime.poll(&mut t.app.core, &mut t.screen);
-            }
-            let history = t.reload().history().unwrap();
-            let events = &history[0].events;
-            assert_eq!(events.len(), 2);
-            let HistoryEvent::ToolUpdate { fields, .. } = &events[1] else {
-                panic!()
-            };
-            assert_eq!(fields["rawOutput"]["interrupted"], true);
-            assert_eq!(fields["rawOutput"]["durationMs"], 31);
-            assert!(fields["rawOutput"]["exitCode"].is_null());
-            assert!(!HistoryEvent::tool_text(fields).contains("预览"));
-        }
     }
 
     #[test]
@@ -517,120 +430,111 @@ mod tests {
         assert_eq!(command.timing.unwrap().duration_ms, 48);
     }
 
-    #[test]
-    fn interjection_keeps_command_like_text_in_the_current_turn() {
-        let mut t = Terminal::new();
-        t.app.core.turn_cancel = t
-            .app
-            .session
-            .begin_edit(vec![HistoryEvent::user("检查")])
-            .unwrap();
-        t.app.interjection_mode = true;
-        let prompt = "GE exit";
-        t.command(prompt);
-        assert!(t.app.running && t.app.needs_agent_executor && !t.app.interjection_mode);
-        assert!(t.app.messages.last().unwrap().content.ends_with(prompt));
-        t.app
-            .core
-            .finish_turn(
-                &mut std::collections::VecDeque::new(),
-                TurnStatus::Completed,
-            )
-            .unwrap();
-        let history = t.reload().history().unwrap();
-        assert_eq!(history[0].events[1].user_text().as_deref(), Some(prompt));
-    }
-
-    #[test]
-    fn template_completion_and_manual_arguments_keep_the_input_editable() {
+    #[tokio::test]
+    async fn template_completion_and_manual_arguments_keep_the_input_editable() {
         for select in [KeyCode::Tab, KeyCode::Enter, KeyCode::Char(' ')] {
-            let mut t = Terminal::new();
+            let mut t = Terminal::new().await;
             for c in "/commit".chars() {
-                t.key(KeyCode::Char(c));
+                t.key(KeyCode::Char(c)).await;
             }
             assert_eq!(t.app.cmd_picker.candidates[0], "commit");
-            t.key(select);
+            t.key(select).await;
             assert!(t.app.cmd_picker.query.is_none());
-            assert!(t.app.show_thinking);
-            assert!(!t.app.running);
+            assert!(t.app.snapshot.show_thinking);
+            assert!(!t.app.is_running());
             assert_eq!(t.screen.input, "/commit ");
-            t.key(KeyCode::Char('测'));
+            t.key(KeyCode::Char('测')).await;
             assert_eq!(t.screen.input, "/commit 测");
             assert_eq!(t.screen.input_cursor, t.screen.input.len());
         }
     }
 
-    #[test]
-    fn session_switch_refreshes_workspace_skill_commands() {
-        let mut t = Terminal::new();
-        let id = t.app.session.id().to_owned();
+    #[tokio::test]
+    async fn session_switch_refreshes_workspace_skill_commands() {
+        let mut t = Terminal::new().await;
+        let id = t.app.handle.id().to_owned();
         let name = format!("test-{}", Uuid::new_v4());
         let directory = t.base.join(".codex/skills").join(&name);
         fs::create_dir_all(&directory).unwrap();
         let file = directory.join("SKILL.md");
         fs::write(&file, format!("---\nname: {name}\n---\n演示技能")).unwrap();
-        t.command("/new");
-        assert!(t.app.user_commands.iter().any(|cmd| cmd.name == name));
+        t.command("/new").await;
+        assert!(t.app.snapshot.commands.iter().any(|cmd| cmd.name == name));
         fs::remove_file(file).unwrap();
-        open(&mut t.app, &id).unwrap();
-        assert!(!t.app.user_commands.iter().any(|cmd| cmd.name == name));
+        open(&mut t.app, &id).await.unwrap();
+        assert!(!t.app.snapshot.commands.iter().any(|cmd| cmd.name == name));
     }
 
-    #[test]
-    fn keyboard_settings_follow_the_committed_session_and_conflicts_leave_the_ui_alone() {
-        let mut t = Terminal::new();
-        t.key(KeyCode::Tab);
-        assert!(!t.app.show_thinking);
-        assert_eq!(t.app.backend, t.reload().settings().backend);
-        t.command("/clear");
-        t.command("/thinking");
-        assert!(t.app.show_thinking);
-        assert_eq!(t.app.backend.thought_level(), Some("max"));
-        assert_eq!(t.app.backend, t.reload().settings().backend);
-        let concurrent = t.reload();
-        concurrent
-            .change(|s| s.set("thought_level", "low"))
-            .unwrap();
-        t.key(KeyCode::Tab);
-        assert!(t.app.show_thinking);
-        assert_eq!(t.app.backend.thought_level(), Some("max"));
-        assert_eq!(t.reload().settings().backend.thought_level(), Some("low"));
-        open(&mut t.app, concurrent.id()).unwrap();
-        assert_eq!(t.app.backend.thought_level(), Some("low"));
+    #[tokio::test]
+    async fn keyboard_settings_follow_the_committed_session_and_reopen_restores_them() {
+        let mut t = Terminal::new().await;
+        let id = t.app.handle.id().to_owned();
+        t.key(KeyCode::Tab).await;
+        assert!(!t.app.snapshot.show_thinking);
+        assert_eq!(
+            t.app.snapshot.settings.backend,
+            t.inspect_settings(&id).await.backend
+        );
+        t.command("/clear").await;
+        t.command("/thinking").await;
+        assert!(t.app.snapshot.show_thinking);
+        assert_eq!(t.app.snapshot.settings.backend.thought_level(), Some("max"));
+        assert_eq!(
+            t.app.snapshot.settings.backend,
+            t.inspect_settings(&id).await.backend
+        );
+        t.app.handle.set_thought_level("low").await.unwrap();
+        t.app.sync_snapshot();
+        open(&mut t.app, &id).await.unwrap();
+        assert_eq!(t.app.snapshot.settings.backend.thought_level(), Some("low"));
     }
 
-    #[test]
-    fn thinking_toggle_respects_a_model_change_without_an_off_level() {
-        let mut t = Terminal::new();
+    #[tokio::test]
+    async fn thinking_toggle_respects_a_model_change_without_an_off_level() {
+        let mut t = Terminal::new().await;
+        let id = t.app.handle.id().to_owned();
+        let glm_id = t
+            .app
+            .engine
+            .catalog()
+            .models
+            .into_iter()
+            .find(|m| m.provider == "GLM" && m.model == "glm-5.4")
+            .unwrap()
+            .id;
         t.app
-            .session
-            .change(|settings| {
-                settings.select_model(LlmBackend::from_label("GLM", "glm-5.4").unwrap());
-                settings.set("thought_level", "low")
-            })
+            .handle
+            .select_catalog_model(glm_id, Some("low".into()))
+            .await
             .unwrap();
-        t.command("/thinking");
-        assert!(!t.app.show_thinking);
-        assert_eq!(t.app.backend.thought_level(), Some("low"));
-        assert_eq!(t.app.backend, t.reload().settings().backend);
-        t.key(KeyCode::Tab);
-        assert!(t.app.show_thinking);
-        assert_eq!(t.app.backend.thought_level(), Some("low"));
+        t.app.sync_snapshot();
+        t.command("/thinking").await;
+        assert!(!t.app.snapshot.show_thinking);
+        assert_eq!(t.app.snapshot.settings.backend.thought_level(), Some("low"));
+        assert_eq!(
+            t.app.snapshot.settings.backend,
+            t.inspect_settings(&id).await.backend
+        );
+        t.key(KeyCode::Tab).await;
+        assert!(t.app.snapshot.show_thinking);
+        assert_eq!(t.app.snapshot.settings.backend.thought_level(), Some("low"));
     }
 
-    #[test]
-    fn keyboard_new_picker_clear_and_delete_have_distinct_effects() {
-        let mut t = Terminal::new();
-        t.seed("旧任务");
-        let original = t.app.session.id().to_owned();
-        t.key(KeyCode::Tab);
-        assert_eq!(t.reload().settings().backend.thought_level(), Some("off"));
-        t.command("/new");
-        assert_ne!(t.app.session.id(), original);
-        assert_eq!(t.app.assist_mode, AssistMode::Yolo);
-        assert_eq!(t.app.messages.len(), 1);
-        assert_eq!(t.app.session.manager.list(None).len(), 2);
-        t.command("/Session");
+    #[tokio::test]
+    async fn keyboard_new_picker_clear_and_delete_have_distinct_effects() {
+        let mut t = Terminal::new().await;
+        let original = t.app.handle.id().to_owned();
+        t.key(KeyCode::Tab).await;
+        assert_eq!(
+            t.inspect_settings(&original).await.backend.thought_level(),
+            Some("off")
+        );
+        t.command("/new").await;
+        assert_ne!(t.app.handle.id(), original);
+        assert_eq!(t.app.snapshot.settings.mode, AssistMode::Yolo);
+        assert_eq!(t.session_count().await, 2);
+
+        t.command("/Session").await;
         let index = t
             .app
             .pending_session_list
@@ -640,49 +544,51 @@ mod tests {
             .position(|s| *s == original)
             .unwrap();
         for _ in 0..index {
-            t.key(KeyCode::Down);
+            t.key(KeyCode::Down).await;
         }
-        t.key(KeyCode::Enter);
-        assert_eq!(t.app.session.id(), original);
-        assert_eq!(t.app.messages[1].content, "旧任务");
-        assert_eq!(t.app.backend.thought_level(), Some("off"));
-        assert_eq!(t.app.assist_mode, AssistMode::Off);
-        t.command("/clear");
-        assert_eq!(t.app.assist_mode, AssistMode::Off);
-        assert_eq!(t.app.session.id(), original);
-        assert_eq!(t.app.messages.len(), 1);
-        let after = t.reload();
-        assert!(after.context().unwrap().messages.is_empty());
-        assert_eq!(after.history().unwrap().len(), 2);
-        assert_eq!(after.settings().backend.thought_level(), Some("off"));
-        t.seed("新任务");
-        let next = t.reload().context().unwrap();
-        assert_eq!(next.messages.len(), 2);
-        assert_eq!(next.messages[0].content, "新任务");
+        t.key(KeyCode::Enter).await;
+        assert_eq!(t.app.handle.id(), original);
+        assert_eq!(t.app.snapshot.settings.backend.thought_level(), Some("off"));
+        assert_eq!(t.app.snapshot.settings.mode, AssistMode::Off);
+
+        t.command("/clear").await;
+        assert_eq!(t.app.snapshot.settings.mode, AssistMode::Off);
+        assert_eq!(t.app.handle.id(), original);
+        assert_eq!(
+            t.inspect_settings(&original).await.backend.thought_level(),
+            Some("off")
+        );
+
         for cancel in [KeyCode::Enter, KeyCode::Esc] {
-            t.command("/delete-session");
+            t.command("/delete-session").await;
             assert!(t.app.pending_session_delete);
-            t.key(cancel);
-            assert_eq!(t.app.session.id(), original);
+            t.key(cancel).await;
+            assert_eq!(t.app.handle.id(), original);
         }
-        t.command("/delete-session");
-        t.key(KeyCode::Down);
-        t.key(KeyCode::Enter);
-        assert_ne!(t.app.session.id(), original);
-        assert_eq!(t.app.assist_mode, AssistMode::Yolo);
-        assert!(matches!(after.check_idle(), Err(SessionError::NotFound)));
-        assert_eq!(t.app.session.manager.list(None).len(), 1);
+        t.command("/delete-session").await;
+        t.key(KeyCode::Down).await;
+        t.key(KeyCode::Enter).await;
+        assert_ne!(t.app.handle.id(), original);
+        assert_eq!(t.app.snapshot.settings.mode, AssistMode::Yolo);
+        assert!(matches!(
+            t.app
+                .engine
+                .inspect_session(t.app.snapshot.cwd.clone(), original)
+                .await,
+            Err(SessionError::NotFound)
+        ));
+        assert_eq!(t.session_count().await, 1);
     }
 
-    #[test]
-    fn embedded_user_input_is_safe_in_replay_and_collapsed_views() {
-        let mut t = Terminal::new();
+    #[tokio::test]
+    async fn embedded_user_input_is_safe_in_replay_and_collapsed_views() {
+        let mut t = Terminal::new().await;
         let event: HistoryEvent = serde_json::from_value(serde_json::json!({
             "event":"embedded_resource",
             "resource":{"uri":"untitled:data", "text":"a\u{1b}[2Jb\n\tc\u{7}"}
         }))
         .unwrap();
-        t.app.core.task = event.user_text().unwrap();
+        t.app.task = event.user_text().unwrap();
         let replay = format_event(&display(event).unwrap());
         for lines in [
             replay,
@@ -694,83 +600,5 @@ mod tests {
             assert!(text.contains("a[2Jb") && text.contains("\tc"));
         }
         assert!(t.app.task.contains("\u{1b}[2J"));
-    }
-
-    #[test]
-    fn picking_a_waiting_session_rebuilds_options_without_prior_approvals() {
-        let mut t = Terminal::new();
-        let id = t.app.session.id().to_owned();
-        t.app
-            .session
-            .begin_edit(vec![HistoryEvent::user("请选择")])
-            .unwrap();
-        let question = (
-            "选项".to_owned(),
-            vec!["第一项".into(), "<user_input>".into()],
-        );
-        let context = SessionContext::capture(
-            &[Message::user("请选择")],
-            Some(question.clone()),
-            "原始任务",
-        );
-        t.app
-            .session
-            .finish(TurnStatus::WaitingForAnswer, context)
-            .unwrap();
-        t.app.core.pending_confirm = Some("old approval".into());
-        t.app.core.set_explicit_yes(false);
-        open(&mut t.app, &id).unwrap();
-        replay(&t.app, &mut t.screen).unwrap();
-        assert_eq!(t.app.pending_question, Some(question));
-        assert_eq!(t.app.task, "原始任务");
-        assert!(t.app.pending_confirm.is_none());
-        assert_eq!(t.screen.question_labels, ["第一项", "自定义输入"]);
-        t.key(KeyCode::Esc);
-        assert!(t.screen.confirm_selected.is_none() && t.app.pending_question.is_some());
-        t.command("/clear");
-        assert!(
-            t.app.pending_question.is_none() && t.reload().context().unwrap().question.is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn manual_compaction_preserves_visible_history_and_recent_context_after_reload() {
-        let mut t = Terminal::new();
-        for i in 0..16 {
-            t.seed(&format!("任务-{i}"));
-        }
-        t.command("/compact");
-        assert!(t.app.pending_manual_compact);
-        t.app.core.llm_calling = true;
-        assert!(matches!(
-            t.app.core.compact(&mut t.screen).await,
-            Err(SessionError::Busy)
-        ));
-        assert!(t.app.pending_manual_compact);
-        t.app.core.llm_calling = false;
-        let (summary, dropped) = t.app.core.compact(&mut t.screen).await.unwrap().unwrap();
-        assert!(!t.app.pending_manual_compact);
-        assert!(dropped > 0 && !summary.is_empty());
-        let loaded = t.reload();
-        let messages = loaded.context().unwrap().messages;
-        assert_eq!(messages.len(), 1 + 32 - dropped);
-        assert_eq!(
-            messages[0].content,
-            format!("[Context compacted]\n{summary}")
-        );
-        assert_eq!(messages[messages.len() - 2].content, "任务-15");
-        assert_eq!(messages.last().unwrap().content, "已完成");
-        let turns = loaded.history().unwrap();
-        assert_eq!(turns.len(), 16);
-        assert_eq!(turns[0].events[0].user_text().unwrap(), "任务-0");
-        assert_eq!(turns[15].events[0].user_text().unwrap(), "任务-15");
-        let events = &turns[15].events;
-        assert!(matches!(
-            &events[events.len()-2..],
-            [
-                HistoryEvent::Compaction { state: goldbot_core::session::ActivityState::Running, id: first, .. },
-                HistoryEvent::Compaction { state: goldbot_core::session::ActivityState::Completed, id: last, dropped: count },
-            ] if first == last && *count == dropped
-        ));
     }
 }

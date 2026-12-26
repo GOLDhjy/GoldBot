@@ -113,6 +113,25 @@ impl SessionPolicy {
         }
     }
 
+    /// 交互式终端策略：Git 根目录、允许模式/子代理覆写、仅对需确认命令弹窗审批、本地 MCP。
+    pub fn terminal_local(explicit_yes: bool) -> Self {
+        Self {
+            project_scope: ProjectScope::GitRoot,
+            restrict_files: false,
+            allow_model_mode_change: true,
+            allow_worker_model_override: true,
+            allow_mcp_setup: true,
+            approval: ApprovalPolicy::LOCAL_SHELL_CONFIRM,
+            mcp: McpPolicy::Local,
+            use_memory_by_default: false,
+            explicit_yes,
+            non_interactive: false,
+            eager_persist: false,
+            image_enabled_hint: "This model accepts images. The user can paste clipboard images with Ctrl+V in the terminal.",
+            image_disabled_hint: "This model cannot accept images. If the user asks to inspect an image, tell them to switch to a vision model with /model.",
+        }
+    }
+
     /// 无交互批处理/单次任务策略。
     pub fn headless(explicit_yes: bool) -> Self {
         Self {
@@ -120,7 +139,7 @@ impl SessionPolicy {
             restrict_files: false,
             allow_model_mode_change: true,
             allow_worker_model_override: true,
-            allow_mcp_setup: explicit_yes,
+            allow_mcp_setup: true,
             approval: ApprovalPolicy::LOCAL_SHELL_CONFIRM,
             mcp: McpPolicy::Local,
             use_memory_by_default: false,
@@ -225,6 +244,23 @@ impl OpenSessionRequest {
             additional_directories: Vec::new(),
             system_prompt_append: None,
             policy: SessionPolicy::desktop_local(),
+            bridges: HostBridges::default(),
+        }
+    }
+
+    /// 终端（TUI 或 `-p` 无头模式）会话预设。
+    pub fn terminal(cwd: impl Into<PathBuf>, headless: bool, explicit_yes: bool) -> Self {
+        Self {
+            cwd: cwd.into(),
+            initial_settings: None,
+            settings_override: None,
+            additional_directories: Vec::new(),
+            system_prompt_append: None,
+            policy: if headless {
+                SessionPolicy::headless(explicit_yes)
+            } else {
+                SessionPolicy::terminal_local(explicit_yes)
+            },
             bridges: HostBridges::default(),
         }
     }

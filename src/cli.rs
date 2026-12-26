@@ -104,6 +104,5 @@ pub(crate) fn ensure_dot_env() {
     if env_path.exists() {
         return;
     }
-    let _ =
-        goldbot_core::agent::credentials::create_template(&home, include_str!("../.env.example"));
+    let _ = goldbot_core::ensure_dot_env_template(&home, include_str!("../.env.example"));
 }

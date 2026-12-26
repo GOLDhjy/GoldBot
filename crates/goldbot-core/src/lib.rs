@@ -9,7 +9,13 @@ pub mod session;
 pub mod tools;
 pub mod types;
 
-pub use crate::agent::provider::{ImageError, ImageInput, ImageLimits, model_display_name};
+pub use crate::agent::credentials::{
+    create_template as ensure_dot_env_template, normalize_api_key_value,
+};
+pub use crate::agent::provider::{
+    IMAGE_LABEL, ImageError, ImageInput, ImageLimits, LlmBackend, Usage, model_display_name,
+};
+pub use crate::agent::sub_agent::AgentView;
 pub use crate::core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, AttachmentInput,
     CodexServerInfo, ContextUsage, CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff,
@@ -25,7 +31,7 @@ pub use crate::core::{
 };
 pub use crate::session::{
     ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionAutoApproval,
-    SessionError, SessionInfo, TurnInput, TurnStatus, WorkerEvent, workspace,
+    SessionError, SessionInfo, Turn, TurnInput, TurnStatus, WorkerEvent, workspace,
 };
 pub use crate::tools::atomic_file::write_private_file;
 pub use crate::tools::workspace_index::{
@@ -34,3 +40,12 @@ pub use crate::tools::workspace_index::{
     start_workspace_search, start_workspace_search_with_options,
 };
 pub use crate::tools::{command, git};
+pub use crate::types::{
+    AgentEvent, AssistMode, CommandTiming, Question, QuestionReply, SessionSettings, TodoItem,
+    TodoStatus, ToolCategory, ToolResult,
+};
+
+/// 检查指定工作区（或其上级目录）是否存在项目级 `AGENTS.md` 指令文件。
+pub fn has_project_agents_md(workspace: &std::path::Path) -> bool {
+    crate::agent::react::find_nearest_agents_md(workspace).is_some()
+}

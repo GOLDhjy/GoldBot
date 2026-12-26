@@ -33,6 +33,11 @@ pub enum Scope {
     Shell(String),
     Verification(String),
     Mcp(String, Value),
+    CreateMcp {
+        name: String,
+        command: String,
+        summary: String,
+    },
     Search(String),
     Memory(String),
 }
@@ -45,6 +50,15 @@ pub enum Choice {
     RejectOnce,
     AllowSession,
     RejectSession,
+    /// 无交互宿主（如 `-p` 或无人值守任务）无法弹窗审批时的统一拒绝结果。
+    NonInteractive,
+    /// 拒绝执行并附带补充说明交回模型重新规划。
+    Revise(String),
+}
+
+enum ConfirmOutcome {
+    Allowed { auto: bool },
+    Revised(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +91,7 @@ impl AgentState {
         let resolved = if self.profile.policy().restrict_files || mode == AssistMode::Plan {
             self.additional_directories
                 .resolve(&self.workspace, path)
-                .context("文件工具只能访问当前工作区内的有效路径")?
+                .context("不能访问工作区外的文件，文件工具只能访问当前工作区内的有效路径")?
         } else {
             crate::tools::resolve_unrestricted(&self.workspace, path)
                 .context("目标路径无效或无法访问")?
@@ -169,6 +183,30 @@ impl AgentState {
                 }
                 Some(Scope::Mcp(spec.action_name.clone(), arguments.clone()))
             }
+            LlmAction::CreateMcp { config } => {
+                ensure!(
+                    self.profile.policy().allows_mcp_setup(),
+                    "当前模式不允许配置 MCP 服务"
+                );
+                if !(self.explicit_yes && settings.mode == AssistMode::Yolo) {
+                    auto_approve = AutoApproval::None;
+                }
+                let name = config
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let command = config
+                    .get("command")
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                let summary = format_mcp_setup_summary(config);
+                Some(Scope::CreateMcp {
+                    name,
+                    command,
+                    summary,
+                })
+            }
             LlmAction::Skill { .. } | LlmAction::SubAgent { .. } | LlmAction::Agent(_) => None,
             _ => bail!("此操作在当前会话中不可用"),
         };
@@ -215,9 +253,9 @@ impl AgentState {
         review: Review,
         event: HistoryEvent,
         worker: Option<(uuid::Uuid, &mut FileEdits)>,
-    ) -> Result<bool> {
+    ) -> Result<ConfirmOutcome> {
         let Some(scope) = review.scope else {
-            return Ok(false);
+            return Ok(ConfirmOutcome::Allowed { auto: false });
         };
         let choice = match self.approvals.remembered(&scope) {
             Some(choice) => choice,
@@ -231,6 +269,20 @@ impl AgentState {
             },
         };
         self.check_approval(action, &scope, &choice)?;
+        if let Choice::Revise(note) = choice {
+            return Ok(ConfirmOutcome::Revised(note));
+        }
+        if matches!(choice, Choice::NonInteractive) {
+            match scope {
+                Scope::CreateMcp { .. } => {
+                    bail!("未保存 MCP 配置。启动命令需要用户在交互模式中审核。");
+                }
+                Scope::Shell(_) | Scope::Verification(_) => {
+                    bail!("命令需要确认，未执行。请在交互模式中审核后重试。");
+                }
+                _ => bail!("未获得用户授权，请勿绕过或重复执行"),
+            }
+        }
         let allowed = matches!(
             choice,
             Choice::Yolo | Choice::PolicyAuto | Choice::AllowOnce | Choice::AllowSession
@@ -246,7 +298,9 @@ impl AgentState {
             self.approvals.0.insert(scope, allowed);
         }
         ensure!(allowed, "未获得用户授权，请勿绕过或重复执行");
-        Ok(matches!(choice, Choice::Yolo))
+        Ok(ConfirmOutcome::Allowed {
+            auto: matches!(choice, Choice::Yolo),
+        })
     }
 
     // 即使无需弹窗，也要为每次调用发出独立的状态事件和当前版本的预览。
@@ -263,8 +317,14 @@ impl AgentState {
             Ok(review) => review,
             Err(error) => return Ok(Some(error.to_string())),
         };
-        if let Err(error) = self.confirm(ui, action, review, event, None).await {
-            return Ok(Some(error.to_string()));
+        match self.confirm(ui, action, review, event, None).await {
+            Ok(ConfirmOutcome::Allowed { .. }) => {}
+            Ok(ConfirmOutcome::Revised(note)) => {
+                return Ok(Some(format!(
+                    "User declined to run this command and added a note: {note}"
+                )));
+            }
+            Err(error) => return Ok(Some(error.to_string())),
         }
         ui.present_event(AgentEvent::History(self.session.start_tool()?))?;
         if matches!(action, LlmAction::Shell { .. })
@@ -322,9 +382,13 @@ impl AgentState {
             *id = call_id.to_owned();
             title.insert_str(0, "子任务 · ");
         }
-        let auto = self
+        let auto = match self
             .confirm(ui, action, review, event, Some((id, files)))
-            .await?;
+            .await?
+        {
+            ConfirmOutcome::Allowed { auto } => auto,
+            ConfirmOutcome::Revised(note) => return Ok(WorkerPermit::Revise(note)),
+        };
         match self.prepare_tool(action)? {
             Tool::Local(edit) => {
                 let observed = edit.apply_approved(files).await?;
@@ -421,6 +485,11 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
             .with_origin(crate::types::ToolOrigin::Mcp)
             .with_input(arguments.clone())
         }
+        LlmAction::CreateMcp { config } => {
+            // 仅暴露不含密钥值的配置摘要，不将敏感环境变量写入历史。
+            let summary = format_mcp_setup_summary(config);
+            call(ToolCategory::Other, "CreateMCP".into()).with_input(json!({ "summary": summary }))
+        }
         LlmAction::Memory { note } => call(ToolCategory::Other, format!("保存项目记忆：{note}")),
         LlmAction::SubAgent { graph } => call(
             ToolCategory::Other,
@@ -444,4 +513,16 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
         }
         _ => call(ToolCategory::Other, "不支持的操作".into()),
     }
+}
+
+fn format_mcp_setup_summary(config: &Value) -> String {
+    let mut command = format!("服务 {}\n启动命令 {}", config["name"], config["command"]);
+    if let Some(cwd) = config.get("cwd") {
+        command.push_str(&format!("\n工作目录 {cwd}"));
+    }
+    if let Some(env) = config.get("env").and_then(Value::as_object) {
+        let keys = env.keys().collect::<Vec<_>>();
+        command.push_str(&format!("\n环境变量名 {keys:?}"));
+    }
+    command
 }

@@ -74,6 +74,9 @@ pub(super) enum SessionCommand {
     SetUseMemory {
         enabled: bool,
     },
+    ToggleThinking {
+        reply: oneshot::Sender<session::Result<SessionSettings>>,
+    },
     MergeProjectMcp(ProjectMcpBundle),
     Compact {
         cancel_rx: watch::Receiver<()>,
@@ -524,6 +527,27 @@ impl SessionHandle {
             .await
     }
 
+    /// 切换到目录中的任意模型（允许尚未配置 API Key，后续由宿主提示补录）并可选同步思考等级。
+    pub async fn select_catalog_model(
+        &self,
+        model_id: impl Into<String>,
+        thought_level: Option<String>,
+    ) -> session::Result<SessionSettings> {
+        let model_id = model_id.into();
+        self.change_settings(move |settings| {
+            let selected = crate::agent::provider::LlmBackend::session_models()
+                .into_iter()
+                .find(|b| crate::session::settings::model_id(b) == model_id)
+                .ok_or(SessionError::Invalid("未知的模型"))?;
+            settings.select_model(selected);
+            if let Some(level) = thought_level {
+                settings.set("thought_level", &level)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn set_thought_level(
         &self,
         level: impl Into<String>,
@@ -608,6 +632,18 @@ impl SessionHandle {
         self.control.update_snapshot(|s| s.use_memory = enabled);
         let _ = self.cmd_tx.send(SessionCommand::SetUseMemory { enabled });
         Ok(())
+    }
+
+    /// 切换思考展示或提交模型思考等级（支持 `off` 档位的模型会同步提交会话设置）。
+    pub async fn toggle_thinking(&self) -> session::Result<SessionSettings> {
+        if self.control.closed.load(Ordering::Acquire) {
+            return Err(SessionError::NotFound);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::ToggleThinking { reply: tx })
+            .map_err(|_| SessionError::NotFound)?;
+        rx.await.map_err(|_| SessionError::NotFound)?
     }
 
     pub async fn compact(&self) -> session::Result<Option<(String, usize)>> {
@@ -733,6 +769,12 @@ pub(super) fn spawn_session_actor(
         supports_images: settings.backend.supports_images(),
         settings,
         running: false,
+        compacting: false,
+        show_thinking: state.show_thinking,
+        message_count: state.messages.len(),
+        total_usage: state.total_usage.clone(),
+        verification_failed: state.verification_failed,
+        verification_label: state.verification_label(),
         use_memory: state.use_memory,
         pending_question: state.pending_question.clone(),
         queued_messages: Vec::new(),
@@ -916,6 +958,20 @@ impl SessionActor {
                 self.state.set_use_memory(enabled);
                 self.control.update_snapshot(|s| s.use_memory = enabled);
             }
+            SessionCommand::ToggleThinking { reply } => {
+                let before = self.state.session.settings();
+                let mut sink = ActorSink::new(&self.control, false);
+                let res = crate::agent::executor::run_blocking_compat(|| {
+                    self.state.toggle_thinking(&mut sink)
+                });
+                let settings = self.state.session.settings();
+                self.sync_snapshot();
+                if res.is_ok() && settings != before {
+                    self.control
+                        .emit(CoreEvent::SettingsChanged(settings.clone()));
+                }
+                let _ = reply.send(res.map(|()| settings));
+            }
             SessionCommand::MergeProjectMcp(bundle) => {
                 self.state.mcp_registry.merge_project(bundle);
                 if self.state.mcp_registry.has_servers() {
@@ -930,7 +986,10 @@ impl SessionActor {
                 reply,
             } => {
                 self.sync_settings_from_session();
-                self.control.update_snapshot(|s| s.running = true);
+                self.control.update_snapshot(|s| {
+                    s.running = true;
+                    s.compacting = true;
+                });
                 let events_tx = self.control.events_tx.clone();
                 let mut sink = ActorSink::new(&self.control, false);
                 let cancelled = async move {
@@ -1251,7 +1310,7 @@ impl SessionActor {
     fn sync_snapshot(&self) {
         let info = self.state.session.info().ok();
         let settings = self.state.session.settings();
-        let (running, queued_messages) = {
+        let (running, compacting, queued_messages) = {
             let state = self
                 .control
                 .run
@@ -1259,12 +1318,18 @@ impl SessionActor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (
                 state.active != ActiveWork::Idle,
+                state.active == ActiveWork::Compacting,
                 state.followups.iter().cloned().collect::<Vec<_>>(),
             )
         };
         let use_memory = self.control.use_memory.load(Ordering::Acquire);
         let mcp_status: McpStatusSummary = self.state.mcp_registry.startup_status().into();
         let usage = compute_context_usage(&self.state);
+        let show_thinking = self.state.show_thinking;
+        let message_count = self.state.messages.len();
+        let total_usage = self.state.total_usage.clone();
+        let verification_failed = self.state.verification_failed;
+        let verification_label = self.state.verification_label();
         let mut new_title: Option<String> = None;
         let mut new_usage: Option<ContextUsage> = None;
         self.control.update_snapshot(|s| {
@@ -1281,6 +1346,12 @@ impl SessionActor {
             s.supports_images = settings.backend.supports_images();
             s.settings = settings;
             s.running = running;
+            s.compacting = compacting;
+            s.show_thinking = show_thinking;
+            s.message_count = message_count;
+            s.total_usage = total_usage;
+            s.verification_failed = verification_failed;
+            s.verification_label = verification_label;
             s.use_memory = use_memory;
             s.pending_question = self.state.pending_question.clone();
             s.queued_messages = queued_messages;
@@ -1380,7 +1451,7 @@ impl Reviewer for ActorHost {
 
     async fn choose(&mut self, event: HistoryEvent, scope: &Scope, worker: Option<Uuid>) -> Choice {
         if self.control.non_interactive {
-            return Choice::RejectOnce;
+            return Choice::NonInteractive;
         }
         let id = ApprovalId(Uuid::new_v4());
         let (tx, rx) = oneshot::channel();
@@ -1506,7 +1577,11 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
         AgentEvent::History(item) => {
             control.emit(CoreEvent::HistoryAppended(HistoryItem::from_event(&item)))
         }
+        AgentEvent::ModelStarted => control.emit(CoreEvent::ModelStarted),
+        AgentEvent::ModelProgress(retry) => control.emit(CoreEvent::ModelProgress(retry)),
+        AgentEvent::Status(status) => control.emit(CoreEvent::Status(status)),
         AgentEvent::ThoughtSummary(text) => control.emit(CoreEvent::ThoughtSummary(text)),
+        AgentEvent::Agents(views) => control.emit(CoreEvent::AgentsChanged(views)),
         AgentEvent::ShellOutput { id, text } => control.emit(CoreEvent::ShellOutput { id, text }),
         AgentEvent::WorkerProgress(text) => control.emit(CoreEvent::WorkerProgress(text)),
         AgentEvent::Usage {

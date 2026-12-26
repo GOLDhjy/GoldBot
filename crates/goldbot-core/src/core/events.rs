@@ -11,7 +11,11 @@ use uuid::Uuid;
 
 use super::history::{HistoryItem, ToolCallRecord};
 use crate::{
-    agent::approval::{Choice, Scope},
+    agent::{
+        approval::{Choice, Scope},
+        provider::Usage,
+        sub_agent::AgentView,
+    },
     session::TurnStatus,
     tools::mcp::McpStartupStatus,
     types::{Question, SessionSettings},
@@ -43,6 +47,7 @@ pub enum ApprovalKind {
     ShellCommand(String),
     VerificationCommand(String),
     McpTool { name: String, arguments: Value },
+    CreateMcp { summary: String },
     WebSearch(String),
     SaveMemory(String),
 }
@@ -58,6 +63,9 @@ impl ApprovalKind {
                 name: name.clone(),
                 arguments: args.clone(),
             },
+            Scope::CreateMcp { summary, .. } => Self::CreateMcp {
+                summary: summary.clone(),
+            },
             Scope::Search(query) => Self::WebSearch(query.clone()),
             Scope::Memory(note) => Self::SaveMemory(note.clone()),
         }
@@ -71,6 +79,7 @@ impl ApprovalKind {
             Self::ShellCommand(_) => "执行完全相同的命令",
             Self::VerificationCommand(_) => "执行完全相同的项目验证命令",
             Self::McpTool { .. } => "以相同参数调用此工具",
+            Self::CreateMcp { .. } => "保存此 MCP 服务配置",
             Self::WebSearch(_) => "搜索相同内容",
             Self::SaveMemory(_) => "保存相同记忆",
         }
@@ -86,12 +95,13 @@ pub struct ApprovalRequest {
     pub worker_id: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalDecision {
     AllowOnce,
     RejectOnce,
     AllowSession,
     RejectSession,
+    Revise(String),
 }
 
 impl From<ApprovalDecision> for Choice {
@@ -101,6 +111,7 @@ impl From<ApprovalDecision> for Choice {
             ApprovalDecision::RejectOnce => Self::RejectOnce,
             ApprovalDecision::AllowSession => Self::AllowSession,
             ApprovalDecision::RejectSession => Self::RejectSession,
+            ApprovalDecision::Revise(note) => Self::Revise(note),
         }
     }
 }
@@ -213,6 +224,12 @@ pub struct SessionSnapshot {
     pub title: Option<String>,
     pub settings: SessionSettings,
     pub running: bool,
+    pub compacting: bool,
+    pub show_thinking: bool,
+    pub message_count: usize,
+    pub total_usage: Usage,
+    pub verification_failed: bool,
+    pub verification_label: Option<String>,
     pub use_memory: bool,
     pub pending_question: Option<(String, Vec<String>)>,
     pub queued_messages: Vec<String>,
@@ -234,7 +251,11 @@ pub enum CoreEvent {
     TurnFinished {
         status: TurnStatus,
     },
+    ModelStarted,
+    ModelProgress(Option<String>),
+    Status(String),
     ThoughtSummary(String),
+    AgentsChanged(Vec<AgentView>),
     HistoryAppended(HistoryItem),
     ShellOutput {
         id: String,

@@ -1,9 +1,9 @@
 use crossterm::{event::KeyCode, event::KeyModifiers, style::Stylize};
+use goldbot_core::{ApprovalDecision, QuestionReply};
 
 use crate::App;
 use crate::ui::screen::Screen;
 use crate::ui::session;
-use goldbot_core::types::CommandReply;
 
 use super::insert_char_with_trigger;
 use super::pickers::{
@@ -17,7 +17,7 @@ use super::submit::{
     submit_user_input,
 };
 
-pub(super) fn handle_confirm_mode(
+pub(super) async fn handle_confirm_mode(
     app: &mut App,
     screen: &mut Screen,
     key: KeyCode,
@@ -25,7 +25,7 @@ pub(super) fn handle_confirm_mode(
 ) {
     let sel = screen.confirm_selected.unwrap();
 
-    if app.pending_session_delete || app.pending_mcp.is_some() {
+    if app.pending_session_delete || app.is_create_mcp_approval() {
         match key {
             KeyCode::Up => screen.confirm_selected = Some(0),
             KeyCode::Down => screen.confirm_selected = Some(1),
@@ -34,11 +34,18 @@ pub(super) fn handle_confirm_mode(
                 screen.question_labels.clear();
                 screen.input_focused = true;
                 let approved = key == KeyCode::Enter && sel == 1;
-                if app.pending_mcp.is_some() {
-                    app.core.resolve_mcp_setup(screen, approved);
+                if let Some(req) = app.pending_approval.take() {
+                    let decision = if approved {
+                        ApprovalDecision::AllowOnce
+                    } else {
+                        ApprovalDecision::RejectOnce
+                    };
+                    if let Err(error) = app.handle.respond_approval(req.id, decision) {
+                        app.report_session_error(screen, &error);
+                    }
                 } else {
                     app.pending_session_delete = false;
-                    if approved && let Err(error) = session::delete(app, screen) {
+                    if approved && let Err(error) = session::delete(app, screen).await {
                         app.report_session_error(screen, &error);
                     }
                 }
@@ -60,9 +67,11 @@ pub(super) fn handle_confirm_mode(
                 screen.input_focused = true;
                 if key == KeyCode::Enter && sel == 1 {
                     let notice = app
-                        .core
-                        .undo(screen)
+                        .handle
+                        .undo()
+                        .await
                         .unwrap_or_else(|error| format!("{error:#}"));
+                    app.sync_snapshot();
                     screen.emit(&[format!("  /undo  {notice}")]);
                 } else {
                     screen.emit(&["  已取消撤销。".to_string()]);
@@ -91,11 +100,14 @@ pub(super) fn handle_confirm_mode(
                 screen.question_labels.clear();
                 screen.input_focused = true;
 
-                if let Some(id) = sessions.get(sel)
-                    && let Err(e) =
-                        session::open(app, id).and_then(|_| session::replay(app, screen))
-                {
-                    screen.emit(&[format!("  ✗ 无法读取会话：{e}")]);
+                if let Some(id) = sessions.get(sel) {
+                    let res = match session::open(app, id).await {
+                        Ok(()) => session::replay(app, screen).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = res {
+                        screen.emit(&[format!("  ✗ 无法读取会话：{e}")]);
+                    }
                 }
                 screen.refresh();
             }
@@ -111,10 +123,15 @@ pub(super) fn handle_confirm_mode(
         return;
     }
 
-    if app.pending_question.is_some() {
+    if app.has_pending_question() {
         let opt_count = screen.question_labels.len();
         match key {
             KeyCode::Esc => {
+                if let Some(req) = app.pending_live_question.take() {
+                    let _ = app
+                        .handle
+                        .respond_question(req.id, QuestionReply::AwaitText);
+                }
                 // 只收起选项，保留待答问题，允许先切换模型或会话。
                 screen.confirm_selected = None;
                 screen.question_labels.clear();
@@ -131,11 +148,21 @@ pub(super) fn handle_confirm_mode(
                 screen.refresh();
             }
             KeyCode::Enter => {
-                let (_, options) = app.pending_question.as_ref().unwrap();
-                let raw_opt = options
-                    .get(sel)
-                    .cloned()
-                    .unwrap_or_else(|| "<user_input>".into());
+                let raw_opt = if let Some(req) = &app.pending_live_question {
+                    let mut opts = req.question.options.clone();
+                    if req.question.allow_custom && !opts.iter().any(|o| o == "<user_input>") {
+                        opts.push("<user_input>".into());
+                    }
+                    opts.get(sel)
+                        .cloned()
+                        .unwrap_or_else(|| "<user_input>".into())
+                } else {
+                    app.snapshot
+                        .pending_question
+                        .as_ref()
+                        .and_then(|(_, options)| options.get(sel).cloned())
+                        .unwrap_or_else(|| "<user_input>".into())
+                };
                 screen.confirm_selected = None;
                 screen.question_labels.clear();
                 screen.input_focused = true;
@@ -144,7 +171,7 @@ pub(super) fn handle_confirm_mode(
                     screen.status = "✍ 请输入你的答案后按 Enter".dark_yellow().to_string();
                     screen.refresh();
                 } else {
-                    submit_question_answer(app, screen, raw_opt);
+                    submit_question_answer(app, screen, raw_opt).await;
                 }
             }
             KeyCode::Char(c) if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT => {
@@ -173,17 +200,23 @@ pub(super) fn handle_confirm_mode(
                     screen.confirm_selected = None;
                     screen.input_focused = true;
                     app.pending_confirm_note = false;
-                    let reply = if sel == 0 {
-                        CommandReply::Run
+                    let decision = if sel == 0 {
+                        ApprovalDecision::AllowOnce
                     } else {
-                        CommandReply::Skip
+                        ApprovalDecision::RejectOnce
                     };
-                    app.core.resolve_command(screen, reply);
+                    if let Some(req) = app.pending_approval.take()
+                        && let Err(error) = app.handle.respond_approval(req.id, decision)
+                    {
+                        app.report_session_error(screen, &error);
+                    }
+                    screen.refresh();
                 }
                 2 => {
                     screen.confirm_selected = None;
                     app.pending_confirm_note = false;
-                    app.core.request_cancel();
+                    app.pending_approval = None;
+                    app.handle.cancel_turn();
                     screen.input_focused = true;
                     screen.emit(&["  任务已取消。".into()]);
                     screen.refresh();
@@ -212,7 +245,13 @@ pub(super) fn handle_note_mode(
                 return;
             }
 
-            app.core.resolve_command(screen, CommandReply::Revise(note));
+            if let Some(req) = app.pending_approval.take()
+                && let Err(error) = app
+                    .handle
+                    .respond_approval(req.id, ApprovalDecision::Revise(note))
+            {
+                app.report_session_error(screen, &error);
+            }
             app.pending_confirm_note = false;
             screen.status.clear();
             clear_input_buffer(app, screen);
@@ -294,7 +333,7 @@ fn handle_api_key_input_mode(
     }
 }
 
-pub(super) fn handle_idle_mode(
+pub(super) async fn handle_idle_mode(
     app: &mut App,
     screen: &mut Screen,
     key: KeyCode,
@@ -362,46 +401,41 @@ pub(super) fn handle_idle_mode(
             }
         }
 
-        if app.model_picker.stage != crate::ModelPickerStage::Backend
-            || !app.model_picker.labels.is_empty()
-        {
-            if !app.model_picker.labels.is_empty() {
-                match key {
-                    KeyCode::Up => {
-                        app.model_picker.sel = app.model_picker.sel.saturating_sub(1);
-                        screen.model_picker_sel = app.model_picker.sel;
-                        screen.refresh();
-                        return;
+        if !app.model_picker.labels.is_empty() {
+            match key {
+                KeyCode::Up => {
+                    app.model_picker.sel = app.model_picker.sel.saturating_sub(1);
+                    screen.model_picker_sel = app.model_picker.sel;
+                    screen.refresh();
+                    return;
+                }
+                KeyCode::Down => {
+                    let max = app.model_picker.labels.len().saturating_sub(1);
+                    app.model_picker.sel = (app.model_picker.sel + 1).min(max);
+                    screen.model_picker_sel = app.model_picker.sel;
+                    screen.refresh();
+                    return;
+                }
+                KeyCode::Enter | KeyCode::Tab => {
+                    select_model_item(app, screen).await;
+                    return;
+                }
+                KeyCode::Esc if modifiers.is_empty() => {
+                    if app.model_picker.stage == crate::ModelPickerStage::Model {
+                        enter_model_picker_backend_stage(app, screen);
+                    } else if app.model_picker.stage == crate::ModelPickerStage::Effort {
+                        app.model_picker.stage = crate::ModelPickerStage::Model;
+                        let backend = app.model_picker.pending_backend.clone().unwrap_or_default();
+                        enter_model_picker_model_stage(app, screen, &backend);
+                    } else {
+                        cancel_model_picker(app, screen);
+                        clear_input_buffer(app, screen);
                     }
-                    KeyCode::Down => {
-                        let max = app.model_picker.labels.len().saturating_sub(1);
-                        app.model_picker.sel = (app.model_picker.sel + 1).min(max);
-                        screen.model_picker_sel = app.model_picker.sel;
-                        screen.refresh();
-                        return;
-                    }
-                    KeyCode::Enter | KeyCode::Tab => {
-                        select_model_item(app, screen);
-                        return;
-                    }
-                    KeyCode::Esc if modifiers.is_empty() => {
-                        if app.model_picker.stage == crate::ModelPickerStage::Model {
-                            enter_model_picker_backend_stage(app, screen);
-                        } else if app.model_picker.stage == crate::ModelPickerStage::Effort {
-                            app.model_picker.stage = crate::ModelPickerStage::Model;
-                            let backend =
-                                app.model_picker.pending_backend.clone().unwrap_or_default();
-                            enter_model_picker_model_stage(app, screen, &backend);
-                        } else {
-                            cancel_model_picker(app, screen);
-                            clear_input_buffer(app, screen);
-                        }
-                        screen.refresh();
-                        return;
-                    }
-                    _ => {
-                        return;
-                    }
+                    screen.refresh();
+                    return;
+                }
+                _ => {
+                    return;
                 }
             }
         }
@@ -425,7 +459,7 @@ pub(super) fn handle_idle_mode(
                     if app.cmd_picker.candidates.is_empty() {
                         clear_input_buffer(app, screen);
                     } else {
-                        select_command(app, screen);
+                        select_command(app, screen).await;
                     }
                     screen.refresh();
                     return;
@@ -481,10 +515,10 @@ pub(super) fn handle_idle_mode(
                 screen.insert_char_at_cursor('\n');
                 screen.refresh();
             }
-            KeyCode::Enter => submit_user_input(app, screen),
+            KeyCode::Enter => submit_user_input(app, screen).await,
             KeyCode::Esc if modifiers.is_empty() => {
-                if app.compacting {
-                    app.core.request_cancel();
+                if app.is_compacting() {
+                    app.handle.cancel_turn();
                 } else if app.at_file.query.is_some() {
                     cancel_at_file_mode(app, screen);
                 } else if app.interjection_mode {
@@ -577,10 +611,11 @@ pub(super) fn handle_running_mode(
             if !task.is_empty() {
                 let final_task = attach_files_to_task(&app.at_file.chunks, &task);
                 let preview: String = final_task.chars().take(40).collect();
-                let queue_len = match app.core.enqueue_message(screen, final_task) {
+                let queue_len = match app.handle.enqueue_followup(final_task) {
                     Ok(len) => len,
                     Err(error) => return app.report_session_error(screen, &error),
                 };
+                app.drain_events(screen);
                 cancel_at_file_mode(app, screen);
                 clear_input_buffer(app, screen);
                 screen.status = format!("Queued ({queue_len}): {preview}")
@@ -631,7 +666,7 @@ pub(super) fn begin_confirm_note_mode(
     screen: &mut Screen,
     first_char: Option<char>,
 ) {
-    if app.pending_confirm.is_none() {
+    if app.pending_approval.is_none() || app.is_create_mcp_approval() {
         screen.refresh();
         return;
     }
@@ -653,7 +688,7 @@ pub(super) fn exit_confirm_note_mode(app: &mut App, screen: &mut Screen, back_to
     app.pending_confirm_note = false;
     clear_input_buffer(app, screen);
     screen.status.clear();
-    if back_to_menu && app.pending_confirm.is_some() {
+    if back_to_menu && app.pending_approval.is_some() {
         screen.confirm_selected = Some(0);
         screen.input_focused = false;
     } else {

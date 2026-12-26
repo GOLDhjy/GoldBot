@@ -19,10 +19,15 @@ use self::paste::{coalesce_pasted_keys, log_raw_events};
 use self::pickers::{enter_at_file_mode, enter_command_mode};
 use self::submit::interrupt_llm_chat_loop;
 
-pub(crate) use self::pickers::poll_at_file_results;
 pub(crate) use self::submit::handle_paste;
 
-pub(crate) fn handle_key(
+pub(crate) fn poll_background_tasks(app: &mut App, screen: &mut Screen) {
+    pickers::poll_at_file_results(app, screen);
+    pickers::poll_model_refresh(app, screen);
+    pickers::poll_compaction(app, screen);
+}
+
+pub(crate) async fn handle_key(
     app: &mut App,
     screen: &mut Screen,
     key: KeyCode,
@@ -59,7 +64,7 @@ pub(crate) fn handle_key(
     }
     if key == KeyCode::Char('d')
         && modifiers.contains(KeyModifiers::CONTROL)
-        && !app.running
+        && !app.is_running()
         && app.final_summary.is_some()
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
@@ -75,11 +80,11 @@ pub(crate) fn handle_key(
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
-        if let Err(error) = pickers::toggle_thinking(app, screen) {
+        if let Err(error) = pickers::toggle_thinking(app, screen).await {
             app.report_session_error(screen, &error);
             return false;
         }
-        let label = if app.show_thinking {
+        let label = if app.snapshot.show_thinking {
             format!("{} {}", "Thinking:".grey(), "ON".green().bold())
         } else {
             format!("{} {}", "Thinking:".grey(), "OFF".yellow().bold())
@@ -95,18 +100,24 @@ pub(crate) fn handle_key(
         && screen.confirm_selected.is_none()
         && !app.pending_confirm_note
     {
-        let next = app.current_mode().cycle();
-        app.core.change_mode(screen, next);
-        screen.refresh();
+        let next = app.snapshot.settings.mode.cycle();
+        match app.handle.set_mode(next).await {
+            Ok(_) => {
+                app.sync_snapshot();
+                screen.assist_mode = app.snapshot.settings.mode;
+                screen.refresh();
+            }
+            Err(error) => app.report_session_error(screen, &error),
+        }
         return false;
     }
 
     if screen.confirm_selected.is_some() {
-        handle_confirm_mode(app, screen, key, modifiers);
+        handle_confirm_mode(app, screen, key, modifiers).await;
     } else if app.pending_confirm_note {
         handle_note_mode(app, screen, key, modifiers);
-    } else if !app.running {
-        handle_idle_mode(app, screen, key, modifiers);
+    } else if !app.is_running() {
+        handle_idle_mode(app, screen, key, modifiers).await;
     } else {
         handle_running_mode(app, screen, key, modifiers);
     }
@@ -120,7 +131,7 @@ pub(super) fn insert_char_with_trigger(app: &mut App, screen: &mut Screen, c: ch
         enter_at_file_mode(app, screen);
     } else if c == '/'
         && screen.input == "/"
-        && !app.running
+        && !app.is_running()
         && !app.interjection_mode
         && !app.answering_question
     {
@@ -133,8 +144,8 @@ pub(crate) async fn handle_terminal_events(
     app: &mut App,
     screen: &mut Screen,
 ) -> anyhow::Result<()> {
-    pickers::poll_model_refresh(app, screen);
-    if !event::poll(Duration::from_millis(50))? {
+    poll_background_tasks(app, screen);
+    if !event::poll(Duration::from_millis(16))? {
         return Ok(());
     }
 
@@ -149,7 +160,7 @@ pub(crate) async fn handle_terminal_events(
     for ev in coalesce_pasted_keys(events) {
         match ev {
             CEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                if handle_key(app, screen, k.code, k.modifiers) {
+                if handle_key(app, screen, k.code, k.modifiers).await {
                     app.quit = true;
                     break;
                 }

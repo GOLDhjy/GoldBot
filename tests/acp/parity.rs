@@ -123,7 +123,7 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
             Err(SessionError::Busy)
         ));
         assert!(!file.exists());
-        h.respond_approval(approval.id, decision).unwrap();
+        h.respond_approval(approval.id, decision.clone()).unwrap();
         assert!(h.respond_approval(approval.id, decision).is_err());
         let replies = c.answer("desktop answer");
         assert_eq!(replies.as_array().unwrap().last().unwrap()["role"], "tool");

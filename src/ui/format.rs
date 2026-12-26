@@ -351,10 +351,6 @@ fn looks_like_diff_block(lines: &[&str]) -> bool {
     })
 }
 
-pub(crate) fn is_markdown_rule_pub(line: &str) -> bool {
-    is_markdown_rule(line)
-}
-
 fn is_markdown_rule(line: &str) -> bool {
     let t = line.trim();
     t.len() >= 3 && t.chars().all(|c| matches!(c, '-' | '*' | '_'))
@@ -373,10 +369,6 @@ pub(crate) fn is_markdown_table_separator(line: &str) -> bool {
 pub(crate) fn is_markdown_table_row(line: &str) -> bool {
     let t = line.trim();
     t.starts_with('|') && t.ends_with('|') && t.contains(" | ")
-}
-
-pub(crate) fn format_table_row_pub(line: &str) -> String {
-    format_table_row(line)
 }
 
 fn format_table_row(line: &str) -> String {
@@ -426,10 +418,6 @@ fn split_trailing_section_title(line: &str) -> Option<&str> {
         }
     }
     None
-}
-
-pub(crate) fn split_key_value_parts_pub(line: &str) -> Option<(&str, char, &str)> {
-    split_key_value_parts(line)
 }
 
 fn split_key_value_parts(line: &str) -> Option<(&str, char, &str)> {
@@ -569,10 +557,6 @@ fn style_tool_result_line(pfx: &str, raw_line: &str) -> String {
     rendered.white().to_string()
 }
 
-pub(crate) fn render_inline_markdown_pub(line: &str) -> String {
-    render_inline_markdown(line)
-}
-
 fn render_inline_markdown(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::new();
@@ -667,10 +651,6 @@ pub(crate) fn sanitize_final_summary_for_tui(text: &str) -> String {
         compact.pop();
     }
     compact.join("\n")
-}
-
-pub(crate) fn strip_ordered_marker_pub(line: &str) -> Option<&str> {
-    strip_ordered_marker(line)
 }
 
 fn strip_ordered_marker(line: &str) -> Option<&str> {
@@ -994,7 +974,7 @@ pub(crate) fn collapsed_task_event_lines(events: &[AgentEvent]) -> Vec<String> {
 
 // ── Collapse / expand ─────────────────────────────────────────────────────────
 
-pub(crate) fn collapsed_lines(app: &goldbot_core::agent::state::AgentState) -> Vec<String> {
+pub(crate) fn collapsed_lines(app: &crate::App) -> Vec<String> {
     let summary = super::events::display_summary(app, app.final_summary.as_deref().unwrap_or(""));
     let mut lines = format_event(&AgentEvent::UserTask {
         text: app.task.clone(),
@@ -1011,7 +991,7 @@ pub(crate) fn collapsed_lines(app: &goldbot_core::agent::state::AgentState) -> V
     lines
 }
 
-pub(crate) fn expanded_lines(app: &goldbot_core::agent::state::AgentState) -> Vec<String> {
+pub(crate) fn expanded_lines(app: &crate::App) -> Vec<String> {
     let summary = super::events::display_summary(app, app.final_summary.as_deref().unwrap_or(""));
     let mut lines = format_event(&AgentEvent::UserTask {
         text: app.task.clone(),

@@ -1,27 +1,58 @@
-//! 终端展示适配器。颜色、按键提示、折叠和菜单都仅在这里处理。
+//! 终端展示适配器。将 `CoreEvent` 映射为终端输出、状态栏、折叠视图与确认菜单。
+
+use std::time::Instant;
 
 use crossterm::style::Stylize;
+use goldbot_core::{
+    ActivityState, AgentEvent, ApprovalKind, ContextUsage, CoreEvent, HistoryItem, NoticeLevel,
+    SessionSnapshot, ToolOutputPart, ToolResult, ToolStatus, TurnStatus,
+};
 
 use super::{
-    format::{collapsed_lines, emit_live_event, sanitize_final_summary_for_tui},
-    screen::Screen,
+    format::{collapsed_lines, emit_live_event, safe_text, sanitize_final_summary_for_tui},
+    screen::{Screen, format_mcp_status_line},
 };
-use goldbot_core::{
-    agent::{events::EventSink, state::AgentState},
-    types::AgentEvent,
-};
+use crate::App;
 
-pub(crate) fn display_summary(app: &AgentState, text: &str) -> String {
+pub(crate) fn display_summary(app: &App, text: &str) -> String {
     let mut summary = sanitize_final_summary_for_tui(text);
-    if app.total_usage.total_tokens > 0 {
+    let usage = &app.snapshot.total_usage;
+    if usage.total_tokens > 0 {
         summary.push_str(&format!(
             "\n\n[Tokens Used: {} (Prompt: {}, Completion: {})]",
-            app.total_usage.total_tokens,
-            app.total_usage.prompt_tokens,
-            app.total_usage.completion_tokens,
+            usage.total_tokens, usage.prompt_tokens, usage.completion_tokens,
         ));
     }
     summary
+}
+
+pub(crate) fn sync_context_usage(snapshot: &SessionSnapshot, screen: &mut Screen) {
+    if let Some(usage) = snapshot.context_usage {
+        apply_context_usage(usage, screen);
+    }
+}
+
+fn apply_context_usage(usage: ContextUsage, screen: &mut Screen) {
+    let label = format!(
+        "{} used / {} left",
+        format_token_count_short(usage.used),
+        format_token_count_short(usage.left)
+    );
+    screen.status_right = if usage.should_compact {
+        label.dark_yellow().to_string()
+    } else {
+        label.grey().to_string()
+    };
+}
+
+pub(crate) fn refresh_llm_status(app: &App, screen: &mut Screen) {
+    let base = if !screen.llm_preview_shown.is_empty() {
+        screen.llm_preview_shown.as_str()
+    } else {
+        app.last_retry_status.as_deref().unwrap_or("Thinking...")
+    };
+    screen.status = format_llm_status_with_elapsed(base, app.task_started_at);
+    screen.refresh_status_only();
 }
 
 impl Screen {
@@ -31,7 +62,7 @@ impl Screen {
     }
 
     /// 限制状态栏的缓存和刷新频率，完整正文仍由运行时处理。
-    fn update_preview(&mut self, delta: &str) -> bool {
+    pub(super) fn update_preview(&mut self, delta: &str) -> bool {
         self.llm_stream_preview.push_str(delta);
         let cut = self.llm_stream_preview.len().saturating_sub(16_384);
         self.llm_stream_preview
@@ -68,153 +99,430 @@ impl Screen {
     }
 }
 
-impl EventSink for Screen {
-    fn on_event(&mut self, state: &AgentState, event: AgentEvent) {
-        match event {
-            AgentEvent::TaskStarted => {
-                if state.messages.len() > 1 {
-                    self.emit(&[String::new()]);
-                }
-                self.clear_preview();
-                self.reset_task_lines();
-                self.confirm_selected = None;
-                self.input_focused = true;
-                self.task_collapsed = false;
-                self.message_queue_labels.clear();
-                self.todo_items.clear();
+pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreEvent) {
+    match event {
+        CoreEvent::TurnStarted { input } => {
+            app.sync_snapshot();
+            if app.snapshot.message_count > 1 {
+                screen.emit(&[String::new()]);
             }
-            AgentEvent::QueueChanged(labels) => self.message_queue_labels = labels,
-            AgentEvent::Stopped => {
-                self.is_running = false;
-                self.status.clear();
-                self.todo_items.clone_from(&state.todo_items);
+            screen.clear_preview();
+            screen.reset_task_lines();
+            screen.confirm_selected = None;
+            screen.question_labels.clear();
+            screen.input_focused = true;
+            screen.task_collapsed = false;
+            screen.todo_items.clear();
+            screen.is_running = true;
+
+            app.task_events.clear();
+            app.turn_assistant_text.clear();
+            app.final_summary = None;
+            app.turn_finished = false;
+            app.last_retry_status = None;
+            app.active_tools.clear();
+            app.task_started_at = Some(Instant::now());
+            app.last_task_elapsed = None;
+
+            let user_text = summarize_user_items(&input);
+            app.task = user_text.clone();
+            if !user_text.is_empty() {
+                emit_live_event(screen, &AgentEvent::UserTask { text: user_text });
             }
-            AgentEvent::Status(status) => {
-                if status.is_empty() {
-                    self.clear_preview();
-                }
-                self.status = status;
-                self.refresh();
-            }
-            AgentEvent::Notice(text) => self.emit(&[text]),
-            AgentEvent::ModeChanged(mode) => self.assist_mode = mode,
-            AgentEvent::Agents(views) => {
-                if views.is_empty() {
-                    self.clear_agents();
-                } else {
-                    self.set_agents(views);
-                }
-                self.refresh();
-            }
-            AgentEvent::Usage {
-                used,
-                left,
-                compact,
-                ..
-            } => {
-                let label = format!(
-                    "{} used / {} left",
-                    format_token_count_short(used),
-                    format_token_count_short(left)
-                );
-                self.status_right = if compact {
-                    label.dark_yellow().to_string()
-                } else {
-                    label.grey().to_string()
-                };
-            }
-            AgentEvent::ModelStarted => self.clear_preview(),
-            AgentEvent::LocalPreview(delta) => {
-                if self.update_preview(&delta) {
-                    self.on_event(state, AgentEvent::ModelProgress(None));
-                }
-            }
-            AgentEvent::ModelProgress(retry) => {
-                let base = if !self.llm_preview_shown.is_empty() {
-                    &self.llm_preview_shown
-                } else {
-                    retry.as_deref().unwrap_or("Thinking...")
-                };
-                self.status = format_llm_status_with_elapsed(
-                    base,
-                    state.task_started_at.or(state.llm_call_started_at),
-                );
-                self.refresh_status_only();
-            }
-            AgentEvent::ShellOutput { text: output, .. } => self.show_shell_preview(
-                state.verification_label().as_deref().unwrap_or("Shell"),
-                &output,
-            ),
-            AgentEvent::PlanText(text) => render_plan(self, &text),
-            AgentEvent::Plan(_) => {
-                self.todo_items.clone_from(&state.todo_items);
-                self.refresh();
-            }
-            AgentEvent::Question(question) => {
-                emit_live_event(
-                    self,
-                    &AgentEvent::Thinking {
-                        text: format!("❓ {}", question.text),
-                    },
-                );
-                if let Some((_, options)) = &state.pending_question {
-                    self.question_labels = super::session::question_labels(options);
-                }
-                self.confirm_selected = Some(0);
-                self.input_focused = false;
-                self.refresh();
-            }
-            AgentEvent::NeedsConfirmation { .. } => {
-                emit_live_event(self, &event);
-                if state.pending_mcp.is_some() {
-                    self.question_labels = vec!["取消".into(), "保存 MCP 配置".into()];
-                }
-                self.confirm_selected = Some(0);
-                self.input_focused = false;
-                self.refresh();
-            }
-            AgentEvent::Final { summary } => {
-                self.todo_items.clear();
-                if !self.message_queue_labels.is_empty() {
-                    emit_live_event(
-                        self,
-                        &AgentEvent::Final {
-                            summary: display_summary(state, &summary),
-                        },
-                    );
-                    self.status = format!(
-                        "Queued follow-up pending ({})",
-                        self.message_queue_labels.len()
-                    )
-                    .grey()
-                    .to_string();
-                } else {
-                    self.task_collapsed = true;
-                    self.collapse_to(&collapsed_lines(state));
-                    self.is_running = false;
-                    self.confirm_selected = None;
-                    self.input_focused = true;
-                    self.status = match state.last_task_elapsed {
-                        Some(d) => {
-                            format!("[Ctrl+d] full details · 总耗时 {}", format_elapsed_short(d))
-                                .grey()
-                                .to_string()
-                        }
-                        None => "[Ctrl+d] full details".grey().to_string(),
-                    };
-                }
-                self.refresh();
-            }
-            AgentEvent::Failed(reason) if state.profile.is_headless() => {
-                self.task_error.get_or_insert(reason);
-            }
-            AgentEvent::Failed(reason) => self.emit(&[reason.dark_yellow().to_string()]),
-            _ => emit_live_event(self, &event),
+            screen.refresh();
         }
+        CoreEvent::TurnFinished { status } => {
+            app.sync_snapshot();
+            app.llm_calling = false;
+            app.last_retry_status = None;
+            app.last_task_elapsed = app.task_started_at.take().map(|t| t.elapsed());
+            app.turn_finished = true;
+            app.pending_approval = None;
+            app.pending_live_question = None;
+            app.pending_confirm_note = false;
+
+            screen.clear_preview();
+            screen.todo_items.clear();
+            screen.is_running = app.is_running();
+
+            match status {
+                TurnStatus::Completed => {
+                    let summary = app.turn_assistant_text.trim().to_string();
+                    app.final_summary = Some(summary.clone());
+                    if !screen.message_queue_labels.is_empty() {
+                        emit_live_event(
+                            screen,
+                            &AgentEvent::Final {
+                                summary: display_summary(app, &summary),
+                            },
+                        );
+                        screen.status = format!(
+                            "Queued follow-up pending ({})",
+                            screen.message_queue_labels.len()
+                        )
+                        .grey()
+                        .to_string();
+                    } else {
+                        screen.task_collapsed = true;
+                        screen.collapse_to(&collapsed_lines(app));
+                        screen.confirm_selected = None;
+                        screen.input_focused = true;
+                        screen.status = match app.last_task_elapsed {
+                            Some(d) => format!(
+                                "[Ctrl+d] full details · 总耗时 {}",
+                                format_elapsed_short(d)
+                            )
+                            .grey()
+                            .to_string(),
+                            None => "[Ctrl+d] full details".grey().to_string(),
+                        };
+                    }
+                }
+                TurnStatus::WaitingForAnswer => {
+                    let summary = app.turn_assistant_text.trim().to_string();
+                    if app.headless {
+                        app.final_summary = Some(summary);
+                    } else if let Some((_, options)) = &app.snapshot.pending_question {
+                        screen.question_labels = super::session::question_labels(options);
+                        screen.confirm_selected = Some(0);
+                        screen.input_focused = false;
+                    }
+                    screen.status.clear();
+                }
+                TurnStatus::Cancelled
+                | TurnStatus::Failed
+                | TurnStatus::LimitReached
+                | TurnStatus::ContextCleared => {
+                    screen.status.clear();
+                    screen.confirm_selected = None;
+                    screen.question_labels.clear();
+                    screen.input_focused = true;
+                    if status == TurnStatus::LimitReached
+                        && let Some(reason) = status.interruption()
+                    {
+                        if app.headless {
+                            screen.task_error.get_or_insert_with(|| reason.to_owned());
+                        } else {
+                            screen.emit(&[reason.dark_yellow().to_string()]);
+                        }
+                    }
+                }
+            }
+            sync_context_usage(&app.snapshot, screen);
+            screen.refresh();
+        }
+        CoreEvent::ModelStarted => {
+            app.llm_calling = true;
+            app.last_retry_status = None;
+            screen.clear_preview();
+            refresh_llm_status(app, screen);
+        }
+        CoreEvent::ModelProgress(retry) => {
+            app.last_retry_status = retry;
+            refresh_llm_status(app, screen);
+        }
+        CoreEvent::Status(status) => {
+            if status.is_empty() {
+                screen.clear_preview();
+            }
+            screen.status = status;
+            screen.refresh();
+        }
+        CoreEvent::ThoughtSummary(delta) | CoreEvent::WorkerProgress(delta) => {
+            if screen.update_preview(&delta) {
+                refresh_llm_status(app, screen);
+            }
+        }
+        CoreEvent::AgentsChanged(views) => {
+            if views.is_empty() {
+                screen.clear_agents();
+            } else {
+                screen.set_agents(views);
+            }
+            screen.refresh();
+        }
+        CoreEvent::ShellOutput { text, .. } => {
+            let label = app
+                .snapshot
+                .verification_label
+                .as_deref()
+                .unwrap_or("Shell");
+            screen.show_shell_preview(label, &text);
+        }
+        CoreEvent::ContextUsage(usage) => {
+            app.snapshot.context_usage = Some(usage);
+            apply_context_usage(usage, screen);
+        }
+        CoreEvent::SettingsChanged(settings) => {
+            app.snapshot.supports_images = settings.backend.supports_images();
+            app.snapshot.settings = settings;
+            screen.assist_mode = app.snapshot.settings.mode;
+        }
+        CoreEvent::TitleChanged(title) => {
+            app.snapshot.title = Some(title);
+        }
+        CoreEvent::QueueChanged(labels) => {
+            app.snapshot.queued_messages = labels.clone();
+            screen.message_queue_labels = labels;
+            screen.refresh();
+        }
+        CoreEvent::QueuedMessagesReturned(messages) => {
+            for text in messages {
+                screen.emit(&[format!("未发送的补充信息：{text}")]);
+            }
+        }
+        CoreEvent::ApprovalRequested(req) => {
+            let (command, reason, is_create_mcp) = match &req.kind {
+                ApprovalKind::ShellCommand(cmd) => {
+                    (cmd.clone(), "需要确认后执行的 Shell 命令".into(), false)
+                }
+                ApprovalKind::VerificationCommand(cmd) => {
+                    (cmd.clone(), "需要确认后执行的验证命令".into(), false)
+                }
+                ApprovalKind::CreateMcp { summary } => (
+                    summary.clone(),
+                    "保存或覆盖 MCP 配置，重启时将运行此命令".into(),
+                    true,
+                ),
+                ApprovalKind::WriteFile(path) => (
+                    goldbot_core::paths::display_path(path)
+                        .display()
+                        .to_string(),
+                    "写入文件".into(),
+                    false,
+                ),
+                ApprovalKind::UpdateFile(path) => (
+                    goldbot_core::paths::display_path(path)
+                        .display()
+                        .to_string(),
+                    "修改文件".into(),
+                    false,
+                ),
+                ApprovalKind::McpTool { name, arguments } => {
+                    (format!("{name} {arguments}"), "调用 MCP 工具".into(), false)
+                }
+                ApprovalKind::WebSearch(query) => (query.clone(), "联网搜索".into(), false),
+                ApprovalKind::SaveMemory(note) => (note.clone(), "保存项目记忆".into(), false),
+            };
+            let ev = AgentEvent::NeedsConfirmation { command, reason };
+            emit_live_event(screen, &ev);
+            app.task_events.push(ev);
+            if is_create_mcp {
+                screen.question_labels = vec!["取消".into(), "保存 MCP 配置".into()];
+            } else {
+                screen.question_labels.clear();
+            }
+            app.pending_approval = Some(req);
+            screen.confirm_selected = Some(0);
+            screen.input_focused = false;
+            screen.refresh();
+        }
+        CoreEvent::ApprovalCancelled { id } => {
+            if app.pending_approval.as_ref().is_some_and(|r| r.id == id) {
+                app.pending_approval = None;
+                app.pending_confirm_note = false;
+                screen.confirm_selected = None;
+                screen.question_labels.clear();
+                screen.input_focused = true;
+                screen.status.clear();
+                screen.refresh();
+            }
+        }
+        CoreEvent::QuestionRequested(req) => {
+            let ev = AgentEvent::Thinking {
+                text: format!("❓ {}", req.question.text),
+            };
+            emit_live_event(screen, &ev);
+            app.task_events.push(ev);
+            let mut options = req.question.options.clone();
+            if req.question.allow_custom && !options.iter().any(|o| o == "<user_input>") {
+                options.push("<user_input>".into());
+            }
+            screen.question_labels = super::session::question_labels(&options);
+            app.pending_live_question = Some(req);
+            screen.confirm_selected = Some(0);
+            screen.input_focused = false;
+            screen.refresh();
+        }
+        CoreEvent::QuestionCancelled { id } => {
+            if app
+                .pending_live_question
+                .as_ref()
+                .is_some_and(|r| r.id == id)
+            {
+                app.pending_live_question = None;
+                screen.confirm_selected = None;
+                screen.question_labels.clear();
+                screen.input_focused = true;
+                screen.refresh();
+            }
+        }
+        CoreEvent::McpConsentRequested(req) => {
+            let names = req.servers.join(", ");
+            app.pending_mcp_consent = Some(req);
+            screen.emit(&[format!(
+                "  {}",
+                format!(
+                    "已跳过未信任的项目 MCP 配置（{names}）。输入 /mcp trust 可信任并立即加载（无需开启 Yolo）。"
+                )
+                .dark_yellow()
+            )]);
+        }
+        CoreEvent::McpStatusChanged(status) => {
+            app.snapshot.mcp_status = status.clone();
+            if !app.mcp_status_announced && (!status.ok.is_empty() || !status.failed.is_empty()) {
+                app.mcp_status_announced = true;
+                if let Some(line) = format_mcp_status_line(&status.ok, &status.failed) {
+                    screen.emit(&[line]);
+                }
+            }
+        }
+        CoreEvent::Notice { level, message, .. } => {
+            let line = match level {
+                NoticeLevel::Info => message,
+                NoticeLevel::Warning | NoticeLevel::Error => {
+                    format!("  {}", message.dark_yellow())
+                }
+            };
+            screen.emit(&[line]);
+        }
+        CoreEvent::Failed(reason) => {
+            if app.headless {
+                screen.task_error.get_or_insert(reason);
+            } else {
+                screen.emit(&[reason.dark_yellow().to_string()]);
+            }
+        }
+        CoreEvent::HistoryAppended(item) => handle_history_item(app, screen, item),
     }
 }
 
-fn format_llm_status_with_elapsed(base: &str, started_at: Option<std::time::Instant>) -> String {
+fn handle_history_item(app: &mut App, screen: &mut Screen, item: HistoryItem) {
+    match item {
+        HistoryItem::AssistantText { text } => {
+            app.turn_assistant_text.push_str(&text);
+            if screen.update_preview(&text) {
+                refresh_llm_status(app, screen);
+            }
+        }
+        HistoryItem::UserText { text } => {
+            // 轮内插话产生的追加用户消息展示到屏幕。
+            if !text.is_empty() && text != app.task {
+                let ev = AgentEvent::UserTask { text };
+                emit_live_event(screen, &ev);
+                app.task_events.push(ev);
+            }
+        }
+        HistoryItem::ToolCall(call) => {
+            if app.active_tools.contains_key(&call.id) {
+                return;
+            }
+            let label = safe_text(&call.title);
+            let name = call.name.unwrap_or_default();
+            app.active_tools.insert(call.id, label.clone());
+            let ev = AgentEvent::ToolCall {
+                name,
+                label,
+                command: String::new(),
+                multiline: false,
+            };
+            emit_live_event(screen, &ev);
+            app.task_events.push(ev);
+        }
+        HistoryItem::ToolUpdate(update) => {
+            if matches!(
+                update.status,
+                Some(ToolStatus::Pending | ToolStatus::InProgress)
+            ) {
+                return;
+            }
+            let output = update
+                .outputs
+                .iter()
+                .filter_map(|part| match part {
+                    ToolOutputPart::Text(text) => Some(text.as_str()),
+                    ToolOutputPart::Diff(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let failed = update.status == Some(ToolStatus::Failed);
+            if output.is_empty() && !failed {
+                return;
+            }
+            let exit_code = update.exit_code.unwrap_or(if failed { -1 } else { 0 });
+            let ev = AgentEvent::ToolResult(ToolResult {
+                exit_code,
+                output: safe_text(&output),
+                timing: update.timing,
+            });
+            emit_live_event(screen, &ev);
+            app.task_events.push(ev);
+        }
+        HistoryItem::Plan { items } => {
+            screen.todo_items = items;
+            screen.refresh();
+        }
+        HistoryItem::Compaction { state, dropped, .. } => match state {
+            ActivityState::Running => {
+                screen.status = "🧠 compacting context...".into();
+                screen.refresh();
+            }
+            ActivityState::Completed => {
+                let ev = AgentEvent::PhaseSummary {
+                    text: format!("上下文已压缩，合并了 {dropped} 条消息"),
+                };
+                emit_live_event(screen, &ev);
+                screen.status = "🧠 context compacted".into();
+                screen.refresh();
+            }
+            ActivityState::Failed => {
+                screen.emit(&["  上下文压缩失败".dark_yellow().to_string()]);
+                screen.status.clear();
+                screen.refresh();
+            }
+            ActivityState::Cancelled => {
+                screen.emit(&["  上下文压缩已取消".grey().to_string()]);
+                screen.status.clear();
+                screen.refresh();
+            }
+        },
+        HistoryItem::Worker { title, state, .. } => {
+            let status = match state {
+                ActivityState::Running => return,
+                ActivityState::Completed => "已完成",
+                ActivityState::Failed => "失败",
+                ActivityState::Cancelled => "已取消",
+            };
+            let ev = AgentEvent::PhaseSummary {
+                text: format!("子任务 {} {status}", safe_text(&title)),
+            };
+            emit_live_event(screen, &ev);
+            app.task_events.push(ev);
+        }
+        HistoryItem::UserImage { .. }
+        | HistoryItem::UserResource { .. }
+        | HistoryItem::UserEmbeddedResource { .. }
+        | HistoryItem::WorkerDetail { .. } => {}
+    }
+}
+
+fn summarize_user_items(items: &[HistoryItem]) -> String {
+    let mut parts = Vec::new();
+    for item in items {
+        match item {
+            HistoryItem::UserText { text } => parts.push(text.clone()),
+            HistoryItem::UserImage { .. } => parts.push(goldbot_core::IMAGE_LABEL.to_owned()),
+            HistoryItem::UserResource { name, .. } => parts.push(format!("@{name}")),
+            HistoryItem::UserEmbeddedResource { resource } => {
+                parts.push(resource.text().to_owned())
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n")
+}
+
+fn format_llm_status_with_elapsed(base: &str, started_at: Option<Instant>) -> String {
     let Some(started_at) = started_at else {
         return base.to_string();
     };
@@ -251,185 +559,98 @@ fn format_token_count_short(tokens: u32) -> String {
     tokens.to_string()
 }
 
-fn render_plan(screen: &mut Screen, content: &str) {
-    use crate::ui::format::{
-        is_markdown_rule_pub, render_inline_markdown_pub, split_key_value_parts_pub,
-        strip_ordered_marker_pub,
-    };
-    let mut lines = vec![String::new()];
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        // 识别一到六级标题。
-        let heading_level = {
-            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-            if hashes > 0 && hashes <= 6 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-                Some((hashes, trimmed[hashes + 1..].trim()))
-            } else {
-                None
-            }
-        };
-        let styled = if let Some((level, rest)) = heading_level {
-            let text = render_inline_markdown_pub(rest);
-            match level {
-                1 => format!("  {}", text.bold().green()),
-                2 => format!("  {}", text.bold().yellow()),
-                _ => format!("  {}", text.bold().dark_yellow()),
-            }
-        } else if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            // 复选框
-            if let Some(rest) = item.strip_prefix("[ ] ") {
-                format!(
-                    "    {} {}",
-                    "\u{2610}".grey(),
-                    render_inline_markdown_pub(rest)
-                )
-            } else if let Some(rest) = item
-                .strip_prefix("[x] ")
-                .or_else(|| item.strip_prefix("[X] "))
-            {
-                format!(
-                    "    {} {}",
-                    "\u{2611}".green(),
-                    render_inline_markdown_pub(rest)
-                )
-            } else if let Some((key, sep, value)) = split_key_value_parts_pub(item) {
-                let key = render_inline_markdown_pub(key);
-                let value = render_inline_markdown_pub(value);
-                format!(
-                    "    {} {}{} {}",
-                    "\u{2022}".grey(),
-                    key.bold().yellow(),
-                    sep,
-                    value
-                )
-            } else {
-                format!(
-                    "    {} {}",
-                    "\u{2022}".grey(),
-                    render_inline_markdown_pub(item)
-                )
-            }
-        } else if let Some(rest) = strip_ordered_marker_pub(trimmed) {
-            format!("  {}", render_inline_markdown_pub(rest))
-                .white()
-                .to_string()
-        } else if is_markdown_rule_pub(trimmed)
-            || crate::ui::format::is_markdown_table_separator(trimmed)
-        {
-            "    \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}".grey().to_string()
-        } else if crate::ui::format::is_markdown_table_row(trimmed) {
-            crate::ui::format::format_table_row_pub(trimmed)
-        } else if trimmed.is_empty() {
-            String::new()
-        } else {
-            format!("  {}", render_inline_markdown_pub(trimmed))
-        };
-        lines.push(styled);
-    }
-    lines.push(String::new());
-    screen.emit(&lines);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goldbot_core::agent::provider::{Message, ToolCall};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use goldbot_core::{ApprovalId, ApprovalRequest, ToolCallRecord, ToolOrigin};
+    use uuid::Uuid;
 
-    use crate::App;
-
-    #[test]
-    fn cancelling_mcp_setup_replies_to_the_call_without_saving_arguments() {
-        use crossterm::event::{KeyCode, KeyModifiers};
-
-        let mut app = crate::App::new();
-        let mut screen = crate::ui::screen::Screen::new_headless().unwrap();
-        app.core
-            .change_mode(&mut screen, goldbot_core::types::AssistMode::Yolo);
-        app.core.running = true;
-        app.core.set_explicit_yes(false);
-        let mut response = Message::assistant("");
-        response.tool_calls.push(ToolCall::new(
-            "setup",
-            "create_mcp",
-            r#"{"name":"fixture","command":["fixture-only"],"env":{"TOKEN":"private-setup"}}"#,
-        ));
-        goldbot_core::agent::executor::process_llm_result(
-            &mut app.core,
-            &mut screen,
-            Ok((response, Default::default())),
-        );
-        assert!(app.pending_mcp.is_some());
+    #[tokio::test]
+    async fn cancelling_mcp_setup_approval_clears_menu_and_pending_request() {
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        let req = ApprovalRequest {
+            id: ApprovalId(Uuid::new_v4()),
+            kind: ApprovalKind::CreateMcp {
+                summary: "服务 fixture\n启动命令 [\"fixture-only\"]\n环境变量名 [\"TOKEN\"]".into(),
+            },
+            tool_call: ToolCallRecord {
+                id: "setup".into(),
+                name: Some("create_mcp".into()),
+                title: "CreateMCP".into(),
+                status: ToolStatus::Pending,
+                category: None,
+                origin: ToolOrigin::Builtin,
+                input: None,
+                locations: Vec::new(),
+                outputs: Vec::new(),
+            },
+            worker_id: None,
+        };
+        handle_core_event(&mut app, &mut screen, CoreEvent::ApprovalRequested(req));
+        assert!(app.is_create_mcp_approval());
         assert_eq!(screen.confirm_selected, Some(0));
-        crate::ui::input::handle_key(&mut app, &mut screen, KeyCode::Esc, KeyModifiers::NONE);
-        assert!(app.pending_mcp.is_none() && app.needs_agent_executor);
+        assert_eq!(screen.question_labels, ["取消", "保存 MCP 配置"]);
+        crate::ui::input::handle_key(&mut app, &mut screen, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert!(app.pending_approval.is_none());
         assert!(screen.confirm_selected.is_none());
-        let reply = app.messages.last().unwrap();
-        assert_eq!(reply.tool_call_id.as_deref(), Some("setup"));
-        assert!(reply.content.contains("未获授权"));
-        assert!(
-            !serde_json::to_string(&app.messages)
-                .unwrap()
-                .contains("private-setup")
-        );
+        assert!(screen.question_labels.is_empty());
     }
 
-    #[test]
-    fn invalid_replies_stop_the_spinner_and_keep_unfinished_todos_pending() {
-        use goldbot_core::types::{TodoItem, TodoStatus};
+    #[tokio::test]
+    async fn retry_progress_and_failed_turn_update_status_and_clear_running() {
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::TurnStarted {
+                input: vec![HistoryItem::UserText {
+                    text: "检查".into(),
+                }],
+            },
+        );
+        handle_core_event(&mut app, &mut screen, CoreEvent::ModelStarted);
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::ModelProgress(Some("缺少工具参数 command，正在重试 1/3".into())),
+        );
+        assert!(screen.status.contains("缺少工具参数 command"));
+        assert!(screen.status.contains("正在重试 1/3"));
 
-        let mut app = App::new();
-        let mut screen = crate::ui::screen::Screen::new_headless().unwrap();
-        app.core.running = true;
-        screen.is_running = true;
-        app.core.task_started_at = Some(std::time::Instant::now());
-        app.core.todo_items = vec![
-            TodoItem {
-                label: "读取".into(),
-                status: TodoStatus::Done,
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::TurnFinished {
+                status: TurnStatus::Failed,
             },
-            TodoItem {
-                label: "验证".into(),
-                status: TodoStatus::Running,
-            },
-        ];
-        for attempt in 1..=goldbot_core::agent::engine::MAX_INVALID_RESPONSE_RETRIES + 1 {
-            let mut response = Message::assistant("");
-            response.tool_calls.push(ToolCall::new("x", "shell", "{}"));
-            goldbot_core::agent::executor::process_llm_result(
-                &mut app.core,
-                &mut screen,
-                Ok((response, Default::default())),
-            );
-            if attempt <= goldbot_core::agent::engine::MAX_INVALID_RESPONSE_RETRIES {
-                app.core.llm_calling = true;
-                goldbot_core::agent::executor::refresh_llm_status(&mut app.core, &mut screen);
-                assert!(screen.status.contains("缺少工具参数 command"));
-                assert!(screen.status.contains(&format!("正在重试 {attempt}/")));
-                app.core.llm_calling = false;
-            }
-        }
-        assert!(!app.running && !screen.is_running && !app.needs_agent_executor);
+        );
+        assert!(!app.llm_calling && !screen.is_running);
         assert!(screen.status.is_empty() && app.task_started_at.is_none());
-        assert_eq!(screen.todo_items[0].status, TodoStatus::Done);
-        assert_eq!(screen.todo_items[1].status, TodoStatus::Pending);
-        assert_eq!(app.todo_items[1].status, TodoStatus::Pending);
         assert!(!app.quit);
     }
 
-    #[test]
-    fn preview_is_bounded_reset_for_each_call_and_kept_out_of_history() {
-        let app = App::new();
+    #[tokio::test]
+    async fn preview_is_bounded_reset_for_each_call_and_kept_out_of_history() {
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
-        screen.on_event(&app, AgentEvent::LocalPreview("甲".repeat(6001)));
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::ThoughtSummary("甲".repeat(6001)),
+        );
         assert!(screen.llm_stream_preview.len() <= 16384);
         assert_eq!(screen.llm_preview_shown.chars().count(), 240);
-        screen.on_event(&app, AgentEvent::ModelStarted);
-        screen.on_event(&app, AgentEvent::LocalPreview("新回复".into()));
+        handle_core_event(&mut app, &mut screen, CoreEvent::ModelStarted);
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::ThoughtSummary("新回复".into()),
+        );
         assert_eq!(screen.llm_preview_shown, "新回复");
-        assert!(app.task_events.is_empty() && app.session.history().unwrap().is_empty());
+        assert!(app.task_events.is_empty() && app.handle.raw_history().await.unwrap().is_empty());
     }
 
     #[test]
@@ -437,5 +658,69 @@ mod tests {
         assert_eq!(format_token_count_short(980), "980");
         assert_eq!(format_token_count_short(1_250), "1.2k");
         assert_eq!(format_token_count_short(24_000), "24k");
+    }
+
+    #[tokio::test]
+    async fn core_event_turn_stream_populates_task_events_and_collapses_on_finish() {
+        use goldbot_core::ToolUpdateRecord;
+
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::TurnStarted {
+                input: vec![HistoryItem::UserText {
+                    text: "分析构建".into(),
+                }],
+            },
+        );
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::HistoryAppended(HistoryItem::ToolCall(ToolCallRecord {
+                id: "t1".into(),
+                name: Some("read".into()),
+                title: "Read(Cargo.toml)".into(),
+                status: ToolStatus::InProgress,
+                category: None,
+                origin: ToolOrigin::Builtin,
+                input: None,
+                locations: Vec::new(),
+                outputs: Vec::new(),
+            })),
+        );
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::HistoryAppended(HistoryItem::ToolUpdate(ToolUpdateRecord {
+                id: "t1".into(),
+                status: Some(ToolStatus::Completed),
+                outputs: vec![ToolOutputPart::Text("ok".into())],
+                exit_code: Some(0),
+                timing: None,
+                raw_output: None,
+            })),
+        );
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::HistoryAppended(HistoryItem::AssistantText {
+                text: "分析完成".into(),
+            }),
+        );
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::TurnFinished {
+                status: TurnStatus::Completed,
+            },
+        );
+
+        assert_eq!(app.task, "分析构建");
+        assert_eq!(app.task_events.len(), 2);
+        assert_eq!(app.final_summary.as_deref(), Some("分析完成"));
+        assert!(screen.task_collapsed);
+        assert!(screen.status.contains("[Ctrl+d] full details"));
     }
 }

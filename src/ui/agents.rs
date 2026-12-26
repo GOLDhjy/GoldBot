@@ -5,7 +5,7 @@ use crossterm::style::Stylize;
 use unicode_width::UnicodeWidthChar;
 
 use crate::ui::screen::{rendered_text_width as width, strip_ansi};
-use goldbot_core::agent::sub_agent::AgentView;
+use goldbot_core::AgentView;
 
 const SUMMARY_ROWS: usize = 3;
 const HISTORY_ROWS: usize = 5;
@@ -250,9 +250,9 @@ mod tests {
         assert!(!panel.handle_key(KeyCode::Down, KeyModifiers::NONE));
     }
 
-    #[test]
-    fn keyboard_keeps_selection_across_updates_and_respects_editing() {
-        let mut app = App::new();
+    #[tokio::test]
+    async fn keyboard_keeps_selection_across_updates_and_respects_editing() {
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
         screen.set_agents(vec![running(1), running(2)]);
         handle_key(
@@ -260,19 +260,20 @@ mod tests {
             &mut screen,
             KeyCode::Char('g'),
             KeyModifiers::CONTROL,
-        );
-        handle_key(&mut app, &mut screen, KeyCode::Down, KeyModifiers::NONE);
+        )
+        .await;
+        handle_key(&mut app, &mut screen, KeyCode::Down, KeyModifiers::NONE).await;
         screen.set_agents(vec![running(2), running(1)]);
         let latest = text(&mut screen.agents);
         assert!(latest.contains("审查模块 2") && latest.contains("操作 11"));
-        handle_key(&mut app, &mut screen, KeyCode::PageUp, KeyModifiers::NONE);
+        handle_key(&mut app, &mut screen, KeyCode::PageUp, KeyModifiers::NONE).await;
         let earlier = text(&mut screen.agents);
         assert!(earlier.contains("操作 6") && !earlier.contains("操作 11"));
-        handle_key(&mut app, &mut screen, KeyCode::PageDown, KeyModifiers::NONE);
+        handle_key(&mut app, &mut screen, KeyCode::PageDown, KeyModifiers::NONE).await;
         assert!(text(&mut screen.agents).contains("操作 11"));
         screen.input = "a\nb".into();
         screen.input_cursor = 3;
-        handle_key(&mut app, &mut screen, KeyCode::Up, KeyModifiers::NONE);
+        handle_key(&mut app, &mut screen, KeyCode::Up, KeyModifiers::NONE).await;
         assert_eq!(screen.input_cursor, 1);
         assert!(text(&mut screen.agents).contains("审查模块 2"));
         screen.clear_agents();

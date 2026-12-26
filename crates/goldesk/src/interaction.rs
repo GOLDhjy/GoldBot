@@ -17,6 +17,7 @@ fn describe(kind: &ApprovalKind) -> String {
         }
         ApprovalKind::ShellCommand(cmd) | ApprovalKind::VerificationCommand(cmd) => cmd.clone(),
         ApprovalKind::McpTool { name, arguments } => format!("{name}\n{arguments}"),
+        ApprovalKind::CreateMcp { summary } => summary.clone(),
         ApprovalKind::WebSearch(query) | ApprovalKind::SaveMemory(query) => query.clone(),
     }
 }
@@ -115,8 +116,10 @@ impl Goldesk {
                     control(("decision", idx), p).child(title)
                 };
                 actions = actions.child(
-                    el.on_click(cx.listener(move |this, _, _, cx| this.approve(id, choice, cx)))
-                        .test_support(),
+                    el.on_click(
+                        cx.listener(move |this, _, _, cx| this.approve(id, choice.clone(), cx)),
+                    )
+                    .test_support(),
                 );
             }
             return Some(

@@ -49,7 +49,7 @@ fn session_error(id: &schema::SessionId, error: SessionError) -> Error {
     }
 }
 
-pub(crate) async fn run(http: reqwest::Client) -> anyhow::Result<()> {
-    agent::serve(http).await?;
+pub(crate) async fn run() -> anyhow::Result<()> {
+    agent::serve().await?;
     Ok(())
 }

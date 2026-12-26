@@ -8,17 +8,13 @@ use crossterm::style::Stylize;
 
 use super::handle_paste;
 use goldbot_core::{
-    agent::{
-        executor::run_blocking_compat,
-        provider::{IMAGE_LABEL, ImageInput, ImageLimits},
-    },
-    session::{Result, SessionError::Invalid},
+    IMAGE_LABEL, ImageInput, ImageLimits, SessionError::Invalid, SessionResult as Result,
 };
 
 use crate::{App, ui::screen::Screen};
 
 pub(super) fn paste(app: &mut App, screen: &mut Screen, image_only: bool) {
-    let result = run_blocking_compat(|| {
+    let mut run = || {
         let mut clipboard = Clipboard::new().map_err(|_| Invalid("无法访问系统剪贴板"))?;
         // 网页复制可能同时提供文字和图片。Ctrl+V 保留文字优先的行为，F4 明确取图。
         if !image_only
@@ -31,7 +27,15 @@ pub(super) fn paste(app: &mut App, screen: &mut Screen, image_only: bool) {
         check_image_mode(app, screen)?;
         let image = read_image(&mut clipboard)?;
         attach_image(screen, image)
-    });
+    };
+    let result = if matches!(
+        tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+    ) {
+        tokio::task::block_in_place(run)
+    } else {
+        run()
+    };
     if let Err(error) = result {
         screen.emit(&[format!("  {}", format!("无法粘贴，{error}").dark_yellow())]);
     }
@@ -65,7 +69,7 @@ fn read_image(clipboard: &mut Clipboard) -> Result<ImageInput> {
 }
 
 fn check_image_mode(app: &App, screen: &Screen) -> Result<()> {
-    if app.running || app.interjection_mode || app.profile.is_headless() {
+    if app.is_running() || app.interjection_mode || app.headless {
         return Err(Invalid("排队和插话只接收文字，请在空闲输入框中粘贴截图"));
     }
     if screen.confirm_selected.is_some()
@@ -77,7 +81,7 @@ fn check_image_mode(app: &App, screen: &Screen) -> Result<()> {
     {
         return Err(Invalid("请先返回对话输入框，再按 F4 粘贴图片"));
     }
-    if !app.backend.supports_images() {
+    if !app.snapshot.supports_images {
         return Err(Invalid(
             "当前模型不支持图片，请使用 /model 切换到支持图片的模型",
         ));
@@ -105,22 +109,24 @@ pub(super) fn attach_image(screen: &mut Screen, image: ImageInput) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goldbot_core::agent::provider::LlmBackend;
+    use goldbot_core::LlmBackend;
 
-    #[test]
-    fn only_idle_conversation_input_accepts_images() {
-        let mut app = App::new();
+    #[tokio::test]
+    async fn only_idle_conversation_input_accepts_images() {
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
         for model in ["deepseek-v4-pro", "deepseek-flash"] {
-            app.core.backend = LlmBackend::from_label("DeepSeek", model).unwrap();
+            let backend = LlmBackend::from_label("DeepSeek", model).unwrap();
+            app.snapshot.supports_images = backend.supports_images();
+            app.snapshot.settings.backend = backend;
             assert_eq!(
                 check_image_mode(&app, &screen).is_ok(),
-                app.backend.supports_images()
+                app.snapshot.supports_images
             );
         }
-        app.core.running = true;
+        app.snapshot.running = true;
         assert!(check_image_mode(&app, &screen).is_err());
-        app.core.running = false;
+        app.snapshot.running = false;
         app.interjection_mode = true;
         assert!(check_image_mode(&app, &screen).is_err());
         app.interjection_mode = false;

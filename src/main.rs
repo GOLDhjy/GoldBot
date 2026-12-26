@@ -3,35 +3,40 @@ mod cli;
 mod ui;
 mod update;
 
-use goldbot_core::{agent, session, tools, types};
-
 use std::{
+    collections::HashMap,
     io::{self, IsTerminal},
-    time::Duration,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
-use agent::{
-    executor::{refresh_llm_status, sync_context_budget},
-    profile::HostProfile,
-    provider::build_http_client,
-    react::find_nearest_agents_md,
-    runtime::AgentRuntime,
-    state::AgentState,
-};
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste},
     execute,
     style::Print,
     terminal::{disable_raw_mode, enable_raw_mode},
 };
-use session::{Session, SessionManager};
-use types::{AssistMode, SessionSettings};
+use goldbot_core::{
+    AgentEvent, ApprovalKind, ApprovalRequest, AssistMode, CoreConfig, CoreEngine, EventReceiver,
+    McpConsentRequest, OpenSessionRequest, OpenedSession, PageRequest, QuestionRequest,
+    SessionError, SessionFilter, SessionHandle, SessionResult, SessionSnapshot, workspace,
+};
+use tokio::sync::oneshot;
+
 use ui::input::handle_terminal_events;
-use ui::screen::{Screen, format_mcp_status_line, format_skills_status_line};
+use ui::screen::{Screen, format_skills_status_line};
+
+type CompactResult = SessionResult<Option<(String, usize)>>;
 
 // ── App ───────────────────────────────────────────────────────────────────────
 pub(crate) struct App {
-    pub core: AgentState,
+    pub engine: CoreEngine,
+    pub handle: SessionHandle,
+    pub events: EventReceiver,
+    pub snapshot: SessionSnapshot,
+    pub headless: bool,
+    pub explicit_yes: bool,
     pub quit: bool,
     pub interjection_mode: bool,
     pub pending_confirm_note: bool,
@@ -50,14 +55,31 @@ pub(crate) struct App {
     pub cmd_picker: CmdPickerState,
 
     pub model_picker: ModelPickerState,
-    /// 刷新目录属于本机操作，关闭选择器后仍须回收后台任务。
-    pub model_refresh: tokio::task::JoinSet<(String, anyhow::Result<usize>)>,
+    /// 通过 CoreEngine 发起的单飞后台模型目录刷新任务。
+    pub model_refresh: Option<oneshot::Receiver<(String, anyhow::Result<usize>)>>,
+    /// 后台可取消的手动上下文压缩任务（按 Esc 调用 `handle.cancel_turn()` 中断）。
+    pub pending_compact: Option<oneshot::Receiver<CompactResult>>,
+
+    pub pending_approval: Option<ApprovalRequest>,
+    pub pending_live_question: Option<QuestionRequest>,
+    pub pending_mcp_consent: Option<McpConsentRequest>,
 
     /// Session IDs shown in the /Session picker (None = picker not active).
     pub pending_session_list: Option<Vec<String>>,
     pub pending_session_delete: bool,
-    /// 项目仓库内尚未信任的 MCP 配置集合，用户可执行 `/mcp trust` 单独授权。
-    pub pending_project_mcp: Option<tools::mcp::ProjectMcpBundle>,
+    pub mcp_status_announced: bool,
+
+    // 用于终端渲染、耗时展示与 Ctrl+D 折叠的轮次本地视图状态
+    pub task: String,
+    pub task_events: Vec<AgentEvent>,
+    pub turn_assistant_text: String,
+    pub final_summary: Option<String>,
+    pub turn_finished: bool,
+    pub llm_calling: bool,
+    pub task_started_at: Option<Instant>,
+    pub last_task_elapsed: Option<Duration>,
+    pub last_retry_status: Option<String>,
+    pub active_tools: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,7 +93,7 @@ pub(crate) struct AtFileChunk {
     /// The placeholder token inserted into the input, e.g. `@src/main.rs`.
     pub placeholder: String,
     /// Resolved path to the file (relative to workspace).
-    pub path: std::path::PathBuf,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -123,77 +145,49 @@ pub(crate) struct AtFilePickerState {
     /// Byte position in `screen.input` immediately after the `@` that opened the picker.
     pub at_pos: usize,
     /// Current file candidates matching `query`.
-    pub candidates: Vec<std::path::PathBuf>,
+    pub candidates: Vec<PathBuf>,
     /// Index of the selected candidate in `candidates`.
     pub sel: usize,
     /// Files attached to the current input via @ selection, waiting to be sent with the message.
     pub chunks: Vec<AtFileChunk>,
 }
 
-fn terminal_workspace() -> anyhow::Result<std::path::PathBuf> {
+fn terminal_workspace() -> anyhow::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
     let root = std::env::var_os("GOLDBOT_WORKSPACE").map_or(cwd.clone(), |path| cwd.join(path));
-    Ok(session::workspace(&root)?)
-}
-
-impl std::ops::Deref for App {
-    type Target = AgentState;
-    fn deref(&self) -> &Self::Target {
-        &self.core
-    }
-}
-
-fn terminal_profile(headless: bool) -> HostProfile {
-    if headless {
-        HostProfile::headless("The -p option accepts only text for new input.")
-    } else {
-        HostProfile::local(
-            "This model accepts images. At an idle terminal prompt, paste a screenshot with Ctrl+V or F4 if the terminal intercepts Ctrl+V. Press Enter after the image marker appears.",
-            "This model cannot accept images. Use /model to select a vision model before pasting a screenshot.",
-        )
-    }
+    Ok(workspace(&root)?)
 }
 
 impl App {
     #[cfg(test)]
-    fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("goldbot-ui-test-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
-        let cwd = session::workspace(&dir).unwrap();
-        let manager = SessionManager::new(dir.join("data"));
-        Self::terminal(cwd, manager, false, false).unwrap()
+        let cwd = workspace(&dir).unwrap();
+        let engine = CoreEngine::with_runtime(
+            CoreConfig::with_data_dir(dir.join("data")),
+            tokio::runtime::Handle::current(),
+        )
+        .unwrap()
+        .without_user_mcp();
+        let req = OpenSessionRequest::terminal(cwd, false, false);
+        let opened = engine.create_session(req).await.unwrap();
+        Self::from_opened(engine, opened, false, false)
     }
 
-    fn terminal(
-        workspace: std::path::PathBuf,
-        manager: SessionManager,
+    pub(crate) fn from_opened(
+        engine: CoreEngine,
+        opened: OpenedSession,
         headless: bool,
-        auto_trust_project_mcp: bool,
-    ) -> session::Result<Self> {
-        let settings = SessionSettings::defaults();
-        let (mut mcp_registry, pending_project_mcp, mcp_warnings) =
-            goldbot_core::tools::mcp::McpRegistry::for_workspace(
-                &workspace,
-                manager.data_dir(),
-                auto_trust_project_mcp,
-            );
-        mcp_registry.inject_builtin_for_backend(settings.backend.backend_label());
-        for warning in mcp_warnings {
-            eprintln!("[mcp] {warning}");
-        }
-        let session = manager.draft(workspace, settings)?;
-        let mut app = Self::for_session(session, terminal_profile(headless), mcp_registry)?;
-        app.pending_project_mcp = pending_project_mcp;
-        Ok(app)
-    }
-
-    fn for_session(
-        session: Session,
-        profile: HostProfile,
-        mcp_registry: tools::mcp::McpRegistry,
-    ) -> session::Result<Self> {
-        Ok(Self {
-            core: AgentState::for_session(session, mcp_registry, profile)?,
+        explicit_yes: bool,
+    ) -> Self {
+        Self {
+            engine,
+            handle: opened.handle,
+            events: opened.events,
+            snapshot: opened.snapshot,
+            headless,
+            explicit_yes,
             quit: false,
             interjection_mode: false,
             pending_confirm_note: false,
@@ -205,23 +199,106 @@ impl App {
             at_file_search: None,
             cmd_picker: CmdPickerState::default(),
             model_picker: ModelPickerState::default(),
-            model_refresh: tokio::task::JoinSet::new(),
+            model_refresh: None,
+            pending_compact: None,
+            pending_approval: None,
+            pending_live_question: None,
+            pending_mcp_consent: None,
             pending_session_list: None,
             pending_session_delete: false,
-            pending_project_mcp: None,
-        })
+            mcp_status_announced: false,
+            task: String::new(),
+            task_events: Vec::new(),
+            turn_assistant_text: String::new(),
+            final_summary: None,
+            turn_finished: false,
+            llm_calling: false,
+            task_started_at: None,
+            last_task_elapsed: None,
+            last_retry_status: None,
+            active_tools: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn open_request(&self) -> OpenSessionRequest {
+        OpenSessionRequest::terminal(self.snapshot.cwd.clone(), self.headless, self.explicit_yes)
+    }
+
+    pub(crate) fn sync_snapshot(&mut self) {
+        self.snapshot = self.handle.snapshot();
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.snapshot.running || self.pending_compact.is_some()
+    }
+
+    pub(crate) fn is_compacting(&self) -> bool {
+        self.snapshot.compacting || self.pending_compact.is_some()
+    }
+
+    pub(crate) fn ensure_idle(&mut self) -> SessionResult<()> {
+        self.sync_snapshot();
+        if self.is_running() {
+            return Err(SessionError::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_interrupt(&self) -> bool {
+        (self.is_compacting() || self.snapshot.running)
+            && self.pending_approval.is_none()
+            && self.pending_live_question.is_none()
+    }
+
+    pub(crate) fn has_pending_question(&self) -> bool {
+        self.pending_live_question.is_some() || self.snapshot.pending_question.is_some()
+    }
+
+    pub(crate) fn is_create_mcp_approval(&self) -> bool {
+        matches!(
+            self.pending_approval.as_ref().map(|r| &r.kind),
+            Some(ApprovalKind::CreateMcp { .. })
+        )
+    }
+
+    pub(crate) fn report_session_error(&self, screen: &mut Screen, error: &SessionError) {
+        let message = format!("会话操作失败，{error}");
+        if self.headless {
+            screen.task_error.get_or_insert(message);
+        } else {
+            screen.emit(&[message]);
+        }
+    }
+
+    pub(crate) fn replace_opened(&mut self, opened: OpenedSession) {
+        self.handle = opened.handle;
+        self.events = opened.events;
+        self.snapshot = opened.snapshot;
+        self.pending_approval = None;
+        self.pending_live_question = None;
+        self.pending_mcp_consent = None;
+        self.pending_compact = None;
+        self.mcp_status_announced = false;
+        self.task.clear();
+        self.task_events.clear();
+        self.turn_assistant_text.clear();
+        self.final_summary = None;
+        self.turn_finished = false;
+        self.llm_calling = false;
+        self.task_started_at = None;
+        self.last_task_elapsed = None;
+        self.last_retry_status = None;
+        self.active_tools.clear();
+    }
+
+    pub(crate) fn drain_events(&mut self, screen: &mut Screen) {
+        while let Ok(event) = self.events.try_recv() {
+            ui::events::handle_core_event(self, screen, event);
+        }
     }
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
-
-fn configured_http_client() -> anyhow::Result<reqwest::Client> {
-    // 在初始化模型及 HTTP 客户端之前读取用户配置。
-    cli::ensure_dot_env();
-    let _ = dotenvy::from_path(goldbot_core::paths::data_dir().join(".env"));
-    agent::provider::load_model_cache(&goldbot_core::paths::data_dir())?;
-    build_http_client()
-}
 
 struct RawModeGuard {
     active: bool,
@@ -254,7 +331,8 @@ impl Drop for RawModeGuard {
 async fn main() -> anyhow::Result<()> {
     // ACP 独占协议管道，不修改控制台、工作目录或解析终端任务参数。
     if cli::is_acp_subcommand() {
-        return acp::run(configured_http_client()?).await;
+        cli::ensure_dot_env();
+        return acp::run().await;
     }
 
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "gui") {
@@ -297,23 +375,41 @@ async fn main() -> anyhow::Result<()> {
 
     if options.list_sessions {
         // 查询不要求模型密钥，也不创建模板、启动 MCP 或切换进程目录。
-        let _ = dotenvy::from_path(goldbot_core::paths::data_dir().join(".env"));
-        ui::session::list(&SessionManager::default(), &terminal_workspace()?);
+        let engine =
+            CoreEngine::with_runtime(CoreConfig::default(), tokio::runtime::Handle::current())?;
+        let cwd = terminal_workspace()?;
+        let page = engine
+            .list_sessions(SessionFilter { cwd: Some(cwd) }, PageRequest::default())
+            .await?;
+        ui::session::print_list(&page.sessions);
         return Ok(());
     }
-    let http_client = configured_http_client()?;
+
+    cli::ensure_dot_env();
+    let engine =
+        CoreEngine::with_runtime(CoreConfig::default(), tokio::runtime::Handle::current())?;
     let startup_task = options
         .prompt
         .or_else(|| std::env::var("GOLDBOT_TASK").ok());
     let headless = startup_task.is_some();
-    let workspace = terminal_workspace()?;
-    let manager = SessionManager::default();
-    std::env::set_current_dir(&workspace)?;
-    let mut app = App::terminal(workspace, manager, headless, options.yes)?;
-    if let Some(id) = &options.session {
-        ui::session::open(&mut app, id)?;
+    let cwd = terminal_workspace()?;
+    std::env::set_current_dir(&cwd)?;
+
+    let mut req = OpenSessionRequest::terminal(cwd, headless, options.yes);
+    if options.yes {
+        req = req.with_settings_override(Arc::new(|settings| {
+            settings.mode = AssistMode::Yolo;
+        }));
     }
-    app.core.set_http_client(http_client.clone());
+    let opened = match &options.session {
+        Some(id) => engine.open_session(id.clone(), req).await?,
+        None => engine.create_session(req).await?,
+    };
+    if options.use_memory {
+        opened.handle.set_use_memory(true).await?;
+    }
+    let mut app = App::from_opened(engine, opened, headless, options.yes);
+    app.sync_snapshot();
 
     let raw_mode = if !headless {
         RawModeGuard::enable()?
@@ -323,16 +419,16 @@ async fn main() -> anyhow::Result<()> {
     let mut screen = if headless {
         Screen::new_headless()?
     } else {
-        Screen::new(&app.session)?
+        Screen::new(&app.snapshot)?
     };
-    screen.assist_mode = app.current_mode();
-    sync_context_budget(&app, &mut screen);
+    screen.assist_mode = app.snapshot.settings.mode;
+    ui::events::sync_context_usage(&app.snapshot, &mut screen);
     if options.session.is_some() && !headless {
-        ui::session::replay(&app, &mut screen)?;
+        ui::session::replay(&app, &mut screen).await?;
     }
 
     // 显示已读入上下文的 AGENTS.md
-    if find_nearest_agents_md(&app.workspace).is_some() {
+    if goldbot_core::has_project_agents_md(&app.snapshot.cwd) {
         screen.emit(&[format!(
             "  {}{}",
             crossterm::style::Stylize::grey("Context  "),
@@ -341,51 +437,28 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Display discovered skills below the banner.
-    let skill_names: Vec<_> = app.skills.iter().map(|skill| skill.name.clone()).collect();
-    if let Some(line) = format_skills_status_line(&skill_names) {
+    if let Some(line) = format_skills_status_line(&app.snapshot.skills) {
         screen.emit(&[line]);
     }
 
-    // Start MCP discovery in background; results arrive via channel in run_loop.
-    if let Some(bundle) = &app.pending_project_mcp {
-        let names = bundle
-            .servers
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        screen.emit(&[format!(
-            "  {}",
-            crossterm::style::Stylize::dark_yellow(format!(
-                "已跳过未信任的项目 MCP 配置（{names}）。输入 /mcp trust 可信任并立即加载（无需开启 Yolo）。"
-            ))
-        )]);
-    }
-    app.core.discover_model_tools();
+    // 先消费启动阶段已入队的告警与待信任项目 MCP 提示。
+    app.drain_events(&mut screen);
 
-    app.core.set_use_memory(options.use_memory);
-    let run_result = run_loop(
-        &mut app,
-        &mut screen,
-        http_client,
-        startup_task,
-        options.yes,
-    )
-    .await;
+    let run_result = run_loop(&mut app, &mut screen, startup_task).await;
 
     drop(raw_mode);
-    app.model_refresh.shutdown().await;
-    // 早退（例如首条输入无效）也必须回收仍在发现工具的 MCP 子进程。
-    app.core.shutdown_model_tools().await;
+    app.engine.shutdown().await;
+    app.sync_snapshot();
+
     // headless 模式：直接把最终答案打印到 stdout
-    if app.profile.is_headless() {
+    if app.headless {
         if let Some(error) = screen.task_error.take() {
             anyhow::bail!(error);
         }
         if let Some(summary) = &app.final_summary {
             println!("{}", ui::events::display_summary(&app, summary));
         }
-        if app.verification_failed {
+        if app.snapshot.verification_failed {
             anyhow::bail!("自动验证未通过");
         }
     }
@@ -395,75 +468,40 @@ async fn main() -> anyhow::Result<()> {
 async fn run_loop(
     app: &mut App,
     screen: &mut Screen,
-    http_client: reqwest::Client,
     initial_task: Option<String>,
-    yolo_mode: bool,
 ) -> anyhow::Result<()> {
-    app.core.set_explicit_yes(yolo_mode);
-    // -y / --yes 直接进入 Yolo 模式，自动执行非 Block 命令。
-    if yolo_mode {
-        app.core.change_settings(screen, |settings| {
-            settings.mode = AssistMode::Yolo;
-            Ok(())
-        })?;
-    }
-    if let Some(task) = initial_task {
-        app.core.submit_text(screen, task)?;
+    if let Some(task) = initial_task
+        && let Err(error) = app.handle.submit_text(task).await
+    {
+        app.report_session_error(screen, &error);
     }
 
-    let mut runtime = AgentRuntime::new();
-    let mut last_spinner_refresh = std::time::Instant::now();
+    let mut last_spinner_refresh = Instant::now();
 
     loop {
-        // 更新模型可用的 MCP 函数并显示服务状态
-        if let Some((status, warnings)) = app.core.poll_model_tools() {
-            for w in &warnings {
-                screen.emit(&[format!(
-                    "  {}",
-                    crossterm::style::Stylize::dark_yellow(w.as_str())
-                )]);
-            }
-            if let Some(line) = format_mcp_status_line(&status.ok, &status.failed) {
-                screen.emit(&[line]);
-            }
-        }
-
-        // 轮询 @ 文件索引后台匹配结果
-        ui::input::poll_at_file_results(app, screen);
-
-        let confirming = app.pending_confirm.is_some();
-        runtime.poll(&mut app.core, screen);
-        if confirming && app.pending_confirm.is_none() {
-            app.pending_confirm_note = false;
-            screen.confirm_selected = None;
-            screen.input_focused = true;
-            screen.status.clear();
-            screen.refresh();
-        }
-        runtime.advance(&mut app.core, screen, &http_client).await;
+        app.drain_events(screen);
+        ui::input::poll_background_tasks(app, screen);
 
         // 同步运行状态，每 400ms 推进一次 spinner 帧，避免频繁刷屏闪烁
-        let busy = app.running || app.compacting;
+        let busy = app.is_running();
         screen.is_running = busy;
         if busy && last_spinner_refresh.elapsed() >= Duration::from_millis(400) {
             screen.spinner_tick = screen.spinner_tick.wrapping_add(1);
             if app.llm_calling {
-                refresh_llm_status(&mut app.core, screen);
+                ui::events::refresh_llm_status(app, screen);
             } else {
                 screen.refresh_status_only();
             }
-            last_spinner_refresh = std::time::Instant::now();
+            last_spinner_refresh = Instant::now();
         }
 
-        if !app.profile.is_headless() || io::stdin().is_terminal() {
+        if !app.headless || io::stdin().is_terminal() {
             handle_terminal_events(app, screen).await?;
         }
 
-        if app.quit
-            || (app.profile.is_headless()
-                && (app.final_summary.is_some() || screen.task_error.is_some()))
-        {
-            runtime.shutdown(&mut app.core, screen).await;
+        if app.quit || (app.headless && (app.turn_finished || screen.task_error.is_some())) {
+            app.engine.shutdown().await;
+            app.drain_events(screen);
             // 退出时删除 debug 日志（仅在开启了 GOLDBOT_DEBUG_LOG 时才有该文件）。
             if !std::env::var("GOLDBOT_DEBUG_LOG")
                 .unwrap_or_default()

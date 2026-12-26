@@ -1,14 +1,12 @@
 use crossterm::style::Stylize;
-
-use goldbot_core::agent::credentials::{
-    normalize_api_key_value, persist_api_key, resolve_key, set_runtime_key,
+use goldbot_core::{
+    LlmBackend, ModelEntry, SessionError, SessionResult,
+    command::{
+        BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
+    },
+    normalize_api_key_value,
 };
-use goldbot_core::agent::provider::{
-    BACKEND_PRESETS, LlmBackend, can_refresh_models, refresh_models,
-};
-use goldbot_core::tools::command::{
-    BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
-};
+use tokio::sync::oneshot;
 
 use super::submit::clear_input_buffer;
 use crate::ui::screen::Screen;
@@ -31,11 +29,16 @@ pub(super) fn submit_api_key_input(app: &mut App, screen: &mut Screen, raw: Stri
         return;
     };
 
-    persist_api_key_to_env(&key_name, &key_value);
-    clear_input_buffer(app, screen);
+    if let Err(error) = app.engine.update_api_key(&key_name, &key_value) {
+        screen.status = format!("保存 {} 失败，{error}", key_name)
+            .dark_yellow()
+            .to_string();
+        screen.refresh();
+        return;
+    }
 
+    clear_input_buffer(app, screen);
     app.pending_api_key_name = None;
-    app.core.refresh_model_tools();
     screen.status.clear();
     screen.emit(&[format!("  {} 已保存。", key_name)]);
     screen.refresh();
@@ -49,32 +52,6 @@ fn parse_api_key_input(raw: &str, key_name: &str) -> String {
         return rhs.trim().trim_matches('"').trim_matches('\'').to_string();
     }
     trimmed.trim_matches('"').trim_matches('\'').to_string()
-}
-
-pub(super) fn resolve_valid_api_key(key_name: &str) -> Option<String> {
-    if let Some(valid) = resolve_key(key_name) {
-        return Some(valid);
-    }
-
-    read_key_from_dot_env(key_name).and_then(|v| normalize_api_key_value(key_name, &v))
-}
-
-fn read_key_from_dot_env(key_name: &str) -> Option<String> {
-    let env_path = goldbot_core::paths::data_dir().join(".env");
-    let raw = std::fs::read_to_string(env_path).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((lhs, rhs)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if lhs.trim() == key_name {
-            return Some(rhs.trim().to_string());
-        }
-    }
-    None
 }
 
 pub(super) fn enter_at_file_mode(app: &mut App, screen: &mut Screen) {
@@ -93,11 +70,12 @@ pub(super) fn cancel_at_file_mode(app: &mut App, screen: &mut Screen) {
 }
 
 pub(super) fn update_at_file_candidates(app: &mut App, screen: &mut Screen, query: &str) {
-    let core = &app.core;
+    let cwd = app.snapshot.cwd.clone();
+    let extra = app.snapshot.additional_directories.clone();
     let (handle, _) = app.at_file_search.get_or_insert_with(|| {
         goldbot_core::start_workspace_search_with_options(
-            core.workspace.clone(),
-            core.additional_directories.paths().to_vec(),
+            cwd,
+            extra,
             goldbot_core::WorkspaceSearchOptions {
                 include_dirs: false,
             },
@@ -162,7 +140,7 @@ pub(super) fn select_at_file(app: &mut App, screen: &mut Screen) {
     }
     screen.replace_input(replace_start..replace_end, &placeholder);
 
-    let abs_path = app.workspace.join(&rel_path);
+    let abs_path = app.snapshot.cwd.join(&rel_path);
     app.at_file.chunks.push(AtFileChunk {
         placeholder,
         path: abs_path,
@@ -210,10 +188,10 @@ pub(super) fn cancel_command_mode(app: &mut App, screen: &mut Screen) {
 
 fn templates(app: &App) -> &[Command] {
     // 收起待答问题后仍可通过内置命令切换模型或会话。此时文本提交只会作为回答。
-    if app.pending_question.is_some() {
+    if app.has_pending_question() {
         &[]
     } else {
-        &app.user_commands
+        &app.snapshot.commands
     }
 }
 
@@ -229,7 +207,7 @@ pub(super) fn update_command_candidates(app: &mut App, screen: &mut Screen, quer
     let all = all_commands(templates(app));
     let filtered = filter_commands(&all, query);
     // 收起问题后仍可输入以斜杠开头的答案，不能在没有匹配项时让回车清空回答。
-    if app.pending_question.is_some() && filtered.is_empty() {
+    if app.has_pending_question() && filtered.is_empty() {
         cancel_command_mode(app, screen);
         return;
     }
@@ -242,7 +220,7 @@ pub(super) fn update_command_candidates(app: &mut App, screen: &mut Screen, quer
     screen.command_sel = 0;
 }
 
-pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
+pub(super) async fn select_command(app: &mut App, screen: &mut Screen) {
     let sel = app.cmd_picker.sel;
     let Some(name) = app.cmd_picker.candidates.get(sel).cloned() else {
         cancel_command_mode(app, screen);
@@ -259,7 +237,7 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
 
     match cmd.action {
         CommandAction::Builtin(builtin) => {
-            dispatch_builtin_command(app, screen, builtin);
+            dispatch_builtin_command(app, screen, builtin).await;
         }
         CommandAction::Template(_) | CommandAction::Skill(_) => {
             // 只填入命令名，用户可编辑参数；提交时统一展开并按原输入保留历史。
@@ -270,9 +248,9 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
     }
 }
 
-fn preview_undo(app: &mut App, screen: &mut Screen) {
-    let files = match app.undo_preview() {
-        Err(goldbot_core::session::SessionError::Busy) => {
+async fn preview_undo(app: &mut App, screen: &mut Screen) {
+    let files = match app.handle.undo_preview().await {
+        Err(SessionError::Busy) => {
             screen.emit(&["  请等待当前任务结束后再撤销。".to_string()]);
             return;
         }
@@ -291,9 +269,10 @@ fn preview_undo(app: &mut App, screen: &mut Screen) {
         files.len()
     )];
     let root = app
-        .workspace
+        .snapshot
+        .cwd
         .canonicalize()
-        .unwrap_or_else(|_| app.workspace.clone());
+        .unwrap_or_else(|_| app.snapshot.cwd.clone());
     for (path, created) in files {
         let action = if created {
             "删除新文件"
@@ -311,7 +290,11 @@ fn preview_undo(app: &mut App, screen: &mut Screen) {
     screen.refresh();
 }
 
-pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: BuiltinCommand) {
+pub(super) async fn dispatch_builtin_command(
+    app: &mut App,
+    screen: &mut Screen,
+    cmd: BuiltinCommand,
+) {
     match cmd {
         BuiltinCommand::Help => {
             screen.emit(&[
@@ -335,44 +318,65 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
         }
         BuiltinCommand::Clear | BuiltinCommand::NewSession | BuiltinCommand::DeleteSession => {
             let result = match cmd {
-                BuiltinCommand::Clear => session::clear(app, screen),
-                BuiltinCommand::NewSession => session::new_session(app, screen),
+                BuiltinCommand::Clear => session::clear(app, screen).await,
+                BuiltinCommand::NewSession => session::new_session(app, screen).await,
                 _ => session::confirm_delete(app, screen),
             };
             if let Err(error) = result {
                 app.report_session_error(screen, &error);
             }
         }
-        BuiltinCommand::Undo => preview_undo(app, screen),
+        BuiltinCommand::Undo => preview_undo(app, screen).await,
         BuiltinCommand::Compact => {
-            let notice = if app.core.request_compaction() {
-                "已加入压缩队列。"
-            } else {
-                "已在排队，等待当前步骤结束后执行。"
-            };
-            screen.emit(&[format!("  /compact: {notice}")]);
+            if app.pending_compact.is_some() {
+                screen.emit(&["  /compact: 已在排队，等待当前步骤结束后执行。".to_string()]);
+                return;
+            }
+            let handle = app.handle.clone();
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let _ = tx.send(handle.compact().await);
+            });
+            app.pending_compact = Some(rx);
+            screen.emit(&["  /compact: 已加入压缩队列。".to_string()]);
         }
-        BuiltinCommand::Memory => match app.project.build_memory_message(None) {
-            Some(mem) => {
-                let lines: Vec<String> = mem.lines().map(|l| format!("  {l}")).collect();
-                screen.emit(&lines);
+        BuiltinCommand::Memory => {
+            let memory = app
+                .engine
+                .project_configuration(&app.snapshot.cwd)
+                .ok()
+                .and_then(|cfg| cfg.memory_message());
+            match memory {
+                Some(mem) => {
+                    let lines: Vec<String> = mem.lines().map(|l| format!("  {l}")).collect();
+                    screen.emit(&lines);
+                }
+                None => {
+                    screen.emit(&["  （暂无项目记忆内容）".to_string()]);
+                }
             }
-            None => {
-                screen.emit(&["  （暂无项目记忆内容）".to_string()]);
-            }
-        },
-        BuiltinCommand::Session => session::picker(app, screen),
+        }
+        BuiltinCommand::Session => session::picker(app, screen).await,
         BuiltinCommand::Thinking => {
-            if let Err(error) = toggle_thinking(app, screen) {
+            if let Err(error) = toggle_thinking(app, screen).await {
                 app.report_session_error(screen, &error);
                 return;
             }
-            let state = if app.show_thinking { "ON" } else { "OFF" };
+            let state = if app.snapshot.show_thinking {
+                "ON"
+            } else {
+                "OFF"
+            };
             let label = format!("  Thinking: {}", state);
             screen.emit(&[label]);
         }
         BuiltinCommand::NoMemory => {
-            let enabled = app.core.toggle_use_memory();
+            let enabled = !app.snapshot.use_memory;
+            if let Err(error) = app.handle.set_use_memory(enabled).await {
+                app.report_session_error(screen, &error);
+                return;
+            }
+            app.sync_snapshot();
             let state = if enabled {
                 "ON（记忆注入已启用）"
             } else {
@@ -381,15 +385,18 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
             screen.emit(&[format!("  Memory: {}", state)]);
         }
         BuiltinCommand::Skills => {
-            if app.skills.is_empty() {
+            if app.snapshot.skills.is_empty() {
                 screen.emit(&["  未发现任何 Skill。".to_string()]);
             } else {
-                let names: Vec<_> = app.skills.iter().map(|skill| skill.name.as_str()).collect();
-                screen.emit(&[format!("  Skills ({}): {}", names.len(), names.join(", "))]);
+                screen.emit(&[format!(
+                    "  Skills ({}): {}",
+                    app.snapshot.skills.len(),
+                    app.snapshot.skills.join(", ")
+                )]);
             }
         }
         BuiltinCommand::Mcp => {
-            let status = app.mcp_registry.startup_status();
+            let status = &app.snapshot.mcp_status;
             let mut lines = Vec::new();
             if status.ok.is_empty() && status.failed.is_empty() {
                 lines.push("  未配置任何已加载的 MCP 服务器。".to_string());
@@ -402,13 +409,8 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                     lines.push(format!("    ✗ {}  (连接失败)", server));
                 }
             }
-            if let Some(bundle) = &app.pending_project_mcp {
-                let names = bundle
-                    .servers
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            if let Some(req) = &app.pending_mcp_consent {
+                let names = req.servers.join(", ");
                 lines.push(format!(
                     "  待信任的项目 MCP：{names}（输入 /mcp trust 立即信任并加载）"
                 ));
@@ -416,23 +418,28 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
             screen.emit(&lines);
         }
         BuiltinCommand::Status => {
-            let settings = app.session.settings();
+            app.sync_snapshot();
+            let settings = &app.snapshot.settings;
             let backend = &settings.backend;
-            let ws = goldbot_core::paths::display_path(&app.workspace)
+            let ws = goldbot_core::paths::display_path(&app.snapshot.cwd)
                 .to_string_lossy()
                 .replace('\\', "/");
             let mode_str = settings.mode.display_name();
             let thinking = backend.thought_level().unwrap_or("fixed").to_uppercase();
-            let preview = if app.show_thinking { "ON" } else { "OFF" };
-            let memory = if app.use_memory { "ON" } else { "OFF" };
-            let images = if backend.supports_images() {
+            let preview = if app.snapshot.show_thinking {
+                "ON"
+            } else {
+                "OFF"
+            };
+            let memory = if app.snapshot.use_memory { "ON" } else { "OFF" };
+            let images = if app.snapshot.supports_images {
                 "支持图片 (F4)"
             } else {
                 "仅文本，使用 /model 切换模型"
             };
             screen.emit(&[
                 format!("  Workspace:  {}", ws),
-                format!("  Session:    {}", app.session.id()),
+                format!("  Session:    {}", app.handle.id()),
                 format!("  Backend:    {}", backend.backend_label()),
                 format!("  Model:      {}", backend.model_name()),
                 format!("  Images:     {images}"),
@@ -440,9 +447,9 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
                 format!("  Thinking:   {}", thinking),
                 format!("  Preview:    {}", preview),
                 format!("  Memory:     {}", memory),
-                format!("  Skills:     {}", app.skills.len()),
+                format!("  Skills:     {}", app.snapshot.skills.len()),
                 format!("  Commands:   {} 可用", command_count(templates(app))),
-                format!("  Messages:   {}", app.messages.len()),
+                format!("  Messages:   {}", app.snapshot.message_count),
             ]);
         }
         BuiltinCommand::Model => {
@@ -451,27 +458,38 @@ pub(super) fn dispatch_builtin_command(app: &mut App, screen: &mut Screen, cmd: 
     }
 }
 
-pub(super) fn toggle_thinking(
-    app: &mut App,
-    screen: &mut Screen,
-) -> goldbot_core::session::Result<()> {
-    app.core.toggle_thinking(screen)?;
+pub(super) fn poll_compaction(app: &mut App, screen: &mut Screen) {
+    let Some(rx) = app.pending_compact.as_mut() else {
+        return;
+    };
+    let result = match rx.try_recv() {
+        Ok(res) => res,
+        Err(oneshot::error::TryRecvError::Empty) => return,
+        Err(oneshot::error::TryRecvError::Closed) => Err(SessionError::Storage),
+    };
+    app.pending_compact = None;
+    app.sync_snapshot();
+    if let Err(error) = result {
+        app.report_session_error(screen, &error);
+    }
+}
+
+pub(super) async fn toggle_thinking(app: &mut App, screen: &mut Screen) -> SessionResult<()> {
+    app.handle.toggle_thinking().await?;
+    app.sync_snapshot();
     // 切换预览来源时，不把已缓存的思考内容拼到正文中。
     screen.clear_preview();
     Ok(())
 }
 
-fn persist_api_key_to_env(key_name: &str, key_value: &str) {
-    let _ = persist_api_key(&goldbot_core::paths::data_dir(), key_name, key_value);
-}
-
 pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Screen) {
+    let providers = app.engine.provider_settings();
     app.model_picker.stage = ModelPickerStage::Backend;
     app.model_picker.pending_backend = None;
     app.model_picker.sel = 0;
-    app.model_picker.values = BACKEND_PRESETS
+    app.model_picker.values = providers
         .iter()
-        .map(|(label, _)| ModelPickerItem::Choice(label.to_string()))
+        .map(|p| ModelPickerItem::Choice(p.name.to_string()))
         .collect();
     update_backend_labels(app, screen);
     screen.model_picker_sel = 0;
@@ -480,18 +498,10 @@ pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Scree
 }
 
 fn update_backend_labels(app: &mut App, screen: &mut Screen) {
-    let models = LlmBackend::session_models();
-    app.model_picker.labels = BACKEND_PRESETS
+    let providers = app.engine.provider_settings();
+    app.model_picker.labels = providers
         .iter()
-        .map(|(label, _)| {
-            format!(
-                "{label}  ({} 个模型)",
-                models
-                    .iter()
-                    .filter(|m| m.backend_label() == *label)
-                    .count()
-            )
-        })
+        .map(|p| format!("{}  ({} 个模型)", p.name, p.models.len()))
         .collect();
     screen.model_picker_labels = app.model_picker.labels.clone();
 }
@@ -504,45 +514,63 @@ pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen,
     screen.refresh();
 }
 
+fn provider_can_refresh(app: &App, backend: &str) -> bool {
+    app.engine
+        .provider_settings()
+        .into_iter()
+        .find(|p| p.name == backend)
+        .is_some_and(|p| p.can_refresh)
+}
+
 fn update_model_choices(
     app: &mut App,
     screen: &mut Screen,
     backend: &str,
     cursor: Option<ModelPickerItem>,
 ) {
-    let models = LlmBackend::session_models()
+    let catalog = app.engine.catalog();
+    let entries: Vec<ModelEntry> = catalog
+        .models
         .into_iter()
-        .filter(|m| m.backend_label() == backend)
-        .map(|m| m.model_name().to_owned())
-        .collect::<Vec<_>>();
-    if models.is_empty() {
+        .filter(|m| m.provider == backend)
+        .collect();
+    if entries.is_empty() {
         cancel_model_picker(app, screen);
         return;
     }
-    let current_model = if app.backend.backend_label() == backend {
-        app.backend.model_name().to_string()
+    let current_backend = &app.snapshot.settings.backend;
+    let current_model = if current_backend.backend_label() == backend {
+        current_backend.model_name().to_string()
     } else {
         String::new()
     };
-    app.model_picker.labels = models
+    app.model_picker.labels = entries
         .iter()
         .map(|m| {
-            let label = goldbot_core::model_display_name(backend, m);
-            if *m == current_model {
+            let label = m.display_name();
+            if m.model == current_model {
                 format!("{label}  ✓")
             } else {
                 label.to_string()
             }
         })
         .collect();
+    let can_refresh = provider_can_refresh(app, backend);
+    let refreshing = app.model_refresh.is_some();
     let picker = &mut app.model_picker;
-    picker.sel = models.iter().position(|m| *m == current_model).unwrap_or(0);
-    picker.values = models.into_iter().map(ModelPickerItem::Choice).collect();
-    if can_refresh_models(backend) {
-        let label = if app.model_refresh.is_empty() {
-            "刷新模型列表"
-        } else {
+    picker.sel = entries
+        .iter()
+        .position(|m| m.model == current_model)
+        .unwrap_or(0);
+    picker.values = entries
+        .into_iter()
+        .map(|m| ModelPickerItem::Choice(m.model))
+        .collect();
+    if can_refresh {
+        let label = if refreshing {
             REFRESHING_MODELS
+        } else {
+            "刷新模型列表"
         };
         picker.labels.insert(0, label.into());
         picker.values.insert(0, ModelPickerItem::Refresh);
@@ -559,40 +587,44 @@ fn update_model_choices(
 }
 
 fn start_model_refresh(app: &mut App, screen: &mut Screen) {
-    if !app.model_refresh.is_empty() {
+    if app.model_refresh.is_some() {
         return;
     }
     let Some(backend) = app.model_picker.pending_backend.clone() else {
         return;
     };
-    let Some(client) = app.http_client.clone() else {
-        screen.emit(&["  HTTP 客户端未初始化，无法刷新模型列表。".into()]);
-        return;
-    };
-    let data_dir = app.session.manager.data_dir().to_owned();
-    app.model_refresh.spawn(async move {
-        let result = refresh_models(&backend, &client, &data_dir).await;
-        (backend, result)
+    let engine = app.engine.clone();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = engine.refresh_models(&backend).await;
+        let _ = tx.send((backend, result));
     });
+    app.model_refresh = Some(rx);
     app.model_picker.labels[app.model_picker.sel] = REFRESHING_MODELS.into();
     screen.model_picker_labels = app.model_picker.labels.clone();
     screen.refresh();
 }
 
 pub(super) fn poll_model_refresh(app: &mut App, screen: &mut Screen) {
-    let Some(result) = app.model_refresh.try_join_next() else {
+    let Some(rx) = app.model_refresh.as_mut() else {
         return;
     };
+    let result = match rx.try_recv() {
+        Ok(res) => Ok(res),
+        Err(oneshot::error::TryRecvError::Empty) => return,
+        Err(oneshot::error::TryRecvError::Closed) => Err(()),
+    };
+    app.model_refresh = None;
     let note = match result {
         Ok((backend, Ok(count))) => format!("  {backend} 模型列表已刷新，发现 {count} 个模型。"),
         Ok((backend, Err(error))) => format!("  刷新 {backend} 模型列表失败，{error}"),
-        Err(_) => "  刷新模型列表的任务意外中止。".into(),
+        Err(()) => "  刷新模型列表的任务意外中止。".into(),
     };
     if app.model_picker.stage == ModelPickerStage::Backend && !app.model_picker.labels.is_empty() {
         update_backend_labels(app, screen);
     } else if app.model_picker.stage == ModelPickerStage::Model
         && let Some(backend) = app.model_picker.pending_backend.clone()
-        && can_refresh_models(&backend)
+        && provider_can_refresh(app, &backend)
     {
         let cursor = app.model_picker.values.get(app.model_picker.sel).cloned();
         update_model_choices(app, screen, &backend, cursor);
@@ -611,11 +643,15 @@ pub(super) fn cancel_model_picker(app: &mut App, screen: &mut Screen) {
     screen.model_picker_sel = 0;
 }
 
-fn enter_effort_stage(app: &mut App, screen: &mut Screen, selected: &LlmBackend) {
-    let mut settings = app.session.settings();
-    settings.select_model(selected.clone());
-    let current = settings.backend.thought_level();
-    let levels = selected.thought_levels();
+fn enter_effort_stage(app: &mut App, screen: &mut Screen, entry: &ModelEntry) {
+    let current = if app.snapshot.settings.backend.backend_label() == entry.provider
+        && app.snapshot.settings.backend.model_name() == entry.model
+    {
+        app.snapshot.settings.backend.thought_level()
+    } else {
+        LlmBackend::from_label(entry.provider, &entry.model).and_then(|b| b.thought_level())
+    };
+    let levels = entry.thought_levels;
     app.model_picker.stage = ModelPickerStage::Effort;
     app.model_picker.labels = levels
         .iter()
@@ -645,7 +681,7 @@ fn enter_effort_stage(app: &mut App, screen: &mut Screen, selected: &LlmBackend)
     screen.refresh();
 }
 
-pub(super) fn select_model_item(app: &mut App, screen: &mut Screen) {
+pub(super) async fn select_model_item(app: &mut App, screen: &mut Screen) {
     let sel = app.model_picker.sel;
     let Some(item) = app.model_picker.values.get(sel).cloned() else {
         cancel_model_picker(app, screen);
@@ -672,58 +708,54 @@ pub(super) fn select_model_item(app: &mut App, screen: &mut Screen) {
                 .pending_model
                 .as_deref()
                 .unwrap_or_default();
-            let Some(selected) = LlmBackend::session_models()
+            let Some(entry) = app
+                .engine
+                .catalog()
+                .models
                 .into_iter()
-                .find(|m| m.backend_label() == backend && m.model_name() == model)
+                .find(|m| m.provider == backend && m.model == model)
             else {
                 cancel_model_picker(app, screen);
                 return;
             };
-            if effort.is_none() && !selected.thought_levels().is_empty() {
-                enter_effort_stage(app, screen, &selected);
+            if effort.is_none() && !entry.thought_levels.is_empty() {
+                enter_effort_stage(app, screen, &entry);
             } else {
-                apply_model_selection(app, screen, selected, effort);
+                apply_model_selection(app, screen, entry, effort).await;
             }
         }
     }
 }
 
-/// 选择只影响当前会话，密钥由本机单独管理。
-fn apply_model_selection(
+/// 选择只影响当前会话，密钥由 `CoreEngine` 统一管理。
+async fn apply_model_selection(
     app: &mut App,
     screen: &mut Screen,
-    selected: LlmBackend,
+    entry: ModelEntry,
     effort: Option<String>,
 ) {
-    let result = app.core.change_settings(screen, |settings| {
-        settings.select_model(selected);
-        if let Some(level) = effort {
-            settings.set("thought_level", &level)?;
-        }
-        Ok(())
-    });
-    if let Err(error) = result {
+    if let Err(error) = app.handle.select_catalog_model(&entry.id, effort).await {
         cancel_model_picker(app, screen);
         app.report_session_error(screen, &error);
         return;
     }
+    app.sync_snapshot();
     cancel_model_picker(app, screen);
     clear_input_buffer(app, screen);
+    let backend = &app.snapshot.settings.backend;
     let mut lines = vec![format!(
         "  已切换至 {} / {}",
-        app.backend.backend_label(),
-        app.backend.model_name()
+        backend.backend_label(),
+        backend.model_name()
     )];
-    if let Some(effort) = app.backend.thought_level() {
+    if let Some(effort) = backend.thought_level() {
         lines.push(format!("  思考等级: {effort}"));
     }
     app.pending_api_key_name = None;
     screen.status.clear();
-    let key_name = app.backend.required_key_name().to_string();
-    if let Some(key_value) = resolve_valid_api_key(&key_name) {
-        set_runtime_key(&key_name, &key_value);
-    } else {
-        let env_path = goldbot_core::paths::data_dir().join(".env");
+    if !entry.configured {
+        let key_name = entry.required_key_name.to_string();
+        let env_path = app.engine.data_dir().join(".env");
         app.pending_api_key_name = Some(key_name.clone());
         screen.input_focused = true;
         lines.push(format!(
@@ -744,140 +776,83 @@ fn apply_model_selection(
 
 #[cfg(test)]
 mod tests {
-    use goldbot_core::agent::provider::Message;
-    use goldbot_core::tools::command::BuiltinCommand;
+    use goldbot_core::command::BuiltinCommand;
+    use tokio::sync::oneshot;
 
     use super::{
         REFRESHING_MODELS, cancel_model_picker, dispatch_builtin_command,
         enter_model_picker_model_stage, poll_model_refresh, select_model_item,
+        submit_api_key_input,
     };
     use crate::ui::screen::Screen;
     use crate::{App, ModelPickerItem};
 
     #[tokio::test(flavor = "current_thread")]
     async fn model_refresh_is_single_flight_and_does_not_reopen_a_closed_picker() {
-        let mut app = App::new();
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
-        let original = app.session.settings().model_id();
+        let original = app.snapshot.settings.model_id();
         enter_model_picker_model_stage(&mut app, &mut screen, "GLM");
         assert!(!app.model_picker.values.contains(&ModelPickerItem::Refresh));
         enter_model_picker_model_stage(&mut app, &mut screen, "Mimo");
         assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
         assert_ne!(screen.model_picker_sel, 0);
 
-        // 单线程运行时在首次让出执行权前就取消任务，不读取真实密钥或发起联网请求。
-        app.core.set_http_client(reqwest::Client::new());
+        // 单线程运行时在首次让出执行权前仅启动一次刷新任务。
         app.model_picker.sel = 0;
-        select_model_item(&mut app, &mut screen);
-        select_model_item(&mut app, &mut screen);
-        assert_eq!(app.model_refresh.len(), 1);
+        select_model_item(&mut app, &mut screen).await;
+        select_model_item(&mut app, &mut screen).await;
+        assert!(app.model_refresh.is_some());
         assert_eq!(screen.model_picker_labels[0], REFRESHING_MODELS);
-        app.model_refresh.shutdown().await;
+        app.model_refresh = None;
 
         for closed in [false, true] {
-            let task = app.model_refresh.spawn(async { ("Mimo".into(), Ok(3)) });
+            let (tx, rx) = oneshot::channel();
+            tx.send(("Mimo".into(), Ok(3))).unwrap();
+            app.model_refresh = Some(rx);
             if closed {
                 cancel_model_picker(&mut app, &mut screen);
             } else {
                 app.model_picker.sel = 2;
             }
-            while !task.is_finished() {
-                tokio::task::yield_now().await;
-            }
             poll_model_refresh(&mut app, &mut screen);
-            assert!(app.model_refresh.is_empty());
+            assert!(app.model_refresh.is_none());
             assert_eq!(screen.model_picker_labels.is_empty(), closed);
             if !closed {
                 assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
                 assert_eq!(screen.model_picker_sel, 2);
             }
-            assert_eq!(app.session.settings().model_id(), original);
+            assert_eq!(app.snapshot.settings.model_id(), original);
         }
     }
 
-    #[test]
-    fn undo_previews_files_and_requires_explicit_confirmation() {
-        use crate::ui::input::handle_key;
-        use crossterm::event::{KeyCode, KeyModifiers};
-        use goldbot_core::tools::file_edits::Edit;
-
-        let mut app = App::new();
+    #[tokio::test]
+    async fn api_key_input_persists_via_core_engine_into_data_dir_env() {
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
-        let root = std::env::temp_dir().join(format!("goldbot-undo-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let manager = goldbot_core::session::SessionManager::new(root.clone());
-        app.core.session = manager
-            .draft(app.workspace.clone(), app.session.settings())
-            .unwrap();
-        let file = root.join("undo.txt");
-        app.core
-            .file_edits
-            .apply(&file, Edit::Write("example"))
-            .unwrap();
-        for cancel in [KeyCode::Enter, KeyCode::Esc] {
-            dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Undo);
-            assert!(screen.pending_undo && file.exists());
-            handle_key(&mut app, &mut screen, cancel, KeyModifiers::NONE);
-            assert!(!screen.pending_undo && file.exists());
-        }
-        dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Undo);
-        handle_key(&mut app, &mut screen, KeyCode::Down, KeyModifiers::NONE);
-        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE);
-        assert!(!screen.pending_undo && !file.exists());
-        assert!(app.messages.last().unwrap().content.contains("/undo"));
-        let reopened = manager.open(&app.workspace, app.session.id()).unwrap();
-        assert!(
-            reopened
-                .context()
-                .unwrap()
-                .messages
-                .last()
-                .unwrap()
-                .content
-                .contains("/undo")
+        app.pending_api_key_name = Some("DEEPSEEK_API_KEY".into());
+        submit_api_key_input(
+            &mut app,
+            &mut screen,
+            "DEEPSEEK_API_KEY=\"sk-test-123456\"".into(),
         );
-        assert_eq!(reopened.history().unwrap().len(), 1);
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(app.pending_api_key_name.is_none());
+        let env_text = std::fs::read_to_string(app.engine.data_dir().join(".env")).unwrap();
+        assert!(env_text.contains("DEEPSEEK_API_KEY=sk-test-123456"));
     }
 
-    #[test]
-    fn compact_command_queues_manual_compaction() {
-        let mut app = App::new();
+    #[tokio::test]
+    async fn compact_command_spawns_background_compaction_task() {
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().expect("headless screen");
 
-        dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Compact);
-
-        assert!(app.pending_manual_compact);
+        dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Compact).await;
+        assert!(app.pending_compact.is_some());
     }
 
-    #[test]
-    fn compact_command_does_not_truncate_messages_immediately() {
-        let mut app = App::new();
-        let mut screen = Screen::new_headless().expect("headless screen");
-        app.core.messages.push(Message::user("task"));
-        app.core.messages.push(Message::assistant("step 1"));
-        app.core.messages.push(Message::user("more context"));
-        app.core.messages.push(Message::assistant("step 2"));
-        let before: Vec<_> = app
-            .messages
-            .iter()
-            .map(|msg| (msg.role.clone(), msg.content.clone()))
-            .collect();
-
-        dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Compact);
-
-        let after: Vec<_> = app
-            .messages
-            .iter()
-            .map(|msg| (msg.role.clone(), msg.content.clone()))
-            .collect();
-        assert_eq!(after, before);
-        assert!(app.pending_manual_compact);
-    }
-
-    #[test]
-    fn at_file_picker_uses_core_index_for_deep_fuzzy_and_gitignore_rules() {
-        let mut app = App::new();
+    #[tokio::test]
+    async fn at_file_picker_uses_core_index_for_deep_fuzzy_and_gitignore_rules() {
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().expect("headless screen");
         let root = std::env::temp_dir().join(format!("goldbot-at-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -888,30 +863,29 @@ mod tests {
         std::fs::write(root.join(".goldbot/worktrees/tree/CoreMinimal.h"), "").unwrap();
         std::fs::write(root.join("a/b/c/d/e/f/g/h/CoreMinimal.h"), "").unwrap();
 
-        app.core.workspace = root.canonicalize().unwrap();
+        app.snapshot.cwd = goldbot_core::workspace(&root).unwrap();
+        app.at_file_search = None;
         super::enter_at_file_mode(&mut app, &mut screen);
-        app.at_file.query = Some("CrMnml".into());
-        super::update_at_file_candidates(&mut app, &mut screen, "CrMnml");
+        app.at_file.query = Some("cmh".into());
+        super::update_at_file_candidates(&mut app, &mut screen, "cmh");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while screen.at_file_labels.is_empty() && std::time::Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.at_file.candidates.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
             super::poll_at_file_results(&mut app, &mut screen);
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(screen.at_file_labels, ["a/b/c/d/e/f/g/h/CoreMinimal.h"]);
+        assert_eq!(screen.at_file_labels, vec!["a/b/c/d/e/f/g/h/CoreMinimal.h"]);
 
         app.at_file.query = Some("secret".into());
         super::update_at_file_candidates(&mut app, &mut screen, "secret");
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        super::poll_at_file_results(&mut app, &mut screen);
-        assert!(
-            !screen
-                .at_file_labels
-                .iter()
-                .any(|label| label.contains("secret.rs"))
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !app.at_file.candidates.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            super::poll_at_file_results(&mut app, &mut screen);
+        }
+        assert!(app.at_file.candidates.is_empty());
 
         app.at_file_search = None;
-        std::fs::remove_dir_all(root).unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

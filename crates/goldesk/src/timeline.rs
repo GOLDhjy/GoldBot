@@ -438,8 +438,12 @@ impl Timeline {
             CoreEvent::QueuedMessagesReturned(messages) => {
                 self.notice = Some(format!("未发送的内容\n{}", messages.join("\n")))
             }
-            // 设置、模型用量与 MCP 状态以核心快照为准。
-            CoreEvent::SettingsChanged(_)
+            // 设置、模型用量、实时状态与 MCP 状态以核心快照为准。
+            CoreEvent::ModelStarted
+            | CoreEvent::ModelProgress(_)
+            | CoreEvent::Status(_)
+            | CoreEvent::AgentsChanged(_)
+            | CoreEvent::SettingsChanged(_)
             | CoreEvent::TitleChanged(_)
             | CoreEvent::ContextUsage(_)
             | CoreEvent::McpStatusChanged(_)

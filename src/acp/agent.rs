@@ -518,13 +518,8 @@ fn busy() -> Error {
     Error::new(-32600, "同一会话已有任务在执行，请先取消或等待完成")
 }
 
-pub(super) async fn serve(http: reqwest::Client) -> Result<()> {
-    let config = CoreConfig {
-        data_dir: goldbot_core::paths::data_dir(),
-        http_client: Some(http),
-        load_dot_env: false,
-    };
-    let engine = CoreEngine::with_runtime(config, tokio::runtime::Handle::current())
+pub(super) async fn serve() -> Result<()> {
+    let engine = CoreEngine::with_runtime(CoreConfig::default(), tokio::runtime::Handle::current())
         .map_err(|_| Error::internal_error())?;
     let sessions = Arc::new(Sessions::new(engine));
     let drain = sessions.clone();

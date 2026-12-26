@@ -291,6 +291,10 @@ impl CoreEngine {
         self.inner.manager.data_dir()
     }
 
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.inner.runtime
+    }
+
     /// 保存或清除指定会话的自动批准（Yolo）目录范围记录。
     pub fn save_session_auto_approval(
         &self,

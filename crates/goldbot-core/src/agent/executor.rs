@@ -433,7 +433,12 @@ pub(super) fn execute_batch(
                 return;
             }
             LlmAction::CreateMcp { config } => {
-                request_mcp_setup(app, out, config);
+                if reviewed {
+                    create_mcp(app, out, &config);
+                    app.needs_agent_executor = true;
+                } else {
+                    request_mcp_setup(app, out, config);
+                }
                 return;
             }
             LlmAction::Todo { items } => {
