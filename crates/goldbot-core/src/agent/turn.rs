@@ -159,7 +159,7 @@ impl AgentState {
         Ok(())
     }
 
-    /// 轮询宿主可以在安全点插话。异步宿主通过 run_turn 绑定审批和文件接口。
+    /// 轮询宿主可以在安全点插话。异步宿主由运行中的 AgentRuntime 接收插话。
     pub fn submit_interjection(&mut self, out: &mut dyn EventSink, text: &str) -> Result<()> {
         if self.profile.is_hosted() {
             return Err(SessionError::Invalid(
@@ -179,13 +179,9 @@ impl AgentState {
             let (events, _) = TurnInput::new(vec![input])?.into_parts();
             self.begin_turn(out, events)?;
         }
-        self.running = true;
-        self.needs_agent_executor = true;
-        self.final_summary = None;
-        let wrapped = super::react::build_interjection_user_message(text);
         super::react::close_pending_calls(&mut self.messages, "用户中断任务");
-        self.messages.push(Message::user(wrapped));
-        executor::report_context_budget(self, out);
+        let wrapped = super::react::build_interjection_user_message(text);
+        self.resume_with_interjection(out, Message::user(wrapped));
         let event = AgentEvent::UserTask {
             text: text.to_owned(),
         };
@@ -193,6 +189,15 @@ impl AgentState {
         self.emit(out, AgentEvent::Status("已收到补充信息，继续执行。".into()));
 
         Ok(())
+    }
+
+    pub(super) fn resume_with_interjection(&mut self, out: &mut dyn EventSink, message: Message) {
+        self.running = true;
+        self.needs_agent_executor = true;
+        self.final_summary = None;
+        self.engine.retry = None;
+        self.messages.push(message);
+        executor::report_context_budget(self, out);
     }
 
     /// 所有入口直接提交有序的用户事件，由同一份输入生成模型正文和可回放历史。

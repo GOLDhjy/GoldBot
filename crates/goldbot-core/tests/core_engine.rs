@@ -506,6 +506,126 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
 }
 
 #[test]
+fn interjection_replaces_an_unfinished_stream_in_the_same_turn() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let screenshot = ImageInput::from_rgba(1, 1, &[23, 45, 67, 255]).unwrap();
+    let url = format!("data:image/png;base64,{}", screenshot.base64_data());
+    let server = thread::spawn(move || {
+        let (mut first, _) = model.accept();
+        let delta = json!({"choices":[{"delta":{"content":"正在检查"}}]});
+        // 不结束首个响应。只有插话能让客户端停下这次请求并继续本轮。
+        write!(
+            first,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n"
+        )
+        .unwrap();
+        let (second, request) = model.accept();
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], "检查改动");
+        let prefix = &messages[messages.len() - 2];
+        assert_eq!(prefix["role"], "assistant");
+        assert_eq!(prefix["content"], "正在检查");
+        let last = messages.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let parts = last["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0]["type"], "text");
+        assert!(parts[0]["text"].as_str().unwrap().contains("只看测试"));
+        assert_eq!(
+            parts[1],
+            json!({"type":"image_url","image_url":{"url":url}})
+        );
+        assert_eq!(parts[2]["type"], "text");
+        assert!(parts[2]["text"].as_str().unwrap().contains("重点检查回放"));
+        MockModel::reply_text(second, "测试通过");
+    });
+
+    let mut test = Box::pin(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        assert!(matches!(
+            opened.handle.interject("空闲时插话").await,
+            Err(SessionError::Busy)
+        ));
+        opened.handle.submit_text("检查改动").await.unwrap();
+        let mut starts = 0;
+        let mut live = Vec::new();
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::TurnStarted { input } => {
+                    starts += 1;
+                    live.extend(input);
+                }
+                CoreEvent::HistoryAppended(item) => {
+                    if matches!(&item, HistoryItem::AssistantText { text } if text == "正在检查")
+                    {
+                        assert!(matches!(
+                            opened.handle.interject(" \n").await,
+                            Err(SessionError::Invalid(_))
+                        ));
+                        let input = TurnInput::new(vec![
+                            HistoryEvent::user("只看测试"),
+                            HistoryEvent::image(screenshot.clone()),
+                            HistoryEvent::embedded_resource(EmbeddedText::new(
+                                "file:///notes.md",
+                                "重点检查回放",
+                                None,
+                            )),
+                        ])
+                        .unwrap();
+                        opened.handle.interject_input(input).await.unwrap();
+                    }
+                    live.push(item);
+                }
+                CoreEvent::TurnFinished { status } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(starts, 1);
+        let id = opened.handle.id().to_owned();
+        opened.handle.close().await.unwrap();
+        let (_, turns) = engine.inspect_session(env.cwd.clone(), id).await.unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, TurnStatus::Completed);
+        for items in [live.as_slice(), turns[0].items.as_slice()] {
+            let [
+                HistoryItem::UserText { text: task },
+                HistoryItem::AssistantText { text: prefix },
+                HistoryItem::UserText { text: extra },
+                HistoryItem::UserImage { image },
+                HistoryItem::UserEmbeddedResource { resource },
+                HistoryItem::AssistantText { text: answer },
+            ] = items
+            else {
+                panic!("插话事件顺序或数量不符：{items:?}");
+            };
+            assert_eq!(task, "检查改动");
+            assert_eq!(prefix, "正在检查");
+            assert_eq!(extra, "只看测试");
+            assert_eq!(image.mime_type(), "image/png");
+            assert_eq!(image.base64_data(), screenshot.base64_data());
+            assert_eq!(resource.uri(), "file:///notes.md");
+            assert_eq!(resource.text(), "重点检查回放");
+            assert_eq!(answer, "测试通过");
+        }
+    });
+    // 未打断请求时服务端和前台会互相等待，限制整个非 Tokio 前台任务的等待时间。
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    block_on_non_tokio(std::future::poll_fn(|cx| {
+        assert!(std::time::Instant::now() < deadline, "插话后未能继续本轮");
+        test.as_mut().poll(cx)
+    }));
+    server.join().unwrap();
+}
+
+#[test]
 fn question_elicitation_and_followup_queue_run_cleanly() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
@@ -1190,7 +1310,11 @@ fn compact_blocks_followup_and_emits_cancelled_on_cancel_turn() {
             .recv_timeout(Duration::from_secs(5))
             .expect("未收到压缩摘要请求");
 
-        // 压缩期间排队追问必须被拒绝，不能孤立滞留队列。
+        // 独立压缩期间没有可接收插话和追问的轮次。
+        assert!(matches!(
+            opened.handle.interject("压缩期间的插话").await,
+            Err(SessionError::Busy)
+        ));
         assert!(matches!(
             opened.handle.enqueue_followup("压缩期间的追问"),
             Err(SessionError::Busy)

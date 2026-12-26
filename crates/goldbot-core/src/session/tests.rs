@@ -86,6 +86,54 @@ fn answer(session: &Session, prompt: &str) {
 }
 
 #[test]
+fn interjection_checks_the_current_model_before_recording_any_part() {
+    let sandbox = Sandbox::new();
+    let session = sandbox.create();
+    session
+        .begin_edit(vec![HistoryEvent::user("原任务")])
+        .unwrap();
+    let input = TurnInput::new(vec![
+        HistoryEvent::user("看截图"),
+        HistoryEvent::image(crate::ImageInput::from_rgba(1, 1, &[0, 0, 0, 255]).unwrap()),
+    ])
+    .unwrap();
+    let text_only = LlmBackend::from_label("DeepSeek", "deepseek-v4-pro").unwrap();
+    session
+        .change(|s| {
+            s.backend = text_only.clone();
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        session.record_interjection(&input),
+        Err(SessionError::Invalid(_))
+    ));
+    session
+        .change(|s| {
+            *s = settings();
+            Ok(())
+        })
+        .unwrap();
+    session.record_interjection(&input).unwrap();
+    assert!(
+        session
+            .change(|s| {
+                s.backend = text_only;
+                Ok(())
+            })
+            .is_err()
+    );
+    session
+        .finish(TurnStatus::Completed, SessionContext::default())
+        .unwrap();
+    assert!(matches!(session.history().unwrap()[0].events.as_slice(), [
+        HistoryEvent::User { text: first },
+        HistoryEvent::User { text: second },
+        HistoryEvent::Image { .. }
+    ] if first == "原任务" && second == "看截图"));
+}
+
+#[test]
 fn conversation_discovery_skips_only_untitled_empty_records() {
     let s = Sandbox::new();
     let empty = s.create();

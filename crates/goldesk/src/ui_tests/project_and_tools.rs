@@ -334,16 +334,18 @@ fn opening_long_tool_history_keeps_the_clicked_row_in_place(cx: &mut TestAppCont
     host.close(cx);
 }
 
-#[gpui_kit::test]
-fn cancelling_a_folded_approval_stops_activity_and_unblocks_project_removal(
+fn awaiting_write(
     cx: &mut TestAppContext,
-) {
+    reply: Option<Value>,
+) -> (Fixture, TestModel, goldbot_core::SessionHandle) {
     use goldbot_core::types::AssistMode;
 
-    let model = TestModel::new(vec![tool(
+    let mut responses = vec![tool(
         "write",
         json!({"path":"pending.txt","content":"not approved"}),
-    )]);
+    )];
+    responses.extend(reply);
+    let model = TestModel::new(responses);
     let host = Fixture::open(cx, Some(&model));
     let handle = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.clone());
     tokio::runtime::Builder::new_current_thread()
@@ -355,7 +357,203 @@ fn cancelling_a_folded_approval_stops_activity_and_unblocks_project_removal(
         w.input("测试待审批写入", cx);
         w.click("send", cx);
     });
-    host.until(cx, |d| !d.chat().unwrap().history.approvals.is_empty());
+    host.until(cx, |d| {
+        let history = &d.chat().unwrap().history;
+        !history.submitting && !history.approvals.is_empty()
+    });
+    (host, model, handle)
+}
+
+#[gpui_kit::test]
+fn send_button_switches_from_stop_to_send_during_a_turn(cx: &mut TestAppContext) {
+    let reply = json!({"role":"assistant","content":"已改为只读分析"});
+    let (host, model, handle) = awaiting_write(cx, Some(reply));
+    let draft = "只分析，不写文件";
+    cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        let stop = w.find("send").bounds();
+        assert!(stop.right() <= px(620.) && stop.bottom() <= px(500.));
+        w.input(draft, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("send").bounds(), stop);
+        assert!(w.try_find("interject").is_none());
+        w.click("send", cx);
+    });
+    host.until(cx, |d| d.chat().unwrap().history.submitting);
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.input.read(cx).value().is_empty());
+        assert_eq!(chat.history.approvals.len(), 1);
+        w.click(("decision", 2usize), cx);
+    });
+    host.until(cx, |d| {
+        let chat = d.chat().unwrap();
+        !chat.busy() && chat.history.started.is_none()
+    });
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.input.read(cx).value().is_empty());
+        let users: Vec<_> = chat
+            .history
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users, ["测试待审批写入", draft]);
+    });
+    let turns = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(handle.history())
+        .unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].status, TurnStatus::Completed);
+    assert!(!handle.cwd().join("pending.txt").exists());
+    host.close(cx);
+    let requests = model.requests();
+    let last = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(last["content"].as_str().unwrap().contains(draft));
+}
+
+#[gpui_kit::test]
+fn sending_a_screenshot_and_text_during_a_turn_keeps_the_next_draft(cx: &mut TestAppContext) {
+    let reply = json!({"role":"assistant","content":"已收到截图"});
+    let (host, model, _) = awaiting_write(cx, Some(reply));
+    let expected = paste_bitmap(&host, cx);
+    host.window(cx, |w, cx| {
+        w.input("看这张截图", cx);
+        w.render_frame(cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |desk| desk.chat().unwrap().history.submitting);
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.files.is_empty() && chat.input.read(cx).value().is_empty());
+        w.input("下一条草稿", cx);
+        w.click(("decision", 2usize), cx);
+    });
+    host.until(cx, |desk| !desk.chat().unwrap().busy());
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "下一条草稿");
+        assert!(
+            chat.history
+                .lines
+                .iter()
+                .any(|line| matches!(line, Line::Picture(_)))
+        );
+    });
+    host.close(cx);
+    let requests = model.requests();
+    let last = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["content"][0]["image_url"]["url"], expected);
+    assert_eq!(last["content"][1]["text"], "看这张截图");
+}
+
+#[gpui_kit::test]
+fn stopping_before_an_enter_interjection_is_received_preserves_the_draft(cx: &mut TestAppContext) {
+    let (host, model, handle) = awaiting_write(cx, None);
+    paste_bitmap(&host, cx);
+    let draft = "保留这条未送达的补充";
+    host.window(cx, |w, cx| {
+        w.input(draft, cx);
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| d.chat().unwrap().history.submitting);
+    host.window(cx, |w, cx| {
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        w.click("send", cx);
+    });
+    host.until(cx, |d| {
+        let chat = d.chat().unwrap();
+        !chat.busy() && chat.history.started.is_none()
+    });
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), draft);
+        assert_eq!(chat.files.len(), 1);
+        assert!(chat.files[0].preview.is_some());
+        assert!(
+            !chat
+                .history
+                .lines
+                .iter()
+                .any(|line| matches!(line, Line::User(s) if s == draft))
+        );
+    });
+    assert!(!handle.cwd().join("pending.txt").exists());
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn skipping_a_question_with_an_interjection_does_not_resume_the_batch(cx: &mut TestAppContext) {
+    let mut batch = tool(
+        "question",
+        json!({"text":"要继续吗？","options":["是","否"]}),
+    );
+    let write = tool(
+        "write",
+        json!({"path":"skipped.txt","content":"unexpected"}),
+    );
+    batch["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(write["tool_calls"][0].clone());
+    let model = TestModel::new(vec![batch]);
+    let host = Fixture::open(cx, Some(&model));
+    host.window(cx, |w, cx| {
+        w.input("先问我", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| d.chat().unwrap().history.question.is_some());
+    host.window(cx, |w, cx| w.input("/clear", cx));
+    cx.run_until_parked();
+    host.window(cx, |w, cx| {
+        assert!(host.view.read(cx).menu.is_none());
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| d.chat().unwrap().history.submitting);
+    host.window(cx, |w, cx| w.input("还没发的新草稿", cx));
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        let id = chat.history.question.as_ref().unwrap().id;
+        chat.handle
+            .respond_question(id, goldbot_core::types::QuestionReply::Declined)
+            .unwrap();
+    });
+    host.until(cx, |d| !d.chat().unwrap().busy());
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(
+            chat.input.read(cx).value().as_str(),
+            "/clear\n还没发的新草稿"
+        );
+        assert!(!chat.handle.cwd().join("skipped.txt").exists());
+    });
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn cancelling_a_folded_approval_stops_activity_and_unblocks_project_removal(
+    cx: &mut TestAppContext,
+) {
+    let (host, model, handle) = awaiting_write(cx, None);
     host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
         assert!(chat.progress_tick.is_some());
@@ -366,6 +564,21 @@ fn cancelling_a_folded_approval_stops_activity_and_unblocks_project_removal(
         start_removal(w, cx, 0);
         assert!(w.try_find("confirm-remove").is_none());
         w.press("escape", cx);
+        w.input("撤回草稿", cx);
+        w.render_frame(cx);
+        w.press("ctrl-a", cx);
+        w.press("backspace", cx);
+        w.render_frame(cx);
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
         w.click("send", cx);
     });
     host.until(cx, |d| {

@@ -793,12 +793,9 @@ fn tool(name: &str, args: Value) -> Value {
     }]})
 }
 
-#[gpui_kit::test]
-fn paste_bitmap_previews_and_sends_png(cx: &mut TestAppContext) {
+fn paste_bitmap(host: &Fixture, cx: &mut TestAppContext) -> String {
     use gpui_kit::{ClipboardItem, Image, ImageFormat};
 
-    let model = TestModel::new(vec![json!({"role":"assistant","content":"收到截图"})]);
-    let host = Fixture::open(cx, Some(&model));
     host.window(cx, |w, cx| {
         let mut bmp = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(2, 1)
@@ -817,7 +814,7 @@ fn paste_bitmap_previews_and_sends_png(cx: &mut TestAppContext) {
         let chat = desk.chat().unwrap();
         !chat.files.is_empty() || chat.history.notice.is_some()
     });
-    let expected = host.window(cx, |w, cx| {
+    cx.read(|cx| {
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(chat.files.len(), 1, "{:?}", chat.history.notice);
         let file = &chat.files[0];
@@ -827,10 +824,16 @@ fn paste_bitmap_previews_and_sends_png(cx: &mut TestAppContext) {
             panic!("粘贴截图应产生图片附件");
         };
         assert_eq!(preview.bytes, image.decode_bytes().unwrap());
-        let expected = format!("data:image/png;base64,{}", image.base64_data());
-        w.click("send", cx);
-        expected
-    });
+        format!("data:image/png;base64,{}", image.base64_data())
+    })
+}
+
+#[gpui_kit::test]
+fn paste_bitmap_previews_and_sends_png(cx: &mut TestAppContext) {
+    let model = TestModel::new(vec![json!({"role":"assistant","content":"收到截图"})]);
+    let host = Fixture::open(cx, Some(&model));
+    let expected = paste_bitmap(&host, cx);
+    host.window(cx, |w, cx| w.click("send", cx));
     host.until(cx, |desk| !desk.chat().unwrap().busy());
     host.close(cx);
     let requests = model.requests();

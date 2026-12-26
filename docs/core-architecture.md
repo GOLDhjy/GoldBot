@@ -59,7 +59,7 @@ GoldBot/
 
 | 关注领域 | 当前已实现（现状） | 后续演进（目标规划） |
 | --- | --- | --- |
-| **核心门面 (`core/`)** | `CoreEngine`、`PreparedSession`、`SessionHandle`、`EventReceiver`、`CoreEvent`、`HistoryItem`、`SessionPolicy`、`ApprovalPolicy`、`McpPolicy`、`HostBridges`；ACP 生产入口已接入。 | TUI 迁入 `SessionHandle`（最终淘汰终端 10ms 轮询双轨）；按需补充 `interject` 与细粒度 `ThoughtDelta` / `CompactionState` 事件。 |
+| **核心门面 (`core/`)** | `CoreEngine`、`PreparedSession`、`SessionHandle`、`EventReceiver`、`CoreEvent`、`HistoryItem`、`SessionPolicy`、`ApprovalPolicy`、`McpPolicy`、`HostBridges`；ACP 生产入口已接入。 | TUI 迁入 `SessionHandle`（最终淘汰终端 10ms 轮询双轨），按需补充细粒度 `ThoughtDelta` / `CompactionState` 事件。 |
 | **策略与审批 (`agent/profile.rs`, `approval.rs`)** | `ExecutionPolicy` 与 `SessionPolicy` 显式携带 `ApprovalPolicy`（`HOSTED_STRICT` / `LOCAL_SHELL_CONFIRM`）、`restrict_files`、`project_scope` 与 `non_interactive`；非限制模式下写前仍做路径规范化与防漂移复核。 | 在 `goldesk` 中开放可视化的分类审批配置。 |
 | **历史与存储 (`session/`, `core/history.rs`)** | 磁盘存储当前版本为 `FORMAT_VERSION = 1`（SHA-256 哈希版本、`.lock` 跨进程锁、元数据侧车索引、原子替换）；`HistoryItem` 在读取/推送边界解析 `HistoryEvent` 提供强类型视图；稳定项目记忆哈希。 | 如升级 `FORMAT_VERSION = 2`，拆分图片 Blob 存储与原生强类型持久化，同时保持 v1 只读导入兼容；进一步将核心轮内磁盘 IO 全面移至 `spawn_blocking`。 |
 | **凭据与重试 (`agent/credentials.rs`, `engine.rs`)** | 线程安全进程内凭据覆盖表 + `.env` 无 `unsafe` 加载（`CoreConfig::load_dot_env`）+ `CoreEngine::update_api_key`，全仓生产代码已清零运行期 `unsafe { std::env::set_var }`。 | 将 `engine.rs` 中基于错误文案子串的 HTTP 重试收敛为结构化错误枚举。 |
@@ -90,7 +90,8 @@ GoldBot/
 ### 4.3 非阻塞控制句柄：`SessionHandle`（`crates/goldbot-core/src/core/handle.rs`）
 
 - 只读与历史：`id()`、`cwd()`、`snapshot()`、`subscribe_snapshot()`、`history()`、`raw_history()`
-- 轮次控制：`submit_turn(TurnInput)`、`submit_text(text)`、`enqueue_followup(text)`、`cancel_turn()`
+- 轮次控制包括 `submit_turn(TurnInput)`、`submit_text(text)`、`interject_input(TurnInput)`、`interject(text)`、`enqueue_followup(text)` 和 `cancel_turn()`。
+- `interject_input` 在当前轮次接收有序的文字和附件，纯文本也可以使用 `interject`。接收后按顺序推送 `HistoryAppended`。等待期间宿主应继续消费事件和处理审批。轮次先结束时返回错误，未接收的内容不会转入下一轮。
 - 交互回包：`respond_approval(ApprovalId, ApprovalDecision)`、`respond_question(QuestionId, QuestionReply)`、`respond_mcp_consent(McpConsentId, approved, remember)`
 - 会话配置与维护：`set_mode`、`set_model`、`set_thought_level`、`set_option`、`set_title`、`set_use_memory`、`compact()`、`clear_context()`、`undo_preview()`、`undo()`、`archive()`、`delete()`、`close()`
 - 生命周期保障：最后一个 `SessionHandle` 释放或 `EventReceiver` 关闭时，Actor 自动取消活动轮次、提交中断状态并释放 `.lock`。

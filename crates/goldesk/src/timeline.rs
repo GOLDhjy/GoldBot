@@ -211,7 +211,6 @@ impl Timeline {
         self.started = None;
         self.approvals.clear();
         self.question = None;
-        self.submitting = false;
         self.summary.clear();
         if let Some(message) = status.interruption() {
             self.lines.push(Line::Note(message.into()));
@@ -382,7 +381,18 @@ impl Timeline {
                     self.append(item);
                 }
             }
-            CoreEvent::HistoryAppended(item) => self.append(item),
+            CoreEvent::HistoryAppended(item) => {
+                if matches!(
+                    item,
+                    HistoryItem::UserText { .. }
+                        | HistoryItem::UserImage { .. }
+                        | HistoryItem::UserEmbeddedResource { .. }
+                        | HistoryItem::UserResource { .. }
+                ) {
+                    self.summary.clear();
+                }
+                self.append(item);
+            }
             CoreEvent::TurnFinished { status } => self.finish(status),
             CoreEvent::ThoughtSummary(text) | CoreEvent::WorkerProgress(text) => {
                 self.summary = text

@@ -552,6 +552,20 @@ impl Session {
         Ok(())
     }
 
+    /// 与切换模型共用会话锁。整条输入通过图片兼容性检查后再追加，避免只写入部分附件。
+    pub(crate) fn record_interjection(&self, input: &TurnInput) -> Result<()> {
+        let mut state = self.state()?;
+        state
+            .record
+            .context
+            .check_images(&self.settings(), input.events())?;
+        let active = state.runtime.current()?;
+        for event in input.events() {
+            active.push(event.clone());
+        }
+        Ok(())
+    }
+
     pub fn record_chunk(&self, event: HistoryEvent) -> Result<()> {
         let mut state = self.state()?;
         let active = state.runtime.current()?;

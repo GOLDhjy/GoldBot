@@ -27,7 +27,7 @@ use crate::{
     agent::{
         approval::{Choice, Reviewer, Scope},
         events::EventSink,
-        runtime::{AgentRuntime, Host},
+        runtime::{AgentRuntime, Host, Interjection},
         state::AgentState,
     },
     session::{self, HistoryEvent, Session, SessionError, Turn, TurnInput, TurnStatus},
@@ -103,6 +103,7 @@ enum ActiveWork {
 struct RunState {
     active: ActiveWork,
     cancel: Option<watch::Sender<()>>,
+    interjections: Option<mpsc::Sender<Interjection>>,
     followups: VecDeque<String>,
 }
 
@@ -392,6 +393,34 @@ impl SessionHandle {
     pub async fn submit_text(&self, text: impl Into<String>) -> session::Result<()> {
         let input = TurnInput::new(vec![HistoryEvent::user(text.into())])?;
         self.submit_turn(input).await
+    }
+
+    /// 向当前轮次发送纯文本消息。
+    pub async fn interject(&self, text: impl Into<String>) -> session::Result<()> {
+        let input = TurnInput::new(vec![HistoryEvent::user(text.into())])?;
+        self.interject_input(input).await
+    }
+
+    /// 向当前轮次发送已校验的输入。工具执行或审批期间等待安全点，轮次先结束则返回错误。
+    /// 等待回执的同时仍需消费事件，以便响应审批和提问。
+    pub async fn interject_input(&self, input: TurnInput) -> session::Result<()> {
+        if self.control.closed.load(Ordering::Acquire) {
+            return Err(SessionError::NotFound);
+        }
+        if input.is_blank() {
+            return Err(SessionError::Invalid("请输入补充信息"));
+        }
+        let (accepted, reply) = oneshot::channel();
+        {
+            let state = self.control.run.lock().map_err(|_| SessionError::Storage)?;
+            let sender = state.interjections.as_ref().ok_or(SessionError::Busy)?;
+            sender
+                .try_send(Interjection { input, accepted })
+                .map_err(|_| SessionError::Busy)?;
+        }
+        reply
+            .await
+            .map_err(|_| SessionError::Invalid("当前轮次已结束，补充信息未发送"))?
     }
 
     /// 在任务运行期间排队追问；当前轮次成功提交 `Completed` 后自动继续执行。
@@ -730,6 +759,7 @@ pub(super) fn spawn_session_actor(
         run: Mutex::new(RunState {
             active: ActiveWork::Idle,
             cancel: None,
+            interjections: None,
             followups: VecDeque::new(),
         }),
         pending_approvals: Mutex::new(HashMap::new()),
@@ -1058,14 +1088,25 @@ impl SessionActor {
             let _ = ack.send(Err(error));
             return;
         }
-        let _ = ack.send(Ok(()));
-
+        let mut ack = Some(ack);
         let mut next = Some((input, cancel_rx));
         while let Some((current_input, current_cancel_rx)) = next.take() {
             self.drain_ready_mcp();
             self.state
                 .set_use_memory(self.control.use_memory.load(Ordering::Acquire));
-            let status = self.execute_turn(current_input, current_cancel_rx).await;
+            // 每轮独立通道，迟到的插话不能落到下一轮追问。
+            let (sender, inbox) = mpsc::channel(1);
+            self.control
+                .run
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .interjections = Some(sender);
+            if let Some(ack) = ack.take() {
+                let _ = ack.send(Ok(()));
+            }
+            let status = self
+                .execute_turn(current_input, current_cancel_rx, inbox)
+                .await;
             self.bridge_pending_mcp_rx();
 
             let can_continue = status == TurnStatus::Completed
@@ -1090,6 +1131,7 @@ impl SessionActor {
                     .run
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.interjections = None;
                 if can_continue && let Some(followup) = state.followups.pop_front() {
                     match TurnInput::new(vec![HistoryEvent::user(followup)]) {
                         Ok(prepared) => {
@@ -1163,6 +1205,7 @@ impl SessionActor {
         &mut self,
         input: TurnInput,
         mut cancel_rx: watch::Receiver<()>,
+        inbox: mpsc::Receiver<Interjection>,
     ) -> TurnStatus {
         let items: Vec<HistoryItem> = input.events().iter().map(HistoryItem::from_event).collect();
         self.control.update_snapshot(|s| s.running = true);
@@ -1181,7 +1224,15 @@ impl SessionActor {
                 _ = events_tx.closed() => {}
             }
         };
-        match AgentRuntime::run_turn(&mut self.state, input, &mut host, &self.http, cancelled).await
+        match AgentRuntime::run_turn_with_interjections(
+            &mut self.state,
+            input,
+            &mut host,
+            &self.http,
+            cancelled,
+            Some(inbox),
+        )
+        .await
         {
             Ok(status) => status,
             Err(error) => {

@@ -77,10 +77,11 @@ struct Chat {
 
 impl Chat {
     fn busy(&self) -> bool {
-        self.changing
-            || self.history.submitting
-            || self.handle.snapshot().running
-            || self.summary.writing
+        self.updating() || self.handle.snapshot().running
+    }
+
+    fn updating(&self) -> bool {
+        self.changing || self.history.submitting || self.summary.writing
     }
     fn report(&mut self, error: goldbot_core::SessionError) {
         if matches!(error, goldbot_core::SessionError::Stale) {

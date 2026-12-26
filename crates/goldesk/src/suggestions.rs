@@ -89,6 +89,7 @@ impl Goldesk {
         let draft = input.value();
         let Some((range, word)) = token(&draft, input.cursor())
             .filter(|_| input.selected_range().is_empty() && !input.is_composing())
+            .filter(|(_, word)| chat.history.started.is_none() || !word.starts_with(['/', '$']))
         else {
             if matches!(self.menu, Some(Menu::Files | Menu::Commands)) {
                 self.menu = None;

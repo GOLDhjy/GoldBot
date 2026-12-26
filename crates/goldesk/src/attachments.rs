@@ -117,7 +117,7 @@ fn extend_files(
     images: bool,
 ) -> Result<Vec<Attachment>, String> {
     if files.len() + src.len() > 12 {
-        return Err("每轮最多选择 12 个附件".into());
+        return Err("每条消息最多选择 12 个附件".into());
     }
     for source in src {
         files.push(Attachment::load(source)?);

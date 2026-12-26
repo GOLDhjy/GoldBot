@@ -11,6 +11,7 @@ use super::executor::{
     interrupt_active_llm_loop, poll_shell_exec_result, poll_subagents, process_llm_result,
     report_context_budget, should_auto_compact, shutdown_background_work, spawn_llm_worker,
 };
+use super::provider::Message;
 use crate::{
     agent::{approval::Reviewer, events::EventSink, state::AgentState},
     session::{self, ActivityState, CompactionGuard, HistoryEvent, TurnStatus},
@@ -122,6 +123,11 @@ impl AgentState {
 
 const MAX_TURN_REQUESTS: usize = 128;
 
+pub(crate) struct Interjection {
+    pub input: session::TurnInput,
+    pub accepted: oneshot::Sender<session::Result<()>>,
+}
+
 /// 可异步询问和授权的交互宿主。循环、取消与会话提交由运行时统一负责。
 #[allow(async_fn_in_trait)]
 pub trait Host: Reviewer {
@@ -191,6 +197,20 @@ impl AgentRuntime {
     where
         H::Error: Send,
     {
+        Self::run_turn_with_interjections(state, input, host, http, cancelled, None).await
+    }
+
+    pub(crate) async fn run_turn_with_interjections<H: Host + Send>(
+        state: &mut AgentState,
+        input: session::TurnInput,
+        host: &mut H,
+        http: &reqwest::Client,
+        cancelled: impl Future<Output = ()>,
+        inbox: Option<mpsc::Receiver<Interjection>>,
+    ) -> Result<TurnStatus, H::Error>
+    where
+        H::Error: Send,
+    {
         if !state.profile.is_hosted() {
             return Err(session::SessionError::Invalid("异步轮次要求使用外部宿主").into());
         }
@@ -198,7 +218,9 @@ impl AgentRuntime {
         state.submit_turn(&mut events, input)?;
         state.http_client = Some(http.clone());
         state.file_edits.set_host(host.files());
-        Self::new().run(state, events, host, http, cancelled).await
+        Self::new()
+            .run(state, events, host, http, cancelled, inbox)
+            .await
     }
 
     async fn run<H: Host + Send>(
@@ -208,6 +230,7 @@ impl AgentRuntime {
         host: &mut H,
         http: &reqwest::Client,
         cancelled: impl Future<Output = ()>,
+        inbox: Option<mpsc::Receiver<Interjection>>,
     ) -> Result<TurnStatus, H::Error>
     where
         H::Error: Send,
@@ -215,7 +238,7 @@ impl AgentRuntime {
         let result = tokio::select! {
             biased;
             _ = cancelled => Ok(TurnStatus::Cancelled),
-            result = self.drive(state, &mut events, host, http) => result,
+            result = self.drive(state, &mut events, host, http, inbox) => result,
         };
         let status = result.as_ref().copied().unwrap_or(TurnStatus::Failed);
         // 丢弃中断前尚未展示的预览。即使宿主断开，也先回收任务并提交中断回执。
@@ -236,11 +259,20 @@ impl AgentRuntime {
         events: &mut VecDeque<AgentEvent>,
         host: &mut H,
         http: &reqwest::Client,
+        mut inbox: Option<mpsc::Receiver<Interjection>>,
     ) -> Result<TurnStatus, H::Error>
     where
         H::Error: Send,
     {
+        let started = state.task_started_at;
+        let mut pending = None;
         loop {
+            // 等待子任务审批或压缩时，旧模型回复和插话可能同时到达。先处理插话。
+            if state.llm_calling
+                && let Some(request) = pending.take().or_else(|| inbox.as_mut()?.try_recv().ok())
+            {
+                self.interject(state, events, host, request).await?;
+            }
             let mut output = HostOutput {
                 host,
                 pending: events,
@@ -250,12 +282,17 @@ impl AgentRuntime {
             if let Some(error) = output.error {
                 return Err(error);
             }
+            let mut finished = false;
             while let Some(event) = events.pop_front() {
                 match event {
                     // 这些是本地宿主的交互提示。异步宿主已收到带相同调用 ID 的完整审批事件。
                     AgentEvent::ToolCall { .. } | AgentEvent::NeedsConfirmation { .. } => {}
                     AgentEvent::Question(question) => {
                         let reply = host.ask(&question).await;
+                        if !matches!(reply, QuestionReply::Answer(_)) {
+                            // 跳过或结束提问不能因插话恢复本批剩余的调用。
+                            inbox = None;
+                        }
                         state.resolve_question(events, question, reply)?;
                     }
                     AgentEvent::Cancelled => return Ok(TurnStatus::Cancelled),
@@ -263,11 +300,11 @@ impl AgentRuntime {
                         if !summary.is_empty() {
                             Self::deliver(state, host, session::HistoryEvent::assistant(summary))?;
                         }
-                        return Ok(if state.pending_question.is_some() {
-                            TurnStatus::WaitingForAnswer
-                        } else {
-                            TurnStatus::Completed
-                        });
+                        if state.pending_question.is_some() {
+                            return Ok(TurnStatus::WaitingForAnswer);
+                        }
+                        finished = true;
+                        break;
                     }
                     AgentEvent::Failed(_) => {
                         host.present_event(event)?;
@@ -279,6 +316,21 @@ impl AgentRuntime {
                     AgentEvent::Plan(plan) => Self::deliver(state, host, plan)?,
                     event => host.present_event(event)?,
                 }
+            }
+            // 工具批次和审批必须先配齐回执。最后一个验证工具也可能直接产出最终答复。
+            if state.batch.is_empty()
+                && (finished || state.ready_to_advance())
+                && let Some(request) = inbox.as_mut().and_then(|rx| rx.try_recv().ok())
+                && self.interject(state, events, host, request).await?
+            {
+                if finished {
+                    state.task_started_at = started;
+                    state.last_task_elapsed = None;
+                }
+                continue;
+            }
+            if finished {
+                return Ok(TurnStatus::Completed);
             }
             if self.review_tools(state, events, host).await? {
                 continue;
@@ -308,22 +360,81 @@ impl AgentRuntime {
             {
                 continue;
             }
-            self.wait_for_progress(state).await;
+            pending = self.wait_for_progress(state, inbox.as_mut()).await;
         }
     }
 
+    /// 只替换主模型请求。原轮次的写锁、审批、工具、子任务和请求预算继续有效。
+    async fn interject<H: Host>(
+        &mut self,
+        state: &mut AgentState,
+        events: &mut VecDeque<AgentEvent>,
+        host: &mut H,
+        request: Interjection,
+    ) -> Result<bool, H::Error> {
+        let Interjection { input, accepted } = request;
+        if accepted.is_closed() || state.turn_cancel.is_cancelled() {
+            return Ok(false);
+        }
+        if state.engine.steps + usize::from(state.llm_calling) >= MAX_TURN_REQUESTS {
+            let _ = accepted.send(Err(session::SessionError::Invalid(
+                "本轮请求次数已达上限，消息未发送",
+            )));
+            return Ok(false);
+        }
+        // 拒绝不兼容的附件时保留原请求。记录、切换上下文和确认接收之间不挂起。
+        if let Err(error) = state.session.record_interjection(&input) {
+            let _ = accepted.send(Err(error));
+            return Ok(false);
+        }
+        if state.llm_calling {
+            if let Some(worker) = &self.worker {
+                worker.abort();
+            }
+            self.reset_llm_channel();
+            state.llm_calling = false;
+            state.llm_call_started_at = None;
+            state.engine.steps += 1;
+            // 已展示的前缀已由 deliver 记入历史，只需补进模型上下文。
+            if let Some(run) = &mut state.client_run
+                && !run.sent.is_empty()
+            {
+                state
+                    .messages
+                    .push(Message::assistant(std::mem::take(&mut run.sent)));
+            }
+        }
+        let (items, message) = input.into_parts();
+        state.resume_with_interjection(events, message);
+        for item in items {
+            host.present_event(AgentEvent::History(item))?;
+        }
+        let _ = accepted.send(Ok(()));
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.await;
+        }
+        Ok(true)
+    }
+
     /// 异步等待任意活跃事件源（LLM 流、工具执行、实时预览、后台子代理或取消），消除固定间隔轮询。
-    async fn wait_for_progress(&mut self, state: &mut AgentState) {
+    async fn wait_for_progress(
+        &mut self,
+        state: &mut AgentState,
+        inbox: Option<&mut mpsc::Receiver<Interjection>>,
+    ) -> Option<Interjection> {
         let wait_llm = state.llm_calling || self.worker.is_some();
         let wait_shell = state.shell_exec_rx.is_some();
         let wait_preview = state.shell_preview_rx.is_some() && !state.turn_cancel.is_cancelled();
         let wait_workers = state.subagents.has_running_workers();
         if !wait_llm && !wait_shell && !wait_preview && !wait_workers {
             tokio::task::yield_now().await;
-            return;
+            return None;
         }
         tokio::select! {
             _ = state.turn_cancel.cancelled(), if !state.turn_cancel.is_cancelled() => {}
+            Some(request) = async {
+                inbox.expect("已检查存在").recv().await
+            }, if state.llm_calling && inbox.is_some() => return Some(request),
             msg = self.rx.recv(), if wait_llm => {
                 match msg {
                     Some(msg) => self.buffered_llm = Some(msg),
@@ -354,6 +465,7 @@ impl AgentRuntime {
             }
             _ = state.subagents.manager.wait_next(), if wait_workers => {}
         }
+        None
     }
 
     fn deliver<H: Host>(
@@ -399,6 +511,10 @@ impl AgentRuntime {
             }
         }
         interrupt_active_llm_loop(app, out, &mut self.worker);
+        self.reset_llm_channel();
+    }
+
+    fn reset_llm_channel(&mut self) {
         // 已排队的回复也属于被取消的轮次。换掉通道，防止旧工具调用在新会话中执行。
         (self.tx, self.rx) = mpsc::channel(64);
         self.buffered_llm = None;
@@ -1114,6 +1230,7 @@ mod tests {
                 &mut host,
                 &reqwest::Client::new(),
                 std::future::pending(),
+                None,
             )
             .await
             .unwrap();
@@ -1163,6 +1280,46 @@ mod tests {
         assert!(app.current_phase_summary.is_none());
         assert_eq!(app.engine.steps, 0);
         assert!(!app.needs_agent_executor);
+    }
+
+    #[tokio::test]
+    async fn interjection_discards_the_old_reply_but_keeps_the_request_budget() {
+        let (_dir, mut state) = crate::agent::state::test_state();
+        state.profile = HostProfile::hosted("", "");
+        state.turn_cancel = state
+            .session
+            .begin_edit(vec![HistoryEvent::user("检查")])
+            .unwrap();
+        state.client_run = Some(ClientRun::default());
+        state.engine.steps = MAX_TURN_REQUESTS - 2;
+        let mut runtime = AgentRuntime::new();
+        let old = runtime.tx.clone();
+        runtime.buffered_llm = Some(LlmWorkerEvent::Done(Ok((
+            Message::assistant("旧答复"),
+            Default::default(),
+        ))));
+        let mut host = RecordingHost::default();
+        let mut events = VecDeque::new();
+        for (text, expected) in [("第一次补充", true), ("最后一次请求不能替换", false)]
+        {
+            state.llm_calling = true;
+            let (accepted, reply) = oneshot::channel();
+            let input = session::TurnInput::new(vec![HistoryEvent::user(text)]).unwrap();
+            let request = Interjection { input, accepted };
+            let applied = runtime
+                .interject(&mut state, &mut events, &mut host, request)
+                .await
+                .unwrap();
+            assert_eq!(applied, expected);
+            assert_eq!(reply.await.unwrap().is_ok(), expected);
+            assert_eq!(state.llm_calling, !expected);
+            assert_eq!(state.engine.steps, MAX_TURN_REQUESTS - 1);
+        }
+        assert!(old.is_closed() && runtime.buffered_llm.is_none());
+        assert!(matches!(host.0.as_slice(), [HistoryEvent::User { text }] if text == "第一次补充"));
+        state
+            .finish_turn(&mut events, TurnStatus::Cancelled)
+            .unwrap();
     }
 
     #[test]
