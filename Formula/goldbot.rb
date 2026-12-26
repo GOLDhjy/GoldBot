@@ -1,30 +1,30 @@
 class Goldbot < Formula
-  desc "GoldBot TUI Automation Agent"
+  desc "GoldBot terminal agent and Goldesk desktop client"
   homepage "https://github.com/GOLDhjy/GoldBot"
-  version "1.0.0"
+  version "1.2.0"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/GOLDhjy/GoldBot/releases/download/v1.0.0/goldbot-v1.0.0-macos-aarch64.tar.gz"
-      sha256 "68a7049023924967f572a1c3b50a9c70c2bf39f02d87368b241d2b27596fb991"
+      url "https://github.com/GOLDhjy/GoldBot/releases/download/v1.2.0/goldbot-v1.2.0-macos-aarch64.tar.gz"
+      sha256 "8d92c8da68c04e44f0243d4b1d958eeae8ae55b3aaf9f5579cbc8a9fabb33300"
     else
-      url "https://github.com/GOLDhjy/GoldBot/releases/download/v1.0.0/goldbot-v1.0.0-macos-x86_64.tar.gz"
-      sha256 "1d4d1d1590bfab3fe63aab608011ba832f4361926cb63dd8e974bf6a19adb4b9"
+      url "https://github.com/GOLDhjy/GoldBot/releases/download/v1.2.0/goldbot-v1.2.0-macos-x86_64.tar.gz"
+      sha256 "0e4dfd5b9be13003a622773f5e7444fbe826b3156d6073b978d3e605ace497b4"
     end
   end
 
   on_linux do
-    url "https://github.com/GOLDhjy/GoldBot/releases/download/v1.0.0/goldbot-v1.0.0-linux-x86_64.tar.gz"
-    sha256 "38d9978f5984147d769af1d2806c57abcdcd67d8647a3c257948004042e21761"
+    url "https://github.com/GOLDhjy/GoldBot/releases/download/v1.2.0/goldbot-v1.2.0-linux-x86_64.tar.gz"
+    sha256 "15cf6446bbefcca9518d0a6a4c08dfb11da735838ed9cabcc34b79c37d1cb379"
   end
 
   def install
-    bin.install "goldbot"
-    bin.install "goldesk" if File.file?("goldesk")
+    bin.install "goldbot", "goldesk"
   end
 
   test do
     assert_match "GoldBot", shell_output("#{bin}/goldbot --help")
-    assert_match "Goldesk #{version}", shell_output("#{bin}/goldesk --version") if (bin/"goldesk").exist?
+    assert_match "Goldesk #{version}", shell_output("#{bin}/goldesk --version")
+    assert_match "Goldesk #{version}", shell_output("#{bin}/goldbot gui --version")
   end
 end
