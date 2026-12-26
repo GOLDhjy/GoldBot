@@ -299,7 +299,11 @@ fn terminal_and_acp_plan_sessions_only_advertise_read_only_tools() {
     Client::reply(stream, "still read only");
     terminal_done(cli, "still read only");
     for request in [&terminal, &editor] {
-        for allowed in ["read", "search", "glob", "plan"] {
+        let system = request["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("MUST call question"));
+        assert!(system.contains("confirmation with question"));
+        assert!(!system.contains("set_mode") && !system.contains("Call memory"));
+        for allowed in ["read", "search", "glob", "plan", "question", "todo"] {
             assert!(tool_schema(request, allowed).is_some(), "{allowed}");
         }
         for blocked in [
@@ -395,12 +399,14 @@ fn terminal_and_acp_share_the_same_read_and_final_answer() {
         assert_eq!(request["reasoning_effort"], "low");
         let messages = request["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");
-        assert!(
-            messages[0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("shared-rule")
-        );
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("shared-rule"));
+        assert_eq!(system.matches("MUST call question").count(), 1);
+        assert!(system.contains("Put question last in the batch"));
+        let question = tool_schema(request, "question").unwrap();
+        assert_eq!(question["required"], json!(["text", "options"]));
+        assert_eq!(question["properties"]["options"]["minItems"], 1);
+        assert_eq!(question["properties"]["allow_custom"]["default"], false);
         assert_eq!(messages[1], json!({"role":"user","content":"inspect"}));
     }
     for name in ["read", "write", "update", "glob", "search", "shell"] {

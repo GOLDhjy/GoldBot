@@ -200,7 +200,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         ),
         tool(
             "question",
-            "Ask one question with preset choices. Set allow_custom to offer free text. Never request passwords, secrets, authentication codes or payment details.",
+            "Ask for one user decision as the last call in a batch. Provide at least one option even when allow_custom is true for free text. Never request passwords, secrets, authentication codes or payment details.",
             json!({
                 "text":string(),"options":{"type":"array","items":string(),"minItems":1},
                 "allow_custom":{"type":"boolean","default":false}

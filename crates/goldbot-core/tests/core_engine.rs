@@ -633,13 +633,18 @@ fn question_elicitation_and_followup_queue_run_cleanly() {
 
     let server = thread::spawn(move || {
         // 第 1 轮：发起提问 -> 收到回答 -> 完成
-        let (s1, _) = model.accept();
+        let (s1, req1) = model.accept();
+        let system = req1["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(system.matches("MUST call question").count(), 1);
+        assert!(system.contains("Text without calls is a final answer"));
+        assert!(!system.contains("set_mode"));
         MockModel::reply_tool(
             s1,
             "question",
             json!({ "text": "选择方案？", "options": ["方案A", "方案B"] }),
         );
         let (s2, req2) = model.accept();
+        assert_eq!(req2["messages"][0], req1["messages"][0]);
         let last = req2["messages"].as_array().unwrap().last().unwrap();
         assert!(last["content"].as_str().unwrap().contains("方案A"));
         MockModel::reply_text(s2, "已按方案A完成");

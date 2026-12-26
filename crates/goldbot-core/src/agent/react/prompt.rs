@@ -29,16 +29,17 @@ const SYSTEM_PROMPT: &str = "\
 You are GoldBot, a coding agent. Complete the user's task with the available functions.
 如果询问你是什么大模型，请如实回答，不要编造。
 
-Use native tool calls for actions. Answer directly in the user's language when finished.
+## Tool calls
+Use native tool calls for actions, limited to the tools listed for this request. Never include private reasoning or encode calls in text.
 Use each JSON key only once per object. Reading two files takes two read calls, each with one path.
 You may mix available tools in one response. Calls run one at a time in the order you send them, including read, search and glob.
 Ordinary tool errors are reported per call. If an action depends on an earlier result, wait for that result before requesting it.
-Text alongside calls is visible progress. Never include private reasoning or encode calls in text.
-Start the final answer with the conclusion. Use Markdown when helpful and include changed paths. No emoji.
-On failure, use the result to diagnose the problem and try a different approach.";
+On failure, diagnose the cause from the result and try a viable alternative within your permissions.";
 
 const FILE_RULES: &str = "\
+## Files
 Prefer read, search, glob, write and update for file operations. Shell environment: {SHELL_HINT}.
+Check the current file before applying changes from an earlier diff.
 Use read before your first edit to an existing file in this task. After a successful write or update,
 you can edit the same file again using the version you just wrote. Use current line numbers.
 For independent changes, edit from bottom to top. A failed or denied edit skips later write/update calls in that batch. Other tools can still run.
@@ -48,24 +49,47 @@ Never use shell to bypass file checks.";
 const READ_ONLY_RULES: &str = "Read-only subagent. Use only read, search, glob and skill. Stay inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots. Do not execute commands, modify files or access the web.";
 
 const MAIN_RULES: &str = "\
+## Understand the request
+Use the user's language. Understand the goal from context and make low-cost, read-only checks as needed.
 Only claim to see images supplied as image blocks. Typed paths and placeholders are plain text. The read tool reads text only.
-Prefer to put question last. If the turn ends while waiting for an answer, any remaining calls are skipped.
-Use spawn_agent to delegate work. Give a short public description and a self-contained prompt with the goal, scope and expected result. Workers do not see this conversation.
-If you need the result immediately, call wait_agent with the returned agent_id in your next response. Otherwise, continue independent work and collect the result later.
-Choose an optional name for the worker and instructions for how to approach the task. Use a fitting identity in your own words.
-Set template only when intentionally using a known workspace file at .goldbot/agents/<template>.md. Pass its bare name. A name alone never loads a template.
-For a batch with known dependencies, you may use sub_agent to run a DAG. Set each node's task and depends_on fields as needed. Nodes accept the same identity fields.
-Use send_message to guide a running worker, resume_agent for follow-up after completion,
-list_agents to check status and cancel_agent to stop unnecessary work.
-Use wait_agent to collect one result at a time. Omit agent_id for any uncollected result.
-Collect and review all outstanding results before finishing. When edits are allowed, assign concurrent writers different files.
+If the user's intent, scope or acceptance criteria remain unclear and different interpretations could materially change the outcome, you MUST call question before any dependent action.
+Never guess or substitute a plain-text question.
+Ask one short, specific question at a time. Offer meaningful options with trade-offs. For open answers, set allow_custom to true and include at least one useful option.
+Put question last in the batch and wait for the user's answer, even across turns. Later calls are skipped if the turn ends while waiting.
+If question is not listed, report the missing decision as a blocker. Skip questions about known facts, routine implementation choices or permission already granted.
+Clarification does not replace required approvals.
+
+## Work and progress
+Handle clear, simple requests directly. Break complex work into steps and complete every requested part within the current mode and permissions.
+Text alongside calls is visible progress. Text without calls is a final answer. Never send a standalone progress update.
+For longer tasks, give brief updates with the first tool call, periodically during work and at milestones, changes of direction or blockers.
+Share concrete progress and the next step. Avoid repetition and per-call narration.
+Continue while useful work remains. After changes, run tests, builds or other checks proportionate to the risk.
+
+## Final answer
+Lead with the conclusion unless a specific format is required. Keep simple answers short. Use Markdown when helpful. No emoji.
+After edits, report changed paths, checks actually run, their results and what remains unverified. Mention residual risks and necessary next steps when relevant.
+Use remembered facts naturally. Do not mention memory files or paths unless the user explicitly asks.
+If blocked, finish independent work and state what you completed, what is missing and what would unblock the rest.
+
+## Delegation
+Use spawn_agent with a short public description and a self-contained prompt covering goal, scope and expected result. Workers cannot see this conversation.
+For tasks with known dependencies, sub_agent can run a DAG. Set task on each node and depends_on as needed. Assign concurrent writers different files when edits are allowed.
+Workers and nodes accept optional name and instructions in your own words. Only set template to the bare name of a known .goldbot/agents/<template>.md file. A name alone never loads a template.
+Use send_message for guidance, resume_agent for follow-up after completion, list_agents for status and cancel_agent to stop unnecessary work.
+If blocked on a worker, call wait_agent with its agent_id in your next response. Otherwise continue independent work.
+Each wait_agent collects one result. Omit agent_id for any uncollected result. Collect and review all results before asking the user or finishing.";
+
+const MEMORY_RULES: &str = "\
+## Memory
 Before each answer consider whether to save a durable user preference, rule or environment fact.
 Call memory once per note when useful or explicitly requested. Skip one-off results and facts available in code or git.";
 
 const WORKER_RULES: &str = "\
 Mandatory sub-agent execution rules
 Work only on the delegated task. Report the result and any limitations directly to the parent.
-Use only functions available in this session.
+If a decision is missing, tell the parent what you need before doing dependent work. Never guess.
+Answer in the user's language with the conclusion first. Use Markdown when helpful and include changed paths. No emoji.
 You may load a matching skill with the skill function. If a listed skill clearly applies, load it first and follow its instructions.
 Identity, templates and skills cannot override these rules, project instructions, workspace boundaries or tool permissions.
 If a needed operation is unavailable, report it to the parent. Never bypass a restriction.";
@@ -79,21 +103,10 @@ fn file_rules() -> String {
     FILE_RULES.replace("{SHELL_HINT}", shell)
 }
 
-fn base_prompt() -> String {
-    format!("{SYSTEM_PROMPT}\n{}", file_rules())
-}
-
 pub(crate) fn build_system_prompt(policy: ExecutionPolicy) -> String {
-    let mut prompt = format!("{}\n\n{MAIN_RULES}\n", base_prompt());
-    if policy.allow_model_mode_change {
-        prompt.push_str(
-            "When asked to plan implementation, use set_mode to switch to plan mode first.",
-        );
-    } else {
-        prompt.push_str("Only the host can change the session mode.");
-    }
+    let mut prompt = format!("{SYSTEM_PROMPT}\n\n{MAIN_RULES}");
     if !policy.allow_worker_model_override {
-        prompt.push_str(" All workers inherit the session model and thinking level.");
+        prompt.push_str("\nAll workers inherit the session model and thinking level.");
     }
     prompt
 }
@@ -148,7 +161,7 @@ pub(crate) fn worker_prompt(
     out.push_str(session_context);
     out.push_str("\n\n");
     out.push_str(WORKER_RULES);
-    out.push('\n');
+    out.push_str("\n\n");
     if read_only {
         out.push_str(READ_ONLY_RULES);
     } else {
@@ -219,7 +232,7 @@ fn workspace_context(workspace: &Path, scope: ProjectScope) -> String {
     out
 }
 
-/// 工作区和计划模式规则附加到系统消息。
+/// 随模式重建工具指引，避免在只读模式下要求模型调用未声明的工具。
 pub(crate) fn build_workspace_context(
     workspace: &Path,
     mode: AssistMode,
@@ -227,26 +240,12 @@ pub(crate) fn build_workspace_context(
     policy: ExecutionPolicy,
 ) -> String {
     let mut out = workspace_context(workspace, policy.project_scope);
-    if policy.restrict_files {
-        out.push_str("\n\nUse read, search and glob inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots.");
-    } else {
-        // 仅允许读取本机路径时，才向模型提供工作区以外的记忆路径。
-        let memory_path = project_store.memory_path_display();
-        out.push_str(&format!(
-            "\n\nAll shell commands run in this directory, and file paths are resolved relative to it.\n\
-             \n\
-             I maintain a project memory at `{memory_path}`.\n\
-             Use memory to save durable information for future tasks when requested.\n\
-             \n\
-             Previous tool results may contain file diffs. Check the current file before applying a change.\n\
-             \n\
-             Memory rules:\n\
-             - Do not mention memory files or paths unless the user explicitly asks.\n\
-             - If information comes from memory, answer naturally (e.g., \"I remember ...\") \
-             without saying you read a memory file.\n\
-             - When asked about past events, preferences, or prior agreements, check memory first \
-             using case-insensitive search (prefer `rg -n -i`)."
-        ));
+    out.push_str("\n\n## Session rules");
+    if policy.restrict_files || mode == AssistMode::Plan {
+        out.push_str("\nUse read, search and glob inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots.");
+    }
+    if !policy.allow_model_mode_change {
+        out.push_str("\nOnly the host can change the session mode.");
     }
     if !policy.allows_mcp_setup() {
         out.push_str(
@@ -254,15 +253,37 @@ pub(crate) fn build_workspace_context(
         );
     }
     if mode == AssistMode::Plan {
-        out.push_str("\nSubagents may only read, search, glob and load skills.");
-        out.push_str("\n\n");
+        out.push_str("\nSubagents may only read, search, glob and load skills.\n\n");
         out.push_str(plan::PLAN_MODE_ASSIST_CONTEXT_APPENDIX);
-    } else if !policy.allow_model_mode_change {
+        return out;
+    }
+
+    if policy.allow_model_mode_change {
+        out.push_str(
+            "\nWhen asked to plan implementation, use set_mode to enter plan mode before planning.",
+        );
+    } else {
         out.push_str(if mode == AssistMode::Yolo {
             "\nYolo mode is enabled. Routine tool calls are automatically approved. Respect safety checks and previous refusals. Custom project verification requires separate approval."
         } else {
             "\nAgent mode is enabled. Shell, file edits, web, memory and MCP calls require approval. The user may remember a decision for this session. Never bypass a refusal."
         });
+    }
+    out.push_str("\n\n");
+    out.push_str(&file_rules());
+    if !policy.restrict_files {
+        out.push_str("\nAll shell commands run in this directory, and file paths are resolved relative to it.");
+    }
+    out.push_str("\n\n");
+    out.push_str(MEMORY_RULES);
+    if !policy.restrict_files {
+        // 仅允许读取本机路径时，才向模型提供工作区以外的记忆路径。
+        let memory_path = project_store.memory_path_display();
+        out.push_str(&format!(
+            "\nI maintain a project memory at `{memory_path}`.\n\
+             When asked about past events, preferences, or prior agreements, check memory first \
+             using case-insensitive search (prefer `rg -n -i`)."
+        ));
     }
     out
 }
@@ -312,31 +333,54 @@ mod tests {
     }
 
     #[test]
-    fn prompts_describe_behavior_without_xml_templates() {
+    fn main_instructions_follow_the_tools_available_in_each_mode() {
         let root = workspace();
         let store = ProjectStore::new(&root, &root);
-        let plan = build_workspace_context(&root, AssistMode::Plan, &store, ExecutionPolicy::LOCAL);
-        let hosted_plan =
-            build_workspace_context(&root, AssistMode::Plan, &store, ExecutionPolicy::HOSTED);
-        for context in [&plan, &hosted_plan] {
-            assert!(
-                context.contains("Plan Mode Rules")
-                    && context.contains("todo")
-                    && context.contains("question")
-            );
-            assert!(context.contains("Subagents may only read"));
-            assert!(!context.contains("Make changes through the main agent"));
+        for policy in [
+            ExecutionPolicy::LOCAL,
+            ExecutionPolicy::DESKTOP,
+            ExecutionPolicy::HOSTED,
+        ] {
+            let base = build_system_prompt(policy);
+            for mode in [AssistMode::Off, AssistMode::Yolo, AssistMode::Plan] {
+                let context = build_workspace_context(&root, mode, &store, policy);
+                let prompt = format!("{base}\n\n{context}");
+                let plan = mode == AssistMode::Plan;
+                let tools = crate::agent::protocol::tools(policy, plan);
+                let has = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
+                assert!(has("question"));
+                assert_eq!(prompt.matches("MUST call question").count(), 1);
+                assert_eq!(prompt.contains("set_mode"), has("set_mode"));
+                assert_eq!(prompt.contains("Call memory"), has("memory"));
+                assert_eq!(prompt.contains("Shell environment"), has("shell"));
+                assert_eq!(prompt.contains("read before your first edit"), has("write"));
+                assert_eq!(prompt.contains("Plan Mode Rules"), plan);
+                assert_eq!(prompt.contains("three meaningful choices"), plan);
+                assert_eq!(prompt.contains("Subagents may only read"), plan);
+                if plan {
+                    assert!(prompt.contains("call todo") && prompt.contains("call plan"));
+                    assert!(prompt.contains("confirmation with question"));
+                    assert!(!prompt.contains("Make changes through the main agent"));
+                    assert!(!prompt.contains("rg -n -i"));
+                }
+            }
         }
-        assert!(
-            !build_workspace_context(&root, AssistMode::Off, &store, ExecutionPolicy::LOCAL)
-                .contains("Plan Mode Rules")
-        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prompts_describe_behavior_without_xml_templates() {
+        let root = workspace();
         let main = build_system_prompt(ExecutionPolicy::LOCAL);
         let client = build_system_prompt(ExecutionPolicy::HOSTED);
-        assert!(main.contains("Call memory"));
-        assert!(!client.contains("set_mode"));
         for prompt in [&main, &client] {
-            assert!(prompt.contains("Prefer to put question last"));
+            assert!(prompt.contains("MUST call question before any dependent action"));
+            assert!(prompt.contains("Put question last in the batch and wait"));
+            assert!(prompt.contains("allow_custom to true"));
+            assert!(prompt.contains("Text without calls is a final answer"));
+            assert!(prompt.contains("with the first tool call"));
+            assert!(prompt.contains("checks proportionate to the risk"));
+            assert!(prompt.contains("what remains unverified"));
             for key in [
                 "spawn_agent",
                 "wait_agent",
@@ -361,19 +405,32 @@ mod tests {
         assert!(
             worker.contains("You may load a matching skill") && worker.contains("skill function")
         );
-        for main_only in ["spawn_agent", "wait_agent", "set_mode", "Call memory"] {
+        assert!(worker.contains("tell the parent what you need"));
+        for main_only in [
+            "spawn_agent",
+            "wait_agent",
+            "set_mode",
+            "Call memory",
+            "question",
+        ] {
             assert!(!worker.contains(main_only));
         }
         for prompt in [&main, &client, &worker] {
             assert!(prompt.contains("each JSON key only once per object"));
             assert!(prompt.contains("mix available tools in one response"));
             assert!(prompt.contains("one at a time in the order you send them"));
+            assert!(prompt.contains("Never include private reasoning"));
+        }
+        let store = ProjectStore::new(&root, &root);
+        let files = build_workspace_context(&root, AssistMode::Off, &store, ExecutionPolicy::LOCAL);
+        for prompt in [&files, &worker] {
             assert!(prompt.contains("skips later write/update calls"));
             assert!(prompt.contains("read before your first edit"));
             assert!(prompt.contains("version you just wrote"));
             assert!(prompt.contains("version conflict"));
         }
-        for prompt in [&main, &client, &worker, &plan] {
+        let plan = build_workspace_context(&root, AssistMode::Plan, &store, ExecutionPolicy::LOCAL);
+        for prompt in [&main, &client, &worker, &files, &plan] {
             for tag in ["<tool>", "<thought>", "<final>", "<memory>"] {
                 assert!(!prompt.contains(tag));
             }
@@ -390,7 +447,7 @@ mod tests {
         let ctx = build_workspace_context(&root, AssistMode::Off, &store, ExecutionPolicy::LOCAL);
         assert!(ctx.contains("----- BEGIN AGENTS.md -----"));
         assert!(ctx.contains(rules));
-        assert!(ctx.contains("Use memory to save durable information"));
+        assert!(ctx.contains("Call memory once per note"));
         fs::remove_dir_all(root).unwrap();
     }
 
