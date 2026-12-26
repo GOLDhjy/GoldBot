@@ -21,14 +21,14 @@ pub use crate::core::{
     CodexServerInfo, ContextUsage, CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff,
     HistoryItem, HostBridges, HttpClient, LoadedAttachment, MAX_ATTACHMENTS,
     MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, ManagedSkill, McpConsentId,
-    McpConsentRequest, McpPolicy, McpStatusSummary, ModelCatalog, ModelEntry, NoticeKind,
-    NoticeLevel, OpenSessionRequest, OpenedSession, PageRequest, PreparedSession,
+    McpConsentRequest, McpPolicy, McpStatusSummary, ModelCatalog, ModelEntry, ModelRefreshError,
+    NoticeKind, NoticeLevel, OpenSessionRequest, OpenedSession, PageRequest, PreparedSession,
     ProjectConfiguration, ProjectScope, ProviderSettings, QuestionId, QuestionRequest,
     RuntimeHandle, ServerSetting, ServerTransport, SessionFileHostFactory, SessionFilter,
     SessionHandle, SessionPage, SessionPolicy, SessionSnapshot, SessionTerminalFactory,
     SettingsOverride, TerminalFactory, ToolCallRecord, ToolOrigin, ToolOutputPart, ToolStatus,
     ToolUpdateRecord, TurnHistory, automation, load_and_validate_attachments, load_attachment,
-    validate_attachments,
+    refresh_failure_notice, validate_attachments,
 };
 pub use crate::memory::project::ProjectStore;
 pub use crate::session::{

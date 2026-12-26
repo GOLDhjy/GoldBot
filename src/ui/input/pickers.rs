@@ -784,16 +784,18 @@ mod tests {
         enter_model_picker_model_stage, poll_model_refresh, select_model_item,
         submit_api_key_input,
     };
+    use crate::App;
     use crate::ui::screen::Screen;
-    use crate::{App, ModelPickerItem};
 
     #[tokio::test(flavor = "current_thread")]
     async fn model_refresh_is_single_flight_and_does_not_reopen_a_closed_picker() {
         let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
         let original = app.snapshot.settings.model_id();
+        // models.dev 覆盖全部内置供应商，MiMo 之外的选择器也提供刷新入口。
         enter_model_picker_model_stage(&mut app, &mut screen, "GLM");
-        assert!(!app.model_picker.values.contains(&ModelPickerItem::Refresh));
+        assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
+        assert_ne!(screen.model_picker_sel, 0);
         enter_model_picker_model_stage(&mut app, &mut screen, "Mimo");
         assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
         assert_ne!(screen.model_picker_sel, 0);

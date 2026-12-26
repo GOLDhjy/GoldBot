@@ -80,12 +80,15 @@ MiMo defaults to `mimo-v2.6-pro`. The other presets are `mimo-v2.6-flash` and `m
 
 Use the refresh action in the terminal's `/model → Mimo` picker or Goldesk's model menu. GoldBot requests [`/models`](https://mimo.mi.com/docs/zh-CN/api/model/list-models-get) only on demand. It filters known speech and retired models, preserves presets and keeps the current selection. Other clients read the shared cache on restart. To add gateway IDs manually, set `MIMO_MODELS=Team/Chat,Team/Fast`.
 
+**models.dev overlay** The refresh action for GLM, Kimi, DeepSeek and MiniMax reads the [models.dev](https://models.dev) catalog; MiMo refreshes its own `/models`. Nothing is fetched at startup. On refresh GoldBot downloads `https://models.dev/api.json`, filters it to the five built-in providers and writes `models-dev.json` to the data directory, which other clients read on restart. Overlay order: built-in presets → `models-dev.json` → `models.toml` → environment variables. The remote catalog only contributes context windows, output limits, deprecation flags and new models for the current endpoint that support tool calls and are not deprecated; built-in presets always stay selectable. Thinking modes, key variable names and image support are never derived from it. A failed refresh keeps the previous cache or the built-in catalog and reports a typed `ModelRefreshError` with `NoticeKind::ModelCatalogRefreshFailed`. Coding plans and general endpoints are separate models.dev entries; GoldBot matches the current `*_BASE_URL` automatically.
+
 Newly discovered models use server-controlled thinking, a 256000-token budget and text input by default. To add a model or override its capabilities, use its full ID in `models.toml` in the data directory and restart. The example below assumes a gateway that supports graded reasoning.
 
 ```toml
 ["mimo/Team/Chat"]
 thinking = "graded"
 context_window_tokens = 128000
+max_output_tokens = 32000
 images = true
 ```
 

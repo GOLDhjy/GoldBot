@@ -8,12 +8,14 @@ mod glm;
 mod kimi;
 mod mimo;
 mod minimax;
+mod models_dev;
 mod request;
 mod response;
 mod vision;
 
 use catalog::{ModelProfile, ThinkingMode};
-pub use catalog::{can_refresh_models, load_model_cache, refresh_models};
+pub use catalog::{ModelRefreshError, can_refresh_models, load_model_cache, refresh_models};
+use models_dev::DiscoveredModel;
 use request::ApiRequest;
 pub(super) use request::ChatOptions;
 pub(crate) use response::incomplete_reason;
@@ -437,6 +439,18 @@ impl Provider {
                 .unwrap_or_else(|| DEFAULT_MINIMAX_MODEL.into()),
         }
     }
+
+    /// 当前生效的基础地址，不含 `/chat/completions`。目录叠加也按它匹配远端条目。
+    fn base_url(self) -> String {
+        match self {
+            Self::Glm => glm::base_url_from_env(),
+            Self::Kimi => kimi::base_url_from_env(),
+            Self::MiniMax => crate::agent::credentials::resolve_env("MINIMAX_BASE_URL")
+                .unwrap_or_else(|| "https://api.minimaxi.com/v1".to_string()),
+            Self::Mimo => mimo::base_url(),
+            Self::DeepSeek => deepseek_base_url(),
+        }
+    }
 }
 
 /// 终端跟随 Tab 和全局偏好。外部会话在创建时取得独立快照，后续请求只使用快照。
@@ -460,6 +474,8 @@ pub struct LlmBackend {
     model: String,
     thinking: Thinking,
     profile: ModelProfile,
+    /// models.dev 缓存中当前端点的条目。只补充窗口、输出上限和废弃状态。
+    discovered: Option<DiscoveredModel>,
 }
 
 impl LlmBackend {
@@ -471,6 +487,7 @@ impl LlmBackend {
         Self {
             provider,
             profile: catalog::profile(provider.label(), &model),
+            discovered: catalog::discovered(provider, &model),
             model,
             thinking: Thinking::Terminal,
         }
@@ -510,7 +527,7 @@ impl LlmBackend {
                 } else {
                     presets
                 };
-            let extra = catalog::extra_models(label);
+            let extra = catalog::extra_models(provider);
             // 自动回退到其他可用后端时，也要优先使用该后端的本机默认模型。
             for model in std::iter::once(configured.as_str())
                 .chain(presets.iter().copied())
@@ -643,6 +660,8 @@ impl LlmBackend {
                 Provider::DeepSeek => env_u32("DEEPSEEK_CONTEXT_WINDOW_TOKENS"),
                 Provider::MiniMax => env_u32("MINIMAX_CONTEXT_WINDOW_TOKENS"),
             })
+            // models.dev 缓存排在 models.toml 和厂商环境变量之后、内置常量之前。
+            .or_else(|| self.discovered.and_then(|d| d.context_window_tokens))
             .unwrap_or_else(|| match self.provider {
                 Provider::Glm => DEFAULT_GLM_CONTEXT_WINDOW_TOKENS,
                 Provider::Kimi => DEFAULT_KIMI_CONTEXT_WINDOW_TOKENS,
@@ -650,6 +669,18 @@ impl LlmBackend {
                 Provider::DeepSeek => DEFAULT_DEEPSEEK_CONTEXT_WINDOW_TOKENS,
                 Provider::MiniMax => DEFAULT_MINIMAX_CONTEXT_WINDOW_TOKENS,
             })
+    }
+
+    /// 单次回复的输出上限。`models.toml` 优先于 models.dev 缓存，未知时为空。
+    pub fn max_output_tokens(&self) -> Option<u32> {
+        self.profile
+            .max_output_tokens
+            .or_else(|| self.discovered.and_then(|d| d.max_output_tokens))
+    }
+
+    /// models.dev 已将此模型标为废弃。内置预设仍然可选，便于历史会话恢复。
+    pub fn is_deprecated(&self) -> bool {
+        self.discovered.is_some_and(|d| d.deprecated)
     }
 
     /// 工具定义由调用方按本轮权限提供，摘要等纯文本请求传空切片。
@@ -699,14 +730,7 @@ impl LlmBackend {
     }
 
     fn base_url(&self) -> String {
-        match self.provider {
-            Provider::Glm => glm::base_url_from_env(),
-            Provider::Kimi => kimi::base_url_from_env(),
-            Provider::MiniMax => crate::agent::credentials::resolve_env("MINIMAX_BASE_URL")
-                .unwrap_or_else(|| "https://api.minimaxi.com/v1".to_string()),
-            Provider::Mimo => mimo::base_url(),
-            Provider::DeepSeek => deepseek_base_url(),
-        }
+        self.provider.base_url()
     }
 
     /// 返回模型名和服务主机，供终端启动信息展示。

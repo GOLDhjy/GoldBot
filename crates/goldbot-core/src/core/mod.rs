@@ -9,7 +9,7 @@ pub use attachments::{
     MAX_TEXT_ATTACHMENT_BYTES, load_and_validate_attachments, load_attachment,
     validate_attachments,
 };
-pub use configuration::ProviderSettings;
+pub use configuration::{ProviderSettings, refresh_failure_notice};
 mod events;
 mod handle;
 mod history;
@@ -45,6 +45,7 @@ pub use reqwest::Client as HttpClient;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::agent::profile::{ApprovalPolicy, ProjectScope};
+pub use crate::agent::provider::ModelRefreshError;
 pub use crate::tools::mcp::CodexServerInfo;
 pub use crate::types::ToolOrigin;
 use crate::{

@@ -63,6 +63,7 @@ GoldBot/
 | **策略与审批 (`agent/profile.rs`, `approval.rs`)** | `ExecutionPolicy` 与 `SessionPolicy` 显式携带 `ApprovalPolicy`（`HOSTED_STRICT` / `LOCAL_SHELL_CONFIRM`）、`restrict_files`、`project_scope` 与 `non_interactive`；非限制模式下写前仍做路径规范化与防漂移复核。 | 在 `goldesk` 中开放可视化的分类审批配置。 |
 | **历史与存储 (`session/`, `core/history.rs`)** | 磁盘存储当前版本为 `FORMAT_VERSION = 1`（SHA-256 哈希版本、`.lock` 跨进程锁、元数据侧车索引、原子替换）；`HistoryItem` 在读取/推送边界解析 `HistoryEvent` 提供强类型视图；稳定项目记忆哈希。 | 如升级 `FORMAT_VERSION = 2`，拆分图片 Blob 存储与原生强类型持久化，同时保持 v1 只读导入兼容；进一步将核心轮内磁盘 IO 全面移至 `spawn_blocking`。 |
 | **凭据与重试 (`agent/credentials.rs`, `engine.rs`)** | 线程安全进程内凭据覆盖表 + `.env` 无 `unsafe` 加载（`CoreConfig::load_dot_env`）+ `CoreEngine::update_api_key`，全仓生产代码已清零运行期 `unsafe { std::env::set_var }`。 | 将 `engine.rs` 中基于错误文案子串的 HTTP 重试收敛为结构化错误枚举。 |
+| **模型目录 (`agent/LLMProvider/catalog.rs`, `models_dev.rs`)** | 叠加顺序：内置 `BACKEND_PRESETS` → `models-dev.json`（用户手动刷新 models.dev 后的原子缓存）→ `models.toml` → 环境变量。启动只读本地缓存，不联网。远端仅补充上下文窗口、最大输出、废弃状态和当前端点的新模型，不推导思考模式、不采用远端 `env` 名。刷新失败返回类型化 `ModelRefreshError`，宿主经 `refresh_failure_notice` 得到 `NoticeKind::ModelCatalogRefreshFailed`，内置目录始终保留。 | 五家 provider 的事实（端点、鉴权、目录）收口为 `ProviderSpec`，并按 `WireProtocol` 分发请求与解析，以便新增"通用 OpenAI 兼容"供应商而不改枚举。 |
 | **Shell 与 MCP (`tools/safety.rs`, `tools/mcp/`)** | `safety.rs` 覆盖命令替换、分组、Shell/PowerShell 包装与缩写、脚本文件/解释器与常见 Windows 写命令；MCP 严格按会话 `cwd` 发现，项目内 MCP 需显式信任确认（SHA-256 指纹）；本地 stdio 发现与调用均具备超时、取消与进程组/线程回收。 | stdio MCP 演进为会话级常驻连接池（复用进程与握手）。 |
 | **运行时 (`agent/runtime.rs`, `core/handle.rs`)** | TUI、ACP 与 GPUI 桌面端均运行在统一的 `CoreEngine / SessionHandle` 异步事件驱动运行时之上；`SessionActor` 监听 `events_tx.closed()` 与最后句柄 `Drop` 防锁泄漏，原子维护运行态/取消/追问队列，并即时同步设置与 MCP 发现。 | 持续精简历史测试用的轮询路径，保持单一执行内核。 |
 
@@ -114,3 +115,12 @@ GoldBot/
 - 审批卡片、提问表单与项目 MCP 信任卡片均以非阻塞状态渲染，用户点击后调用 `handle.respond_*`。
 - 关闭或重新加载先等待 `handle.close().await`，用户输入、审查视图与人工终端在同一窗口重新加载时保留。若句柄或接收端意外丢失，核心会取消任务并释放写锁。
 - `CoreEngine::provider_settings` 和 `save_provider` 管理模型。`project_configuration` 负责项目 MCP、技能与记忆。用户主动发起的 Git 操作使用 `tools::git`，独立于模型工具清单。
+
+### 4.6 模型接入层：`LlmBackend` 与目录叠加（`agent/LLMProvider/`）
+
+- 对外缝隙只有 `LlmBackend::chat_with`、`session_models()`、`context_window_tokens()`、`max_output_tokens()`、`supports_images()`、`thought_levels()`、`is_deprecated()`。ReAct 循环、重试、压缩和各宿主都在这一层之上，不直接碰 HTTP。
+- 目录来源与优先级：内置 `BACKEND_PRESETS` → 数据目录 `models-dev.json` → `models.toml` → 环境变量。前两者在 `load_model_cache` 中一次性读入进程级 `RwLock`，启动不联网。
+- `models-dev.json` 由用户在 `/model` 或 Goldesk 中点击刷新时写入：`CoreEngine::refresh_models(label)` → `provider::refresh_models` → `models_dev::refresh` 拉取 `https://models.dev/api.json`，只保留 `PROVIDERS` 映射表涉及的条目（GLM → `zhipuai-coding-plan` / `zhipuai`，Kimi → `kimi-code-plan-cn` / `moonshotai-cn`，MiMo → `xiaomi`，DeepSeek → `deepseek`，MiniMax → `minimax-cn`）。MiMo 仍走自己的 `GET /models`。
+- 同一厂商的编码套餐与通用端点在 models.dev 中是不同 provider，运行时按当前 `base_url()` 匹配 `api` 字段；没有对应端点时退回映射表首项。
+- 远端条目只影响 `context_window_tokens()`、`max_output_tokens()`、`is_deprecated()` 和 `session_models()` 末尾追加的新模型（`tool_call == true` 且 `status != "deprecated"`）。`thinking`、`images`、密钥变量名一律沿用现有来源。
+- 刷新失败返回 `ModelRefreshError`（`Unsupported` / `MissingKey` / `Network` / `Status` / `InvalidResponse` / `TooLarge` / `Storage`），磁盘与内存都保留上一次结果。`goldbot_core::refresh_failure_notice` 把它映射为 `NoticeKind::ModelCatalogRefreshFailed`，宿主无需匹配文案。

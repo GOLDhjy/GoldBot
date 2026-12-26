@@ -1,7 +1,7 @@
 //! 本地宿主使用的模型配置。只返回非敏感展示字段，密钥仅写入。
 use anyhow::{Context, Result, ensure};
 
-use super::CoreEngine;
+use super::{CoreEngine, events::NoticeKind};
 use crate::{
     agent::{
         credentials,
@@ -86,6 +86,7 @@ impl CoreEngine {
     }
 
     /// 非 Tokio 宿主也可等待刷新。宿主取消等待时随 JoinSet 一起取消网络请求。
+    /// 失败时内置目录与上一次缓存均保留，错误可经 [`refresh_failure_notice`] 结构化分流。
     pub async fn refresh_models(&self, provider: &str) -> Result<usize> {
         let mut tasks = tokio::task::JoinSet::new();
         let client = self.inner.http.clone();
@@ -149,6 +150,14 @@ impl CoreEngine {
     }
 }
 
+/// 刷新失败的原因已由核心类型化。宿主按 `NoticeKind` 分流即可，内置目录仍可用，
+/// 不需要匹配错误文案。文案带完整错误链，最外层上下文与 HTTP 状态都可见。
+pub fn refresh_failure_notice(error: &anyhow::Error) -> Option<(NoticeKind, String)> {
+    error
+        .downcast_ref::<provider::ModelRefreshError>()
+        .map(|_| (NoticeKind::ModelCatalogRefreshFailed, format!("{error:#}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +181,26 @@ mod tests {
             assert!(endpoint(bad).is_err());
         }
         assert!(variable_names("GOLDBOT_MEMORY_DIR").is_none());
+    }
+
+    #[test]
+    fn refresh_failures_are_classified_by_type_not_by_message() {
+        let error = anyhow::Error::new(provider::ModelRefreshError::Status(401))
+            .context("刷新 GLM 模型失败");
+        assert_eq!(
+            refresh_failure_notice(&error),
+            Some((
+                NoticeKind::ModelCatalogRefreshFailed,
+                "刷新 GLM 模型失败: 获取模型列表失败，HTTP 401".to_owned()
+            ))
+        );
+        // 同样的文案若不是核心产生的类型化错误，不得被误判为目录刷新失败。
+        let plain = anyhow::anyhow!("获取模型列表失败，HTTP 401");
+        assert_eq!(refresh_failure_notice(&plain), None);
+        assert_eq!(
+            refresh_failure_notice(&anyhow::Error::new(provider::ModelRefreshError::Network))
+                .map(|(kind, _)| kind),
+            Some(NoticeKind::ModelCatalogRefreshFailed)
+        );
     }
 }

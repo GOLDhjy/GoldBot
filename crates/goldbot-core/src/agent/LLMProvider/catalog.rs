@@ -1,8 +1,8 @@
-//! 模型目录只在启动时读取本机配置。用户主动刷新时，只允许远端补充 ID。
+//! 模型目录只在启动时读取本机配置。用户主动刷新时，只允许远端补充 ID 与能力。
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fmt, fs,
     io::{ErrorKind, Read},
     path::Path,
     sync::RwLock,
@@ -12,12 +12,41 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
+use super::models_dev::{self, DiscoveredModel};
 use super::{BACKEND_PRESETS, Provider, mimo, valid_model_id};
 use crate::{agent::credentials::resolve_key, paths::sha256_hex, tools::atomic_file};
 
 const CACHE_FILE: &str = "mimo-models.json";
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_MODELS: usize = 128;
+
+/// 刷新失败的原因。内置目录始终可用，宿主按类型分流，无需匹配文案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRefreshError {
+    Unsupported,
+    MissingKey(&'static str),
+    Network,
+    Status(u16),
+    InvalidResponse,
+    TooLarge,
+    Storage,
+}
+
+impl fmt::Display for ModelRefreshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "此供应商不支持刷新模型列表",
+            Self::MissingKey(name) => return write!(f, "请先配置 {name}"),
+            Self::Network => "请求模型列表失败，请检查服务地址和网络；已保留内置目录",
+            Self::Status(status) => return write!(f, "获取模型列表失败，HTTP {status}"),
+            Self::InvalidResponse => "无法解析模型列表；已保留内置目录",
+            Self::TooLarge => "模型列表过大；已保留内置目录",
+            Self::Storage => "无法保存模型列表，请检查数据目录权限",
+        })
+    }
+}
+
+impl std::error::Error for ModelRefreshError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +75,7 @@ impl ThinkingMode {
 pub(super) struct ModelProfile {
     pub thinking: Option<ThinkingMode>,
     pub context_window_tokens: Option<u32>,
+    pub max_output_tokens: Option<u32>,
     pub images: Option<bool>,
 }
 
@@ -71,7 +101,8 @@ fn parse_profiles(text: &str) -> Result<BTreeMap<String, ModelProfile>> {
                 .iter()
                 .any(|(name, _)| name.to_ascii_lowercase() == provider)
                 && valid_model_id(model)
-                && profile.context_window_tokens != Some(0),
+                && profile.context_window_tokens != Some(0)
+                && profile.max_output_tokens != Some(0),
             "models.toml 的供应商、模型 ID 或上下文长度无效"
         );
     }
@@ -95,6 +126,7 @@ pub fn load_model_cache(data_dir: &Path) -> Result<()> {
                     .iter()
                     .all(|id| mimo::chat_id(id) == Some(id.as_str()))
         });
+    models_dev::load(data_dir);
     *PROFILES.write().unwrap_or_else(|e| e.into_inner()) = profiles;
     *CACHE.write().unwrap_or_else(|e| e.into_inner()) = cache;
     Ok(())
@@ -139,7 +171,13 @@ pub(super) fn profile(label: &str, model: &str) -> ModelProfile {
     profile
 }
 
-pub(super) fn extra_models(label: &str) -> Vec<String> {
+/// models.dev 缓存中当前端点的条目。只补充窗口、输出上限和废弃状态，不推导思考模式。
+pub(super) fn discovered(provider: Provider, model: &str) -> Option<DiscoveredModel> {
+    models_dev::discovered(provider.label(), model, &provider.base_url())
+}
+
+pub(super) fn extra_models(provider: Provider) -> Vec<String> {
+    let label = provider.label();
     let prefix = format!("{}/", label.to_ascii_lowercase());
     let mut ids = PROFILES
         .read()
@@ -147,6 +185,14 @@ pub(super) fn extra_models(label: &str) -> Vec<String> {
         .keys()
         .filter_map(|id| id.strip_prefix(&prefix).map(str::to_owned))
         .collect::<Vec<_>>();
+    // 远端目录只补充不在内置预设中的模型；内置列表保证历史会话始终能选回。
+    let presets = BACKEND_PRESETS
+        .iter()
+        .find(|(name, _)| *name == label)
+        .map(|(_, presets)| *presets)
+        .unwrap_or(&[] as &[&str]);
+    let base_url = provider.base_url();
+    ids.extend(models_dev::extra_models(label, &base_url, presets));
     if label == "Mimo" {
         ids.extend(mimo::extra_models());
         ids.extend(cached_models());
@@ -154,31 +200,38 @@ pub(super) fn extra_models(label: &str) -> Vec<String> {
     ids
 }
 
+/// 五家内置供应商都可刷新：MiMo 请求自己的列表接口，其余读取 models.dev 公共目录。
 pub fn can_refresh_models(label: &str) -> bool {
-    Provider::from_label(label) == Some(Provider::Mimo)
+    Provider::from_label(label).is_some()
 }
 
 fn parse_models(body: &[u8]) -> Result<Vec<String>> {
     let data: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| anyhow!("无法解析模型列表"))?;
-    let items = data["data"].as_array().context("模型列表缺少 data 数组")?;
+        serde_json::from_slice(body).map_err(|_| ModelRefreshError::InvalidResponse)?;
+    let items = data["data"]
+        .as_array()
+        .ok_or(ModelRefreshError::InvalidResponse)?;
     let ids = items
         .iter()
         .filter_map(|item| mimo::chat_id(item["id"].as_str()?))
         .collect::<BTreeSet<_>>();
-    ensure!(!ids.is_empty(), "没有发现可用的 MiMo 聊天模型");
-    ensure!(ids.len() <= MAX_MODELS, "返回的模型数量过多");
+    ensure!(!ids.is_empty(), ModelRefreshError::InvalidResponse);
+    ensure!(ids.len() <= MAX_MODELS, ModelRefreshError::TooLarge);
     Ok(ids.into_iter().map(str::to_owned).collect())
 }
 
 /// 复用已保存的地址、密钥与 HTTP 客户端。校验和落盘均成功后才更新选择器。
+/// MiMo 读取端点自带的列表；其他供应商读取 models.dev。失败时内存与磁盘都保留上一次结果。
 pub async fn refresh_models(
     label: &str,
     client: &reqwest::Client,
     data_dir: &Path,
 ) -> Result<usize> {
-    ensure!(can_refresh_models(label), "此供应商不支持刷新模型列表");
-    let key = resolve_key("MIMO_API_KEY").context("请先配置 MIMO_API_KEY")?;
+    let provider = Provider::from_label(label).ok_or(ModelRefreshError::Unsupported)?;
+    if provider != Provider::Mimo {
+        return models_dev::refresh(label, &provider.base_url(), client, data_dir).await;
+    }
+    let key = resolve_key("MIMO_API_KEY").ok_or(ModelRefreshError::MissingKey("MIMO_API_KEY"))?;
     let url = mimo::base_url();
     let mut response = client
         .get(format!("{url}/models"))
@@ -186,16 +239,21 @@ pub async fn refresh_models(
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|_| anyhow!("请求模型列表失败，请检查服务地址和网络"))?;
+        .map_err(|_| ModelRefreshError::Network)?;
     let status = response.status();
-    ensure!(status.is_success(), "获取模型列表失败，HTTP {status}");
+    if !status.is_success() {
+        return Err(ModelRefreshError::Status(status.as_u16()).into());
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| anyhow!("读取模型列表失败"))?
+        .map_err(|_| ModelRefreshError::Network)?
     {
-        ensure!(body.len() + chunk.len() <= MAX_BYTES, "模型列表过大");
+        ensure!(
+            body.len() + chunk.len() <= MAX_BYTES,
+            ModelRefreshError::TooLarge
+        );
         body.extend_from_slice(&chunk);
     }
     let cache = ModelCache {
@@ -206,12 +264,18 @@ pub async fn refresh_models(
     tokio::task::spawn_blocking(move || {
         let count = cache.models.len();
         atomic_file::write_overwrite(&path, &serde_json::to_string(&cache)?, true)
-            .map_err(|_| anyhow!("无法保存模型列表，请检查数据目录权限"))?;
+            .map_err(|_| ModelRefreshError::Storage)?;
         *CACHE.write().unwrap_or_else(|e| e.into_inner()) = Some(cache);
         Ok(count)
     })
     .await
     .context("保存模型列表的后台任务中止")?
+}
+
+/// 仅在测试中替换进程级 `models.toml` 配置表。
+#[cfg(test)]
+pub(super) fn set_profiles_for_tests(profiles: BTreeMap<String, ModelProfile>) {
+    *PROFILES.write().unwrap_or_else(|e| e.into_inner()) = profiles;
 }
 
 #[cfg(test)]
@@ -225,6 +289,7 @@ mod tests {
             ["mimo/Team/Next"]
             thinking = "graded"
             context_window_tokens = 128000
+            max_output_tokens = 32000
             images = true
             ["deepseek/Team/Next"]
             thinking = "server"
@@ -237,6 +302,7 @@ mod tests {
             ["off", "low", "medium", "high"]
         );
         assert_eq!(mimo.context_window_tokens, Some(128_000));
+        assert_eq!(mimo.max_output_tokens, Some(32_000));
         assert_eq!(mimo.images, Some(true));
         assert!(
             profiles["deepseek/Team/Next"]
@@ -248,6 +314,7 @@ mod tests {
         for invalid in [
             "[\"mimo/Team/Next\"]\nthinking = 'private-value'",
             "[\"mimo/Team/Next\"]\ncontext_window_tokens = 0",
+            "[\"mimo/Team/Next\"]\nmax_output_tokens = 0",
             "[\"mimo/Team/Next\"]\nbase_url = 'private-value'",
             "[\"unknown/Next\"]",
         ] {
