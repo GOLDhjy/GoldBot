@@ -75,10 +75,15 @@ impl TokenMeter {
         };
     }
 
-    pub fn budget(self, messages: &[Message], window: u32) -> ContextBudget {
+    pub fn budget(
+        self,
+        messages: &[Message],
+        window: u32,
+        max_output_tokens: Option<u32>,
+    ) -> ContextBudget {
         let used = estimate_prompt_tokens(messages, self.tool_tokens, self.scale);
         let remaining = window.saturating_sub(used);
-        let reserve = dynamic_compact_reserve_tokens(self.recent, window);
+        let reserve = dynamic_compact_reserve_tokens(self.recent, window, max_output_tokens);
         let image_tail_start = image_tail_start(messages);
         ContextBudget {
             meter: self,
@@ -88,6 +93,14 @@ impl TokenMeter {
             hard_left_tokens: remaining,
             should_compact: remaining <= reserve || image_tail_start > 0,
         }
+    }
+
+    pub fn budget_for(self, messages: &[Message], backend: &LlmBackend) -> ContextBudget {
+        self.budget(
+            messages,
+            backend.context_window_tokens(),
+            backend.max_output_tokens(),
+        )
     }
 }
 
@@ -119,12 +132,16 @@ fn image_tail_start(messages: &[Message]) -> usize {
     0
 }
 
+/// 压缩预留只做保守抬高：仅在 `max_output_tokens` 高于当前预留时抬高至
+/// `min(max_output_tokens, 32k)`，最终夹在 `[8k, min(32k, max(8k, window / 4))]`。
 fn dynamic_compact_reserve_tokens(
     recent_completion_tokens_ema: u32,
     context_window_tokens: u32,
+    max_output_tokens: Option<u32>,
 ) -> u32 {
-    let dynamic = recent_completion_tokens_ema.saturating_mul(COMPLETION_RESERVE_MULTIPLIER);
-    let reserve = dynamic.max(MIN_COMPACT_RESERVE_TOKENS);
+    let base = recent_completion_tokens_ema.saturating_mul(COMPLETION_RESERVE_MULTIPLIER);
+    let raise = max_output_tokens.map_or(0, |limit| limit.min(MAX_COMPACT_RESERVE_TOKENS));
+    let reserve = base.max(raise).max(MIN_COMPACT_RESERVE_TOKENS);
     let max_reserve =
         MAX_COMPACT_RESERVE_TOKENS.min(context_window_tokens.saturating_div(4).max(1));
     reserve
@@ -306,7 +323,7 @@ pub(super) async fn compact_worker(
     meter: &mut TokenMeter,
 ) -> bool {
     meter.set_tools(tools);
-    let budget = meter.budget(messages, backend.context_window_tokens());
+    let budget = meter.budget_for(messages, backend);
     if !budget.should_compact {
         return false;
     }
@@ -476,7 +493,7 @@ mod tests {
             Message::assistant("已阅"),
             input,
         ];
-        let budget = TokenMeter::default().budget(&messages, 200_000);
+        let budget = TokenMeter::default().budget(&messages, 200_000, None);
         assert!(budget.should_compact);
         assert!(budget.used_prompt_tokens < 5_000);
         let mut plan = budget.plan(&messages, 1).unwrap();
@@ -487,7 +504,7 @@ mod tests {
         assert_eq!(messages[2].image_count(), 2);
         assert!(
             !TokenMeter::default()
-                .budget(&messages, 200_000)
+                .budget(&messages, 200_000, None)
                 .should_compact
         );
     }
@@ -495,7 +512,7 @@ mod tests {
     #[test]
     fn dynamic_compact_reserve_starts_from_small_floor() {
         assert_eq!(
-            dynamic_compact_reserve_tokens(0, 200_000),
+            dynamic_compact_reserve_tokens(0, 200_000, None),
             MIN_COMPACT_RESERVE_TOKENS
         );
     }
@@ -503,9 +520,129 @@ mod tests {
     #[test]
     fn dynamic_compact_reserve_grows_with_recent_completion_usage() {
         assert_eq!(
-            dynamic_compact_reserve_tokens(10_000, 200_000),
+            dynamic_compact_reserve_tokens(10_000, 200_000, None),
             10_000 * COMPLETION_RESERVE_MULTIPLIER
         );
+    }
+
+    #[test]
+    fn max_output_tokens_conservatively_raises_reserve_with_small_window_guard() {
+        // 1. max_output_tokens 未知 → 与现状一致。
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 200_000, None),
+            MIN_COMPACT_RESERVE_TOKENS
+        );
+        assert_eq!(dynamic_compact_reserve_tokens(6_000, 200_000, None), 18_000);
+
+        // 2. max_output_tokens 小于当前预留 → 预留不变。
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 200_000, Some(4_096)),
+            MIN_COMPACT_RESERVE_TOKENS
+        );
+        assert_eq!(
+            dynamic_compact_reserve_tokens(6_000, 200_000, Some(16_384)),
+            18_000
+        );
+
+        // 3. max_output_tokens 大于当前预留 → 抬高到 min(max_output_tokens, 32k)。
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 200_000, Some(16_384)),
+            16_384
+        );
+        assert_eq!(
+            dynamic_compact_reserve_tokens(4_000, 200_000, Some(24_000)),
+            24_000
+        );
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 200_000, Some(131_072)),
+            MAX_COMPACT_RESERVE_TOKENS
+        );
+
+        // 4. 小窗口保护：32k 窗口下不超过 8k；64k 窗口下不超过 16k。
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 32_768, Some(32_768)),
+            MIN_COMPACT_RESERVE_TOKENS
+        );
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 32_000, Some(32_768)),
+            MIN_COMPACT_RESERVE_TOKENS
+        );
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 65_536, Some(65_536)),
+            16_384
+        );
+        assert_eq!(
+            dynamic_compact_reserve_tokens(0, 64_000, Some(65_536)),
+            16_000
+        );
+    }
+
+    #[test]
+    fn builtin_preset_applies_max_output_tokens_from_models_dev_and_models_toml() {
+        use crate::agent::provider::{ENV_LOCK, load_model_cache};
+
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let messages = [Message::user("任务")];
+        let meter = TokenMeter::default();
+
+        // 1. models-dev.json 叠加后，内置预设的 max_output_tokens 生效。
+        std::fs::write(
+            data.join("models-dev.json"),
+            r#"{
+  "providers": {
+    "zhipuai-coding-plan": {
+      "api": "https://open.bigmodel.cn/api/coding/paas/v4",
+      "models": {
+        "glm-5.4": { "context_window_tokens": 1000000, "max_output_tokens": 131072, "tool_call": true }
+      }
+    },
+    "minimax-cn": {
+      "api": "https://api.minimaxi.com/v1",
+      "models": {
+        "MiniMax-M2.5": { "context_window_tokens": 204800, "max_output_tokens": 16384, "tool_call": true }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        load_model_cache(&data).unwrap();
+
+        let glm = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
+        assert_eq!(glm.max_output_tokens(), Some(131_072));
+        assert_eq!(
+            meter.budget_for(&messages, &glm).capacity,
+            1_000_000 - MAX_COMPACT_RESERVE_TOKENS
+        );
+
+        let minimax = LlmBackend::from_label("MiniMax", "MiniMax-M2.5").unwrap();
+        assert_eq!(minimax.max_output_tokens(), Some(16_384));
+        assert_eq!(
+            meter.budget_for(&messages, &minimax).capacity,
+            204_800 - 16_384
+        );
+
+        // 2. models.toml 中的 ModelProfile 优先级高于 models-dev.json。
+        std::fs::write(
+            data.join("models.toml"),
+            "[\"glm/glm-5.4\"]\nmax_output_tokens = 24000\n",
+        )
+        .unwrap();
+        load_model_cache(&data).unwrap();
+        let glm_override = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
+        assert_eq!(glm_override.max_output_tokens(), Some(24_000));
+        assert_eq!(
+            meter.budget_for(&messages, &glm_override).capacity,
+            1_000_000 - 24_000
+        );
+
+        // 清理进程级目录缓存，避免影响同进程其他用例。
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        load_model_cache(&empty).unwrap();
     }
 
     #[test]
@@ -516,15 +653,15 @@ mod tests {
             tool_tokens: 2_000,
             ..plain
         };
-        assert!(!plain.budget(&messages, 10_000).should_compact);
-        let budget = worker.budget(&messages, 10_000);
+        assert!(!plain.budget(&messages, 10_000, None).should_compact);
+        let budget = worker.budget(&messages, 10_000, None);
         assert!(budget.should_compact);
         worker.observe_prompt(&messages, 2 * budget.used_prompt_tokens);
         assert_eq!(worker.scale, 2.0);
         worker.observe_completion(9_000);
-        assert_eq!(worker.budget(&messages, 200_000).capacity, 173_000);
+        assert_eq!(worker.budget(&messages, 200_000, None).capacity, 173_000);
         worker.observe_completion(u32::MAX);
-        assert_eq!(worker.budget(&messages, 100).hard_left_tokens, 0);
+        assert_eq!(worker.budget(&messages, 100, None).hard_left_tokens, 0);
         assert_eq!(plain.scale, 1.0);
     }
 
@@ -552,7 +689,7 @@ mod tests {
                 messages.push(Message::tool(id, "检测结果"));
             }
             messages.push(Message::user("继续检查"));
-            let budget = meter.budget(&messages, 200_000);
+            let budget = meter.budget(&messages, 200_000, None);
             let mut plan = budget.plan(&messages, prefix).unwrap();
             let summary = plan.summarize(&messages, None, &backend).await;
             assert!(summary.contains("read") && summary.contains("检测结果"));
@@ -576,9 +713,12 @@ mod tests {
         let mut messages = vec![Message::system("system")];
         messages.extend((0..32).map(|i| Message::user(format!("step {i}"))));
         let meter = TokenMeter::default();
-        let mut plan = meter.budget(&messages, 200_000).plan(&messages, 1).unwrap();
+        let mut plan = meter
+            .budget(&messages, 200_000, None)
+            .plan(&messages, 1)
+            .unwrap();
         let first_split = plan.split;
-        let small = meter.budget(&messages, 100);
+        let small = meter.budget(&messages, 100, None);
         assert_eq!(plan.commit(&mut messages, "短摘要", small), None);
         assert!(plan.split > first_split);
         assert_eq!(messages.len(), 33);

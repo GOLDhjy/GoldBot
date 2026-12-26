@@ -347,7 +347,7 @@ fn report_budget(
     size: u32,
     last: &mut Option<(u32, u32)>,
 ) {
-    let used = engine.meter.budget(messages, size).used_prompt_tokens;
+    let used = engine.meter.budget(messages, size, None).used_prompt_tokens;
     if last.replace((used, size)) != Some((used, size)) {
         let _ = events.send((id, Activity::Detail(WorkerEvent::Usage { used, size })));
     }

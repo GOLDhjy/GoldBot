@@ -1172,9 +1172,7 @@ pub(super) fn report_context_budget(app: &mut AgentState, out: &mut dyn EventSin
 }
 
 pub(super) fn current_context_budget(app: &AgentState) -> ContextBudget {
-    app.engine
-        .meter
-        .budget(&app.messages, app.backend.context_window_tokens())
+    app.engine.meter.budget_for(&app.messages, &app.backend)
 }
 
 /// 供核心门面构造实时上下文占用快照，避免向 `agent` 外部暴露内部预算类型。
