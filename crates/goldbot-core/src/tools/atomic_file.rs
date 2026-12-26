@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, Permissions},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -51,16 +51,26 @@ pub(crate) fn replace_by_hash(
     Ok(())
 }
 
+/// 原子私有覆盖写入：在同一目录以私有权限写完并 `sync_all`，再原子替换目标文件。
+pub fn write_private_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    write_overwrite_io(path, content, true)
+}
+
 /// 原子覆盖写入（用于可重建的元数据侧车或记忆文件），先落临时文件并 `sync_all` 再重命名。
 pub(crate) fn write_overwrite(path: &Path, content: &str, private: bool) -> Result<()> {
-    let parent = path.parent().context("无法确定目标文件的父目录")?;
-    fs::create_dir_all(parent).context("无法创建目标文件的父目录")?;
-    let (mut temp, mut file) = create_temp(path, private)?;
-    file.write_all(content.as_bytes())
-        .context("写入临时文件失败")?;
-    file.sync_all().context("同步临时文件失败")?;
+    write_overwrite_io(path, content.as_bytes(), private).context("原子覆盖写入目标文件失败")
+}
+
+fn write_overwrite_io(path: &Path, content: &[u8], private: bool) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "无法确定目标文件的父目录"))?;
+    fs::create_dir_all(parent)?;
+    let (mut temp, mut file) = create_temp_io(path, private)?;
+    file.write_all(content)?;
+    file.sync_all()?;
     drop(file);
-    fs::rename(&temp.path, path).context("替换目标文件失败")?;
+    fs::rename(&temp.path, path)?;
     temp.renamed = true;
     Ok(())
 }
@@ -166,6 +176,10 @@ impl Drop for TempPath {
 }
 
 fn create_temp(target: &Path, private: bool) -> Result<(TempPath, File)> {
+    create_temp_io(target, private).context("无法创建临时文件")
+}
+
+fn create_temp_io(target: &Path, private: bool) -> io::Result<(TempPath, File)> {
     let mut options = File::options();
     options.write(true).create_new(true);
     if private {
@@ -186,7 +200,7 @@ fn create_temp(target: &Path, private: bool) -> Result<(TempPath, File)> {
         let file = match options.open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("无法创建临时文件"),
+            Err(error) => return Err(error),
         };
         return Ok((
             TempPath {
@@ -196,7 +210,10 @@ fn create_temp(target: &Path, private: bool) -> Result<(TempPath, File)> {
             file,
         ));
     }
-    bail!("临时文件名冲突，请稍后重试")
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "临时文件名冲突，请稍后重试",
+    ))
 }
 
 #[cfg(test)]
@@ -297,5 +314,26 @@ mod tests {
             assert!(link.is_symlink());
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_private_file_creates_parents_overwrites_and_leaves_no_temp_files() {
+        let root = test_dir();
+        let dir = root.join("nested");
+        let file = dir.join("prefs.json");
+        write_private_file(&file, b"{\"v\":1}").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"{\"v\":1}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        write_private_file(&file, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"{\"v\":2}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

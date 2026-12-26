@@ -5,11 +5,7 @@ mod view;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use chrono::Utc;
-use goldbot_core::{
-    CoreEngine, CoreEvent, McpPolicy, OpenSessionRequest, SessionHandle, TurnStatus,
-    agent::profile::ProjectScope,
-    types::{AssistMode, SessionSettings},
-};
+use goldbot_core::{CoreEngine, CoreEvent, OpenSessionRequest, SessionHandle, TurnStatus};
 use gpui_kit::{
     component::input::{InputState, TextareaState},
     *,
@@ -66,14 +62,7 @@ impl Automations {
 }
 
 fn request(cwd: PathBuf) -> OpenSessionRequest {
-    let mut settings = SessionSettings::defaults();
-    settings.mode = AssistMode::Plan;
-    let mut req = OpenSessionRequest::desktop(cwd).with_initial_settings(settings);
-    req.policy.mcp = McpPolicy::Disabled;
-    req.policy.non_interactive = true;
-    req.policy.project_scope = ProjectScope::WorkspaceOnly;
-    req.policy.allow_worker_model_override = false;
-    req
+    OpenSessionRequest::unattended_readonly(cwd)
 }
 
 async fn execute(

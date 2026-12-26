@@ -71,7 +71,7 @@ struct Chat {
     summary: summary::Summary,
     terminal: Option<Entity<terminal::Terminal>>,
     show_terminal: bool,
-    trees: Option<Result<std::sync::Arc<goldbot_core::tools::git::Worktrees>, String>>,
+    trees: Option<Result<std::sync::Arc<goldbot_core::git::Worktrees>, String>>,
     planned_tree: Option<worktree::Plan>,
     checking_git: bool,
     unread: bool,

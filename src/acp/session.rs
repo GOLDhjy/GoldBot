@@ -165,6 +165,7 @@ impl Conversation {
             if let CoreEvent::Notice {
                 level: NoticeLevel::Warning,
                 message,
+                ..
             } = ev
             {
                 warnings.push(message);

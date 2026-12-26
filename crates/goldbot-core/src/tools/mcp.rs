@@ -17,7 +17,9 @@ pub(crate) use self::discovery::Discovery;
 pub use self::registry::trust_project_mcp;
 pub use self::types::{LocalServerSpec, ProjectMcpBundle, RemoteServerSpec, ServerSpec};
 #[allow(unused_imports)]
-pub use self::types::{McpCallResult, McpRegistry, McpStartupStatus, McpToolSpec};
+pub use self::types::{
+    McpCallResult, McpDiscoveryWarning, McpRegistry, McpStartupStatus, McpToolSpec,
+};
 
 const ENV_MCP_SERVERS: &str = "GOLDBOT_MCP_SERVERS";
 const ENV_MCP_SERVERS_FILE: &str = "GOLDBOT_MCP_SERVERS_FILE";

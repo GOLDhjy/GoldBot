@@ -17,7 +17,7 @@ use super::{
     SessionRemoval,
     events::{
         ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreEvent,
-        McpConsentId, McpConsentRequest, McpStatusSummary, NoticeLevel, QuestionId,
+        McpConsentId, McpConsentRequest, McpStatusSummary, NoticeKind, NoticeLevel, QuestionId,
         QuestionRequest, SessionSnapshot,
     },
     history::{HistoryItem, ToolCallRecord, ToolStatus, TurnHistory, parse_tool_call},
@@ -695,7 +695,7 @@ pub(super) struct ActorConfig {
     pub discover_local_mcp: bool,
     pub non_interactive: bool,
     pub pending_project_mcp: Option<ProjectMcpBundle>,
-    pub startup_warnings: Vec<String>,
+    pub startup_warnings: Vec<(NoticeKind, String)>,
     pub registry: Arc<Mutex<HashMap<String, ActorRef>>>,
 }
 
@@ -767,9 +767,10 @@ pub(super) fn spawn_session_actor(
         pending_mcp_consents: Mutex::new(HashMap::new()),
     });
 
-    for message in startup_warnings {
+    for (kind, message) in startup_warnings {
         control.emit(CoreEvent::Notice {
             level: NoticeLevel::Warning,
+            kind,
             message,
         });
     }
@@ -825,7 +826,10 @@ pub(super) fn spawn_session_actor(
 
 type McpUpdate = (
     session::TurnCancel,
-    (crate::tools::mcp::McpRegistry, Vec<String>),
+    (
+        crate::tools::mcp::McpRegistry,
+        Vec<crate::tools::mcp::McpDiscoveryWarning>,
+    ),
 );
 
 struct SessionActor {
@@ -1010,10 +1014,11 @@ impl SessionActor {
         self.state.mcp_registry = registry;
         self.state.rebuild_system_message();
         self.publish_mcp_status();
-        for message in warnings {
+        for warning in warnings {
             self.control.emit(CoreEvent::Notice {
                 level: NoticeLevel::Warning,
-                message,
+                kind: NoticeKind::McpDiscoveryFailed,
+                message: warning.message,
             });
         }
     }
@@ -1184,6 +1189,7 @@ impl SessionActor {
                     if let Some(message) = invalid_followup {
                         self.control.emit(CoreEvent::Notice {
                             level: NoticeLevel::Warning,
+                            kind: NoticeKind::General,
                             message,
                         });
                     }
@@ -1527,6 +1533,7 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
         }
         AgentEvent::Notice(message) => control.emit(CoreEvent::Notice {
             level: NoticeLevel::Info,
+            kind: NoticeKind::General,
             message,
         }),
         AgentEvent::Failed(message) => control.emit(CoreEvent::Failed(message)),

@@ -225,6 +225,8 @@ fn failed_discovery_has_elapsed_time_but_no_token_estimate() {
     assert!(registry.startup_status().startup_ms.is_empty());
     let (registry, warnings) = registry.run_discovery();
     assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].server, "broken");
+    assert!(!warnings[0].as_str().is_empty());
     let status = crate::McpStatusSummary::from(registry.startup_status());
     assert_eq!(status.failed, ["broken"]);
     assert!(status.startup_ms.contains_key("broken"));

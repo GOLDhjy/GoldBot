@@ -6,8 +6,8 @@ use std::{
 
 use goldbot_core::{
     HistoryEvent, OpenSessionRequest, SessionError, TurnInput,
+    git::{self, Worktrees},
     paths::display_path,
-    tools::git::{self, Worktrees},
 };
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 

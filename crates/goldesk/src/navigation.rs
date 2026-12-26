@@ -5,9 +5,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use goldbot_core::{
-    OpenSessionRequest, SessionError, SessionHandle, session::workspace, types::AssistMode,
-};
+use goldbot_core::{OpenSessionRequest, SessionError, SessionHandle, types::AssistMode, workspace};
 use gpui_kit::{
     component::{
         Theme, TitleBar,

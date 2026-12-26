@@ -3,7 +3,7 @@ use super::*;
 fn open_checkout(host: &Fixture, cx: &mut TestAppContext) -> (PathBuf, PathBuf) {
     let root = repository(host, cx);
     fs::write(root.join("note.txt"), "主线版本").unwrap();
-    let tree = goldbot_core::tools::git::worktrees(&root)
+    let tree = goldbot_core::git::worktrees(&root)
         .unwrap()
         .create_managed(None, None)
         .unwrap();

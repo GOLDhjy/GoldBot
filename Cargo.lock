@@ -2529,7 +2529,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "similar",
  "tempfile",
  "tokio",
  "vt100",

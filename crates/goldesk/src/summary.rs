@@ -9,8 +9,8 @@ use std::{
 };
 
 use goldbot_core::{
+    git::{self, PushTarget, Worktrees},
     paths::display_path,
-    tools::git::{self, PushTarget, Worktrees},
 };
 use gpui_kit::{
     base::ElementExt,

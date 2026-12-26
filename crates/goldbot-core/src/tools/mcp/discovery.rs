@@ -8,7 +8,10 @@ use crate::session::TurnCancel;
 use super::{
     ENV_MCP_DISCOVERY_TIMEOUT_MS,
     protocol::{RemoteMcpSession, StdioMcpSession, extract_jsonrpc_error},
-    types::{DiscoveredTool, LocalServerSpec, McpRegistry, RemoteServerSpec, ServerSpec},
+    types::{
+        DiscoveredTool, LocalServerSpec, McpDiscoveryWarning, McpRegistry, RemoteServerSpec,
+        ServerSpec,
+    },
 };
 
 /// 每次切换模型或服务表时取消上一批发现。等待旧任务结束的责任随会话一起转移。
@@ -26,7 +29,7 @@ impl Discovery {
     pub fn start(
         &mut self,
         registry: McpRegistry,
-        send: impl FnOnce(TurnCancel, (McpRegistry, Vec<String>)) + Send + 'static,
+        send: impl FnOnce(TurnCancel, (McpRegistry, Vec<McpDiscoveryWarning>)) + Send + 'static,
     ) {
         self.current.cancel();
         self.current = TurnCancel::default();

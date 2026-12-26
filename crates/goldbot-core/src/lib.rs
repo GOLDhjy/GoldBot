@@ -14,14 +14,16 @@ pub use crate::core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, CodexServerInfo,
     ContextUsage, CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff, HistoryItem,
     HostBridges, HttpClient, ManagedSkill, McpConsentId, McpConsentRequest, McpPolicy,
-    McpStatusSummary, ModelCatalog, ModelEntry, NoticeLevel, OpenSessionRequest, OpenedSession,
-    PageRequest, PreparedSession, ProjectConfiguration, ProviderSettings, QuestionId,
-    QuestionRequest, RuntimeHandle, ServerSetting, ServerTransport, SessionFileHostFactory,
-    SessionFilter, SessionHandle, SessionPage, SessionPolicy, SessionSnapshot,
-    SessionTerminalFactory, SettingsOverride, TerminalFactory, ToolCallRecord, ToolOutputPart,
-    ToolStatus, ToolUpdateRecord, TurnHistory,
+    McpStatusSummary, ModelCatalog, ModelEntry, NoticeKind, NoticeLevel, OpenSessionRequest,
+    OpenedSession, PageRequest, PreparedSession, ProjectConfiguration, ProviderSettings,
+    QuestionId, QuestionRequest, RuntimeHandle, ServerSetting, ServerTransport,
+    SessionFileHostFactory, SessionFilter, SessionHandle, SessionPage, SessionPolicy,
+    SessionSnapshot, SessionTerminalFactory, SettingsOverride, TerminalFactory, ToolCallRecord,
+    ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory,
 };
 pub use crate::session::{
-    ActivityState, EmbeddedText, HistoryEvent, SessionError, SessionInfo, TurnInput, TurnStatus,
-    WorkerEvent,
+    ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionError, SessionInfo,
+    TurnInput, TurnStatus, WorkerEvent, workspace,
 };
+pub use crate::tools::atomic_file::write_private_file;
+pub use crate::tools::{command, git};

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use goldbot_core::session::workspace;
+use goldbot_core::workspace;
 use gpui_kit::{
     component::{
         input::{Input, InputEvent, InputState},

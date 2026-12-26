@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::{events::EventSink, executor, provider::Message, state::AgentState};
 use crate::{
     session::{HistoryEvent, Result, SessionError, TurnStatus},
-    tools::mcp::McpStartupStatus,
+    tools::mcp::{McpDiscoveryWarning, McpStartupStatus},
     types::{AgentEvent, CommandReply},
 };
 
@@ -55,7 +55,7 @@ impl AgentState {
         Ok(())
     }
 
-    pub fn poll_model_tools(&mut self) -> Option<(McpStartupStatus, Vec<String>)> {
+    pub fn poll_model_tools(&mut self) -> Option<(McpStartupStatus, Vec<McpDiscoveryWarning>)> {
         let (registry, warnings) = self.mcp_discovery_rx.as_ref()?.try_recv().ok()?;
         self.mcp_discovery_rx = None;
         self.mcp_registry = registry;

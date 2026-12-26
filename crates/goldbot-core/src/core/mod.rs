@@ -22,8 +22,8 @@ use anyhow::Result;
 
 pub use events::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreEvent,
-    McpConsentId, McpConsentRequest, McpStatusSummary, NoticeLevel, QuestionId, QuestionRequest,
-    SessionSnapshot,
+    McpConsentId, McpConsentRequest, McpStatusSummary, NoticeKind, NoticeLevel, QuestionId,
+    QuestionRequest, SessionSnapshot,
 };
 pub use handle::{EventReceiver, SessionHandle};
 pub use history::{
@@ -159,7 +159,7 @@ pub struct PreparedSession {
     discover_local_mcp: bool,
     non_interactive: bool,
     pending_project_mcp: Option<ProjectMcpBundle>,
-    startup_warnings: Vec<String>,
+    startup_warnings: Vec<(NoticeKind, String)>,
     eager_persist: bool,
 }
 
@@ -651,6 +651,10 @@ impl CoreEngine {
                         })
                         .await
                         .map_err(map_join_error)?;
+                    let warnings = warnings
+                        .into_iter()
+                        .map(|message| (NoticeKind::General, message))
+                        .collect();
                     (registry, pending, warnings, true)
                 }
                 McpPolicy::HostProvided(specs) => {
@@ -660,7 +664,10 @@ impl CoreEngine {
                         .await
                         .map_err(map_join_error)?;
                     let warnings = if failed > 0 {
-                        vec![format!("无法获取 {failed} 个 MCP 服务的工具列表，已跳过。")]
+                        vec![(
+                            NoticeKind::McpDiscoveryFailed,
+                            format!("无法获取 {failed} 个 MCP 服务的工具列表，已跳过。"),
+                        )]
                     } else {
                         Vec::new()
                     };

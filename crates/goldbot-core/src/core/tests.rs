@@ -223,3 +223,140 @@ async fn disabled_local_mcp_preserves_consent_and_reports_only_managed_sources()
     engine.shutdown().await;
     assert_eq!(std::fs::read_to_string(project).unwrap(), original);
 }
+
+#[test]
+fn unattended_readonly_preset_enforces_plan_workspace_and_no_mcp() {
+    let policy = SessionPolicy::unattended_readonly();
+    let exec = policy.to_execution_policy();
+    assert_eq!(exec.project_scope, ProjectScope::WorkspaceOnly);
+    assert!(exec.restrict_files);
+    assert!(!exec.allow_model_mode_change);
+    assert!(!exec.allow_worker_model_override);
+    assert_eq!(exec.mcp_source, McpSource::HostProvided);
+    assert!(policy.non_interactive);
+    assert!(!policy.explicit_yes);
+    assert!(matches!(policy.mcp, McpPolicy::Disabled));
+
+    let req = OpenSessionRequest::unattended_readonly(PathBuf::from("demo"));
+    assert_eq!(
+        req.initial_settings.as_ref().map(|s| s.mode),
+        Some(crate::types::AssistMode::Plan)
+    );
+    assert!(req.policy.non_interactive);
+    assert_eq!(req.policy.project_scope, ProjectScope::WorkspaceOnly);
+    assert!(matches!(req.policy.mcp, McpPolicy::Disabled));
+}
+
+#[test]
+fn file_diff_generates_unified_patch_and_line_stats() {
+    let added = FileDiff {
+        path: PathBuf::from("new.txt"),
+        old_text: None,
+        new_text: "first\nsecond\n".into(),
+    };
+    assert_eq!(added.line_stats(), Some((2, 0)));
+    assert!(added.unified_diff().contains("+first"));
+
+    let edited = FileDiff {
+        path: PathBuf::from("edit.txt"),
+        old_text: Some("a\nb\nc\n".into()),
+        new_text: "a\nx\ny\nc\n".into(),
+    };
+    assert_eq!(edited.line_stats(), Some((2, 1)));
+    let patch = edited.unified_diff();
+    assert!(patch.contains("-b") && patch.contains("+x") && patch.contains("+y"));
+
+    let unchanged = FileDiff {
+        path: PathBuf::from("same.txt"),
+        old_text: Some("keep\n".into()),
+        new_text: "keep\n".into(),
+    };
+    assert_eq!(unchanged.line_stats(), Some((0, 0)));
+    assert!(unchanged.unified_diff().is_empty());
+
+    let huge = FileDiff {
+        path: PathBuf::from("huge.txt"),
+        old_text: None,
+        new_text: "a".repeat(256 * 1024 + 1),
+    };
+    assert_eq!(huge.line_stats(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_discovery_failure_emits_structured_notice_kind() {
+    assert_eq!(NoticeKind::default(), NoticeKind::General);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join("mcp.json"), "{").unwrap();
+    std::fs::write(
+        root.join("mcp_servers.json"),
+        r#"{"broken":{"type":"remote","url":"private-invalid-url"}}"#,
+    )
+    .unwrap();
+
+    let engine = CoreEngine::with_runtime(
+        CoreConfig::with_data_dir(dir.path().join("data")),
+        RuntimeHandle::current(),
+    )
+    .unwrap()
+    .without_user_mcp();
+    let req = OpenSessionRequest::desktop(&root).with_initial_settings(SessionSettings {
+        mode: crate::types::AssistMode::Off,
+        backend: LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap(),
+    });
+    let mut opened = engine.create_session(req).await.unwrap();
+
+    let mut saw_config_notice = false;
+    let mut consent = None;
+    while let Ok(event) = opened.events.try_recv() {
+        match event {
+            CoreEvent::Notice {
+                level: NoticeLevel::Warning,
+                kind: NoticeKind::General,
+                ..
+            } => saw_config_notice = true,
+            CoreEvent::McpConsentRequested(req) => consent = Some(req),
+            _ => {}
+        }
+    }
+    assert!(
+        saw_config_notice,
+        "无效配置告警应标记为 NoticeKind::General"
+    );
+    let consent = consent.expect("未信任项目 MCP 应先请求确认");
+    opened
+        .handle
+        .respond_mcp_consent(consent.id, true, false)
+        .await
+        .unwrap();
+
+    let mut saw_status = false;
+    let mut saw_discovery_notice = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !(saw_status && saw_discovery_notice) {
+        let event = tokio::time::timeout_at(deadline, opened.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            CoreEvent::McpStatusChanged(status) => {
+                assert_eq!(status.failed, ["broken"]);
+                saw_status = true;
+            }
+            CoreEvent::Notice {
+                level: NoticeLevel::Warning,
+                kind: NoticeKind::McpDiscoveryFailed,
+                message,
+            } => {
+                assert!(message.contains("broken"));
+                saw_discovery_notice = true;
+            }
+            _ => {}
+        }
+    }
+
+    opened.handle.close().await.unwrap();
+    engine.shutdown().await;
+}

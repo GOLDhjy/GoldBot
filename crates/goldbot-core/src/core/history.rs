@@ -1,7 +1,7 @@
 //! 强类型领域历史视图，供 GPUI 与其他前端直接渲染，不再解析 ACP v1 弱类型 JSON 键。
 //! 底层磁盘仍兼容 `FORMAT_VERSION = 1` 的 `HistoryEvent` 快照。
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use serde_json::{Map, Value};
 
@@ -40,11 +40,43 @@ impl ToolStatus {
     }
 }
 
+const DIFF_STAT_MAX_BYTES: usize = 256 * 1024;
+const DIFF_STAT_TIMEOUT: Duration = Duration::from_millis(5);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDiff {
     pub path: PathBuf,
     pub old_text: Option<String>,
     pub new_text: String,
+}
+
+impl FileDiff {
+    /// 生成 unified diff 补丁文本（不含 `---`/`+++` 文件头）。
+    pub fn unified_diff(&self) -> String {
+        similar::TextDiff::from_lines(self.old_text.as_deref().unwrap_or(""), &self.new_text)
+            .unified_diff()
+            .to_string()
+    }
+
+    /// 统计新增和删除行数；单文件文本总长超过 256 KiB 时返回 `None` 避免阻塞渲染。
+    pub fn line_stats(&self) -> Option<(usize, usize)> {
+        let old = self.old_text.as_deref().unwrap_or_default();
+        if old.len() + self.new_text.len() > DIFF_STAT_MAX_BYTES {
+            return None;
+        }
+        let changes = similar::TextDiff::configure()
+            .timeout(DIFF_STAT_TIMEOUT)
+            .diff_lines(old, self.new_text.as_str());
+        let (mut added, mut removed) = (0, 0);
+        for change in changes.iter_all_changes() {
+            match change.tag() {
+                similar::ChangeTag::Insert => added += 1,
+                similar::ChangeTag::Delete => removed += 1,
+                similar::ChangeTag::Equal => {}
+            }
+        }
+        Some((added, removed))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

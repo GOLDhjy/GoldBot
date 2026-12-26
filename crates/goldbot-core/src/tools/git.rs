@@ -504,9 +504,7 @@ pub fn worktrees(cwd: &Path) -> Result<Worktrees> {
         branches.insert(name.to_owned(), oid.to_owned());
     }
     let handoff = if roots.first().is_some_and(|main| main != &root) {
-        transfer::record_path(&root)
-            .ok()
-            .filter(|file| file.is_file())
+        transfer::find_record_path(&root).ok().flatten()
     } else {
         None
     };
@@ -726,6 +724,7 @@ impl Worktrees {
             Ok(project) => Ok(project),
             Err(error) => {
                 // 仅尝试注销干净的检出，绝不强制清除可能已经被外部编辑的目录。
+                let _ = transfer::cleanup_records(&dest);
                 if run(&self.root, &["worktree", "remove", "--", target]).is_err() {
                     bail!("初始化失败，已保留工作树 {target}，请检查后再重试。{error}");
                 }

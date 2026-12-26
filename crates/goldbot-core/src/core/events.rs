@@ -118,6 +118,14 @@ pub enum NoticeLevel {
     Error,
 }
 
+/// 通知事件的语义类别，供前端做结构化分流，避免匹配自然语言文案。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoticeKind {
+    #[default]
+    General,
+    McpDiscoveryFailed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextUsage {
     pub used: u32,
@@ -186,11 +194,18 @@ pub struct SessionSnapshot {
 /// 每轮开始时通过 `TurnStarted { input }` 携带本轮用户输入（含手动提交与自动出队的排队追问）。
 #[derive(Debug, Clone)]
 pub enum CoreEvent {
-    TurnStarted { input: Vec<HistoryItem> },
-    TurnFinished { status: TurnStatus },
+    TurnStarted {
+        input: Vec<HistoryItem>,
+    },
+    TurnFinished {
+        status: TurnStatus,
+    },
     ThoughtSummary(String),
     HistoryAppended(HistoryItem),
-    ShellOutput { id: String, text: String },
+    ShellOutput {
+        id: String,
+        text: String,
+    },
     WorkerProgress(String),
     ContextUsage(ContextUsage),
     SettingsChanged(SessionSettings),
@@ -198,11 +213,19 @@ pub enum CoreEvent {
     QueueChanged(Vec<String>),
     QueuedMessagesReturned(Vec<String>),
     ApprovalRequested(ApprovalRequest),
-    ApprovalCancelled { id: ApprovalId },
+    ApprovalCancelled {
+        id: ApprovalId,
+    },
     QuestionRequested(QuestionRequest),
-    QuestionCancelled { id: QuestionId },
+    QuestionCancelled {
+        id: QuestionId,
+    },
     McpConsentRequested(McpConsentRequest),
     McpStatusChanged(McpStatusSummary),
-    Notice { level: NoticeLevel, message: String },
+    Notice {
+        level: NoticeLevel,
+        kind: NoticeKind,
+        message: String,
+    },
     Failed(String),
 }

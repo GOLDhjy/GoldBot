@@ -2,7 +2,7 @@ mod tools;
 
 use std::time::Duration;
 
-use goldbot_core::{CoreEvent, FileDiff, ToolOutputPart, types::TodoStatus};
+use goldbot_core::{CoreEvent, ToolOutputPart, types::TodoStatus};
 use gpui_kit::{
     component::{
         Sizable, label::Label, progress::ProgressCircle, text::TextView, tooltip::Tooltip,
@@ -43,18 +43,14 @@ pub fn markdown(id: SharedString, text: String, p: Palette) -> TextView {
         })
 }
 
-fn file_patch(file: &FileDiff) -> String {
-    similar::TextDiff::from_lines(file.old_text.as_deref().unwrap_or(""), &file.new_text)
-        .unified_diff()
-        .to_string()
-}
-
 pub fn outputs(parts: &[ToolOutputPart]) -> String {
     parts
         .iter()
         .map(|item| match item {
             ToolOutputPart::Text(text) => text.clone(),
-            ToolOutputPart::Diff(file) => format!("{}\n{}", file.path.display(), file_patch(file)),
+            ToolOutputPart::Diff(file) => {
+                format!("{}\n{}", file.path.display(), file.unified_diff())
+            }
         })
         .collect::<Vec<_>>()
         .join("\n")

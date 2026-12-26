@@ -1,6 +1,4 @@
 //! 一组相邻工具只占一条对话行。折叠时不创建明细控件，也不计算文件差异。
-use std::time::Duration;
-
 use goldbot_core::{ToolCallRecord, ToolOutputPart, ToolStatus, types::ToolCategory};
 use gpui_kit::{
     component::{
@@ -10,9 +8,8 @@ use gpui_kit::{
     },
     *,
 };
-use similar::{ChangeTag, TextDiff};
 
-use super::{copy_button, file_patch, outputs};
+use super::{copy_button, outputs};
 use crate::{
     Chat, Goldesk,
     style::*,
@@ -172,21 +169,10 @@ fn diff_stat(parts: &[ToolOutputPart]) -> Option<(usize, usize)> {
         let ToolOutputPart::Diff(file) = part else {
             continue;
         };
-        let old = file.old_text.as_deref().unwrap_or_default();
-        if old.len() + file.new_text.len() > 256 * 1024 {
-            return None;
-        }
-        let changes = TextDiff::configure()
-            .timeout(Duration::from_millis(5))
-            .diff_lines(old, file.new_text.as_str());
+        let (file_added, file_removed) = file.line_stats()?;
         let (added, removed) = tally.get_or_insert((0, 0));
-        for change in changes.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Insert => *added += 1,
-                ChangeTag::Delete => *removed += 1,
-                ChangeTag::Equal => {}
-            }
-        }
+        *added += file_added;
+        *removed += file_removed;
     }
     tally
 }
@@ -198,7 +184,7 @@ fn tool_detail(part: &ToolOutputPart, cx: &mut App) -> ToolDetail {
         ToolOutputPart::Text(text) => return ToolDetail::Text(text.clone()),
         ToolOutputPart::Diff(file) => file,
     };
-    let patch = file_patch(file);
+    let patch = file.unified_diff();
     // 仅为组件补齐文件头，路径中的控制字符不能变成补丁指令。
     let path = file.path.to_string_lossy().replace(['\r', '\n', '\t'], " ");
     let old = if file.old_text.is_some() {

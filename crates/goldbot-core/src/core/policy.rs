@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     agent::profile::{ApprovalPolicy, ExecutionPolicy, HostProfile, McpSource, ProjectScope},
     tools::{file_edits::FileHost, mcp::ServerSpec, terminal::Terminal},
-    types::SessionSettings,
+    types::{AssistMode, SessionSettings},
 };
 
 /// 宿主自定义命令执行桥接（默认使用本机终端执行器）。
@@ -69,6 +69,25 @@ impl SessionPolicy {
             use_memory_by_default: false,
             explicit_yes: false,
             non_interactive: false,
+            eager_persist: false,
+            image_enabled_hint: "This model accepts image attachments provided by the client.",
+            image_disabled_hint: "This model cannot accept images. Select a vision model before attaching images.",
+        }
+    }
+
+    /// 无人值守只读策略：限定工作区范围、禁用 MCP、无交互且禁止子代理覆写模型。
+    pub fn unattended_readonly() -> Self {
+        Self {
+            project_scope: ProjectScope::WorkspaceOnly,
+            restrict_files: true,
+            allow_model_mode_change: false,
+            allow_worker_model_override: false,
+            allow_mcp_setup: false,
+            approval: ApprovalPolicy::HOSTED_STRICT,
+            mcp: McpPolicy::Disabled,
+            use_memory_by_default: false,
+            explicit_yes: false,
+            non_interactive: true,
             eager_persist: false,
             image_enabled_hint: "This model accepts image attachments provided by the client.",
             image_disabled_hint: "This model cannot accept images. Select a vision model before attaching images.",
@@ -206,6 +225,21 @@ impl OpenSessionRequest {
             additional_directories: Vec::new(),
             system_prompt_append: None,
             policy: SessionPolicy::desktop_local(),
+            bridges: HostBridges::default(),
+        }
+    }
+
+    /// 无人值守只读会话预设：强制 `AssistMode::Plan` 并使用 `SessionPolicy::unattended_readonly()`。
+    pub fn unattended_readonly(cwd: impl Into<PathBuf>) -> Self {
+        let mut settings = SessionSettings::defaults();
+        settings.mode = AssistMode::Plan;
+        Self {
+            cwd: cwd.into(),
+            initial_settings: Some(settings),
+            settings_override: None,
+            additional_directories: Vec::new(),
+            system_prompt_append: None,
+            policy: SessionPolicy::unattended_readonly(),
             bridges: HostBridges::default(),
         }
     }

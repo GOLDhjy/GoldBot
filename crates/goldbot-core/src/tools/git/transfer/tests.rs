@@ -258,3 +258,67 @@ fn failed_handoff_restores_prior_files_if_final_record_cannot_be_saved() {
     assert!(!to.join("add").exists());
     assert_eq!(fs::read_dir(&to).unwrap().count(), 2);
 }
+
+#[test]
+fn worktree_metadata_writes_neutral_name_reads_legacy_fallback_and_cleans_both() {
+    use super::{LEGACY_RECORD_FILE, RECORD_FILE, cleanup_records, find_record_path, record_path};
+
+    let dir = repository();
+    let root = dir.path().canonicalize().unwrap();
+    let tree = worktrees(&root)
+        .unwrap()
+        .create_managed(None, None)
+        .unwrap();
+
+    // 1. 新建工作树统一写入中立文件名 goldbot-worktree.json。
+    let neutral = record_path(&tree).unwrap();
+    assert_eq!(
+        neutral.file_name().and_then(|n| n.to_str()),
+        Some(RECORD_FILE)
+    );
+    let legacy = neutral.with_file_name(LEGACY_RECORD_FILE);
+    assert!(neutral.is_file());
+    assert!(!legacy.exists());
+    assert_eq!(
+        find_record_path(&tree).unwrap().as_deref(),
+        Some(neutral.as_path())
+    );
+
+    // 2. 存量工作树仅有旧名 goldesk-worktree.json 时，读取回退兼容且回写迁移到中立名。
+    fs::rename(&neutral, &legacy).unwrap();
+    assert!(!neutral.exists() && legacy.is_file());
+    assert_eq!(
+        find_record_path(&tree).unwrap().as_deref(),
+        Some(legacy.as_path())
+    );
+    let checkout = worktrees(&tree).unwrap();
+    assert!(checkout.can_handoff());
+    fs::write(tree.join("note.txt"), "from legacy\n").unwrap();
+    let handoff = checkout.prepare_handoff().unwrap();
+    assert_eq!(handoff.paths(), ["note.txt"]);
+    handoff.apply().unwrap();
+    assert_eq!(fs::read(root.join("note.txt")).unwrap(), b"from legacy\n");
+    assert!(neutral.is_file());
+    assert!(!legacy.exists());
+
+    // 3. 新旧文件并存时优先读取中立名，清理时两者一并移除。
+    fs::write(&legacy, "corrupted legacy should be ignored").unwrap();
+    assert_eq!(
+        find_record_path(&tree).unwrap().as_deref(),
+        Some(neutral.as_path())
+    );
+    fs::write(tree.join("note.txt"), "prefer neutral\n").unwrap();
+    let next = worktrees(&tree).unwrap().prepare_handoff().unwrap();
+    assert_eq!(next.paths(), ["note.txt"]);
+
+    cleanup_records(&tree).unwrap();
+    assert!(!neutral.exists() && !legacy.exists());
+    assert_eq!(find_record_path(&tree).unwrap(), None);
+    assert!(!worktrees(&tree).unwrap().can_handoff());
+
+    // 仅存在旧文件或都不存在时清理也正常成功。
+    fs::write(&legacy, "{}").unwrap();
+    cleanup_records(&tree).unwrap();
+    assert!(!legacy.exists());
+    cleanup_records(&tree).unwrap();
+}

@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use goldbot_core::tools::git::{self, Change, FileAction, Preview, Status};
+use goldbot_core::git::{self, Change, FileAction, Preview, Status};
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
     prelude::FluentBuilder,

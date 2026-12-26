@@ -1,5 +1,6 @@
 use goldbot_core::{
-    HistoryEvent, SessionHandle, TurnInput, tools::command::match_builtin, types::AssistMode,
+    HistoryEvent, SessionHandle, SessionResult, TurnInput, command::match_builtin,
+    types::AssistMode,
 };
 use gpui_kit::{
     component::{input::Textarea, tooltip::Tooltip},
@@ -160,7 +161,7 @@ impl Goldesk {
         &mut self,
         id: String,
         text: String,
-        validated: impl Future<Output = goldbot_core::session::Result<TurnInput>> + 'static,
+        validated: impl Future<Output = SessionResult<TurnInput>> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -234,7 +235,7 @@ impl Goldesk {
     pub fn request<F, Fut>(&mut self, cx: &mut Context<Self>, work: F)
     where
         F: FnOnce(SessionHandle) -> Fut + 'static,
-        Fut: Future<Output = goldbot_core::session::Result<Option<String>>> + 'static,
+        Fut: Future<Output = SessionResult<Option<String>>> + 'static,
     {
         self.menu = None;
         let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {

@@ -9,7 +9,7 @@ use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 
 use goldbot_core::{
     ActivityState, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, McpConsentRequest,
-    QuestionRequest, ToolCallRecord, ToolStatus, TurnHistory, TurnStatus, WorkerEvent,
+    NoticeKind, QuestionRequest, ToolCallRecord, ToolStatus, TurnHistory, TurnStatus, WorkerEvent,
     types::TodoItem,
 };
 
@@ -421,8 +421,10 @@ impl Timeline {
             }
             CoreEvent::Failed(text) => self.lines.push(Line::Error(text)),
             // 连接失败已经由快照的 mcp_status 逐项呈现。不要把服务启动命令和参数回显到输入区。
-            CoreEvent::Notice { message, .. }
-                if message.starts_with("Failed to load MCP tools from `") => {}
+            CoreEvent::Notice {
+                kind: NoticeKind::McpDiscoveryFailed,
+                ..
+            } => {}
             CoreEvent::Notice { message, .. } => self.notice = Some(message),
             CoreEvent::ApprovalRequested(req) => self.approvals.push(req),
             CoreEvent::ApprovalCancelled { id } => self.approvals.retain(|r| r.id != id),
@@ -449,7 +451,7 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goldbot_core::{ToolOutputPart, ToolUpdateRecord};
+    use goldbot_core::{NoticeLevel, ToolOutputPart, ToolUpdateRecord};
     fn call() -> HistoryItem {
         HistoryItem::ToolCall(ToolCallRecord {
             id: "0".into(),
@@ -713,6 +715,27 @@ mod tests {
         log.apply(CoreEvent::HistoryAppended(update()));
         assert!(
             matches!(&log.lines[3],Line::Tools(steps) if steps[0].preview.is_empty() && steps[0].call.outputs.len()==1)
+        );
+    }
+
+    #[test]
+    fn mcp_discovery_notice_is_filtered_by_structured_kind_not_message_prefix() {
+        let mut log = Timeline::default();
+        log.apply(CoreEvent::Notice {
+            level: NoticeLevel::Warning,
+            kind: NoticeKind::McpDiscoveryFailed,
+            message: "任意中文或英文 MCP 连接失败告警".into(),
+        });
+        assert_eq!(log.notice, None);
+
+        log.apply(CoreEvent::Notice {
+            level: NoticeLevel::Warning,
+            kind: NoticeKind::General,
+            message: "Failed to load MCP tools from `demo`".into(),
+        });
+        assert_eq!(
+            log.notice.as_deref(),
+            Some("Failed to load MCP tools from `demo`")
         );
     }
 }

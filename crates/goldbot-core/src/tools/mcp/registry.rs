@@ -20,8 +20,8 @@ use super::{
     discovery::list_tools_for_server,
     executor::{call_tool_once, call_tool_remote, tool_timeout},
     types::{
-        DiscoveredTool, LocalServerSpec, McpCallResult, McpRegistry, McpStartupStatus, McpToolSpec,
-        ProjectMcpBundle, RemoteServerSpec, ServerSpec,
+        DiscoveredTool, LocalServerSpec, McpCallResult, McpDiscoveryWarning, McpRegistry,
+        McpStartupStatus, McpToolSpec, ProjectMcpBundle, RemoteServerSpec, ServerSpec,
     },
     util::{
         normalize_action_name_for_lookup, normalize_arguments_for_tool, resolve_env_var_refs,
@@ -492,14 +492,14 @@ impl McpRegistry {
     }
 
     /// Run tool discovery synchronously. Intended to be called from a background thread.
-    pub fn run_discovery(self) -> (Self, Vec<String>) {
+    pub fn run_discovery(self) -> (Self, Vec<McpDiscoveryWarning>) {
         self.discover_with_cancel(&crate::session::TurnCancel::default())
     }
 
     pub(super) fn discover_with_cancel(
         mut self,
         cancel: &crate::session::TurnCancel,
-    ) -> (Self, Vec<String>) {
+    ) -> (Self, Vec<McpDiscoveryWarning>) {
         if self.servers.is_empty() {
             return (self, Vec::new());
         }
@@ -673,19 +673,22 @@ impl McpRegistry {
         &mut self,
         server_name: &str,
         error: anyhow::Error,
-        warnings: &mut Vec<String>,
+        warnings: &mut Vec<McpDiscoveryWarning>,
     ) {
         self.failed.push(server_name.to_string());
-        warnings.push(format!(
-            "Failed to load MCP tools from `{server_name}`: {error}. Server skipped."
-        ));
+        warnings.push(McpDiscoveryWarning {
+            server: server_name.to_string(),
+            message: format!(
+                "Failed to load MCP tools from `{server_name}`: {error}. Server skipped."
+            ),
+        });
     }
 
     fn discover_tools(
         &mut self,
         timeout: Duration,
         cancel: &crate::session::TurnCancel,
-    ) -> Vec<String> {
+    ) -> Vec<McpDiscoveryWarning> {
         self.status.take();
         self.tools.clear();
         self.failed.clear();

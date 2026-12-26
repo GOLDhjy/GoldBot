@@ -1,8 +1,8 @@
 //! 复用核心的内置命令名和匹配顺序。桌面端只把本地动作分派到已有的菜单和会话接口。
 use goldbot_core::{
     SessionSnapshot,
+    command::{BuiltinCommand as Builtin, CommandAction, all_commands, filter_commands},
     paths::display_path,
-    tools::command::{BuiltinCommand as Builtin, CommandAction, all_commands, filter_commands},
 };
 use gpui_kit::*;
 

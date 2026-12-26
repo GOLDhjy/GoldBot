@@ -2,9 +2,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::{Sender, channel},
 };
 
@@ -305,31 +303,8 @@ impl Preferences {
 
 /// 先写用户私有的临时文件并同步，再替换目标文件。
 pub fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    fs::create_dir_all(dir)?;
-    let path = dir.join(format!(
-        ".{name}-{}-{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path)?;
-    let result = (|| {
-        file.write_all(&serde_json::to_vec_pretty(value)?)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&path, dir.join(name))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
+    let bytes = serde_json::to_vec_pretty(value)?;
+    goldbot_core::write_private_file(&dir.join(name), &bytes)
 }
 
 #[cfg(test)]

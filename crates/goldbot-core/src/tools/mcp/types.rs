@@ -103,6 +103,25 @@ pub struct ProjectMcpBundle {
     pub(super) managed: BTreeSet<String>,
 }
 
+/// 单个 MCP 服务在工具发现阶段失败的结构化告警。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpDiscoveryWarning {
+    pub server: String,
+    pub message: String,
+}
+
+impl McpDiscoveryWarning {
+    pub fn as_str(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for McpDiscoveryWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DiscoveredTool {
     pub(super) tool_name: String,

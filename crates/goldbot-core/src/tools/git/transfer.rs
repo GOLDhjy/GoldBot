@@ -20,7 +20,10 @@ use crate::{paths::display_path, tools::atomic_file};
 #[cfg(test)]
 mod tests;
 
-pub(super) fn record_path(checkout: &Path) -> Result<PathBuf> {
+const RECORD_FILE: &str = "goldbot-worktree.json";
+const LEGACY_RECORD_FILE: &str = "goldesk-worktree.json";
+
+fn private_dir(checkout: &Path) -> Result<PathBuf> {
     let paths = text(
         checkout,
         &[
@@ -37,7 +40,60 @@ pub(super) fn record_path(checkout: &Path) -> Result<PathBuf> {
         lines.next().is_none() && private.parent() == Some(common.join("worktrees").as_path()),
         "工作树的 Git 管理目录无效"
     );
-    Ok(private.join("goldesk-worktree.json"))
+    Ok(private)
+}
+
+/// 写入始终使用中立文件名 `goldbot-worktree.json`。
+pub(super) fn record_path(checkout: &Path) -> Result<PathBuf> {
+    Ok(private_dir(checkout)?.join(RECORD_FILE))
+}
+
+/// 读取优先查找中立名 `goldbot-worktree.json`，不存在时回退兼容旧名 `goldesk-worktree.json`。
+pub(super) fn find_record_path(checkout: &Path) -> Result<Option<PathBuf>> {
+    let private = private_dir(checkout)?;
+    let current = private.join(RECORD_FILE);
+    if current.is_file() {
+        return Ok(Some(current));
+    }
+    let legacy = private.join(LEGACY_RECORD_FILE);
+    if legacy.is_file() {
+        return Ok(Some(legacy));
+    }
+    Ok(None)
+}
+
+fn cleanup_records_in(dir: &Path) -> Result<()> {
+    for name in [RECORD_FILE, LEGACY_RECORD_FILE] {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("无法清理工作树记录 {name}")),
+        }
+    }
+    Ok(())
+}
+
+/// 清理新旧两种工作树传输元数据文件，任一存在均妥善删除。
+pub(super) fn cleanup_records(checkout: &Path) -> Result<()> {
+    cleanup_records_in(&private_dir(checkout)?)
+}
+
+fn save_updated_record(record: &Path, saved: &str, updated: &str) -> Result<()> {
+    if record.file_name().and_then(|n| n.to_str()) == Some(RECORD_FILE) {
+        return atomic_file::replace_private(record, Some(saved), updated);
+    }
+    // 兼容存量旧名记录：复核旧文件未变且非链接后，原子写入新中立名并清理旧文件。
+    let metadata = fs::symlink_metadata(record).context("无法确认旧工作树记录")?;
+    ensure!(
+        metadata.is_file() && !metadata.permissions().readonly(),
+        "旧工作树记录不可替换"
+    );
+    let current = fs::read(record).context("无法复核旧工作树记录")?;
+    ensure!(current == saved.as_bytes(), "工作树记录已变化，请重新确认");
+    let target = record.with_file_name(RECORD_FILE);
+    atomic_file::create_private(&target, updated)?;
+    let _ = fs::remove_file(record);
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -211,11 +267,13 @@ impl Snapshot {
             if let Some(patch) = patch {
                 let path = display_path(patch.path());
                 let file = path.to_str().context("无法解析暂存区临时路径")?;
-                run(
+                if let Err(err) = run(
                     dest,
                     &["apply", "--cached", "--whitespace=nowarn", "--", file],
-                )
-                .context("无法复制原项目的暂存区")?;
+                ) {
+                    let _ = cleanup_records_in(record.parent().unwrap());
+                    return Err(err).context("无法复制原项目的暂存区");
+                }
             }
             Ok(())
         })?;
@@ -573,7 +631,7 @@ impl Handoff {
         snapshot.files.extend(self.after.clone());
         let updated = serde_json::to_string(&snapshot)?;
         apply_edits(edits, || {
-            atomic_file::replace_private(&self.record, Some(&self.saved), &updated)
+            save_updated_record(&self.record, &self.saved, &updated)
         })
     }
 }

@@ -80,8 +80,12 @@ pub struct AgentState {
     pub pending_manual_compact: bool,
     pub mcp_registry: crate::tools::mcp::McpRegistry,
     pub(crate) discovery: tools::mcp::Discovery,
-    pub(super) mcp_discovery_rx:
-        Option<std::sync::mpsc::Receiver<(crate::tools::mcp::McpRegistry, Vec<String>)>>,
+    pub(super) mcp_discovery_rx: Option<
+        std::sync::mpsc::Receiver<(
+            crate::tools::mcp::McpRegistry,
+            Vec<crate::tools::mcp::McpDiscoveryWarning>,
+        )>,
+    >,
     pub skills: Vec<Skill>,
     /// 工具定义独立于提示词，在工作区或后端变化时刷新。
     pub llm_tools: Arc<[serde_json::Value]>,
@@ -247,7 +251,12 @@ impl AgentState {
     /// 取出尚未消费的本地 MCP 发现通道（供非轮询宿主接管）。
     pub(crate) fn take_mcp_discovery_rx(
         &mut self,
-    ) -> Option<std::sync::mpsc::Receiver<(crate::tools::mcp::McpRegistry, Vec<String>)>> {
+    ) -> Option<
+        std::sync::mpsc::Receiver<(
+            crate::tools::mcp::McpRegistry,
+            Vec<crate::tools::mcp::McpDiscoveryWarning>,
+        )>,
+    > {
         self.mcp_discovery_rx.take()
     }
 

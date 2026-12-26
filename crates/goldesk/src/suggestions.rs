@@ -4,7 +4,7 @@ mod files;
 
 use std::ops::Range;
 
-use goldbot_core::tools::command::match_builtin;
+use goldbot_core::command::match_builtin;
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
 use crate::{

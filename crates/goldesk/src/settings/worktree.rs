@@ -1,7 +1,7 @@
 //! 工作树目录属于本机偏好。选择目录只保存位置，创建和复核由核心负责。
 use std::sync::Arc;
 
-use goldbot_core::{paths::display_path, session::workspace, tools::git};
+use goldbot_core::{git, paths::display_path, workspace};
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
 use super::{Goldesk, Settings, card, hint};
