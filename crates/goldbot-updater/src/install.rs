@@ -1,8 +1,9 @@
-//! Windows 交接。助手是当前程序的临时副本，不加载偏好或启动核心。
+//! Windows x86_64 双程序原子替换与回滚交接引擎。
+//! 助手进程为当前程序的临时副本，不加载偏好或启动核心。
 use std::{
     env,
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, Read, Seek, SeekFrom, Write},
+    fs::{self, File},
+    io::{self, BufRead, Read, Write},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -21,57 +22,59 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use windows_sys::Win32::{
     Foundation::WAIT_OBJECT_0,
-    Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ,
-    },
+    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ},
     System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
 };
 
-use super::{FILES, Progress, release::Release};
-use crate::Launch;
+use crate::{
+    CLI_EXE, GUI_EXE, WINDOWS_FILES,
+    lock::{acquire_install_lock, ensure_regular_file, ensure_writable_exclusive},
+    release::{Progress, Release, check_pe_x86_64},
+};
 
-const PREFIX: &str = ".goldesk-update-";
-const HELPER: &str = "apply.exe";
-const GUI: &str = "goldesk.exe";
-const MAX_RESTART: usize = 64 * 1024;
+const STAGE_PREFIX: &str = ".goldesk-update-";
+const HELPER_EXE: &str = "apply.exe";
+const MAX_RESTART_PAYLOAD: usize = 64 * 1024;
 
-pub(super) struct Pending {
-    stage: TempDir,
-    helper: Child,
-    hashes: [[u8; 32]; 2],
+/// 重启后需要恢复的桌面上下文。
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub struct RestartTarget {
+    pub project: Option<PathBuf>,
+    pub session: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Restart {
+struct RestartPayload {
     project: Option<PathBuf>,
     session: Option<String>,
     hashes: [[u8; 32]; 2],
 }
 
-fn regular(path: &Path) -> Result<()> {
-    let metadata = path.symlink_metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-        "更新路径包含链接或特殊文件"
-    );
-    Ok(())
+/// 已完成下载、校验且助手已就绪的待授权更新。
+pub struct PendingUpdate {
+    stage: TempDir,
+    helper: Child,
+    hashes: [[u8; 32]; 2],
 }
 
-pub(super) fn directory() -> Result<PathBuf> {
+/// 校验当前进程位于合法的 `goldesk.exe` + `goldbot.exe` 同目录，并返回规范路径。
+pub fn install_directory() -> Result<PathBuf> {
     let exe = env::current_exe()?;
     ensure!(
-        exe.file_name().is_some_and(|s| s.eq_ignore_ascii_case(GUI)),
+        exe.file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case(GUI_EXE)),
         "请从原始 Goldesk 程序启动更新"
     );
     let dir = exe.parent().context("找不到当前程序目录")?.canonicalize()?;
-    for name in FILES {
-        regular(&dir.join(name)).context("请确认当前目录同时包含 goldesk.exe 和 goldbot.exe")?;
+    for name in WINDOWS_FILES {
+        ensure_regular_file(&dir.join(name))
+            .context("请确认当前目录同时包含 goldesk.exe 和 goldbot.exe")?;
     }
     Ok(dir)
 }
 
 fn fingerprint(path: &Path) -> Result<[u8; 32]> {
-    regular(path)?;
+    ensure_regular_file(path)?;
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let mut buf = [0; 65536];
@@ -83,21 +86,6 @@ fn fingerprint(path: &Path) -> Result<[u8; 32]> {
         hash.update(&buf[..n]);
     }
     Ok(hash.finalize().into())
-}
-
-fn check_architecture(path: &Path) -> Result<()> {
-    let mut file = File::open(path)?;
-    let mut header = [0; 64];
-    file.read_exact(&mut header)?;
-    ensure!(&header[..2] == b"MZ", "无效的 Windows 程序");
-    let offset = u32::from_le_bytes(header[60..64].try_into()?);
-    file.seek(SeekFrom::Start(offset.into()))?;
-    file.read_exact(&mut header)?;
-    ensure!(
-        &header[..6] == b"PE\0\0\x64\x86" && header[24..26] == [0x0b, 0x02],
-        "程序不是 Windows x86_64 版本"
-    );
-    Ok(())
 }
 
 // 先校验整个压缩包和两个程序的目标架构，再在暂存目录内核对同一版本。
@@ -115,7 +103,11 @@ fn check_version(stage: &Path, name: &str, tag: &str) -> Result<()> {
         "校验程序版本超时"
     );
     let output = child.wait_with_output()?;
-    let program = if name == GUI { "Goldesk" } else { "GoldBot" };
+    let program = if name == GUI_EXE {
+        "Goldesk"
+    } else {
+        "GoldBot"
+    };
     ensure!(
         output.status.success()
             && std::str::from_utf8(&output.stdout)?.trim() == format!("{program} {}", &tag[1..]),
@@ -124,18 +116,23 @@ fn check_version(stage: &Path, name: &str, tag: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(release: Release, progress: impl Fn(Progress)) -> Result<Pending> {
-    let dir = directory()?;
+/// 下载并校验新版双程序，复制并拉起临时更新助手等待主程序交接。
+pub fn prepare_gui_update(
+    release: Release,
+    user_agent: &str,
+    progress: impl Fn(Progress),
+) -> Result<PendingUpdate> {
+    let dir = install_directory()?;
     let stage = tempfile::Builder::new()
-        .prefix(PREFIX)
+        .prefix(STAGE_PREFIX)
         .rand_bytes(16)
         .tempdir_in(&dir)
         .context("无法在当前目录暂存更新，请检查写入权限")?;
     let path = stage.path();
-    let hashes = release.download(path, progress)?;
+    let hashes = release.download(path, user_agent, progress)?;
     // 固定两个文件后再核对解压时的指纹，阻止版本探测期间替换程序。
     let mut pins = Vec::new();
-    for (i, name) in FILES.into_iter().enumerate() {
+    for (i, name) in WINDOWS_FILES.into_iter().enumerate() {
         pins.push(
             File::options()
                 .read(true)
@@ -146,12 +143,12 @@ pub(super) fn prepare(release: Release, progress: impl Fn(Progress)) -> Result<P
             fingerprint(&path.join(name))? == hashes[i],
             "暂存文件与更新包不一致"
         );
-        check_architecture(&path.join(name))?;
+        check_pe_x86_64(&path.join(name))?;
     }
-    for name in FILES {
+    for name in WINDOWS_FILES {
         check_version(path, name, &release.tag)?;
     }
-    let exe = path.join(HELPER);
+    let exe = path.join(HELPER_EXE);
     {
         let mut source = File::open(env::current_exe()?)?;
         let mut target = File::create_new(&exe)?;
@@ -163,7 +160,7 @@ pub(super) fn prepare(release: Release, progress: impl Fn(Progress)) -> Result<P
         .share_mode(FILE_SHARE_READ)
         .open(&exe)?;
     ensure!(
-        fingerprint(&exe)? == fingerprint(&dir.join(GUI))?,
+        fingerprint(&exe)? == fingerprint(&dir.join(GUI_EXE))?,
         "更新助手与当前程序不一致"
     );
     let mut helper = Command::new(&exe)
@@ -175,7 +172,7 @@ pub(super) fn prepare(release: Release, progress: impl Fn(Progress)) -> Result<P
         .spawn()
         .context("无法启动更新助手")?;
     let output = helper.stdout.take().unwrap();
-    let pending = Pending {
+    let pending = PendingUpdate {
         stage,
         helper,
         hashes,
@@ -196,16 +193,19 @@ pub(super) fn prepare(release: Release, progress: impl Fn(Progress)) -> Result<P
     Ok(pending)
 }
 
-impl Pending {
-    // 仅当 UI 复核空闲后才发送完整指令。提前关闭窗口时管道断开，助手不动原文件。
-    pub fn authorize(mut self, launch: Launch) -> Result<()> {
-        let restart = Restart {
-            project: launch.project,
-            session: launch.session,
+impl PendingUpdate {
+    /// 仅当 UI 复核空闲后才发送完整交接指令。提前关闭窗口时管道断开，助手不动原文件。
+    pub fn authorize(mut self, target: RestartTarget) -> Result<()> {
+        let restart = RestartPayload {
+            project: target.project,
+            session: target.session,
             hashes: self.hashes,
         };
         let message = serde_json::to_vec(&restart)?;
-        ensure!(message.len() <= MAX_RESTART, "项目路径过长，无法重启");
+        ensure!(
+            message.len() <= MAX_RESTART_PAYLOAD,
+            "项目路径过长，无法重启"
+        );
         let pipe = self.helper.stdin.as_mut().context("更新助手已断开")?;
         pipe.write_all(&message)?;
         self.stage.disable_cleanup(true);
@@ -214,7 +214,7 @@ impl Pending {
     }
 }
 
-impl Drop for Pending {
+impl Drop for PendingUpdate {
     fn drop(&mut self) {
         if let Some(input) = self.helper.stdin.take() {
             drop(input);
@@ -225,65 +225,42 @@ impl Drop for Pending {
     }
 }
 
-fn lock(dir: &Path) -> Result<File> {
-    let marker = dir.join(".goldbot-install.lock");
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).share_mode(0);
-    if marker.try_exists()? {
-        regular(&marker)?;
-        return Ok(options.open(marker)?);
-    }
-    // 便携版不能留下安装标记，也不能删除已有的锁文件。
-    Ok(options
-        .create_new(true)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(dir.join(".goldesk-update.lock"))?)
-}
-
-fn available(path: &Path) -> Result<()> {
-    regular(path)?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(path)?;
-    Ok(())
-}
-
 fn stage_name(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
-    let suffix = name.strip_prefix(PREFIX)?;
+    let suffix = name.strip_prefix(STAGE_PREFIX)?;
     (suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(name)
 }
 
-pub fn apply(pid: u32) -> Result<()> {
+/// 临时更新助手入口：获取独占锁、等待父进程退出、原子替换双程序并重启新版。
+pub fn apply_gui_update(pid: u32) -> Result<()> {
     let exe = env::current_exe()?.canonicalize()?;
     let stage = exe.parent().context("缺少暂存目录")?;
     let dir = stage.parent().context("缺少程序目录")?;
     ensure!(
-        exe.file_name().is_some_and(|n| n == HELPER) && stage_name(stage).is_some(),
+        exe.file_name().is_some_and(|n| n == HELPER_EXE) && stage_name(stage).is_some(),
         "更新助手启动路径不合法"
     );
     // SAFETY: 仅请求等待权限，非空的返回句柄由 OwnedHandle 唯一持有并关闭。
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
     ensure!(!handle.is_null(), "无法等待主进程");
     let parent = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let _lock = lock(dir)?;
-    available(&dir.join("goldbot.exe"))?;
+    let _lock = acquire_install_lock(dir)?;
+    ensure_writable_exclusive(&dir.join(CLI_EXE))?;
     ensure!(
-        fingerprint(&dir.join(GUI))? == fingerprint(&exe)?,
+        fingerprint(&dir.join(GUI_EXE))? == fingerprint(&exe)?,
         "当前程序在下载期间发生变化"
     );
     println!("ready");
     io::stdout().flush()?;
-    let restart: Restart = serde_json::from_reader(io::stdin().take(MAX_RESTART as u64))?;
+    let restart: RestartPayload =
+        serde_json::from_reader(io::stdin().take(MAX_RESTART_PAYLOAD as u64))?;
     // SAFETY: handle 由 parent 持有，打开时父进程仍在等待 ready，防止 PID 复用。
     ensure!(
         unsafe { WaitForSingleObject(parent.as_raw_handle(), 60000) } == WAIT_OBJECT_0,
         "等待 Goldesk 退出超时"
     );
     let launch = |success: bool| -> Result<()> {
-        let mut command = Command::new(dir.join(GUI));
+        let mut command = Command::new(dir.join(GUI_EXE));
         if let Some(project) = &restart.project {
             command.arg("--project").arg(project);
         }
@@ -315,20 +292,21 @@ pub fn apply(pid: u32) -> Result<()> {
     if result.is_err() {
         launch(false)?;
     }
-    for name in FILES {
+    for name in WINDOWS_FILES {
         let _ = fs::remove_file(stage.join(name));
     }
     Ok(())
 }
 
-fn replace_pair(
+/// 原子替换 `goldbot.exe` + `goldesk.exe`；任一步骤或新版启动失败均回滚至原文件。
+pub fn replace_pair(
     dir: &Path,
     stage: &Path,
     hashes: &[[u8; 32]; 2],
     launch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    for (index, name) in FILES.iter().enumerate() {
-        available(&dir.join(name))?;
+    for (index, name) in WINDOWS_FILES.iter().enumerate() {
+        ensure_writable_exclusive(&dir.join(name))?;
         ensure!(
             fingerprint(&stage.join(name))? == hashes[index],
             "暂存程序已改变"
@@ -336,16 +314,16 @@ fn replace_pair(
     }
     let mut backups = vec![];
     let result = (|| -> Result<()> {
-        for name in FILES {
+        for name in WINDOWS_FILES {
             let dest = dir.join(name);
             let backup = stage.join(format!("{name}.bak"));
             fs::rename(&dest, &backup)?;
             backups.push((dest, backup));
         }
-        for name in FILES {
+        for name in WINDOWS_FILES {
             fs::rename(stage.join(name), dir.join(name))?;
         }
-        for (index, name) in FILES.iter().enumerate() {
+        for (index, name) in WINDOWS_FILES.iter().enumerate() {
             ensure!(
                 fingerprint(&dir.join(name))? == hashes[index],
                 "安装文件已改变"
@@ -371,7 +349,7 @@ fn replace_pair(
 
 fn cleanup_helper(stage: &Path) {
     for _ in 0..50 {
-        if fs::remove_file(stage.join(HELPER)).is_ok() {
+        if fs::remove_file(stage.join(HELPER_EXE)).is_ok() {
             // 只删除空目录，始终保留未能还原的备份。
             let _ = fs::remove_dir(stage);
             break;
@@ -380,13 +358,14 @@ fn cleanup_helper(stage: &Path) {
     }
 }
 
-pub fn restart_result(value: &str) -> Option<bool> {
+/// 处理重启参数 `--update-result <ok|failed>:<stage>` 并异步清理临时助手目录。
+pub fn handle_restart_result(value: &str) -> Option<bool> {
     let (status, folder) = value.split_once(':')?;
     let name = Path::new(folder);
     if stage_name(name)? != folder || !matches!(status, "ok" | "failed") {
         return None;
     }
-    let stage = directory().ok()?.join(name);
+    let stage = install_directory().ok()?.join(name);
     if stage.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
         thread::spawn(move || cleanup_helper(&stage));
     }
@@ -395,7 +374,10 @@ pub fn restart_result(value: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+
     use super::*;
+    use crate::lock::{INSTALL_LOCK_FILE, PORTABLE_LOCK_FILE};
 
     #[test]
     fn installed_and_portable_preserve_other_files_on_success_and_rollback() {
@@ -411,22 +393,22 @@ mod tests {
                 if installed {
                     keep.extend([
                         ("Uninstall-GoldBot.exe", "模拟卸载程序"),
-                        (".goldbot-install.lock", "原有安装锁"),
+                        (INSTALL_LOCK_FILE, "原有安装锁"),
                     ]);
                 }
                 for (name, content) in &keep {
                     fs::write(dir.join(name), content).unwrap();
                 }
-                let guard = lock(&dir).unwrap();
-                assert!(lock(&dir).is_err());
-                let hashes = FILES.map(|name| {
+                let guard = acquire_install_lock(&dir).unwrap();
+                assert!(acquire_install_lock(&dir).is_err());
+                let hashes = WINDOWS_FILES.map(|name| {
                     fs::write(dir.join(name), format!("old {name}")).unwrap();
                     fs::write(other.join(name), "other").unwrap();
                     fs::write(stage.path().join(name), format!("new {name}")).unwrap();
                     fingerprint(&stage.path().join(name)).unwrap()
                 });
                 let result = replace_pair(&dir, stage.path(), &hashes, || {
-                    for name in FILES {
+                    for name in WINDOWS_FILES {
                         assert_eq!(fs::read_to_string(dir.join(name))?, format!("new {name}"));
                     }
                     ensure!(!fail_launch, "模拟启动失败");
@@ -434,7 +416,7 @@ mod tests {
                 });
                 assert_eq!(result.is_err(), fail_launch);
                 drop(guard);
-                for name in FILES {
+                for name in WINDOWS_FILES {
                     let prefix = if fail_launch { "old" } else { "new" };
                     assert_eq!(
                         fs::read_to_string(dir.join(name)).unwrap(),
@@ -445,8 +427,8 @@ mod tests {
                 for (name, content) in keep {
                     assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), content);
                 }
-                assert_eq!(dir.join(".goldbot-install.lock").exists(), installed);
-                assert!(!dir.join(".goldesk-update.lock").exists());
+                assert_eq!(dir.join(INSTALL_LOCK_FILE).exists(), installed);
+                assert!(!dir.join(PORTABLE_LOCK_FILE).exists());
             }
         }
     }
@@ -455,7 +437,7 @@ mod tests {
     fn locked_or_modified_files_prevent_pair_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let stage = tempfile::tempdir_in(dir.path()).unwrap();
-        let hashes = FILES.map(|name| {
+        let hashes = WINDOWS_FILES.map(|name| {
             fs::write(dir.path().join(name), "old").unwrap();
             fs::write(stage.path().join(name), "new").unwrap();
             fingerprint(&stage.path().join(name)).unwrap()
@@ -463,16 +445,17 @@ mod tests {
         let attempt = || replace_pair(dir.path(), stage.path(), &hashes, || panic!("不可重启"));
         let busy = OpenOptions::new()
             .read(true)
+            .write(true)
             .share_mode(0)
-            .open(dir.path().join(GUI))
+            .open(dir.path().join(GUI_EXE))
             .unwrap();
         assert!(attempt().is_err());
         drop(busy);
-        fs::write(stage.path().join(GUI), "changed").unwrap();
+        fs::write(stage.path().join(GUI_EXE), "changed").unwrap();
         assert!(attempt().is_err());
-        for name in FILES {
+        for name in WINDOWS_FILES {
             assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), "old");
         }
-        assert!(check_architecture(&stage.path().join(GUI)).is_err());
+        assert!(check_pe_x86_64(&stage.path().join(GUI_EXE)).is_err());
     }
 }

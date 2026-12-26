@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     preferences::Preferences,
-    update::{Progress, Status, release::sample},
+    update::{Progress, Release, Status},
 };
 
 #[gpui_kit::test]
@@ -17,7 +17,7 @@ fn update_is_bottom_left_and_checks_all_chats(cx: &mut TestAppContext) {
     host.window(cx, |w, cx| {
         host.view.update(cx, |desk, cx| {
             assert!(desk.chat().unwrap().input.read(cx).value().is_empty());
-            desk.update = Status::Available(sample(), None);
+            desk.update = Status::Available(Release::test_sample(), None);
             cx.notify();
         });
         w.render_frame(cx);
@@ -41,7 +41,7 @@ fn update_is_bottom_left_and_checks_all_chats(cx: &mut TestAppContext) {
         assert!(area.left() < px(40.) && area.bottom() > px(460.) && area.bottom() <= px(500.));
         assert!(w.find("send").bounds().bottom() <= area.top());
         host.view.update(cx, |desk, cx| {
-            desk.update = Status::Installing(sample(), Progress::Downloading(50));
+            desk.update = Status::Installing(Release::test_sample(), Progress::Downloading(50));
             desk.check_update(cx);
             cx.notify();
         });

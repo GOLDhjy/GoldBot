@@ -50,6 +50,30 @@ class Release(http.server.SimpleHTTPRequestHandler):
 
 def build_fixture(root, base):
     # 测试副本独立编译，生产二进制没有切换更新源或跳过验证的开关。
+    updater = root / "updater"
+    shutil.copytree(ROOT / "crates/goldbot-updater", updater)
+    updater_manifest = updater / "Cargo.toml"
+    updater_manifest.write_text(
+        updater_manifest.read_text("utf8").replace("version.workspace = true", 'version = "0.0.0"'),
+        "utf8",
+    )
+    source = updater / "src/release.rs"
+    code = source.read_text("utf8")
+    code = code.replace(
+        'format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")',
+        f'"{base}/latest".to_owned()',
+    )
+    code = code.replace(
+        'format!("https://github.com/{GITHUB_REPO}/releases/latest")',
+        f'"{base}/latest-web".to_owned()',
+    )
+    code = code.replace(
+        'format!("https://github.com/{GITHUB_REPO}/releases/download")',
+        f'"{base}".to_owned()',
+    )
+    assert "https://" not in code.split("#[cfg(test)]")[0]
+    source.write_text(code, "utf8")
+
     fixture = root / "fixture"
     shutil.copytree(ROOT / "crates/goldesk", fixture)
     shutil.copy(ROOT / "Cargo.lock", fixture)
@@ -57,13 +81,8 @@ def build_fixture(root, base):
     text = manifest.read_text("utf8").replace('name = "goldesk"', 'name = "goldesk-fixture"')
     text = text.replace("version.workspace = true", 'version = "0.0.0"')
     text = text.replace("../goldbot-core", (ROOT / "crates/goldbot-core").as_posix())
+    text = text.replace("../goldbot-updater", updater.as_posix())
     manifest.write_text(text, "utf8")
-    source = fixture / "src/update/release.rs"
-    code = source.read_text("utf8")
-    code = code.replace("https://api.github.com/repos/GOLDhjy/GoldBot/releases/latest", f"{base}/latest")
-    code = code.replace("https://github.com/GOLDhjy/GoldBot/releases/download", base)
-    assert "https://" not in code.split("#[cfg(test)]")[0]
-    source.write_text(code, "utf8")
     subprocess.run(["cargo", "+1.100.0", "build", "--offline", "--manifest-path", manifest,
                     "--target-dir", root / "build", "--config",
                     f"build.build-dir='{(ROOT / 'target').as_posix()}'"], cwd=fixture, check=True)

@@ -1,36 +1,30 @@
-//! Windows x86_64 桌面更新。生产入口只在主窗口创建后开始后台检查。
-mod install;
-pub(crate) mod release;
+//! Windows x86_64 桌面更新界面状态与重启交接。无 UI 更新引擎由 `goldbot-updater` 提供。
+use std::{error::Error, ffi::OsString, thread};
 
-use std::{ffi::OsString, thread};
-
+pub use goldbot_updater::release::{Progress, Release};
+use goldbot_updater::{install, release};
 use gpui_kit::{component::tooltip::Tooltip, *};
 
 use crate::{Goldesk, Launch, composer::Menu, settings::Settings, style::*};
-use release::Release;
 
-const FILES: [&str; 2] = ["goldbot.exe", "goldesk.exe"];
+const USER_AGENT: &str = concat!("Goldesk/", env!("CARGO_PKG_VERSION"));
 
-pub fn startup(mut args: Vec<OsString>) -> anyhow::Result<Option<(Vec<OsString>, Option<bool>)>> {
+pub type StartupOutcome = Option<(Vec<OsString>, Option<bool>)>;
+
+pub fn startup(mut args: Vec<OsString>) -> Result<StartupOutcome, Box<dyn Error>> {
     if let [flag, pid] = args.as_slice()
         && flag == "--apply-update"
     {
-        install::apply(pid.to_string_lossy().parse()?)?;
+        install::apply_gui_update(pid.to_string_lossy().parse()?)?;
         return Ok(None);
     }
     let mut restarted = None;
     if args.len() >= 2 && args[args.len() - 2] == "--update-result" {
         let result = args.pop().unwrap();
         args.pop();
-        restarted = result.to_str().and_then(install::restart_result);
+        restarted = result.to_str().and_then(install::handle_restart_result);
     }
     Ok(Some((args, restarted)))
-}
-
-#[derive(Clone, Copy)]
-pub enum Progress {
-    Downloading(u8),
-    Verifying,
 }
 
 pub enum Status {
@@ -59,8 +53,9 @@ impl Status {
             Self::Current => "已是最新版本。".into(),
             Self::RolledBack => "更新未完成，请检查目录权限并关闭其他 GoldBot 和 Goldesk 进程，再到「设置 → 通用」重试。".into(),
             Self::Failed(error) | Self::Available(_, Some(error)) => error.clone(),
-            Self::Available(release, None) =>
-                format!("发现 {}，点击左下角下载按钮即可重启更新。", release.tag),
+            Self::Available(release, None) => {
+                format!("发现 {}，点击左下角下载按钮即可重启更新。", release.tag)
+            }
             Self::Installing(_, Progress::Downloading(n)) => format!("正在下载更新 {n}%"),
             Self::Installing(_, Progress::Verifying) => "正在验证更新…".into(),
             Self::Restarting => "正在重启…".into(),
@@ -85,7 +80,9 @@ impl Goldesk {
         self.update = Status::Checking;
         let (tx, rx) = async_channel::bounded(1);
         thread::spawn(move || {
-            let result = install::directory().and_then(|_| release::check());
+            let result = install::install_directory().and_then(|_| {
+                release::check_windows_release(env!("CARGO_PKG_VERSION"), USER_AGENT)
+            });
             let _ = tx.send_blocking(result);
         });
         cx.spawn(async move |this, cx| {
@@ -186,7 +183,7 @@ impl Goldesk {
         let (tx, rx) = async_channel::unbounded();
         let (finished, result) = async_channel::bounded(1);
         thread::spawn(move || {
-            let outcome = install::prepare(release, |step| {
+            let outcome = install::prepare_gui_update(release, USER_AGENT, |step| {
                 let _ = tx.try_send(step);
             });
             let _ = finished.send_blocking(outcome);
@@ -227,7 +224,11 @@ impl Goldesk {
                         launch.session = Some(chat.handle.id().to_owned());
                     }
                 }
-                if let Err(e) = pending.authorize(launch) {
+                let target = install::RestartTarget {
+                    project: launch.project,
+                    session: launch.session,
+                };
+                if let Err(e) = pending.authorize(target) {
                     return desk.update_error(release, e, cx);
                 }
                 desk.update = Status::Restarting;

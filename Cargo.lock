@@ -15,6 +15,7 @@ dependencies = [
  "crossterm",
  "dotenvy",
  "goldbot-core",
+ "goldbot-updater",
  "image",
  "reqwest",
  "serde",
@@ -2511,30 +2512,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "goldesk"
+name = "goldbot-updater"
 version = "1.2.0"
 dependencies = [
  "anyhow",
- "async-channel",
- "chrono",
- "embed-resource",
- "goldbot-core",
- "gpui-kit",
- "ignore",
- "image",
- "nucleo",
- "portable-pty",
  "reqwest",
  "semver",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "goldesk"
+version = "1.2.0"
+dependencies = [
+ "async-channel",
+ "chrono",
+ "embed-resource",
+ "goldbot-core",
+ "goldbot-updater",
+ "gpui-kit",
+ "ignore",
+ "image",
+ "nucleo",
+ "portable-pty",
+ "serde",
+ "serde_json",
  "tokio",
  "vt100",
  "windows-registry",
- "windows-sys 0.61.2",
- "zip",
 ]
 
 [[package]]

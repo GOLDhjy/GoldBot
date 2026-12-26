@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/goldbot-core", "crates/goldesk"]
-default-members = [".", "crates/goldbot-core"]
+members = [".", "crates/goldbot-core", "crates/goldbot-updater", "crates/goldesk"]
+default-members = [".", "crates/goldbot-core", "crates/goldbot-updater"]
 resolver = "3"
 
 [workspace.package]
@@ -13,6 +13,7 @@ edition = "2024"
 
 [dependencies]
 goldbot-core = { path = "crates/goldbot-core" }
+goldbot-updater = { path = "crates/goldbot-updater" }
 agent-client-protocol = { version = "5.9", features = ["stdio", "unstable_session_options"] }
 uuid = { version = "1", features = ["v4", "v5"] }
 crossterm = "0.29"
@@ -22,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 dotenvy = "0.15"
 unicode-width = "0.1"
 arboard = "3"
