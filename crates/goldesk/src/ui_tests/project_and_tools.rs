@@ -678,13 +678,7 @@ fn skipping_a_question_with_an_interjection_does_not_resume_the_batch(cx: &mut T
     });
     host.until(cx, |d| d.chat().unwrap().history.submitting);
     host.window(cx, |w, cx| w.input("还没发的新草稿", cx));
-    cx.read(|cx| {
-        let chat = host.view.read(cx).chat().unwrap();
-        let id = chat.history.question.as_ref().unwrap().id;
-        chat.handle
-            .respond_question(id, goldbot_core::types::QuestionReply::Declined)
-            .unwrap();
-    });
+    host.window(cx, |w, cx| w.click("decline", cx));
     host.until(cx, |d| !d.chat().unwrap().busy());
     cx.read(|cx| {
         let chat = host.view.read(cx).chat().unwrap();

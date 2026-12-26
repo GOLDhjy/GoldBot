@@ -29,6 +29,7 @@ use gpui_kit::{
 use crate::{Goldesk, Launch};
 
 mod project_and_tools;
+mod question;
 
 const MOVE_TO_END: &str = if cfg!(target_os = "macos") {
     "cmd-down"
