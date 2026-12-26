@@ -6,6 +6,7 @@ mod automations;
 mod composer;
 mod conversation;
 mod editor;
+mod image_preview;
 mod interaction;
 mod navigation;
 mod preferences;
@@ -109,6 +110,7 @@ struct Goldesk {
     collapsed: HashSet<PathBuf>,
     shown: HashMap<PathBuf, usize>,
     project_popup: Option<projects::Popup>,
+    image_preview: Option<image_preview::ImagePreview>,
     notice: Option<String>,
     back: Vec<String>,
     forward: Vec<String>,
@@ -173,6 +175,7 @@ impl Goldesk {
             collapsed: HashSet::new(),
             shown: HashMap::new(),
             project_popup: None,
+            image_preview: None,
             notice: None,
             back: vec![],
             forward: vec![],
@@ -293,7 +296,8 @@ impl Render for Goldesk {
         root = root
             .relative()
             .child(content.child(main))
-            .children(self.project_overlay(window, p, cx));
+            .children(self.project_overlay(window, p, cx))
+            .children(self.image_overlay(p, cx));
         root
     }
 }

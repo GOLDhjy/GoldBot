@@ -1,7 +1,9 @@
 //! 供本地用户主动操作的 Git 工作区接口，不向模型注册新工具。
 //! 每次操作使用明确的目录与字面路径。展示的版本已变化时，拒绝执行。
 mod branches;
+mod transfer;
 pub use branches::PushTarget;
+pub use transfer::Handoff;
 
 use std::{
     collections::BTreeMap,
@@ -309,6 +311,7 @@ pub fn preview_file(cwd: &Path, relative: &str) -> Result<String> {
 impl Status {
     pub fn can_commit(&self) -> bool {
         self.root == self.cwd
+            && !self.is_detached()
             && !self.index.is_empty()
             && self.changes.iter().any(|c| c.staged)
             && !self.changes.iter().any(|c| c.kind == 'U')
@@ -384,6 +387,7 @@ impl Status {
     }
 
     pub fn commit(&self, message: &str) -> Result<()> {
+        ensure!(!self.is_detached(), "请先在摘要中创建分支再提交");
         ensure!(
             !message.trim().is_empty() && message.len() <= 4096,
             "请输入有效的提交说明"
@@ -429,6 +433,7 @@ pub struct Worktrees {
     head: Option<String>,
     branches: BTreeMap<String, String>,
     roots: Vec<PathBuf>,
+    handoff: Option<PathBuf>,
     pub current: String,
     pub paths: Vec<PathBuf>,
 }
@@ -498,12 +503,20 @@ pub fn worktrees(cwd: &Path) -> Result<Worktrees> {
         let (oid, name) = line.split_once(' ').context("Git 分支记录无效")?;
         branches.insert(name.to_owned(), oid.to_owned());
     }
+    let handoff = if roots.first().is_some_and(|main| main != &root) {
+        transfer::record_path(&root)
+            .ok()
+            .filter(|file| file.is_file())
+    } else {
+        None
+    };
     Ok(Worktrees {
         root,
         relative,
         head,
         branches,
         roots,
+        handoff,
         current: current.context("Git 未返回当前工作树")?,
         paths,
     })
@@ -522,12 +535,13 @@ impl Worktrees {
         &self.root
     }
 
+    pub fn main_root(&self) -> &Path {
+        self.roots.first().unwrap_or(&self.root)
+    }
+
     /// 对应主工作树中的项目目录，保留用户打开的仓库子目录。
     pub fn main_project(&self) -> PathBuf {
-        self.roots
-            .first()
-            .unwrap_or(&self.root)
-            .join(&self.relative)
+        self.main_root().join(&self.relative)
     }
 
     pub fn default_dir(&self) -> PathBuf {
@@ -536,12 +550,25 @@ impl Worktrees {
 
     /// 首条消息发送时才创建目录。自定义目录是工作树的直接父目录。
     pub fn create_managed(&self, directory: Option<&Path>, base: Option<&str>) -> Result<PathBuf> {
+        self.create_managed_with_changes(directory, base, true)
+    }
+
+    pub fn create_managed_with_changes(
+        &self,
+        directory: Option<&Path>,
+        base: Option<&str>,
+        carry: bool,
+    ) -> Result<PathBuf> {
         let (fresh, commit) = self.checked_base(base)?;
         let parent = match directory {
             Some(dir) => fresh.custom_directory(dir)?,
             None => fresh.project_directory()?,
         };
-        fresh.add(&parent, commit)
+        fresh.add(
+            &parent,
+            commit,
+            carry && base.is_none_or(|name| name == self.current),
+        )
     }
 
     fn custom_directory(&self, parent: &Path) -> Result<PathBuf> {
@@ -599,7 +626,8 @@ impl Worktrees {
             tree.root != self.root
                 && tree.roots.contains(&self.root)
                 && tree.root.join(&self.relative) == path
-                && tree.current.starts_with("goldesk/")
+                && tree.is_detached()
+                && tree.can_handoff()
                 && tree.head.is_some()
                 && tree.head.as_ref() == commit,
             "已创建的工作树发生变化，请重新选择工作树"
@@ -611,7 +639,7 @@ impl Worktrees {
         let (fresh, commit) = self.checked_base(None)?;
         let parent = parent.canonicalize().context("请选择已存在的父目录")?;
         fresh.check_parent(&parent)?;
-        fresh.add(&parent, commit)
+        fresh.add(&parent, commit, true)
     }
 
     /// 供目录选择器预检已规范化的路径，创建时还要用最新的工作树列表复核。
@@ -658,11 +686,10 @@ impl Worktrees {
         Ok((fresh, commit))
     }
 
-    /// 只把复核过的提交 ID 交给 Git，不迁移或暂存用户的修改。
-    fn add(&self, parent: &Path, commit: &str) -> Result<PathBuf> {
+    /// 先在独立目录检出原提交，复制改动只写入新的工作树。
+    fn add(&self, parent: &Path, commit: &str, carry: bool) -> Result<PathBuf> {
         ensure!(parent.is_dir(), "工作树存放路径必须是目录");
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let branch = format!("goldesk/{}", &id[..12]);
         let name = self
             .roots
             .first()
@@ -689,17 +716,22 @@ impl Worktrees {
         }
         let target = crate::paths::display_path(&dest);
         let target = target.to_str().context("无法解析工作树目录")?;
+        let snapshot = transfer::Snapshot::capture(self, commit, carry)?;
         run(
             &self.root,
-            &["worktree", "add", "-b", &branch, "--", target, commit],
+            &["worktree", "add", "--detach", "--", target, commit],
         )
         .map_err(|err| anyhow::anyhow!("无法创建工作树，{err}"))?;
-        let project = dest.join(&self.relative).canonicalize()?;
-        ensure!(
-            project.starts_with(&dest) && project.is_dir(),
-            "无法打开新工作树中的项目"
-        );
-        Ok(project)
+        match snapshot.initialize(self, &dest) {
+            Ok(project) => Ok(project),
+            Err(error) => {
+                // 仅尝试注销干净的检出，绝不强制清除可能已经被外部编辑的目录。
+                if run(&self.root, &["worktree", "remove", "--", target]).is_err() {
+                    bail!("初始化失败，已保留工作树 {target}，请检查后再重试。{error}");
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -783,7 +815,7 @@ mod tests {
         assert!(!status(root).unwrap().can_commit());
     }
     #[test]
-    fn worktree_keeps_uncommitted_edits_in_original_checkout() {
+    fn worktree_copies_uncommitted_edits_without_changing_the_original_checkout() {
         let repo = Repo::new();
         let path = repo.0.join("note");
         fs::write(&path, "committed").unwrap();
@@ -795,14 +827,12 @@ mod tests {
         let parent = repo.0.with_extension("trees");
         fs::create_dir_all(&parent).unwrap();
         let checkout = trees.create(&parent).unwrap();
-        assert_eq!(
-            fs::read_to_string(checkout.join("note")).unwrap(),
-            "committed"
-        );
+        assert_eq!(fs::read_to_string(checkout.join("note")).unwrap(), "local");
         fs::write(checkout.join("note"), "independent").unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), "local");
         assert_eq!(worktrees(&checkout).unwrap().paths.len(), 2);
-        assert!(status(&checkout).unwrap().branch.starts_with("goldesk/"));
+        assert!(worktrees(&checkout).unwrap().is_detached());
+        assert_eq!(worktrees(&checkout).unwrap().branches, trees.branches);
         fs::remove_dir_all(parent).unwrap();
     }
 
@@ -901,12 +931,7 @@ mod tests {
             "selected"
         );
         assert_eq!(fs::read_to_string(sub.join("note")).unwrap(), "current");
-        assert!(
-            worktrees(&checkout)
-                .unwrap()
-                .current
-                .starts_with("goldesk/")
-        );
+        assert!(worktrees(&checkout).unwrap().is_detached());
         assert_eq!(worktrees(&sub).unwrap().current, trees.current);
         assert!(
             trees

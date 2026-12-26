@@ -223,3 +223,78 @@ fn file_results_scroll_past_five_entries_and_escape_preserves_draft(cx: &mut Tes
     });
     host.close(cx);
 }
+
+#[gpui_kit::test]
+fn reopening_remembers_only_the_mode_chosen_for_that_chat(cx: &mut TestAppContext) {
+    use goldbot_core::types::AssistMode;
+
+    let model = TestModel::new(vec![json!({"role":"assistant","content":"收到"}); 2]);
+    let host = Fixture::open(cx, Some(&model));
+    let send = |cx: &mut TestAppContext, text: &str| {
+        let id = host.window(cx, |w, cx| {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Yolo);
+            let id = chat.handle.id().to_owned();
+            w.input(text, cx);
+            w.click("send", cx);
+            id
+        });
+        host.until(cx, |d| {
+            !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+        });
+        id
+    };
+    let reopen = |cx: &mut TestAppContext, id: &str, expected: AssistMode| {
+        host.window(cx, |w, cx| {
+            assert_eq!(host.view.read(cx).active.as_deref(), Some(id));
+            w.click("thread-settings", cx);
+            w.click("close-thread", cx);
+        });
+        host.until(cx, |d| {
+            !d.loading && !d.refreshing && !d.chats.contains_key(id)
+        });
+        host.window(cx, |w, cx| {
+            w.click(SharedString::from(format!("thread-{id}")), cx);
+        });
+        host.ready(cx);
+        cx.read(|cx| {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.handle.id(), id);
+            assert_eq!(chat.handle.snapshot().settings.mode, expected);
+        });
+    };
+
+    // 自动批准已是新会话默认值，主动点击同一个选项也应算作明确选择。
+    host.window(cx, |w, cx| {
+        w.click("mode", cx);
+        w.click(("option", 2usize), cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().changing);
+    let explicit = send(cx, "手动选择自动批准");
+    reopen(cx, &explicit, AssistMode::Yolo);
+    host.window(cx, |w, cx| w.click("new", cx));
+    host.ready(cx);
+    let other = send(cx, "同一项目的另一条会话");
+    assert_ne!(explicit, other);
+    reopen(cx, &other, AssistMode::Off);
+
+    host.window(cx, |w, cx| {
+        w.click(SharedString::from(format!("thread-{explicit}")), cx);
+    });
+    reopen(cx, &explicit, AssistMode::Yolo);
+    for (index, expected) in [
+        (1usize, AssistMode::Off),
+        (2, AssistMode::Yolo),
+        (0, AssistMode::Plan),
+    ] {
+        host.window(cx, |w, cx| {
+            w.click("settings", cx);
+            w.click(("mode", index), cx);
+            w.press("escape", cx);
+        });
+        host.until(cx, |d| !d.chat().unwrap().changing);
+        reopen(cx, &explicit, expected);
+    }
+    host.close(cx);
+    assert_eq!(model.requests().len(), 2);
+}

@@ -7,7 +7,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::{Chat, Goldesk, style::*};
+use crate::{Chat, Goldesk, preferences::AutoApproval, style::*};
 
 pub(crate) mod commands;
 mod menus;
@@ -152,6 +152,21 @@ impl Goldesk {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn choose_mode(&mut self, mode: AssistMode, cx: &mut Context<Self>) {
+        let base = self.engine.data_dir().to_owned();
+        let executor = cx.background_executor().clone();
+        self.request(cx, move |handle| async move {
+            handle.set_mode(mode).await?;
+            // 只有用户亲自选择且核心已接受的模式才会写入，点击已选中的默认值也算。
+            let result = executor
+                .spawn(async move { AutoApproval::save(&base, &handle, mode) })
+                .await;
+            Ok(result
+                .err()
+                .map(|_| "当前模式已切换，但未能保存本机偏好。重新打开后请核对权限。".into()))
+        });
     }
 
     pub fn request<F, Fut>(&mut self, cx: &mut Context<Self>, work: F)

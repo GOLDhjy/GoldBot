@@ -435,6 +435,17 @@ impl Session {
     pub fn activate(&self, settings: SessionSettings) -> Result<()> {
         let mut state = self.state()?;
         state.runtime.ensure_idle()?;
+        // 宿主只覆盖本次打开的权限时，仍校验版本和占用，但不改动历史时间和其他句柄的版本。
+        let current = self.settings();
+        if matches!(state.revision, Revision::Saved(_))
+            && settings.mode != current.mode
+            && settings.persisted_mode() == current.persisted_mode()
+            && settings.backend == current.backend
+        {
+            state.write_info(&self.manager.store, None)?;
+            self.settings.send_replace(settings);
+            return Ok(());
+        }
         self.change_locked(&mut state, settings)
     }
 

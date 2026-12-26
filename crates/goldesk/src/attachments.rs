@@ -198,7 +198,12 @@ impl Goldesk {
             for (i, file) in chat.files.iter().enumerate() {
                 let mut chip = row().pl_2().gap_1().bg(p.rail).rounded_lg();
                 chip = if let Some(image) = &file.preview {
-                    chip.child(img(image.clone()).size(px(40.)).rounded_md())
+                    chip.child(
+                        Self::thumbnail(("draft-image", i), image.clone(), cx)
+                            .size(px(40.))
+                            .rounded_md()
+                            .test_support(),
+                    )
                 } else {
                     chip.child(icon("file-text", 16.))
                 };

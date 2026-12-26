@@ -61,10 +61,19 @@ impl Goldesk {
         }
         // 始终使用打开弹窗时的句柄。若会话已重载，不能按同一个 ID 删除新版本。
         let handle = handle.clone();
+        let base = self.engine.data_dir().to_owned();
         self.loading = true;
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let result = handle.delete().await;
+            if result.is_ok() {
+                let deleted = handle.clone();
+                let _ = cx
+                    .background_spawn(async move {
+                        crate::preferences::AutoApproval::forget(&base, &deleted)
+                    })
+                    .await;
+            }
             let _ = this.update_in(cx, |desk, w, cx| {
                 desk.loading = false;
                 match result {

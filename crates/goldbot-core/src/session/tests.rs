@@ -461,6 +461,27 @@ fn abandoning_a_turn_drops_the_lease_without_saving_partial_data() {
 }
 
 #[test]
+fn restoring_a_local_mode_still_checks_the_lease_and_revision() {
+    let s = Sandbox::new();
+    let owner = s.create();
+    let other = s.manager.inspect(&s.cwd, owner.id()).unwrap();
+    let mut local = other.settings();
+    local.mode = AssistMode::Yolo;
+    owner.begin_edit(vec![]).unwrap();
+    assert!(matches!(
+        other.activate(local.clone()),
+        Err(SessionError::Busy)
+    ));
+    assert_eq!(other.settings().mode, AssistMode::Off);
+    owner
+        .finish(TurnStatus::Completed, SessionContext::default())
+        .unwrap();
+    owner.set_title("更新后的标题").unwrap();
+    assert!(matches!(other.activate(local), Err(SessionError::Stale)));
+    assert_eq!(other.settings().mode, AssistMode::Off);
+}
+
+#[test]
 fn permissions_stay_local_but_plan_mode_persists() {
     let s = Sandbox::new();
     let session = s

@@ -31,7 +31,7 @@ pub fn mode_info(mode: AssistMode) -> (&'static str, &'static str, &'static str)
         AssistMode::Yolo => (
             "shield-alert",
             "自动批准",
-            "仅用于可信项目，重新打开后恢复为需要审批",
+            "仅用于可信项目。手动选择后，Goldesk 会为本会话记住此模式",
         ),
     }
 }
@@ -138,10 +138,7 @@ impl Goldesk {
                 let Some(&mode) = MODES.get(index) else {
                     return;
                 };
-                self.request(cx, move |handle| async move {
-                    handle.set_mode(mode).await?;
-                    Ok(None)
-                });
+                self.choose_mode(mode, cx);
             }
             Menu::Thinking => {
                 let levels = chat.handle.snapshot().settings.backend.thought_levels();

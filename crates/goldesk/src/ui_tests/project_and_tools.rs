@@ -283,6 +283,155 @@ fn consecutive_tools_fold_into_one_row_and_expand_independently(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn expanded_edit_colors_changed_lines_and_copies_the_original_patch(cx: &mut TestAppContext) {
+    use goldbot_core::FileDiff;
+    use gpui_kit::component::Theme;
+
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        let edit = ToolCallRecord {
+            id: "edit".into(),
+            name: Some("update".into()),
+            title: "修改 docs/说明.md 第 2 行".into(),
+            category: Some(ToolCategory::Edit),
+            status: ToolStatus::InProgress,
+            input: None,
+            locations: vec![],
+            outputs: vec![ToolOutputPart::Diff(FileDiff {
+                path: "docs/说明.md".into(),
+                old_text: Some("上下文\n旧版本\n".into()),
+                new_text: "上下文\n新版本\n".into(),
+            })],
+        };
+        let original = format!(
+            "{}\n{}",
+            edit.title,
+            crate::conversation::outputs(&edit.outputs)
+        );
+        let batch = vec![
+            CoreEvent::TurnStarted {
+                input: vec![HistoryItem::UserText {
+                    text: "更新说明".into(),
+                }],
+            },
+            CoreEvent::HistoryAppended(HistoryItem::ToolCall(edit)),
+        ];
+        host.view
+            .update(cx, |desk, cx| desk.receive(&id, batch, cx));
+        w.render_frame(cx);
+        w.click(("tool-group", 1usize), cx);
+        assert!(w.try_find("diff-body").is_none());
+        w.click("tool-step-1-0", cx);
+        for switch in [false, true] {
+            if switch {
+                w.click("theme", cx);
+            }
+            w.render_frame(cx);
+            assert!(w.find("diff-body").visible());
+            let quads = w.painted_quads();
+            let theme = Theme::global(cx);
+            for color in [theme.danger, theme.success] {
+                // 必须画出整行底色，标题里的红绿统计不能代替行高亮。
+                assert!(quads.iter().any(|q| {
+                    q.bounds.size.width.0 > 100.
+                        && q.background
+                            .as_solid()
+                            .is_some_and(|bg| bg.a > 0. && bg.a < 1. && bg == color.opacity(bg.a))
+                }));
+            }
+        }
+        w.click("tool-copy-1-0", cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), original);
+
+        // 失败回执会替换原差异。普通文本中的加减号不应触发差异视图。
+        let update = CoreEvent::HistoryAppended(HistoryItem::ToolUpdate(ToolUpdateRecord {
+            id: "edit".into(),
+            status: Some(ToolStatus::Failed),
+            outputs: vec![ToolOutputPart::Text("-失败\n+请重试".into())],
+            exit_code: None,
+            timing: None,
+            raw_output: None,
+        }));
+        host.view
+            .update(cx, |desk, cx| desk.receive(&id, vec![update], cx));
+        w.render_frame(cx);
+        assert!(w.find("tool-output-1-0").visible());
+        assert!(w.try_find("diff-body").is_none());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn completed_new_file_diff_scrolls_and_copies_all_lines(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        let call = ToolCallRecord {
+            id: "write".into(),
+            name: Some("write".into()),
+            title: "新建 main.rs".into(),
+            category: Some(ToolCategory::Edit),
+            status: ToolStatus::Completed,
+            input: None,
+            locations: vec![],
+            outputs: vec![ToolOutputPart::Diff(goldbot_core::FileDiff {
+                path: "main.rs".into(),
+                old_text: None,
+                new_text: format!(
+                    "// {}\r\n{}fn main() {{}}",
+                    "长行".repeat(100),
+                    "// 注释\r\n".repeat(58)
+                ),
+            })],
+        };
+        let batch = vec![
+            CoreEvent::TurnStarted {
+                input: vec![HistoryItem::UserText {
+                    text: "新建文件".into(),
+                }],
+            },
+            CoreEvent::HistoryAppended(HistoryItem::ToolCall(call)),
+            CoreEvent::TurnFinished {
+                status: TurnStatus::Completed,
+            },
+        ];
+        host.view
+            .update(cx, |desk, cx| desk.receive(&id, batch, cx));
+        w.render_frame(cx);
+        w.click(("tool-group", 1usize), cx);
+        w.click("tool-step-1-0", cx);
+        w.render_frame(cx);
+        assert!(w.find("diff-body").bounds().size.height <= px(300.));
+        let left = w.find(("line", 0usize)).bounds().left();
+        w.scroll(
+            "diff-body",
+            ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find(("line", 0usize)).bounds().left() < left);
+        w.scroll(
+            "diff-body",
+            ScrollDelta::Pixels(point(px(120.), px(0.))),
+            cx,
+        );
+        w.scroll(
+            "diff-body",
+            ScrollDelta::Pixels(point(px(0.), px(-1500.))),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find(("line", 59usize)).visible());
+        w.click("tool-copy-1-0", cx);
+        let patch = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert!(patch.contains("@@ -0,0 +1,60 @@\n+// 长行"));
+        assert!(patch.contains("+fn main() {}\n\\ No newline at end of file"));
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
 fn opening_long_tool_history_keeps_the_clicked_row_in_place(cx: &mut TestAppContext) {
     let host = Fixture::start(cx);
     cx.simulate_window_resize(host.handle.into(), size(px(780.), px(520.)));

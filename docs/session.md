@@ -69,6 +69,8 @@ flowchart TD
 
 终端、单次任务、ACP 和同进程 GUI 共用新会话默认值。未指定模式时使用 `yolo`，自动批准文件读写、Shell、MCP 调用、联网搜索和记忆写入。重开时保留 `agent` 和 `plan`，将 `yolo` 恢复为 `agent`，清空审批记忆。模型不能自行退出只读的 `plan` 或开启 `yolo`。
 
+Goldesk 另在本机记住用户手动选择的自动批准。重开同一会话且主目录和附加目录未变时，桌面端可在核心恢复 `agent` 后应用这项选择。终端、ACP 和自动化均不读取此偏好。
+
 `agent` 模式下的审批类别和文件边界由 `ExecutionPolicy` / `SessionPolicy` 显式声明：
 - **审批类别（`ApprovalPolicy`）**：ACP 与 `goldesk` 使用 `HOSTED_STRICT`，在 `agent` 模式下对文件编辑、Shell 命令、联网搜索、项目记忆和 MCP 调用逐项审批；终端与 `-p` 使用 `LOCAL_SHELL_CONFIRM`，在 `agent` 模式下仅拦截需确认的 Shell 命令（含脚本文件/解释器与写操作），其余常规工具直接执行。
 - **文件边界（`restrict_files`）**：ACP 与 `goldesk` 启用 `restrict_files = true`，文件工具严格限制在工作区与本次打开授予的 `additionalDirectories` 内；终端本地模式默认 `restrict_files = false`（便于在非 `plan` 模式下读写 `~/.goldbot/memory/` 项目记忆与本地文件），`plan` 模式仍强制限制在工作区内，且审批后的写入路径均执行规范化与防符号链接/漂移复核。

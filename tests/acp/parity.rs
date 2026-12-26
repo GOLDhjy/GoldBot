@@ -1,6 +1,6 @@
 //! 共同的模型输入、工具回执和轮次终态必须一致。工作区授权取决于当前宿主。
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 use goldbot_core::{
     ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, McpPolicy,
@@ -213,6 +213,35 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
             .await
             .is_err()
     );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_mode_override_leaves_the_shared_session_and_acp_permissions_unchanged() {
+    let mut c = Client::new();
+    let id = c.session_with_mode("desktop-mode", Some("agent"));
+    let cwd = c.root.join("desktop-mode");
+    c.prompt(3, &id, "save history");
+    c.answer("saved");
+    c.finished(3, "saved");
+    c.close(&id);
+
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(c.root.join("home"))).unwrap();
+    let before = engine.list_conversations().await.unwrap()[0]
+        .updated_at
+        .clone();
+    let mut req = OpenSessionRequest::desktop(&cwd)
+        .with_settings_override(Arc::new(|s| s.mode = AssistMode::Yolo));
+    req.policy.mcp = McpPolicy::Disabled;
+    let desktop = engine.open_session(id.clone(), req).await.unwrap();
+    assert_eq!(desktop.handle.snapshot().settings.mode, AssistMode::Yolo);
+    desktop.handle.close().await.unwrap();
+    let saved = engine.list_conversations().await.unwrap();
+    assert_eq!(saved[0].updated_at, before);
+    assert_eq!(saved[0].mode, "agent");
+    let (settings, replay) = c.reload(&id, &cwd);
+    assert_eq!(settings["modes"]["currentModeId"], "agent");
+    assert_eq!(replay[1]["content"]["text"], "saved");
     engine.shutdown().await;
 }
 

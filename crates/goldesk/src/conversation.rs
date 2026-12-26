@@ -2,7 +2,7 @@ mod tools;
 
 use std::time::Duration;
 
-use goldbot_core::{CoreEvent, ToolOutputPart, types::TodoStatus};
+use goldbot_core::{CoreEvent, FileDiff, ToolOutputPart, types::TodoStatus};
 use gpui_kit::{
     component::{Sizable, progress::ProgressCircle, text::TextView, tooltip::Tooltip},
     prelude::FluentBuilder,
@@ -41,18 +41,18 @@ pub fn markdown(id: SharedString, text: String, p: Palette) -> TextView {
         })
 }
 
+fn file_patch(file: &FileDiff) -> String {
+    similar::TextDiff::from_lines(file.old_text.as_deref().unwrap_or(""), &file.new_text)
+        .unified_diff()
+        .to_string()
+}
+
 pub fn outputs(parts: &[ToolOutputPart]) -> String {
     parts
         .iter()
         .map(|item| match item {
             ToolOutputPart::Text(text) => text.clone(),
-            ToolOutputPart::Diff(diff) => {
-                let changes = similar::TextDiff::from_lines(
-                    diff.old_text.as_deref().unwrap_or(""),
-                    &diff.new_text,
-                );
-                format!("{}\n{}", diff.path.display(), changes.unified_diff())
-            }
+            ToolOutputPart::Diff(file) => format!("{}\n{}", file.path.display(), file_patch(file)),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -173,6 +173,7 @@ impl Goldesk {
         self.back.retain(|key| key != id);
         self.forward.retain(|key| key != id);
         if self.active.as_deref() == Some(id) {
+            self.image_preview = None;
             self.active = self
                 .back
                 .iter()
@@ -299,12 +300,12 @@ impl Goldesk {
         match line {
             Line::Picture(picture) => match picture.preview() {
                 Some(preview) => block.items_end().py_1().child(
-                    img(preview)
+                    Self::thumbnail(("sent-image", i), preview, cx)
                         .max_w_full()
                         .w(px(288.))
                         .h(px(184.))
-                        .object_fit(ObjectFit::Contain)
-                        .rounded_lg(),
+                        .rounded_lg()
+                        .test_support(),
                 ),
                 None => block
                     .items_end()

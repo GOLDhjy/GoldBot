@@ -1,11 +1,26 @@
 //! 右栏摘要。Git 信息来自当前项目，子智能体和来源只读当前会话。
-use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
+mod operations;
+
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use goldbot_core::{
     paths::display_path,
     tools::git::{self, PushTarget, Worktrees},
 };
-use gpui_kit::{base::ElementExt, component::tooltip::Tooltip, prelude::FluentBuilder, *};
+use gpui_kit::{
+    base::ElementExt,
+    component::{
+        input::{Input, InputState},
+        tooltip::Tooltip,
+    },
+    prelude::FluentBuilder,
+    *,
+};
 
 use crate::{Chat, Goldesk, style::*};
 
@@ -23,11 +38,13 @@ pub(crate) struct Summary {
     pub tab: Tab,
     pub automatic: bool,
     pub writing: bool,
+    // 由发起会话持有。执行期间新打开的会话同样受保护。
+    write_roots: Vec<PathBuf>,
     loading: bool,
     refresh_again: bool,
     repo: Option<Repository>,
     menu: Option<Panel>,
-    notice: Option<String>,
+    notice: Option<Result<&'static str, String>>,
 }
 
 struct Repository {
@@ -39,7 +56,10 @@ struct Repository {
 #[cfg(test)]
 impl Summary {
     pub(crate) fn ready(&self) -> bool {
-        self.repo.is_some() && !self.loading && !self.writing
+        self.repo.is_some()
+            && !self.loading
+            && !self.writing
+            && !matches!(self.menu, Some(Panel::Preparing(_)))
     }
 }
 
@@ -61,6 +81,13 @@ impl Repository {
 #[derive(Clone)]
 enum Panel {
     Actions,
+    Create(Entity<InputState>),
+    Preparing(Rc<()>),
+    Handoff {
+        plan: Arc<git::Handoff>,
+        scroll: ListState,
+        deletions: usize,
+    },
     Branches,
     Trees,
     Environment,
@@ -69,6 +96,8 @@ enum Panel {
 
 #[derive(Clone)]
 enum Write {
+    Create(Arc<Worktrees>, String),
+    Handoff(Arc<git::Handoff>),
     Switch(Arc<Worktrees>, String),
     Push(PushTarget),
 }
@@ -76,6 +105,10 @@ enum Write {
 impl Write {
     fn perform(&self) -> Result<&'static str, String> {
         match self {
+            Self::Create(trees, name) => trees.create_branch(name).map(|_| "已创建并切换到新分支"),
+            Self::Handoff(plan) => plan
+                .apply()
+                .map(|_| "已将更改带回主项目，当前对话仍在工作树中。"),
             Self::Switch(trees, name) => trees.switch_branch(name).map(|_| "已切换分支"),
             Self::Push(remote) => remote.push().map(|_| "已推送当前分支"),
         }
@@ -132,7 +165,7 @@ impl Goldesk {
                     Err(e) => {
                         chat.trees = Some(Err(e.clone()));
                         summary.repo = None;
-                        summary.notice = Some(e);
+                        summary.notice = Some(Err(e));
                     }
                 }
                 if summary.refresh_again {
@@ -164,69 +197,6 @@ impl Goldesk {
             self.menu = None;
             cx.notify();
         }
-    }
-
-    fn confirm_git(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.active.clone() else {
-            return;
-        };
-        let cwd = self.chats[&id].handle.cwd().to_owned();
-        let busy = self.chats.values().any(|c| {
-            affects(&cwd, c.handle.cwd(), worktree_root(c))
-                && (c.busy()
-                    || c.review
-                        .as_ref()
-                        .is_some_and(|r| r.read(cx).pending_work(cx)))
-        });
-        let chat = self.chats.get_mut(&id).unwrap();
-        let Some(Panel::Confirm(write)) = chat.summary.menu.take() else {
-            return;
-        };
-        if busy || self.loading || chat.summary.loading {
-            chat.summary.notice = Some("请先处理当前工作区的运行任务或待确认的审查操作。".into());
-            cx.notify();
-            return;
-        }
-        chat.summary.notice = None;
-        chat.summary.writing = true;
-        let task = cx.background_spawn(async move { write.perform() });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |desk, cx| {
-                let Some(chat) = desk.chats.get_mut(&id) else {
-                    return;
-                };
-                chat.summary.writing = false;
-                chat.summary.notice = Some(result.map(str::to_owned).unwrap_or_else(|e| e));
-                let related: Vec<_> = desk
-                    .chats
-                    .iter()
-                    .filter(|(_, c)| affects(&cwd, c.handle.cwd(), worktree_root(c)))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for key in related {
-                    if id == key || desk.chats[&key].show_review {
-                        desk.load_summary(&key, cx);
-                    } else {
-                        desk.query_worktrees(key, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub(crate) fn git_writing(&self, path: &Path) -> bool {
-        let root = self
-            .chats
-            .values()
-            .filter(|c| c.handle.cwd() == path)
-            .find_map(worktree_root);
-        self.chats
-            .values()
-            .any(|c| c.summary.writing && affects(c.handle.cwd(), path, root))
     }
 
     pub(crate) fn side_panel(&self, chat: &Chat, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -282,6 +252,9 @@ impl Goldesk {
             .line_height(px(20.))
             .child(tabs);
         match chat.summary.tab {
+            Tab::Review | Tab::Files if self.git_writing(chat.handle.cwd()) => {
+                panel.child(div().p_3().text_color(p.muted).child("正在更新工作区…"))
+            }
             Tab::Review | Tab::Files => panel.children(chat.review.clone()),
             Tab::Workers => panel.child(self.worker_panel(chat, p, cx)),
             Tab::Summary => panel.child(
@@ -320,7 +293,7 @@ impl Goldesk {
         if let Some(repo) = &summary.repo {
             let cwd = chat.handle.cwd();
             let project = self.prefs.project_root(cwd);
-            let name = if cwd != project && repo.trees.current.starts_with("HEAD @ ") {
+            let name = if cwd != project && repo.trees.is_detached() {
                 "分离状态的工作树".to_owned()
             } else {
                 format!(
@@ -398,7 +371,25 @@ impl Goldesk {
             }
         }
         if let Some(note) = &summary.notice {
-            area = area.child(div().px_2().text_color(p.muted).child(note.clone()));
+            let (message, color) = match note {
+                Ok(message) => (message.to_string(), p.good),
+                Err(message) => (
+                    message.clone(),
+                    if summary.repo.is_some() {
+                        p.bad
+                    } else {
+                        p.muted
+                    },
+                ),
+            };
+            area = area.child(
+                div()
+                    .id("git-notice")
+                    .px_2()
+                    .text_color(color)
+                    .child(message)
+                    .test_support(),
+            );
         }
         area
     }
@@ -441,6 +432,27 @@ impl Goldesk {
                 .on_click(cx.listener(|this, _, _, cx| this.git_menu(Panel::Actions, cx)))
                 .test_support()
         };
+        let confirm = |title: &'static str| {
+            row()
+                .flex_shrink_0()
+                .justify_end()
+                .gap_2()
+                .p_2()
+                .child(
+                    control("git-cancel", p)
+                        .child("取消")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.close_git_menu(cx);
+                            w.focus(&this.focus, cx);
+                        }))
+                        .test_support(),
+                )
+                .child(
+                    primary("git-confirm", title, p)
+                        .on_click(cx.listener(|this, _, w, cx| this.confirm_git(w, cx)))
+                        .test_support(),
+                )
+        };
         match panel {
             Panel::Actions => {
                 let push = action("git-push", "arrow-up", "推送");
@@ -470,6 +482,20 @@ impl Goldesk {
                 } else {
                     disabled(pr, "需要 GitHub 的 origin 和本地分支".into())
                 };
+                if repo.trees.is_detached() {
+                    body = body.child(
+                        action("git-create-branch", "git-branch-plus", "创建分支")
+                            .on_click(cx.listener(|this, _, w, cx| this.new_branch_form(w, cx)))
+                            .test_support(),
+                    );
+                }
+                if repo.trees.can_handoff() {
+                    body = body.child(
+                        action("git-handoff", "arrow-left", "将更改带回主项目")
+                            .on_click(cx.listener(|this, _, _, cx| this.preview_handoff(cx)))
+                            .test_support(),
+                    );
+                }
                 body = body
                     .child(
                         action("git-commit", "git-commit-horizontal", "提交")
@@ -491,6 +517,120 @@ impl Goldesk {
                         Panel::Trees,
                     ))
                     .child(submenu("git-env", "monitor", "环境", Panel::Environment));
+            }
+            Panel::Create(name) => {
+                body = body
+                    .child(back("创建分支"))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_color(p.muted)
+                            .child("从当前提交创建并切换到新分支，保留工作树中的文件更改。"),
+                    )
+                    .child(
+                        div()
+                            .id("git-branch-name")
+                            .px_2()
+                            .py_1()
+                            .child(Input::new(name).aria_label("新分支名称"))
+                            .test_support(),
+                    )
+                    .child(confirm("确认创建"));
+            }
+            Panel::Preparing(_) => {
+                body = body.child(back("将更改带回主项目")).child(
+                    div()
+                        .p_2()
+                        .text_color(p.muted)
+                        .child("正在比较工作树和主项目…"),
+                );
+            }
+            Panel::Handoff {
+                plan,
+                scroll,
+                deletions,
+            } => {
+                let destination = display_path(plan.destination()).display().to_string();
+                let count = plan.paths().len();
+                let plan = plan.clone();
+                let entries = list(
+                    scroll.clone(),
+                    cx.processor(move |_, i: usize, _, _| {
+                        let path = &plan.paths()[i];
+                        let (label, color, marker) = if plan.is_deletion(path) {
+                            ("删除", p.bad, "handoff-deletion")
+                        } else if plan.is_addition(path) {
+                            ("新增", p.good, "handoff-addition")
+                        } else {
+                            ("修改", p.muted, "handoff-update")
+                        };
+                        let full = path.clone();
+                        row()
+                            .id(("handoff-path", i))
+                            .h(px(22.))
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id((marker, i))
+                                    .flex_shrink_0()
+                                    .text_color(color)
+                                    .child(label)
+                                    .test_support(),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(path.clone()))
+                            .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
+                            .test_support()
+                            .into_any_element()
+                    }),
+                )
+                .size_full();
+                let files = col()
+                    .id("git-handoff-files")
+                    .h(px(8. + 22. * count.min(4) as f32))
+                    .flex_shrink_0()
+                    .mx_2()
+                    .p_1()
+                    .rounded_md()
+                    .bg(p.rail)
+                    .child(entries);
+                body = body
+                    .child(back("将更改带回主项目"))
+                    .child(
+                        row()
+                            .id("git-handoff-destination")
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .child(icon("folder", 15.).text_color(p.muted))
+                            .child(div().flex_1().truncate().child(destination.clone()))
+                            .tooltip(move |w, cx| Tooltip::new(destination.clone()).build(w, cx))
+                            .test_support(),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_color(p.muted)
+                            .child("仅带回文件更改，保留分支和暂存区。对话仍在当前工作树中。"),
+                    )
+                    .child(
+                        row()
+                            .px_2()
+                            .pb_1()
+                            .gap_2()
+                            .child(format!("{count} 个文件"))
+                            .when(*deletions > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(p.bad)
+                                        .child(format!("将删除 {deletions} 个")),
+                                )
+                            }),
+                    )
+                    .child(files.test_support())
+                    .child(confirm("确认带回"));
             }
             Panel::Branches => {
                 body = body.child(back("切换本地分支"));
@@ -546,37 +686,26 @@ impl Goldesk {
                     .child(self.local_environment(chat, p, cx));
             }
             Panel::Confirm(write) => {
-                let (title, question) = match write {
+                let (title, question, button) = match write {
                     Write::Switch(trees, name) => (
                         "切换分支",
                         format!(
                             "将 {} 切换到 {name}？这会更改此工作树中所有会话使用的文件。",
                             trees.current
                         ),
+                        "确认切换分支",
                     ),
-                    Write::Push(remote) => {
-                        ("推送", format!("将当前提交推送到 {}？", remote.label()))
-                    }
+                    Write::Push(remote) => (
+                        "推送",
+                        format!("将当前提交推送到 {}？", remote.label()),
+                        "确认推送",
+                    ),
+                    Write::Create(..) | Write::Handoff(_) => unreachable!("使用专用确认面板"),
                 };
                 body = body
                     .child(back(title))
                     .child(div().p_2().child(question))
-                    .child(
-                        row()
-                            .justify_end()
-                            .gap_2()
-                            .p_2()
-                            .child(control("git-cancel", p).child("取消").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.close_git_menu(cx);
-                                },
-                            )))
-                            .child(
-                                primary("git-confirm", format!("确认{title}"), p)
-                                    .on_click(cx.listener(|this, _, _, cx| this.confirm_git(cx)))
-                                    .test_support(),
-                            ),
-                    );
+                    .child(confirm(button));
             }
         }
         col()

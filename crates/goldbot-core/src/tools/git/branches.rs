@@ -8,6 +8,10 @@ use super::{MAX_OUTPUT, PREVIEW_BYTES, Status, Worktrees, file_text, run, text, 
 use crate::paths::{display_path, sha256};
 
 impl Status {
+    pub fn is_detached(&self) -> bool {
+        self.branch.starts_with("HEAD @ ")
+    }
+
     /// 直接比较提交与工作区，同一行先暂存再编辑只计一次。二进制差异没有行数。
     pub fn line_changes(&self) -> Result<(usize, usize)> {
         let mut added = 0;
@@ -67,6 +71,51 @@ impl Status {
 }
 
 impl Worktrees {
+    pub fn is_detached(&self) -> bool {
+        self.current.starts_with("HEAD @ ")
+    }
+
+    /// 在当前检出上创建本地分支，不切换提交，也不要求清空暂存区或工作区。
+    pub fn create_branch(&self, name: &str) -> Result<()> {
+        ensure!(self.is_detached(), "当前工作树已关联分支，请刷新后重试");
+        ensure!(
+            !name.is_empty() && !name.starts_with('-') && !matches!(name, "@" | "HEAD"),
+            "无效的本地分支名"
+        );
+        // 校验完整引用，避免 --branch 将 @{-1} 等简写展开成另一个名称。
+        run(
+            &self.root,
+            &["check-ref-format", &format!("refs/heads/{name}")],
+        )
+        .context("无效的本地分支名")?;
+        let fresh = worktrees(&self.root.join(&self.relative))?;
+        ensure!(
+            fresh.root == self.root
+                && fresh.relative == self.relative
+                && fresh.current == self.current
+                && fresh.head == self.head,
+            "工作树或提交已变化，请刷新后重试"
+        );
+        ensure!(
+            !fresh.branches.contains_key(name),
+            "本地分支已存在，请换一个名称"
+        );
+        // -c 只创建新分支。省略起点以保留当前 HEAD，不用强制切换或重置。
+        run(
+            &self.root,
+            &[
+                "switch",
+                "--no-track",
+                "--no-overwrite-ignore",
+                "--no-recurse-submodules",
+                "-c",
+                name,
+            ],
+        )
+        .context("无法创建分支，请刷新并检查分支名和当前 Git 状态")?;
+        Ok(())
+    }
+
     pub fn switch_branch(&self, name: &str) -> Result<()> {
         ensure!(
             self.relative.as_os_str().is_empty(),
@@ -266,6 +315,82 @@ fn describe_remote(root: &Path, address: &str) -> Result<(String, bool)> {
 mod tests {
     use super::*;
     use crate::tools::git::{status, tests::Repo};
+
+    #[test]
+    fn create_branch_keeps_detached_worktree_edits_and_index_from_a_subdirectory() {
+        let repo = Repo::new();
+        let root = &repo.0;
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/note"), "original\n").unwrap();
+        run(root, &["add", "."]).unwrap();
+        run(root, &["commit", "-m", "initial"]).unwrap();
+        let original = worktrees(root).unwrap();
+        assert!(!original.is_detached());
+        let parent = tempfile::tempdir().unwrap();
+        let tree = original.create(parent.path()).unwrap();
+        let sub = tree.join("src");
+        let checkout = worktrees(&sub).unwrap();
+        assert!(checkout.is_detached());
+        fs::write(sub.join("note"), "staged\n").unwrap();
+        run(&tree, &["add", "src/note"]).unwrap();
+        fs::write(sub.join("note"), "unstaged\n").unwrap();
+        fs::write(tree.join("scratch"), "untracked\n").unwrap();
+        let before = status(&tree).unwrap();
+        assert!(before.is_detached());
+        assert!(!before.can_commit());
+        assert!(before.commit("detached").is_err());
+        checkout.create_branch("feature/新分支").unwrap();
+        let after = status(&tree).unwrap();
+        assert_eq!(after.branch, "feature/新分支");
+        assert!(after.can_commit());
+        assert!(!after.is_detached());
+        assert_eq!(after.head, before.head);
+        assert_eq!(after.index, before.index);
+        assert_eq!(after.changes, before.changes);
+        assert_eq!(fs::read_to_string(sub.join("note")).unwrap(), "unstaged\n");
+        assert_eq!(
+            fs::read_to_string(tree.join("scratch")).unwrap(),
+            "untracked\n"
+        );
+        assert_eq!(worktrees(root).unwrap().current, original.current);
+        assert_eq!(
+            fs::read_to_string(root.join("src/note")).unwrap(),
+            "original\n"
+        );
+        assert!(checkout.create_branch("stale").is_err());
+        let current = worktrees(&tree).unwrap();
+        assert!(!current.is_detached());
+        assert!(!current.branches.contains_key("stale"));
+    }
+
+    #[test]
+    fn create_branch_rejects_invalid_existing_or_stale_targets() {
+        let repo = Repo::new();
+        let root = &repo.0;
+        run(root, &["commit", "--allow-empty", "-m", "initial"]).unwrap();
+        run(root, &["switch", "--detach", "HEAD"]).unwrap();
+        let detached = worktrees(root).unwrap();
+        for name in [
+            "",
+            "bad name",
+            "bad..ref",
+            "-f",
+            "@",
+            "HEAD",
+            "@{-1}",
+            "feature.lock",
+        ] {
+            assert!(detached.create_branch(name).is_err(), "{name}");
+        }
+        run(root, &["branch", "existing"]).unwrap();
+        assert!(detached.create_branch("existing").is_err());
+        run(root, &["commit", "--allow-empty", "-m", "new head"]).unwrap();
+        assert!(detached.create_branch("stale").is_err());
+        let current = worktrees(root).unwrap();
+        assert!(current.is_detached());
+        assert!(!current.branches.contains_key("stale"));
+        assert_eq!(current.branches.get("existing"), detached.head.as_ref());
+    }
 
     #[test]
     fn counts_net_changes_once_and_limits_untracked_text_to_the_project() {

@@ -88,6 +88,17 @@ impl Review {
         self.busy || self.confirm.is_some() || !self.message.read(cx).value().is_empty()
     }
 
+    pub(crate) fn reload(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm.is_none() {
+            let job = if self.files.is_some() {
+                Job::Files
+            } else {
+                Job::Changes
+            };
+            self.run(job, w, cx);
+        }
+    }
+
     fn new(cwd: PathBuf, job: Job, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(w, cx).placeholder("按路径筛选"));
         let message = cx.new(|cx| InputState::new(w, cx).placeholder("提交说明"));
@@ -244,7 +255,18 @@ impl Review {
                     .child(format!("{} 项变更", status.changes.len())),
             )
             .child(list.when(count > self.limit, |el| el.child(self.more(p, cx))));
-        if status.can_commit() {
+        if status.is_detached() {
+            area = area.child(
+                div()
+                    .id("detached-commit-hint")
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .text_color(p.muted)
+                    .child("当前工作树未关联分支。请先在「摘要 → … → 创建分支」中创建本地分支，再提交。")
+                    .test_support(),
+            );
+        } else if status.can_commit() {
             let st = status.clone();
             area = area.child(
                 row()
@@ -495,7 +517,6 @@ impl Review {
 impl Render for Review {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
-        let files = self.files.is_some();
         let mut area = col()
             .size_full()
             .text_size(px(13.))
@@ -511,11 +532,10 @@ impl Render for Review {
                             .min_w_0()
                             .child(Input::new(&self.query).cleanable(true)),
                     )
-                    .child(button("refresh-review", "refresh-cw", "刷新", p).on_click(
-                        cx.listener(move |this, _, w, cx| {
-                            this.run(if files { Job::Files } else { Job::Changes }, w, cx)
-                        }),
-                    )),
+                    .child(
+                        button("refresh-review", "refresh-cw", "刷新", p)
+                            .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
+                    ),
             );
         if self.busy {
             area = area.child(div().px_4().text_color(p.muted).child("正在读取项目…"));
@@ -633,6 +653,7 @@ impl Goldesk {
         self.show_tab(Tab::Review, w, cx);
         if let Some(chat) = self.chat()
             && chat.summary.tab == Tab::Review
+            && !matches!(&chat.trees, Some(Ok(trees)) if trees.is_detached())
             && let Some(review) = &chat.review
         {
             review.update(cx, |panel, cx| {

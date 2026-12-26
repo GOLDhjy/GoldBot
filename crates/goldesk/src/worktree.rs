@@ -1,4 +1,4 @@
-//! 新对话只记录分支选择。首轮校验通过后才创建工作树，并为新路径单独打开会话。
+//! 新对话只记录基础版本与本地更改选项。首轮校验通过后才创建工作树，并为新路径单独打开会话。
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -50,6 +50,8 @@ impl WorktreeHistory {
 pub(crate) struct Plan {
     source: Arc<Worktrees>,
     branch: Option<String>,
+    // 只对当前检出生效。临时改选其他分支时保留用户在本次草稿中的选择。
+    carry: bool,
     // 打开会话失败或点击停止时，重试要使用已创建的工作树。
     created: Option<PathBuf>,
     pub cancelled: bool,
@@ -58,6 +60,10 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn name(&self) -> &str {
         self.branch.as_deref().unwrap_or(&self.source.current)
+    }
+
+    fn carry_changes(&self) -> bool {
+        self.branch.is_none() && self.carry
     }
 }
 
@@ -200,7 +206,7 @@ impl Goldesk {
                 chat.checking_git = false;
                 let path = chat.handle.cwd();
                 if let Some(Ok(trees)) = &chat.trees
-                    && trees.current.starts_with("goldesk/")
+                    && (trees.can_handoff() || trees.current.starts_with("goldesk/"))
                     && trees.main_project() != desk.prefs.project_root(path)
                     && trees.main_project() != path
                 {
@@ -296,6 +302,7 @@ impl Goldesk {
             chat.planned_tree = Some(Plan {
                 source: trees.clone(),
                 branch,
+                carry: chat.planned_tree.as_ref().is_none_or(|plan| plan.carry),
                 created: None,
                 cancelled: false,
             });
@@ -304,6 +311,19 @@ impl Goldesk {
         }
         self.menu = Some(Menu::Workspace);
         cx.notify();
+    }
+
+    fn toggle_tree_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.loading
+            && let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id))
+            && chat.can_plan()
+            && let Some(plan) = &mut chat.planned_tree
+            && plan.branch.is_none()
+            && plan.created.is_none()
+        {
+            plan.carry = !plan.carry;
+            cx.notify();
+        }
     }
 
     pub fn worktree_menu(
@@ -317,9 +337,11 @@ impl Goldesk {
         let enabled = chat.planned_tree.is_some();
         let hint = |text: String| {
             div()
+                .flex_shrink_0()
                 .px_2()
                 .py_1()
                 .text_size(px(12.))
+                .line_height(px(18.))
                 .text_color(p.muted)
                 .child(text)
         };
@@ -345,6 +367,14 @@ impl Goldesk {
                     }))
                     .test_support(),
             );
+            if let Some(trees) = trees {
+                items = items.child(hint(if trees.can_handoff() {
+                    "返回时更改留在工作树。要带回文件，请在右侧「摘要」中选「将更改带回主项目」。"
+                        .into()
+                } else {
+                    "返回时更改留在工作树。".into()
+                }));
+            }
         }
         items = items.child(
             control("worktree-projects", p)
@@ -382,18 +412,6 @@ impl Goldesk {
                     })
                     .test_support(),
             );
-            items = items.child(
-                control("tree-environment", p)
-                    .w_full()
-                    .h(px(35.))
-                    .child(icon("box", 16.))
-                    .child("环境")
-                    .child(div().flex_1())
-                    .child(div().text_color(p.muted).child("此计算机"))
-                    .child(icon("chevron-right", 14.).text_color(p.muted))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Environment, cx)))
-                    .test_support(),
-            );
             if let Some(plan) = &chat.planned_tree {
                 if let Some(path) = &plan.created {
                     items = items.child(hint(format!(
@@ -401,14 +419,14 @@ impl Goldesk {
                         display_path(path).display()
                     )));
                 } else {
-                    let current = trees.is_some_and(|t| plan.name() == t.current);
+                    let current = plan.branch.is_none();
                     let directory = self
                         .prefs
                         .worktree_dir
                         .clone()
                         .unwrap_or_else(|| plan.source.default_dir());
                     let directory = display_path(&directory).display().to_string();
-                    let label = if current && !plan.name().starts_with("HEAD @ ") {
+                    let label = if current && !plan.source.is_detached() {
                         format!("{}（当前分支）", plan.name())
                     } else {
                         plan.name().to_owned()
@@ -419,7 +437,7 @@ impl Goldesk {
                                 .w_full()
                                 .h(px(35.))
                                 .child(icon("git-branch", 16.))
-                                .child("分支")
+                                .child("基础版本")
                                 .child(div().flex_1())
                                 .child(div().min_w_0().truncate().text_color(p.muted).child(label))
                                 .child(icon("chevron-right", 14.).text_color(p.muted))
@@ -433,10 +451,28 @@ impl Goldesk {
                                 })
                                 .test_support(),
                         )
+                        .when(current, |items| {
+                            items.child(
+                                control("tree-carry", p)
+                                    .w_full()
+                                    .h(px(35.))
+                                    .child(icon("copy", 16.))
+                                    .child(div().flex_1().child("携带本地更改"))
+                                    .child(switch_track(plan.carry, p))
+                                    .when(!available, |el| el.opacity(0.45).cursor_default())
+                                    .when(available, |el| {
+                                        el.on_click(cx.listener(|desk, _, _, cx| {
+                                            desk.toggle_tree_changes(cx)
+                                        }))
+                                    })
+                                    .test_support(),
+                            )
+                        })
                         .child(
                             row()
                                 .id("tree-location")
                                 .w_full()
+                                .flex_shrink_0()
                                 .px_2()
                                 .gap_2()
                                 .text_size(px(12.))
@@ -446,9 +482,26 @@ impl Goldesk {
                                 .tooltip(move |w, cx| Tooltip::new(directory.clone()).build(w, cx))
                                 .test_support(),
                         )
-                        .child(hint("首条消息发送时创建，未提交的修改留在原目录。".into()));
+                        .child(hint(if plan.carry_changes() {
+                            "发送首条消息时分离检出，不新建分支。复制未提交的修改和未忽略的新文件。"
+                                .into()
+                        } else {
+                            "发送首条消息时分离检出所选提交，不新建分支，也不复制本地更改。".into()
+                        }));
                 }
             }
+            items = items.child(
+                control("tree-environment", p)
+                    .w_full()
+                    .h(px(35.))
+                    .child(icon("box", 16.))
+                    .child("环境")
+                    .child(div().flex_1())
+                    .child(div().text_color(p.muted).child("此计算机"))
+                    .child(icon("chevron-right", 14.).text_color(p.muted))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Environment, cx)))
+                    .test_support(),
+            );
         }
         let Some(trees) = trees else {
             return items.child(hint(match &chat.trees {
@@ -535,7 +588,11 @@ impl Goldesk {
                 }
                 None => plan
                     .source
-                    .create_managed(directory.as_deref(), plan.branch.as_deref())
+                    .create_managed_with_changes(
+                        directory.as_deref(),
+                        plan.branch.as_deref(),
+                        plan.carry_changes(),
+                    )
                     .map_err(|e| SessionError::Operation(e.to_string()))?,
             };
             Ok::<_, SessionError>((path, input))

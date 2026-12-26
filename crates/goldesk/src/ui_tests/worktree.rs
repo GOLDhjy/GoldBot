@@ -1,3 +1,5 @@
+mod summary;
+
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -9,7 +11,14 @@ use super::*;
 use crate::{attachments::Source, composer::Menu, preferences::Preferences, timeline::Line};
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        // 桌面测试没有可继承的控制台，避免每次准备临时仓库时弹出 Git 窗口。
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .current_dir(root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -120,6 +129,7 @@ fn first_message_uses_the_selected_branch_and_followups_reuse_it(cx: &mut TestAp
     ]);
     let host = Fixture::open(cx, Some(&model));
     let root = repository(&host, cx);
+    fs::write(root.join("本地新增.txt"), "仅在本地").unwrap();
     let trees = choose_worktree_dir(&host, cx);
     open_menu(&host, cx);
     host.window(cx, |w, cx| {
@@ -131,10 +141,12 @@ fn first_message_uses_the_selected_branch_and_followups_reuse_it(cx: &mut TestAp
         assert_eq!(host.view.read(cx).menu, Some(Menu::Workspace));
         w.click("new-tree", cx);
         assert!(w.find("tree-location").visible());
+        assert!(w.find("tree-carry").visible());
         w.click("tree-base", cx);
         assert!(w.find(("tree-branch", 0usize)).visible());
         w.click(("tree-branch", 1usize), cx);
         assert_eq!(host.view.read(cx).menu, Some(Menu::Workspace));
+        assert!(w.try_find("tree-carry").is_none());
         w.press("escape", cx);
         w.click("mode", cx);
         w.click(("option", 0usize), cx);
@@ -161,6 +173,11 @@ fn first_message_uses_the_selected_branch_and_followups_reuse_it(cx: &mut TestAp
         let chat = host.view.read(cx).chat().unwrap();
         let id = chat.handle.id().to_owned();
         assert_eq!(chat.handle.cwd().parent(), Some(trees.as_path()));
+        assert!(!chat.handle.cwd().join("本地新增.txt").exists());
+        assert_eq!(
+            git(chat.handle.cwd(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "HEAD"
+        );
         assert_eq!(
             fs::read_to_string(chat.handle.cwd().join("note.txt")).unwrap(),
             "分支版本"
@@ -248,10 +265,62 @@ fn failed_creation_keeps_the_draft_until_worktree_is_explicitly_disabled(cx: &mu
 }
 
 #[gpui_kit::test]
+fn disabling_local_changes_checks_out_only_the_current_commit(cx: &mut TestAppContext) {
+    let model = TestModel::new(vec![json!({"role":"assistant","content":"干净版本"})]);
+    let host = Fixture::open(cx, Some(&model));
+    let root = repository(&host, cx);
+    fs::write(root.join("本地新增.txt"), "仅在本地").unwrap();
+    open_menu(&host, cx);
+    host.window(cx, |w, cx| {
+        w.click("new-tree", cx);
+        w.click("tree-carry", cx);
+        // 切到其他分支再切回，仍使用这份草稿手动选择的干净检出。
+        w.click("tree-base", cx);
+        w.click(("tree-branch", 1usize), cx);
+        w.click("tree-base", cx);
+        w.click(("tree-branch", 0usize), cx);
+        w.press("escape", cx);
+        w.input("只查看已提交的内容", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |desk| {
+        !desk.chat().unwrap().busy() && !desk.sessions.is_empty()
+    });
+    let checkout = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.cwd().to_owned());
+    assert_eq!(
+        fs::read_to_string(checkout.join("note.txt")).unwrap(),
+        "主线版本"
+    );
+    assert!(!checkout.join("本地新增.txt").exists());
+    assert_eq!(
+        git(&checkout, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD"
+    );
+    assert_eq!(git(&checkout, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_to_string(root.join("note.txt")).unwrap(),
+        "未提交的本地内容"
+    );
+    assert!(root.join("本地新增.txt").is_file());
+    host.close(cx);
+}
+
+#[gpui_kit::test]
 fn stopping_before_first_send_reuses_the_prepared_checkout(cx: &mut TestAppContext) {
     let model = TestModel::new(vec![json!({"role":"assistant","content":"已收到"})]);
     let host = Fixture::open(cx, Some(&model));
     let root = repository(&host, cx);
+    git(&root, &["switch", "--detach", "HEAD"]);
+    fs::write(root.join("本地新增.txt"), "初始内容").unwrap();
+    fs::write(root.join(".gitignore"), "ignored.tmp\n").unwrap();
+    fs::write(root.join("ignored.tmp"), "忽略内容").unwrap();
+    let branches = || {
+        git(
+            &root,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+        )
+    };
+    let original_branches = branches();
     let trees = root.join(".goldbot").join("worktrees");
     let status = || git(&root, &["status", "--porcelain", "--untracked-files=all"]);
     let before = status();
@@ -269,6 +338,7 @@ fn stopping_before_first_send_reuses_the_prepared_checkout(cx: &mut TestAppConte
             .unwrap();
         assert_eq!(source.default_dir(), trees);
         w.click("new-tree", cx);
+        assert!(w.find("tree-carry").visible());
         w.press("escape", cx);
         w.input("在独立目录处理", cx);
         assert!(!trees.exists());
@@ -289,11 +359,22 @@ fn stopping_before_first_send_reuses_the_prepared_checkout(cx: &mut TestAppConte
     };
     let prepared = checkouts();
     assert_eq!(prepared.len(), 1);
+    assert_eq!(
+        git(&prepared[0], &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "HEAD"
+    );
+    assert_eq!(branches(), original_branches);
+    assert_eq!(
+        fs::read_to_string(prepared[0].join("本地新增.txt")).unwrap(),
+        "初始内容"
+    );
+    assert!(!prepared[0].join("ignored.tmp").exists());
     assert_eq!(status(), before);
     // 更换存放位置仅影响新工作树，重试时应复用已检出的目录。
     let other = host.root.join("新位置");
     fs::create_dir(&other).unwrap();
     override_worktree_dir(&host, cx, &other);
+    fs::write(root.join("本地新增.txt"), "停止后修改").unwrap();
     host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(chat.handle.cwd(), root);
@@ -309,13 +390,24 @@ fn stopping_before_first_send_reuses_the_prepared_checkout(cx: &mut TestAppConte
         assert_eq!(chat.handle.cwd(), prepared[0].canonicalize().unwrap());
         assert_eq!(
             fs::read_to_string(chat.handle.cwd().join("note.txt")).unwrap(),
-            "主线版本"
+            "未提交的本地内容"
+        );
+        assert_eq!(
+            fs::read_to_string(chat.handle.cwd().join("本地新增.txt")).unwrap(),
+            "初始内容"
         );
         assert_eq!(checkouts(), prepared);
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
         w.click("workspace", cx);
         assert!(w.try_find("new-tree").is_none());
+        w.click("worktree-home", cx);
     });
+    host.ready(cx);
+    cx.read(|cx| assert_eq!(host.view.read(cx).chat().unwrap().handle.cwd(), root));
+    assert_eq!(
+        fs::read_to_string(root.join("本地新增.txt")).unwrap(),
+        "停止后修改"
+    );
     assert_eq!(status(), before);
     host.close(cx);
     assert_eq!(model.requests().len(), 1);
@@ -333,6 +425,7 @@ fn removed_worktree_can_return_home_without_losing_history(cx: &mut TestAppConte
     open_menu(&host, cx);
     host.window(cx, |w, cx| {
         w.click("new-tree", cx);
+        w.click("tree-carry", cx);
         w.press("escape", cx);
         w.input("在工作树中处理", cx);
         w.click("send", cx);
@@ -401,6 +494,7 @@ fn deleted_worktree_reopens_as_read_only_history_without_recreating_it(cx: &mut 
     open_menu(&host, cx);
     host.window(cx, |w, cx| {
         w.click("new-tree", cx);
+        w.click("tree-carry", cx);
         w.press("escape", cx);
         w.input("隔离工作", cx);
         w.click("send", cx);

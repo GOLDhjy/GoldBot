@@ -1,4 +1,4 @@
-//! 只持久化窗口偏好。运行中的会话、审批、消息与输入不写入此文件。
+//! 本机桌面偏好。运行中的会话、单次审批、消息与输入不写入此文件。
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -8,7 +8,55 @@ use std::{
     sync::mpsc::{Sender, channel},
 };
 
+use goldbot_core::{SessionHandle, types::AssistMode};
 use serde::{Deserialize, Serialize};
+
+// 每条会话单独保存。其他窗口保存主题等偏好时，不能把已撤销的自动批准写回来。
+#[derive(Deserialize, Serialize)]
+pub(crate) struct AutoApproval {
+    cwd: PathBuf,
+    additional_directories: Vec<PathBuf>,
+}
+
+impl AutoApproval {
+    pub fn save(base: &Path, handle: &SessionHandle, mode: AssistMode) -> std::io::Result<()> {
+        // 写入只使用核心句柄中已经验证的会话 ID。其他两种模式由共享会话保存。
+        if mode != AssistMode::Yolo {
+            return Self::forget(base, handle);
+        }
+        let scope = Self {
+            cwd: handle.cwd().to_owned(),
+            additional_directories: handle.snapshot().additional_directories,
+        };
+        save_json(
+            &base.join("goldesk-modes"),
+            &format!("{}.json", handle.id()),
+            &scope,
+        )
+    }
+
+    pub fn forget(base: &Path, handle: &SessionHandle) -> std::io::Result<()> {
+        let path = base
+            .join("goldesk-modes")
+            .join(format!("{}.json", handle.id()));
+        match fs::remove_file(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub fn matches(base: &Path, id: &str, cwd: &Path, sources: &[PathBuf]) -> bool {
+        if !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return false;
+        }
+        let path = base.join("goldesk-modes").join(format!("{id}.json"));
+        // 路径只用于核对范围，绝不从偏好中恢复目录授权。
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .is_some_and(|saved| saved.cwd == cwd && saved.additional_directories == sources)
+    }
+}
 
 /// 以主目录的规范路径为键。源文件夹是本机桌面配置，不随共享会话保存。
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -286,6 +334,36 @@ pub fn save_json(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_approval_requires_a_valid_preference_for_the_same_session_and_scope() {
+        let base = std::env::temp_dir().join(format!(
+            "goldesk-mode-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_micros()
+        ));
+        let dir = base.join("goldesk-modes");
+        let saved = AutoApproval {
+            cwd: base.join("project"),
+            additional_directories: vec![base.join("shared")],
+        };
+        let cwd = &saved.cwd;
+        let sources = &saved.additional_directories;
+        save_json(&dir, "abcd.json", &saved).unwrap();
+        assert!(AutoApproval::matches(&base, "abcd", cwd, sources));
+        assert!(!AutoApproval::matches(&base, "dcba", cwd, sources));
+        assert!(!AutoApproval::matches(&base, "abcd", &base, sources));
+        assert!(!AutoApproval::matches(&base, "abcd", cwd, &[]));
+        assert!(!AutoApproval::matches(
+            &base,
+            "abcd",
+            cwd,
+            &[base.join("other")]
+        ));
+        fs::write(dir.join("abcd.json"), b"{").unwrap();
+        assert!(!AutoApproval::matches(&base, "abcd", cwd, sources));
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn legacy_worktree_follows_project_order_but_keeps_its_own_file_scope() {

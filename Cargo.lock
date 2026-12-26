@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "GoldBot"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "goldbot-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2490,6 +2490,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "similar",
  "tempfile",
  "tokio",
@@ -2499,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "goldesk"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "async-channel",
  "chrono",

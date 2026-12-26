@@ -833,8 +833,41 @@ fn paste_bitmap_previews_and_sends_png(cx: &mut TestAppContext) {
     let model = TestModel::new(vec![json!({"role":"assistant","content":"收到截图"})]);
     let host = Fixture::open(cx, Some(&model));
     let expected = paste_bitmap(&host, cx);
-    host.window(cx, |w, cx| w.click("send", cx));
-    host.until(cx, |desk| !desk.chat().unwrap().busy());
+    host.window(cx, |w, cx| {
+        w.click(("draft-image", 0usize), cx);
+        let large = w.find("preview-image").bounds();
+        assert!(large.size.width > px(900.) && large.size.height > px(400.));
+        w.press("enter", cx);
+        w.press("ctrl-n", cx);
+        assert!(w.find("preview-image").visible());
+        w.press("escape", cx);
+        assert!(w.try_find("preview-image").is_none());
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.files.len(), 1);
+        assert!(!chat.busy());
+        // Esc 返回输入框后，同一个回车键应当能正常发送图片。
+        w.press("enter", cx);
+    });
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        !chat.busy() && !chat.history.source_rows.is_empty()
+    });
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.files.is_empty());
+        let row = chat.history.source_rows[0].0;
+        w.input("下一条", cx);
+        w.click(("sent-image", row), cx);
+        assert!(w.find("preview-image").visible());
+        w.click("close-image-preview", cx);
+        assert!(w.try_find("preview-image").is_none());
+        w.input("草稿", cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "下一条草稿");
+        w.click(("sent-image", row), cx);
+        w.click_at("image-overlay", point(px(8.), px(80.)), cx);
+        assert!(w.try_find("preview-image").is_none());
+    });
     host.close(cx);
     let requests = model.requests();
     let messages = requests[0]["messages"].as_array().unwrap();
@@ -844,6 +877,43 @@ fn paste_bitmap_previews_and_sends_png(cx: &mut TestAppContext) {
             .iter()
             .any(|part| part["image_url"]["url"] == expected)
     );
+}
+
+#[gpui_kit::test]
+fn image_preview_keeps_the_history_dialog_open(cx: &mut TestAppContext) {
+    use goldbot_core::{ImageInput, TurnHistory};
+
+    use crate::{projects::Popup, timeline::Timeline, worktree::WorktreeHistory};
+
+    let host = Fixture::start(cx);
+    let history = Timeline::replay(vec![TurnHistory {
+        status: TurnStatus::Completed,
+        items: vec![HistoryItem::UserImage {
+            image: ImageInput::from_rgba(1, 2, &[255; 8]).unwrap(),
+        }],
+    }]);
+    let view = WorktreeHistory::new("saved".into(), history, host.root.clone());
+    host.window(cx, |w, cx| {
+        host.view.update(cx, |desk, cx| {
+            desk.show_project_popup(Popup::WorktreeHistory(Box::new(view)), w, cx);
+        });
+        w.render_frame(cx);
+        w.click(("sent-image", 0usize), cx);
+        assert!(w.find("preview-image").visible());
+    });
+    cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        let image = w.find("preview-image").bounds();
+        assert!(image.left() > px(0.) && image.right() < px(620.));
+        assert!(image.top() > px(0.) && image.bottom() < px(500.));
+        w.press("escape", cx);
+        assert!(w.try_find("preview-image").is_none());
+        assert!(w.find("worktree-history").visible());
+        w.press("escape", cx);
+        assert!(w.try_find("worktree-history").is_none());
+    });
+    host.close(cx);
 }
 
 #[gpui_kit::test]

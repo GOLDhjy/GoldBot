@@ -1,10 +1,13 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use chrono::{DateTime, Utc};
-use goldbot_core::{OpenSessionRequest, SessionError, SessionHandle, session::workspace};
+use goldbot_core::{
+    OpenSessionRequest, SessionError, SessionHandle, session::workspace, types::AssistMode,
+};
 use gpui_kit::{
     component::{
         Theme, TitleBar,
@@ -14,7 +17,13 @@ use gpui_kit::{
     *,
 };
 
-use crate::{Chat, Goldesk, preferences::Project, projects::Popup, settings::Page, style::*};
+use crate::{
+    Chat, Goldesk,
+    preferences::{AutoApproval, Project},
+    projects::Popup,
+    settings::Page,
+    style::*,
+};
 
 enum Target {
     Conversation(Option<String>),
@@ -114,6 +123,7 @@ impl Goldesk {
             self.forward.clear();
         }
         self.active = Some(id);
+        self.image_preview = None;
         self.suggestions = Default::default();
         self.notice = None;
         self.searching = false;
@@ -339,6 +349,19 @@ impl Goldesk {
                 let mut req =
                     OpenSessionRequest::desktop(&cwd).with_additional_directories(sources.clone());
                 req.policy.mcp = mcp;
+                if let Some(id) = id.clone() {
+                    let base = engine.data_dir().to_owned();
+                    let root = cwd.clone();
+                    let dirs = sources.clone();
+                    // 核心在后台读完最新版本才调用覆盖函数。不能覆盖其他入口后来设置的只读模式。
+                    req = req.with_settings_override(Arc::new(move |settings| {
+                        if settings.mode == AssistMode::Off
+                            && AutoApproval::matches(&base, &id, &root, &dirs)
+                        {
+                            settings.mode = AssistMode::Yolo;
+                        }
+                    }));
+                }
                 if let Some(previous) = &replace {
                     previous.close().await?;
                 }
@@ -567,6 +590,14 @@ impl Goldesk {
     }
 
     pub fn key(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.image_preview.is_some() {
+            if ev.keystroke.key == "escape" {
+                self.close_image_preview(w, cx);
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.project_popup.is_some() {
             if ev.keystroke.key == "escape" {
                 self.dismiss_project_popup(w, cx);

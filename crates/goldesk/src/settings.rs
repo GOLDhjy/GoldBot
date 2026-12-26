@@ -465,15 +465,13 @@ impl Goldesk {
                         .child(name)
                         .when(mode == value, |el| el.bg(p.selected))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.request(cx, move |h| async move {
-                                h.set_mode(value).await?;
-                                Ok(None)
-                            });
-                        })),
+                            this.choose_mode(value, cx);
+                        }))
+                        .test_support(),
                 );
             }
             panel = panel.child(card(p).child("当前会话权限").child(options).child(hint(
-                "计划模式仅做分析。自动批准只适用于可信工作区，重新打开该会话时恢复为需要审批。",
+                "Goldesk 会记住你为本会话手动选择的模式。计划模式只读，请仅对可信工作区选择自动批准。",
                 p,
             )));
         }

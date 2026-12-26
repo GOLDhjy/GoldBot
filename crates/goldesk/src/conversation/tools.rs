@@ -3,16 +3,20 @@ use std::time::Duration;
 
 use goldbot_core::{ToolCallRecord, ToolOutputPart, ToolStatus, types::ToolCategory};
 use gpui_kit::{
-    component::{Sizable, spinner::Spinner},
+    component::{
+        Sizable,
+        diff::{Diff, DiffChangeIndicator, DiffFile, DiffHunkSeparator, DiffState},
+        spinner::Spinner,
+    },
     *,
 };
 use similar::{ChangeTag, TextDiff};
 
-use super::{copy_button, outputs};
+use super::{copy_button, file_patch, outputs};
 use crate::{
     Chat, Goldesk,
     style::*,
-    timeline::{Line, Timeline, ToolStep},
+    timeline::{Line, Timeline, ToolDetail, ToolStep},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,19 +191,172 @@ fn diff_stat(parts: &[ToolOutputPart]) -> Option<(usize, usize)> {
     tally
 }
 
-fn step_body(step: &ToolStep) -> String {
-    let mut parts = vec![step.call.title.clone()];
-    let output = outputs(&step.call.outputs);
-    if !output.is_empty() {
-        parts.push(output);
+const DIFF_FONT: f32 = 13.;
+
+fn tool_detail(part: &ToolOutputPart, cx: &mut App) -> ToolDetail {
+    let file = match part {
+        ToolOutputPart::Text(text) => return ToolDetail::Text(text.clone()),
+        ToolOutputPart::Diff(file) => file,
+    };
+    let patch = file_patch(file);
+    // 仅为组件补齐文件头，路径中的控制字符不能变成补丁指令。
+    let path = file.path.to_string_lossy().replace(['\r', '\n', '\t'], " ");
+    let old = if file.old_text.is_some() {
+        format!("a/{path}")
+    } else {
+        "/dev/null".into()
+    };
+    let view = DiffFile::parse(&format!("--- {old}\n+++ b/{path}\n{patch}"))
+        .ok()
+        .filter(|files| !patch.is_empty() && files.len() == 1)
+        .map(|files| cx.new(|cx| DiffState::new(files, cx)));
+    // 按组件的行高和分段线估算短补丁高度，长补丁由组件虚拟滚动。
+    let mut height = 10.;
+    for line in patch.lines() {
+        height += match line.as_bytes().first() {
+            Some(b'@') => 4.,
+            Some(b'\\') => 24.,
+            _ => DIFF_FONT * 1.6,
+        };
+        if height >= 300. {
+            break;
+        }
     }
-    if !step.preview.is_empty() {
-        parts.push(step.preview.clone());
+    ToolDetail::Edit {
+        path: file.path.display().to_string(),
+        patch,
+        view,
+        height: px(height.min(300.)),
     }
-    if let Some(exit) = step.exit_code {
-        parts.push(format!("退出码 {exit}"));
+}
+
+fn detail_block(detail: &ToolDetail, show_path: bool, p: Palette) -> Div {
+    match detail {
+        ToolDetail::Text(text) => div().p_2().child(text.clone()),
+        ToolDetail::Edit {
+            path,
+            patch,
+            view,
+            height,
+        } => {
+            let mut block = div().w_full();
+            if show_path {
+                block = block.child(div().px_2().py_1().text_color(p.muted).child(path.clone()));
+            }
+            if let Some(view) = view {
+                block.child(
+                    Diff::new(view)
+                        .header_visible(false)
+                        .change_indicator(DiffChangeIndicator::Bars)
+                        .hunk_separator(DiffHunkSeparator::Simple)
+                        .font_family(mono())
+                        .text_size(px(DIFF_FONT))
+                        .border_0()
+                        .h(*height),
+                )
+            } else if patch.is_empty() {
+                block.child(
+                    div()
+                        .p_2()
+                        .text_color(p.muted)
+                        .child("没有可显示的文本差异"),
+                )
+            } else {
+                block.child(div().p_2().child(patch.clone()))
+            }
+        }
     }
-    parts.join("\n")
+}
+
+fn step_output(step: &ToolStep, key: &str, p: Palette, cx: &mut App) -> Div {
+    let parts = &step.call.outputs;
+    let details = step.details.get_or_init(|| {
+        if parts
+            .iter()
+            .any(|part| matches!(part, ToolOutputPart::Diff(_)))
+        {
+            parts.iter().map(|part| tool_detail(part, cx)).collect()
+        } else {
+            Vec::new()
+        }
+    });
+    let mut lines = vec![step.call.title.as_str()];
+    let plain;
+    if details.is_empty() {
+        plain = outputs(parts);
+        if !plain.is_empty() {
+            lines.push(&plain);
+        }
+    }
+    for detail in details {
+        match detail {
+            ToolDetail::Text(value) => lines.push(value),
+            ToolDetail::Edit { path, patch, .. } => lines.extend([path.as_str(), patch.as_str()]),
+        }
+    }
+    let exit = step.exit_code.map(|exit| format!("退出码 {exit}"));
+    let tail = [
+        Some(step.preview.as_str()).filter(|s| !s.is_empty()),
+        exit.as_deref(),
+    ];
+    lines.extend(tail.into_iter().flatten());
+    let text = lines.join("\n");
+    let copy_id = SharedString::from(format!("tool-copy-{key}"));
+    let body = div()
+        .id(SharedString::from(format!("tool-output-{key}")))
+        .min_w_0()
+        .max_h(px(300.))
+        .overflow_y_scroll()
+        .font_family(mono())
+        .text_size(px(12.))
+        .line_height(px(19.))
+        .test_support();
+    if details.is_empty() {
+        return row()
+            .items_start()
+            .w_full()
+            .py_1()
+            .pl_1()
+            .gap_1()
+            .rounded_lg()
+            .bg(p.rail)
+            .child(body.p_2().flex_1().child(text.clone()))
+            .child(copy_button(copy_id, text, p));
+    }
+
+    let title = match details.as_slice() {
+        [ToolDetail::Edit { path, .. }] => path,
+        _ => &step.call.title,
+    };
+    col()
+        .w_full()
+        .rounded_lg()
+        .overflow_hidden()
+        .border_1()
+        .border_color(p.line)
+        .child(
+            row()
+                .w_full()
+                .pl_2()
+                .bg(p.rail)
+                .text_size(px(13.))
+                .text_color(p.muted)
+                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                .child(copy_button(copy_id, text, p).test_support()),
+        )
+        .child(
+            body.w_full()
+                .children(
+                    details
+                        .iter()
+                        .map(|detail| detail_block(detail, details.len() > 1, p)),
+                )
+                .children(
+                    tail.into_iter()
+                        .flatten()
+                        .map(|line| div().px_2().child(line.to_owned())),
+                ),
+        )
 }
 
 fn spinner(p: Palette) -> Spinner {
@@ -395,36 +552,7 @@ impl Goldesk {
             }
             details = details.child(line.child(icon(arrow(step.expanded), 12.)).test_support());
             if step.expanded {
-                let body = step_body(step);
-                details = details.child(
-                    row()
-                        .items_start()
-                        .w_full()
-                        .py_1()
-                        .pl_1()
-                        .gap_1()
-                        .rounded_lg()
-                        .bg(p.rail)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tool-output-{row_index}-{i}")))
-                                .p_2()
-                                .min_w_0()
-                                .flex_1()
-                                .max_h(px(300.))
-                                .overflow_y_scroll()
-                                .font_family(mono())
-                                .text_size(px(12.))
-                                .line_height(px(19.))
-                                .child(body.clone())
-                                .test_support(),
-                        )
-                        .child(copy_button(
-                            SharedString::from(format!("tool-copy-{row_index}-{i}")),
-                            body,
-                            p,
-                        )),
-                );
+                details = details.child(step_output(step, &format!("{row_index}-{i}"), p, cx));
             }
         }
         block.child(div().w_full().pl(px(12.)).mt_1().child(details))

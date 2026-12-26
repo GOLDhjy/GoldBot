@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 
 use goldbot_core::{
     ActivityState, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, McpConsentRequest,
@@ -83,6 +83,17 @@ impl WorkerView {
     }
 }
 
+/// 首次展开编辑记录时才解析差异。普通文本和多个文件保留原来的顺序。
+pub enum ToolDetail {
+    Text(String),
+    Edit {
+        path: String,
+        patch: String,
+        view: Option<Entity<DiffState>>,
+        height: Pixels,
+    },
+}
+
 /// 展开状态只属于当前窗口。回执和实时预览都按调用 ID 更新同一步。
 pub struct ToolStep {
     pub call: ToolCallRecord,
@@ -91,6 +102,7 @@ pub struct ToolStep {
     pub duration_ms: Option<u64>,
     pub expanded: bool,
     pub stat: OnceLock<Option<(usize, usize)>>,
+    pub details: OnceLock<Vec<ToolDetail>>,
     pub interrupted: bool,
 }
 
@@ -281,6 +293,7 @@ impl Timeline {
                         duration_ms: None,
                         expanded: false,
                         stat: OnceLock::new(),
+                        details: OnceLock::new(),
                         interrupted: false,
                     });
                 }
@@ -293,6 +306,7 @@ impl Timeline {
                     if !update.outputs.is_empty() {
                         step.call.outputs = update.outputs;
                         step.stat.take();
+                        step.details.take();
                     }
                     if let Some(timing) = update.timing {
                         step.duration_ms = Some(timing.duration_ms);
