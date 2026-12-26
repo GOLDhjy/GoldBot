@@ -1,15 +1,12 @@
-//! 所有 Chat Completions 后端共用的消息和工具协议。各后端只指定自己的生成参数。
+//! 所有 Chat Completions 后端共用的消息和工具协议。各供应商只通过 spec 提供生成参数与回放策略。
 
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{
-    IMAGE_LABEL, LlmBackend, Message, Provider, Role, ThinkingMode, ToolCall, deepseek, glm, kimi,
-    mimo, minimax,
-};
+use super::{IMAGE_LABEL, LlmBackend, Message, ReasoningReplay, Role, ThinkingMode, ToolCall};
 
 #[derive(Serialize)]
-pub(super) struct ThinkingParam {
+pub(crate) struct ThinkingParam {
     #[serde(rename = "type")]
     pub kind: &'static str,
 }
@@ -23,7 +20,7 @@ impl ThinkingParam {
 }
 
 #[derive(Serialize, Default)]
-pub(super) struct GenerationParams {
+pub(crate) struct GenerationParams {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u32>,
@@ -124,24 +121,22 @@ pub(crate) struct ChatOptions<'a> {
 }
 
 impl<'a> ApiRequest<'a> {
+    /// 按 spec 声明的协议构建请求。供应商差异只来自 `reasoning_replay` 与
+    /// `generation_params`，这里不再按供应商分支。
     pub fn new(
         backend: &LlmBackend,
         messages: &'a [Message],
         tools: &'a [Value],
         options: ChatOptions<'a>,
     ) -> Self {
+        let spec = backend.provider.spec();
         let thinking = backend.request_thinking(options.show_thinking);
-        let provider = backend.provider;
         let model = &backend.model;
-        let mut params = match provider {
-            Provider::Glm => glm::request_params(model, thinking),
-            Provider::DeepSeek => deepseek::request_params(model, thinking),
-            Provider::Kimi => kimi::request_params(model, thinking),
-            Provider::Mimo => mimo::request_params(model, thinking),
-            Provider::MiniMax => minimax::request_params(model),
-        };
-        // 只有明确指定的模型使用协议覆盖。其他模型仍由原厂请求构造器处理。
-        if let Some(mode) = backend.profile.thinking {
+        let mut params = (spec.generation_params)(model, thinking);
+        let mode = backend.thinking_mode();
+        // 内置供应商的请求构造器已固定各自的思考字段，只在 models.toml 明确指定模式时覆盖；
+        // 通用供应商没有专属构造器，思考参数一律按声明的模式生成。
+        if backend.profile.thinking.is_some() || backend.provider.is_custom() {
             let level = backend.thought_level();
             let enabled = mode == ThinkingMode::Effort
                 || level.map_or(options.show_thinking, |level| level != "off");
@@ -155,24 +150,30 @@ impl<'a> ApiRequest<'a> {
         }
         let replay =
             !tools.is_empty() && params.thinking.as_ref().is_none_or(|p| p.kind == "enabled");
+        let same_origin = |message: &Message| {
+            replay
+                && message.role == Role::Assistant
+                && message.reasoning.provider == Some(backend.provider.clone())
+        };
+        // 思考模式下 DeepSeek 要求所有助手消息、MiMo 要求工具调用消息带此字段。
+        // 旧快照不保存私有思考，切换后端时也不得借用其他模型的内容。
+        let placeholder = |message: &Message| match spec.reasoning_replay {
+            ReasoningReplay::Originating => false,
+            ReasoningReplay::AllAssistant => replay && message.role == Role::Assistant,
+            ReasoningReplay::ToolCalls => {
+                replay && params.thinking.is_some() && !message.tool_calls.is_empty()
+            }
+        };
         let messages = messages
             .iter()
             .chain(options.retry_instruction)
             .chain(options.step_instruction)
             .map(|message| {
-                let assistant = replay && message.role == Role::Assistant;
+                let same_provider = same_origin(message);
                 let reasoning = &message.reasoning;
-                let same_provider = assistant && reasoning.provider == Some(provider);
-                // 思考模式下 DeepSeek 要求所有助手消息、MiMo 要求工具调用消息带此字段。
-                // 旧快照不保存私有思考，切换后端时也不得借用其他模型的内容。
                 let reasoning_content = if same_provider && !reasoning.content.is_empty() {
                     Some(reasoning.content.as_str())
-                } else if assistant
-                    && (provider == Provider::DeepSeek
-                        || (provider == Provider::Mimo
-                            && params.thinking.is_some()
-                            && !message.tool_calls.is_empty()))
-                {
+                } else if placeholder(message) {
                     Some("")
                 } else {
                     None
@@ -196,13 +197,12 @@ impl<'a> ApiRequest<'a> {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::agent::provider::{BACKEND_PRESETS, ENV_LOCK, ToolCall};
+    use crate::agent::provider::{BACKEND_PRESETS, ENV_LOCK, Provider};
 
     fn options(show_thinking: bool) -> ChatOptions<'static> {
         ChatOptions {

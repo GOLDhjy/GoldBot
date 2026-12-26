@@ -7,7 +7,9 @@ use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Message, Reasoning, ThinkingDelta, ToolCall, ToolType, Usage, Utf8StreamDecoder};
+use super::{
+    Message, Reasoning, ThinkingDelta, ToolCall, ToolType, Usage, Utf8StreamDecoder, WireProtocol,
+};
 use crate::{agent::protocol::ArgumentError, types::ArgumentIssue};
 
 /// 回复不完整时不能把已显示的片段交给工具执行器。
@@ -390,7 +392,21 @@ impl Stream {
     }
 }
 
+/// 协议分发点：新增协议时在此增加分支，调用方只传入 spec 声明的协议。
 pub(super) async fn read_response(
+    protocol: WireProtocol,
+    resp: reqwest::Response,
+    on_delta: impl FnMut(&str),
+    on_thinking: impl FnMut(ThinkingDelta<'_>),
+) -> Result<(Message, Usage)> {
+    match protocol {
+        WireProtocol::OpenAiChatCompletions => {
+            read_chat_completions(resp, on_delta, on_thinking).await
+        }
+    }
+}
+
+async fn read_chat_completions(
     mut resp: reqwest::Response,
     mut on_delta: impl FnMut(&str),
     mut on_thinking: impl FnMut(ThinkingDelta<'_>),

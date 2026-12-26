@@ -9,7 +9,7 @@ use image::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{LlmBackend, Message, Provider, Role, mimo};
+use super::{LlmBackend, Message, Role};
 
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 8 * 1024 * 1024;
@@ -312,15 +312,8 @@ impl LlmBackend {
         if let Some(images) = self.profile.images {
             return images;
         }
-        if self.provider == Provider::Mimo {
-            return mimo::supports_images(&self.model);
-        }
-        matches!(
-            (self.provider, self.model.as_str()),
-            (Provider::DeepSeek, "deepseek-flash")
-                | (Provider::Glm, "glm-5.4")
-                | (Provider::Kimi, "kimi-k2.5" | "kimi-for-coding")
-        )
+        // 内置判定来自 spec；通用供应商未声明图片能力，默认关闭。
+        (self.provider.spec().supports_images)(&self.model)
     }
 
     pub(crate) fn check_image_context(&self, messages: &[Message]) -> Result<(), ImageError> {
@@ -339,6 +332,7 @@ impl LlmBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::provider::Provider;
 
     #[test]
     fn from_bytes_validates_and_exposes_getters() {
@@ -427,7 +421,7 @@ mod tests {
             (Provider::Mimo, "mimo-v2.6-pro-ultraspeed", true),
             (Provider::Mimo, "mimo-v2.6-custom", false),
         ] {
-            let backend = LlmBackend::new(provider, name.to_owned());
+            let backend = LlmBackend::new(provider.clone(), name.to_owned());
             assert_eq!(backend.image_model_allowed(None), supported, "{name}");
             assert!(!backend.image_model_allowed(Some("")));
             assert_eq!(

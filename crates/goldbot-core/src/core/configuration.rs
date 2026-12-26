@@ -5,7 +5,7 @@ use super::{CoreEngine, events::NoticeKind};
 use crate::{
     agent::{
         credentials,
-        provider::{self, LlmBackend, valid_model_id},
+        provider::{self, LlmBackend, Provider, valid_model_id},
     },
     types::SessionSettings,
 };
@@ -22,36 +22,15 @@ pub struct ProviderSettings {
     pub environment_override: bool,
 }
 
+/// 内置供应商的模型与地址环境变量名。通用供应商由 `models.toml` 声明，没有表单。
 fn variable_names(name: &str) -> Option<(&'static str, &'static str)> {
-    Some(match name {
-        "GLM" => ("BIGMODEL_MODEL", "BIGMODEL_CODING_BASE_URL"),
-        "Kimi" => ("KIMI_MODEL", "KIMI_BASE_URL"),
-        "Mimo" => ("MIMO_MODEL", "MIMO_BASE_URL"),
-        "DeepSeek" => ("DEEPSEEK_MODEL", "DEEPSEEK_BASE_URL"),
-        "MiniMax" => ("MINIMAX_MODEL", "MINIMAX_BASE_URL"),
-        _ => return None,
-    })
+    let provider = Provider::from_label(name)?;
+    let spec = provider.spec();
+    Some((spec.model_env?, spec.base_url_env))
 }
 
 pub(crate) fn endpoint(value: &str) -> Result<String> {
-    let value = value.trim().trim_end_matches('/');
-    ensure!(
-        value.len() <= 2048 && !value.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "服务地址无效"
-    );
-    let url = reqwest::Url::parse(value)
-        .map_err(|_| anyhow::anyhow!("请填写完整的 HTTP 或 HTTPS 地址"))?;
-    ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && !value.contains(['\\', '\'', '"']),
-        "地址必须为 HTTP(S)，不能包含凭据、查询参数或锚点"
-    );
-    Ok(url.to_string().trim_end_matches('/').to_owned())
+    provider::validate_base_url(value)
 }
 
 impl CoreEngine {

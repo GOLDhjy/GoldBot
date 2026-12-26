@@ -1,6 +1,9 @@
+use std::sync::{Arc, OnceLock};
+
 use super::{
-    RequestThinking,
+    ProviderSpec, ReasoningReplay, RefreshSource, RequestThinking, ThinkingMode, WireProtocol,
     request::{GenerationParams, ThinkingParam},
+    spec::{keep_model, no_extra_headers},
     valid_model_id,
 };
 use crate::agent::credentials::resolve_env;
@@ -103,6 +106,63 @@ pub(super) fn request_params(model: &str, thinking: RequestThinking) -> Generati
     }
 }
 
+fn resolve_base_url(_spec: &ProviderSpec) -> String {
+    base_url()
+}
+
+fn default_model_of(_spec: &ProviderSpec) -> String {
+    default_model()
+}
+
+fn normalize_model(model: &str) -> String {
+    normalize(model).to_owned()
+}
+
+/// 列表接口不提供能力。未识别的网关型号若被本机显式添加，按服务端模式处理。
+fn unknown_model_thinking(
+    _spec: &ProviderSpec,
+    model: &str,
+    configured: bool,
+) -> Option<ThinkingMode> {
+    (!known_model(model)
+        && (configured || chat_id(model).is_some() || extra_models().iter().any(|id| id == model)))
+    .then_some(ThinkingMode::Server)
+}
+
+pub(super) fn spec() -> &'static ProviderSpec {
+    static SPEC: OnceLock<ProviderSpec> = OnceLock::new();
+    SPEC.get_or_init(|| ProviderSpec {
+        id: "Mimo",
+        aliases: &[],
+        key_env: "MIMO_API_KEY",
+        base_url_env: "MIMO_BASE_URL",
+        model_env: Some("MIMO_MODEL"),
+        effort_env: Some("MIMO_EFFORT"),
+        context_window_env: &["MIMO_CONTEXT_WINDOW_TOKENS"],
+        builtin_context_window_tokens: None,
+        default_base_url: "https://api.xiaomimimo.com/v1".to_string(),
+        protocol: WireProtocol::OpenAiChatCompletions,
+        reasoning_replay: ReasoningReplay::ToolCalls,
+        refresh_source: RefreshSource::EndpointList,
+        default_thinking: ThinkingMode::Toggle,
+        fixed_thinking_is_server: false,
+        presets: Arc::from(PRESETS.iter().map(|m| m.to_string()).collect::<Vec<_>>()),
+        fallback_model: Some(PRESETS[0].to_string()),
+        resolve_base_url,
+        default_model: default_model_of,
+        session_presets: super::spec::declared_presets,
+        prepare_session_model: keep_model,
+        normalize_model,
+        context_window_tokens: |_, model| context_window(model),
+        supports_images,
+        unknown_model_thinking,
+        // 环境变量追加的型号与端点列表缓存都在目录层维护。
+        extra_models: super::catalog::mimo_extra_models,
+        generation_params: request_params,
+        extra_headers: no_extra_headers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +201,18 @@ mod tests {
                 serde_json::json!({"model":"mimo-v2.6-pro","thinking":{"type":kind}})
             );
         }
+    }
+
+    #[test]
+    fn only_explicitly_added_unknown_models_use_server_thinking() {
+        assert_eq!(unknown_model_thinking(spec(), "mimo-v2.6-pro", false), None);
+        assert_eq!(
+            unknown_model_thinking(spec(), "Team/Next", true),
+            Some(ThinkingMode::Server)
+        );
+        assert_eq!(
+            unknown_model_thinking(spec(), "mimo-v9-pro", false),
+            Some(ThinkingMode::Server)
+        );
     }
 }

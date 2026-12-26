@@ -1,12 +1,21 @@
+use std::sync::{Arc, OnceLock};
+
 use super::{
-    RequestThinking,
+    ProviderSpec, ReasoningReplay, RefreshSource, RequestThinking, WireProtocol,
     request::{GenerationParams, ThinkingParam},
+    spec::{
+        declared_presets, fixed_context_window, identity, keep_model, no_extra_headers,
+        no_extra_models, no_unknown_thinking,
+    },
 };
 
 const DEFAULT_BASE_URL: &str = "https://open.bigmodel.cn/api/coding/paas/v4";
+const DEFAULT_MODEL: &str = "glm-5.4";
+const CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
+pub(super) const PRESETS: &[&str] = &[DEFAULT_MODEL];
 
+/// GLM-5.4 禁止关闭思考，终端开关仅影响本地显示。
 pub(super) fn request_params(model: &str, thinking: RequestThinking) -> GenerationParams {
-    // GLM-5.4 禁止关闭思考，终端开关仅影响本地显示。
     GenerationParams {
         model: normalize_glm_model(model),
         thinking: Some(ThinkingParam::new(true)),
@@ -15,23 +24,82 @@ pub(super) fn request_params(model: &str, thinking: RequestThinking) -> Generati
     }
 }
 
-pub(crate) fn base_url_from_env() -> String {
-    if let Some(value) = crate::agent::credentials::resolve_env("BIGMODEL_CODING_BASE_URL")
-        && !value.trim().is_empty()
-    {
-        return value;
+/// 只认 coding 端点变量；通用端点的 `BIGMODEL_BASE_URL` 不再生效。
+pub(super) fn base_url_from_env() -> String {
+    crate::agent::credentials::resolve_env("BIGMODEL_CODING_BASE_URL")
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+}
+
+fn resolve_base_url(_spec: &ProviderSpec) -> String {
+    base_url_from_env()
+}
+
+pub(super) fn normalize_glm_model_name(model: &str) -> Option<String> {
+    let model = model.trim();
+    if model.eq_ignore_ascii_case(DEFAULT_MODEL) {
+        Some(DEFAULT_MODEL.to_string())
+    } else {
+        super::valid_model_id(model).then(|| model.to_owned())
     }
-    DEFAULT_BASE_URL.to_string()
+}
+
+pub(super) fn default_glm_model() -> String {
+    ["BIGMODEL_MODEL", "BIGMODEL_CODING_MODEL"]
+        .iter()
+        .filter_map(|name| crate::agent::credentials::resolve_env(name))
+        .find_map(|model| normalize_glm_model_name(&model))
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
 fn normalize_glm_model(model: &str) -> String {
-    super::normalize_glm_model_name(model).unwrap_or_else(super::default_glm_model)
+    normalize_glm_model_name(model).unwrap_or_else(default_glm_model)
+}
+
+fn default_model(_spec: &ProviderSpec) -> String {
+    default_glm_model()
+}
+
+pub(super) fn spec() -> &'static ProviderSpec {
+    static SPEC: OnceLock<ProviderSpec> = OnceLock::new();
+    SPEC.get_or_init(|| ProviderSpec {
+        id: "GLM",
+        aliases: &["glm-coding", "glm_coding", "glmcoding"],
+        key_env: "BIGMODEL_API_KEY",
+        base_url_env: "BIGMODEL_CODING_BASE_URL",
+        model_env: Some("BIGMODEL_MODEL"),
+        effort_env: Some("BIGMODEL_EFFORT"),
+        context_window_env: &[
+            "BIGMODEL_CONTEXT_WINDOW_TOKENS",
+            "BIGMODEL_CODING_CONTEXT_WINDOW_TOKENS",
+        ],
+        builtin_context_window_tokens: Some(CONTEXT_WINDOW_TOKENS),
+        default_base_url: DEFAULT_BASE_URL.to_string(),
+        protocol: WireProtocol::OpenAiChatCompletions,
+        reasoning_replay: ReasoningReplay::Originating,
+        refresh_source: RefreshSource::ModelsDev,
+        default_thinking: super::ThinkingMode::Effort,
+        fixed_thinking_is_server: false,
+        presets: Arc::from(PRESETS.iter().map(|m| m.to_string()).collect::<Vec<_>>()),
+        fallback_model: None,
+        resolve_base_url,
+        default_model,
+        session_presets: declared_presets,
+        prepare_session_model: keep_model,
+        normalize_model: identity,
+        context_window_tokens: fixed_context_window,
+        supports_images: |model| model == DEFAULT_MODEL,
+        unknown_model_thinking: no_unknown_thinking,
+        extra_models: no_extra_models,
+        generation_params: request_params,
+        extra_headers: no_extra_headers,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::provider::ENV_LOCK;
+    use crate::agent::provider::{ENV_LOCK, LlmBackend, effort_from_env};
 
     #[test]
     fn thinking_param_enabled_serializes_correctly() {
@@ -105,18 +173,12 @@ mod tests {
         unsafe {
             std::env::set_var("BIGMODEL_EFFORT", "high");
         }
-        assert_eq!(
-            crate::agent::provider::glm_effort_from_env(),
-            Some("high".to_string())
-        );
+        assert_eq!(effort_from_env("BIGMODEL_EFFORT", false), Some("high"));
 
         unsafe {
             std::env::set_var("BIGMODEL_EFFORT", " LOW ");
         }
-        assert_eq!(
-            crate::agent::provider::glm_effort_from_env(),
-            Some("low".to_string())
-        );
+        assert_eq!(effort_from_env("BIGMODEL_EFFORT", false), Some("low"));
 
         unsafe {
             std::env::remove_var("BIGMODEL_EFFORT");
@@ -130,7 +192,7 @@ mod tests {
         unsafe {
             std::env::set_var("BIGMODEL_EFFORT", "ultra");
         }
-        assert_eq!(crate::agent::provider::glm_effort_from_env(), None);
+        assert_eq!(effort_from_env("BIGMODEL_EFFORT", false), None);
 
         unsafe {
             std::env::remove_var("BIGMODEL_EFFORT");
@@ -145,7 +207,7 @@ mod tests {
             std::env::set_var("BIGMODEL_EFFORT", "max");
         }
 
-        let backend = crate::agent::provider::LlmBackend::from_label("GLM", "glm-5.4").unwrap();
+        let backend = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
         let body = request_params("glm-5.4", backend.request_thinking(false));
         assert_eq!(body.reasoning_effort.as_deref(), Some("max"));
         assert_eq!(body.thinking.as_ref().unwrap().kind, "enabled");

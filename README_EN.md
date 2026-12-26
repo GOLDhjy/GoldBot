@@ -102,6 +102,24 @@ images = true
 
 The switch uses `thinking.type`. Enabled strength levels also send `reasoning_effort`. Per-model context budgets override provider defaults. Global `GOLDBOT_CONTEXT_WINDOW_TOKENS` and `GOLDBOT_IMAGE_MODELS` take precedence.
 
+**Generic OpenAI-compatible providers** Declare any OpenAI Chat Completions endpoint in the same `models.toml` with `[providers.<name>]`. Its models then appear in the Goldesk model menu, the ACP model list and via `LLM_PROVIDER=<lowercase name>`, using the same protocol implementation as the built-in providers; keys are still read from `.env` or the environment. Fields are strict: an unknown key rejects the whole `models.toml` and keeps the previous catalog.
+
+```toml
+[providers."my-gateway"]
+base_url = "https://gateway.example.com/v1"   # base address, without /chat/completions
+api_key_env = "MY_GATEWAY_API_KEY"            # variable holding the key in .env
+models = ["gpt-4.1", "claude-sonnet-4"]       # listed in this order
+context_window_tokens = 200000               # shared by every model
+default_model = "claude-sonnet-4"             # optional, defaults to the first entry
+thinking = "effort"                           # optional, defaults to server; same values as above
+
+["my-gateway/gpt-4.1"]                        # per-model overrides still work
+thinking = "toggle"
+images = true
+```
+
+Names may contain letters, digits, `-` and `_` only and must not collide with a built-in provider (case-insensitive). Generic providers do not take part in models.dev refresh, `images` is off by default and has to be enabled per model.
+
 ## Terminal controls and cross-client sessions
 
 | Action | Command or key |

@@ -102,6 +102,24 @@ images = true
 
 开关使用 `thinking.type`，分档开启时同时发送 `reasoning_effort`。模型级上下文设置优先于厂商配置。全局 `GOLDBOT_CONTEXT_WINDOW_TOKENS` 和 `GOLDBOT_IMAGE_MODELS` 仍有最高优先级。
 
+**通用 OpenAI 兼容供应商**　在同一个 `models.toml` 中用 `[providers.<名称>]` 声明任意 OpenAI Chat Completions 兼容端点。声明后它的模型出现在 Goldesk 模型菜单、ACP 的模型列表和 `LLM_PROVIDER=<小写名称>` 中，走与内置供应商相同的协议实现；密钥仍从 `.env` 或环境变量读取。字段严格，未知键会让整个 `models.toml` 被拒绝并保留上一次目录。
+
+```toml
+[providers."my-gateway"]
+base_url = "https://gateway.example.com/v1"   # 基础地址，不含 /chat/completions
+api_key_env = "MY_GATEWAY_API_KEY"            # 从 .env 读取密钥的变量名
+models = ["gpt-4.1", "claude-sonnet-4"]       # 按顺序出现在选择器中
+context_window_tokens = 200000               # 所有模型共用的窗口
+default_model = "claude-sonnet-4"             # 可选，默认取列表首项
+thinking = "effort"                           # 可选，默认 server；取值同上表
+
+["my-gateway/gpt-4.1"]                        # 仍可按模型覆盖
+thinking = "toggle"
+images = true
+```
+
+名称只允许字母、数字、`-` 和 `_`，不能与内置供应商重名（不区分大小写）。通用供应商不参与 models.dev 刷新，`images` 默认关闭，需在模型条目中显式开启。
+
 ## 终端与跨端续聊
 
 | 操作 | 命令或按键 |
