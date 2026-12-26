@@ -93,7 +93,7 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
     terminal_done(terminal, "terminal answer");
     let id = only_session(&mut c, &cwd);
     let request = || {
-        let mut req = OpenSessionRequest::desktop(&cwd);
+        let mut req = OpenSessionRequest::interactive_local(&cwd);
         req.policy.mcp = McpPolicy::Disabled;
         req
     };
@@ -192,7 +192,7 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
         )
         .unwrap();
     let mut draft = engine
-        .create_session(OpenSessionRequest::desktop(&cwd))
+        .create_session(OpenSessionRequest::interactive_local(&cwd))
         .await
         .unwrap();
     assert_eq!(draft.snapshot.settings.mode, AssistMode::Yolo);
@@ -230,7 +230,7 @@ async fn desktop_mode_override_leaves_the_shared_session_and_acp_permissions_unc
     let before = engine.list_conversations().await.unwrap()[0]
         .updated_at
         .clone();
-    let mut req = OpenSessionRequest::desktop(&cwd)
+    let mut req = OpenSessionRequest::interactive_local(&cwd)
         .with_settings_override(Arc::new(|s| s.mode = AssistMode::Yolo));
     req.policy.mcp = McpPolicy::Disabled;
     let desktop = engine.open_session(id.clone(), req).await.unwrap();

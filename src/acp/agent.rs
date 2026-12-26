@@ -22,10 +22,8 @@ use agent_client_protocol::{
 use tokio::sync::{Mutex, watch};
 
 use goldbot_core::{
-    CoreConfig, CoreEngine, SessionHandle,
-    session::{SessionError, workspace},
-    tools::AdditionalDirectories,
-    types::SessionSettings as Settings,
+    AdditionalDirectories, CoreConfig, CoreEngine, SessionError, SessionHandle,
+    SessionSettings as Settings, workspace,
 };
 
 use super::{

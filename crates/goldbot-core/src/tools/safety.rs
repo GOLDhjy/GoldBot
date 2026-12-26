@@ -11,6 +11,7 @@ pub enum RiskLevel {
 
 const MAX_NESTING_DEPTH: usize = 8;
 
+#[cfg(test)]
 pub fn assess_command(command: &str) -> (RiskLevel, String) {
     assess_command_depth(command, 0, None)
 }
@@ -1102,10 +1103,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_worktree_removal_matches_verbatim_paths_case_and_slashes() {
-        let cwd = Path::new(r"\\?\E:\GoldBot\.goldbot\worktrees\Goldesk-ABCD");
+        let cwd = Path::new(r"\\?\E:\GoldBot\.goldbot\worktrees\GoldBot-ABCD");
         for command in [
-            r"git.exe -C E:\GoldBot worktree remove -f e:/goldbot/.goldbot/worktrees/goldesk-abcd",
-            r"& 'C:\Program Files\Git\bin\git.exe' -C .. worktree remove --force '.\goldesk-abcd'",
+            r"git.exe -C E:\GoldBot worktree remove -f e:/goldbot/.goldbot/worktrees/goldbot-abcd",
+            r"& 'C:\Program Files\Git\bin\git.exe' -C .. worktree remove --force '.\goldbot-abcd'",
         ] {
             assert_eq!(assess_command_in(cwd, command).0, RiskLevel::Block);
         }

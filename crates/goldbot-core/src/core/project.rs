@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn local_server_options_keep_process_values_out_of_project_and_session() {
-        let temp = std::env::temp_dir().join(format!("goldesk-project-{}", uuid::Uuid::new_v4()));
+        let temp = std::env::temp_dir().join(format!("goldbot-project-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(temp.join(".git")).unwrap();
         fs::create_dir(temp.join("工作目录")).unwrap();
         let config = ProjectConfiguration {
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn rename_server_preserves_hidden_fields_and_rejects_conflicts() {
-        let temp = std::env::temp_dir().join(format!("goldesk-project-{}", uuid::Uuid::new_v4()));
+        let temp = std::env::temp_dir().join(format!("goldbot-project-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp).unwrap();
         let config = ProjectConfiguration {
             root: temp.canonicalize().unwrap(),
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn project_editing_preserves_metadata_and_detects_external_changes() {
-        let temp = std::env::temp_dir().join(format!("goldesk-project-{}", uuid::Uuid::new_v4()));
+        let temp = std::env::temp_dir().join(format!("goldbot-project-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp).unwrap();
         let config = ProjectConfiguration {
             root: temp.canonicalize().unwrap(),

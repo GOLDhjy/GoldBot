@@ -14,9 +14,8 @@ use tokio::{
 
 use goldbot_core::{
     ApprovalId, CoreEvent, EventReceiver, HostBridges, NoticeLevel, OpenSessionRequest,
-    OpenedSession, QuestionId, SessionHandle, SessionPolicy,
-    session::{TurnStatus, workspace},
-    types::SessionSettings as Settings,
+    OpenedSession, QuestionId, SessionHandle, SessionPolicy, SessionSettings as Settings,
+    TurnStatus, workspace,
 };
 
 use super::{
@@ -101,7 +100,7 @@ pub(super) fn build_open_request(
         ));
 
     let initial_options = req.config_options;
-    let mut open_req = OpenSessionRequest::desktop(cwd)
+    let mut open_req = OpenSessionRequest::interactive_local(cwd)
         .with_policy(SessionPolicy::acp_hosted(servers))
         .with_additional_directories(req.additional_directories)
         .with_bridges(bridges)
@@ -126,7 +125,7 @@ fn terminal_host(
     tool_id: &str,
     worker: Option<uuid::Uuid>,
     before_io: BeforeIo,
-) -> Option<goldbot_core::tools::terminal::Terminal> {
+) -> Option<goldbot_core::terminal::Terminal> {
     super::terminal::host(
         client,
         &SessionId::new(sid.to_owned()),

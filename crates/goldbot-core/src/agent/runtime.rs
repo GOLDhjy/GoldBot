@@ -186,20 +186,6 @@ pub struct AgentRuntime {
 }
 
 impl AgentRuntime {
-    /// 异步宿主只负责提供输入、能力和取消信号。每轮重新建通道，隔离上轮的迟到响应。
-    pub async fn run_turn<H: Host + Send>(
-        state: &mut AgentState,
-        input: session::TurnInput,
-        host: &mut H,
-        http: &reqwest::Client,
-        cancelled: impl Future<Output = ()>,
-    ) -> Result<TurnStatus, H::Error>
-    where
-        H::Error: Send,
-    {
-        Self::run_turn_with_interjections(state, input, host, http, cancelled, None).await
-    }
-
     pub(crate) async fn run_turn_with_interjections<H: Host + Send>(
         state: &mut AgentState,
         input: session::TurnInput,

@@ -743,8 +743,8 @@ impl Goldesk {
                     return Ok(None);
                 }
                 // 继承本次选择的模型、模式、思考等级和记忆偏好；新路径不继承原项目授权。
-                let mut req =
-                    OpenSessionRequest::desktop(&path).with_initial_settings(snapshot.settings);
+                let mut req = OpenSessionRequest::interactive_local(&path)
+                    .with_initial_settings(snapshot.settings);
                 req.policy.mcp = mcp;
                 req.policy.use_memory_by_default = snapshot.use_memory;
                 let opened = engine.create_session(req).await?;

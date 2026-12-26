@@ -281,17 +281,6 @@ impl AgentState {
         self.session.settings().mode
     }
 
-    #[doc(hidden)]
-    pub fn attach_command_result(
-        &mut self,
-        result: Result<crate::tools::shell::CommandResult, String>,
-    ) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        self.shell_task_running = true;
-        self.shell_exec_rx = Some(rx);
-        let _ = tx.send(ShellExecResult::Command { result });
-    }
-
     pub fn verification_label(&self) -> Option<String> {
         self.verification.label()
     }
@@ -306,11 +295,6 @@ impl AgentState {
 
     pub fn set_use_memory(&mut self, enabled: bool) {
         self.use_memory = enabled;
-    }
-
-    pub fn toggle_use_memory(&mut self) -> bool {
-        self.use_memory = !self.use_memory;
-        self.use_memory
     }
 
     /// 配置本次打开的宿主附加目录和追加指令，并立即刷新系统提示词。

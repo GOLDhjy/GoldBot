@@ -98,6 +98,7 @@ impl SessionManager {
         Ok(Session::new(self.clone(), record, Revision::New, settings))
     }
 
+    #[cfg(test)]
     pub fn create(&self, cwd: PathBuf, settings: SessionSettings) -> Result<Session> {
         let session = self.draft(cwd, settings)?;
         session.activate(session.settings())?;
@@ -126,6 +127,7 @@ impl SessionManager {
         State::new(record, revision).set_title(&self.store, title)
     }
 
+    #[cfg(test)]
     pub fn open(&self, cwd: &Path, id: &str) -> Result<Session> {
         let session = self.inspect(cwd, id)?;
         session.activate(session.settings())?;

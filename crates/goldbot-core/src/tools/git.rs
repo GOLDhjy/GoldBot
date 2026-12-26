@@ -750,12 +750,12 @@ mod tests {
     pub(super) struct Repo(pub(super) PathBuf);
     impl Repo {
         pub(super) fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("goldesk-{}", uuid::Uuid::new_v4()));
+            let root = std::env::temp_dir().join(format!("goldbot-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&root).unwrap();
             let repo = Self(root);
             for args in [
                 &["init", "--quiet"][..],
-                &["config", "user.name", "Goldesk Test"],
+                &["config", "user.name", "GoldBot Test"],
                 &["config", "user.email", "test@example.invalid"],
                 &["config", "commit.gpgsign", "false"],
                 &["config", "core.autocrlf", "false"],

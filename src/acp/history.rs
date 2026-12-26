@@ -12,8 +12,8 @@ use agent_client_protocol::{
 use serde_json::{Value, json};
 
 use goldbot_core::{
-    CoreEngine, PageRequest, SessionFilter,
-    session::{ActivityState, HistoryEvent, Turn, TurnInput, WorkerEvent, workspace},
+    ActivityState, CoreEngine, HistoryEvent, PageRequest, SessionFilter, Turn, TurnInput,
+    WorkerEvent, workspace,
 };
 
 use super::{capabilities::Client, invalid, map_session_error, protocol_path};

@@ -338,7 +338,7 @@ mod tests {
         let store = ProjectStore::new(&root, &root);
         for policy in [
             ExecutionPolicy::LOCAL,
-            ExecutionPolicy::DESKTOP,
+            ExecutionPolicy::INTERACTIVE_LOCAL,
             ExecutionPolicy::HOSTED,
         ] {
             let base = build_system_prompt(policy);

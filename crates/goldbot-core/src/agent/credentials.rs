@@ -20,6 +20,7 @@ fn dotenv_values() -> &'static RwLock<HashMap<String, String>> {
 }
 
 /// 在进程内线程安全地写入或更新运行期密钥，不修改进程环境变量。
+#[cfg(test)]
 pub fn set_runtime_key(key_name: &str, raw_value: &str) {
     let mut guard = runtime_keys()
         .write()

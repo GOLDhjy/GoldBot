@@ -9,7 +9,7 @@ use agent_client_protocol::{
 use anyhow::{Context, bail};
 
 use super::{capabilities::Client, protocol_path, session::BeforeIo};
-use goldbot_core::tools::file_edits::{BufferRead, FileHost, TextFileReader};
+use goldbot_core::{BufferRead, FileHost, TextFileReader};
 
 const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 

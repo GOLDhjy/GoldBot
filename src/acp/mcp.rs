@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 use agent_client_protocol::{Result, v1::schema::McpServer};
 
 use super::invalid;
-use goldbot_core::tools::mcp::{LocalServerSpec, RemoteServerSpec, ServerSpec};
+use goldbot_core::{LocalServerSpec, RemoteServerSpec, ServerSpec};
 
 /// 校验客户端传入的 MCP 配置列表并转为核心 `ServerSpec` 映射，返回被跳过的非支持传输数。
 pub(super) fn parse_servers(

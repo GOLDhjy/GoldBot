@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use super::{events::EventSink, executor, provider::Message, state::AgentState};
 use crate::{
     session::{HistoryEvent, Result, SessionError, TurnStatus},
-    tools::mcp::{McpDiscoveryWarning, McpStartupStatus},
-    types::{AgentEvent, CommandReply},
+    types::AgentEvent,
 };
 
 impl AgentState {
@@ -55,41 +54,7 @@ impl AgentState {
         Ok(())
     }
 
-    pub fn poll_model_tools(&mut self) -> Option<(McpStartupStatus, Vec<McpDiscoveryWarning>)> {
-        let (registry, warnings) = self.mcp_discovery_rx.as_ref()?.try_recv().ok()?;
-        self.mcp_discovery_rx = None;
-        self.mcp_registry = registry;
-        self.rebuild_system_message();
-        Some((self.mcp_registry.startup_status(), warnings))
-    }
-
-    /// 持久化信任项目级 MCP 配置并立即合并触发后台工具发现。
-    pub fn trust_and_load_project_mcp(
-        &mut self,
-        bundle: crate::tools::mcp::ProjectMcpBundle,
-    ) -> anyhow::Result<()> {
-        crate::tools::mcp::trust_project_mcp(
-            self.session.manager.data_dir(),
-            &bundle.workspace,
-            &bundle.fingerprint,
-        )?;
-        self.mcp_registry.merge_project(bundle);
-        self.discover_model_tools();
-        Ok(())
-    }
-
-    pub fn can_interrupt(&self) -> bool {
-        (self.compacting
-            || (self.running
-                && (self.llm_calling
-                    || self.needs_agent_executor
-                    || self.shell_task_running
-                    || self.subagents.busy())))
-            && self.pending_confirm.is_none()
-            && self.pending_mcp.is_none()
-            && self.pending_question.is_none()
-    }
-
+    #[cfg(test)]
     pub fn request_cancel(&mut self) {
         self.turn_cancel.cancel();
         self.interrupt_llm_loop_requested = true;
@@ -101,6 +66,7 @@ impl AgentState {
         self.pending_manual_compact = false;
     }
 
+    #[cfg(test)]
     pub fn enqueue_message(&mut self, out: &mut dyn EventSink, text: String) -> Result<usize> {
         if self.profile.is_hosted() || !self.running {
             return Err(SessionError::Busy);
@@ -129,6 +95,7 @@ impl AgentState {
     }
 
     /// 同一时刻至多排队一次压缩。执行时还需重新检查工具和审批状态。
+    #[cfg(test)]
     pub fn request_compaction(&mut self) -> bool {
         !std::mem::replace(&mut self.pending_manual_compact, true)
     }
@@ -167,22 +134,6 @@ impl AgentState {
                 self.notify_queue(out);
             }
         }
-    }
-
-    pub fn resolve_command(&mut self, out: &mut dyn EventSink, reply: CommandReply) {
-        executor::resolve_command(self, out, reply);
-    }
-
-    pub fn resolve_mcp_setup(&mut self, out: &mut dyn EventSink, approved: bool) {
-        executor::resolve_mcp_setup(self, out, approved);
-    }
-
-    pub fn record_user_answer(&mut self, answer: &str) -> AgentEvent {
-        let event = AgentEvent::Thinking {
-            text: format!("用户回答：{answer}"),
-        };
-        self.task_events.push(event.clone());
-        event
     }
 
     pub fn undo_preview(&self) -> Result<Vec<(PathBuf, bool)>> {

@@ -18,7 +18,7 @@ use agent_client_protocol::{
     v1::{ConnectionTo, schema},
 };
 
-use goldbot_core::{paths::display_path as protocol_path, session::SessionError};
+use goldbot_core::{SessionError, paths::display_path as protocol_path};
 
 type Connection = ConnectionTo<Client>;
 

@@ -5,7 +5,7 @@ use agent_client_protocol::v1::schema::{
     UnstructuredCommandInput,
 };
 
-use goldbot_core::tools::command::{Command, CommandAction};
+use goldbot_core::command::{Command, CommandAction};
 
 pub(super) fn available(user_commands: &[Command]) -> SessionUpdate {
     let commands = user_commands

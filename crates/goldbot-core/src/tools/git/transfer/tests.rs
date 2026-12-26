@@ -7,7 +7,7 @@ fn commit(root: &Path, message: &str) {
         root,
         &[
             "-c",
-            "user.name=Goldesk Test",
+            "user.name=GoldBot Test",
             "-c",
             "user.email=test@example.invalid",
             "-c",

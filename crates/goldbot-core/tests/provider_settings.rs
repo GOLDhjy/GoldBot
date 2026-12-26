@@ -1,6 +1,4 @@
-use goldbot_core::{
-    CoreConfig, CoreEngine, agent::provider::BACKEND_PRESETS, types::SessionSettings,
-};
+use goldbot_core::{CoreConfig, CoreEngine, SessionSettings};
 
 // 保存配置会更新进程内的凭据表，单独运行以免影响其他会话测试。
 #[test]
@@ -10,7 +8,13 @@ fn every_provider_accepts_custom_ids_and_keeps_presets_selectable() {
     let url = "https://gateway.invalid/v1";
     let custom = "Team/Chat-V2:fast";
     let mut session = SessionSettings::defaults();
-    for &(name, _) in BACKEND_PRESETS {
+    let names: Vec<_> = engine
+        .provider_settings()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert!(!names.is_empty());
+    for name in names {
         let id = engine
             .save_provider(name, custom, url, Some("local-test-key"))
             .unwrap();

@@ -274,6 +274,7 @@ pub(crate) fn skip(app: &mut AgentState, out: &mut dyn EventSink, reason: &str) 
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decline_with_note(app: &mut AgentState) {
     if app.verification.run.take().is_some() {
         app.verification.skipped = Some("用户拒绝了验证命令".into());

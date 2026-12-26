@@ -75,14 +75,14 @@ async fn saved_history_replays_only_the_original_session_after_worktree_removal(
 }
 
 #[test]
-fn desktop_policy_decouples_hosted_runtime_from_acp_restrictions() {
-    let desktop = SessionPolicy::desktop_local();
-    let exec = desktop.to_execution_policy();
+fn interactive_local_policy_decouples_hosted_runtime_from_acp_restrictions() {
+    let local = SessionPolicy::interactive_local();
+    let exec = local.to_execution_policy();
     assert_eq!(exec.project_scope, ProjectScope::GitRoot);
     assert!(exec.restrict_files);
     assert!(exec.allow_worker_model_override);
     assert_eq!(exec.mcp_source, McpSource::Local { allow_setup: false });
-    assert!(desktop.to_host_profile().is_hosted());
+    assert!(local.to_host_profile().is_hosted());
 
     let acp = SessionPolicy::acp_hosted(BTreeMap::new());
     let acp_exec = acp.to_execution_policy();
@@ -190,7 +190,7 @@ async fn disabled_local_mcp_preserves_consent_and_reports_only_managed_sources()
     .unwrap()
     .without_user_mcp()
     .with_disabled_mcp_servers(["one".into(), "two".into(), "missing".into()]);
-    let req = OpenSessionRequest::desktop(&root).with_initial_settings(SessionSettings {
+    let req = OpenSessionRequest::interactive_local(&root).with_initial_settings(SessionSettings {
         mode: crate::types::AssistMode::Off,
         backend: LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap(),
     });
@@ -302,7 +302,7 @@ async fn mcp_discovery_failure_emits_structured_notice_kind() {
     )
     .unwrap()
     .without_user_mcp();
-    let req = OpenSessionRequest::desktop(&root).with_initial_settings(SessionSettings {
+    let req = OpenSessionRequest::interactive_local(&root).with_initial_settings(SessionSettings {
         mode: crate::types::AssistMode::Off,
         backend: LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap(),
     });
@@ -509,7 +509,7 @@ async fn delete_session_cleans_up_new_and_legacy_auto_approval_files() {
 
     // 2. 通过活动句柄 SessionHandle::delete 删除会话，同样自动清理模式记录。
     let opened = engine
-        .create_session(OpenSessionRequest::desktop(&project))
+        .create_session(OpenSessionRequest::interactive_local(&project))
         .await
         .unwrap();
     let active_id = opened.handle.id().to_owned();

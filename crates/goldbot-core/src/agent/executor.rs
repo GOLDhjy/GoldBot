@@ -9,13 +9,16 @@ use crate::agent::dispatch::{self, Local, Observation, Read, ReadOutput, Scope, 
 use crate::agent::engine::{self, ModelRequest, Policy, Step};
 use crate::agent::provider::{Message, ThinkingDelta, Usage};
 use crate::agent::react::reply_to_tool;
-use crate::agent::sub_agent::{WorkerConfig, WorkerPermit};
+use crate::agent::sub_agent::WorkerConfig;
+#[cfg(test)]
+use crate::agent::sub_agent::WorkerPermit;
 use crate::agent::verification;
 use crate::session::{ActivityState, HistoryEvent, TurnStatus};
 use crate::tools::safety::RiskLevel;
+#[cfg(test)]
+use crate::types::CommandReply;
 use crate::types::{
-    AgentAction, AgentEvent, AssistMode, CommandReply, CommandTiming, LlmAction, TodoStatus,
-    ToolResult,
+    AgentAction, AgentEvent, AssistMode, CommandTiming, LlmAction, TodoStatus, ToolResult,
 };
 
 fn shorten_text(text: &str, limit: usize) -> String {
@@ -563,6 +566,7 @@ fn request_shell(app: &mut AgentState, out: &mut dyn EventSink, command: &str, r
 }
 
 /// 轮询宿主只提交选择，执行器复核最新权限并配对模型回执。
+#[cfg(test)]
 pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, reply: CommandReply) {
     let Some(cmd) = app.pending_confirm.take() else {
         return;
@@ -1042,25 +1046,6 @@ fn request_mcp_setup(app: &mut AgentState, out: &mut dyn EventSink, config: Valu
         );
 
         return;
-    }
-    app.needs_agent_executor = true;
-}
-
-pub(crate) fn resolve_mcp_setup(app: &mut AgentState, out: &mut dyn EventSink, approved: bool) {
-    let Some(config) = app.pending_mcp.take() else {
-        return;
-    };
-    if approved
-        && app.profile.policy().allows_mcp_setup()
-        && !app.turn_cancel.is_cancelled()
-        && app.session.settings().mode != AssistMode::Plan
-    {
-        create_mcp(app, out, &config);
-    } else {
-        reply_to_tool(
-            &mut app.messages,
-            "未获授权，未保存 MCP 配置，请勿重试或绕过拒绝",
-        );
     }
     app.needs_agent_executor = true;
 }

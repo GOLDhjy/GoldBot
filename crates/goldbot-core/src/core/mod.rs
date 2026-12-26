@@ -44,7 +44,7 @@ pub use policy::{
 pub use reqwest::Client as HttpClient;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
-pub use crate::agent::profile::ApprovalPolicy;
+pub use crate::agent::profile::{ApprovalPolicy, ProjectScope};
 pub use crate::tools::mcp::CodexServerInfo;
 pub use crate::types::ToolOrigin;
 use crate::{

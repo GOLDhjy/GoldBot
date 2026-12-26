@@ -14,16 +14,11 @@ use std::{
 };
 
 use goldbot_core::{
-    ActivityState, ApprovalDecision, ApprovalPolicy, CoreConfig, CoreEngine, CoreEvent,
-    EmbeddedText, EventReceiver, HistoryEvent, HistoryItem, HostBridges, ImageInput, McpPolicy,
-    OpenSessionRequest, PageRequest, SessionError, SessionFilter, SessionPolicy, ToolOutputPart,
-    ToolStatus, TurnInput, TurnStatus,
-    agent::provider::LlmBackend,
-    tools::{
-        file_edits::{BufferRead, FileHost, TextFileReader},
-        terminal::ShellExit,
-    },
-    types::{AssistMode, QuestionReply, SessionSettings},
+    ActivityState, ApprovalDecision, ApprovalPolicy, AssistMode, BufferRead, CoreConfig,
+    CoreEngine, CoreEvent, EmbeddedText, EventReceiver, FileHost, HistoryEvent, HistoryItem,
+    HostBridges, ImageInput, LlmBackend, McpPolicy, OpenSessionRequest, PageRequest, QuestionReply,
+    SessionError, SessionFilter, SessionPolicy, SessionSettings, TextFileReader, ToolOutputPart,
+    ToolStatus, TurnInput, TurnStatus, terminal::ShellExit,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -196,10 +191,10 @@ impl EnvFixture {
     }
 
     fn desktop_request(&self, mode: AssistMode) -> OpenSessionRequest {
-        let mut policy = SessionPolicy::desktop_local();
+        let mut policy = SessionPolicy::interactive_local();
         policy.mcp = McpPolicy::Disabled;
         let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
-        OpenSessionRequest::desktop(self.cwd.clone())
+        OpenSessionRequest::interactive_local(self.cwd.clone())
             .with_policy(policy)
             .with_initial_settings(SessionSettings { mode, backend })
     }
@@ -944,9 +939,9 @@ fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
     .unwrap();
 
     block_on_non_tokio(async {
-        let mut policy = SessionPolicy::desktop_local();
+        let mut policy = SessionPolicy::interactive_local();
         policy.mcp = McpPolicy::Local;
-        let req = OpenSessionRequest::desktop(env.cwd.clone()).with_policy(policy);
+        let req = OpenSessionRequest::interactive_local(env.cwd.clone()).with_policy(policy);
         let mut opened = engine.create_session(req).await.unwrap();
 
         // 必须弹出 McpConsentRequested，且未批准前不会进入 mcp_status。
@@ -975,10 +970,12 @@ fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
         opened.handle.close().await.unwrap();
 
         // 再次打开并选择批准且记住，应同步落盘信任清单；第三次打开不再弹出确认。
-        let mut policy2 = SessionPolicy::desktop_local();
+        let mut policy2 = SessionPolicy::interactive_local();
         policy2.mcp = McpPolicy::Local;
         let mut opened2 = engine
-            .create_session(OpenSessionRequest::desktop(env.cwd.clone()).with_policy(policy2))
+            .create_session(
+                OpenSessionRequest::interactive_local(env.cwd.clone()).with_policy(policy2),
+            )
             .await
             .unwrap();
         let consent_id2 = loop {
@@ -993,10 +990,12 @@ fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
             .unwrap();
         opened2.handle.close().await.unwrap();
 
-        let mut policy3 = SessionPolicy::desktop_local();
+        let mut policy3 = SessionPolicy::interactive_local();
         policy3.mcp = McpPolicy::Local;
         let mut opened3 = engine
-            .create_session(OpenSessionRequest::desktop(env.cwd.clone()).with_policy(policy3))
+            .create_session(
+                OpenSessionRequest::interactive_local(env.cwd.clone()).with_policy(policy3),
+            )
             .await
             .unwrap();
         // 已信任的同版本项目 MCP 不应再次弹出 McpConsentRequested。
@@ -1044,11 +1043,11 @@ fn local_shell_confirm_policy_auto_approves_edits_and_safe_shell_in_agent_mode()
     });
 
     block_on_non_tokio(async {
-        let mut policy = SessionPolicy::desktop_local();
+        let mut policy = SessionPolicy::interactive_local();
         policy.mcp = McpPolicy::Disabled;
         policy.approval = ApprovalPolicy::LOCAL_SHELL_CONFIRM;
         let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
-        let req = OpenSessionRequest::desktop(env.cwd.clone())
+        let req = OpenSessionRequest::interactive_local(env.cwd.clone())
             .with_policy(policy)
             .with_initial_settings(SessionSettings {
                 mode: AssistMode::Off,
@@ -1083,7 +1082,7 @@ fn local_shell_confirm_policy_auto_approves_edits_and_safe_shell_in_agent_mode()
 }
 
 #[test]
-fn desktop_local_mcp_uses_local_executor_for_stateless_remote_and_preserves_errors() {
+fn interactive_local_mcp_uses_local_executor_for_stateless_remote_and_preserves_errors() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
 
@@ -1215,11 +1214,11 @@ fn desktop_local_mcp_uses_local_executor_for_stateless_remote_and_preserves_erro
     });
 
     block_on_non_tokio(async {
-        let mut policy = SessionPolicy::desktop_local();
+        let mut policy = SessionPolicy::interactive_local();
         policy.mcp = McpPolicy::Local;
         policy.explicit_yes = true;
         let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
-        let req = OpenSessionRequest::desktop(env.cwd.clone())
+        let req = OpenSessionRequest::interactive_local(env.cwd.clone())
             .with_policy(policy)
             .with_initial_settings(SessionSettings {
                 mode: AssistMode::Yolo,

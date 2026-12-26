@@ -118,16 +118,10 @@ impl McpRegistry {
         parse_tool_call_response(&value)
     }
 
-    pub fn from_env() -> (Self, Vec<String>) {
-        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let data_dir = crate::paths::data_dir();
-        let (registry, _pending, warnings) = Self::for_workspace(&workspace, &data_dir, false);
-        (registry, warnings)
-    }
-
     /// 按显式工作区与数据目录加载本地 MCP 配置，不依赖进程当前目录。
     /// 全局及显式环境变量配置默认信任；项目仓库内发现的 MCP 配置未经确认不会自动拉起进程，
     /// 而是通过第二个返回值交由宿主请求用户授权。
+    #[cfg(test)]
     pub fn for_workspace(
         workspace: &Path,
         data_dir: &Path,
@@ -492,6 +486,7 @@ impl McpRegistry {
     }
 
     /// Run tool discovery synchronously. Intended to be called from a background thread.
+    #[cfg(test)]
     pub fn run_discovery(self) -> (Self, Vec<McpDiscoveryWarning>) {
         self.discover_with_cancel(&crate::session::TurnCancel::default())
     }
@@ -596,6 +591,7 @@ impl McpRegistry {
         Ok((tool, normalize_arguments_for_tool(tool, arguments)))
     }
 
+    #[cfg(test)]
     pub fn execute_tool(&self, action_name: &str, arguments: &Value) -> Result<McpCallResult> {
         self.execute_tool_with_cancel(action_name, arguments, None)
     }

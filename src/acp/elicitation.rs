@@ -9,7 +9,7 @@ use agent_client_protocol::{
 };
 
 use super::capabilities::Client;
-use goldbot_core::types::{Question, QuestionReply};
+use goldbot_core::{Question, QuestionReply};
 
 pub(super) async fn ask(
     client: &Client,

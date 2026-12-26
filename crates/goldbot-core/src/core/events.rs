@@ -71,7 +71,7 @@ impl ApprovalKind {
         }
     }
 
-    /// 用于桌面端“本会话允许/拒绝…”按钮的中文动作说明。
+    /// 用于交互界面“本会话允许/拒绝…”按钮的中文动作说明。
     pub fn session_scope_label(&self) -> &'static str {
         match self {
             Self::WriteFile(_) => "写入此文件",

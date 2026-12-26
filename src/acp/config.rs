@@ -10,10 +10,7 @@ use agent_client_protocol::{
     },
 };
 
-use goldbot_core::{
-    session::settings::{available_models, configured, model_id},
-    types::{AssistMode, SessionSettings},
-};
+use goldbot_core::{AssistMode, ModelCatalog, SessionSettings};
 
 use super::invalid;
 
@@ -45,18 +42,17 @@ impl SessionSettingsExt for SessionSettings {
             .map(|m| Choice::new(m.id.0.to_string(), m.name).description(m.description))
             .collect::<Vec<_>>();
         let current = self.model_id();
-        let mut models = available_models()
+        let mut models = ModelCatalog::current()
+            .models
             .into_iter()
-            .map(|m| {
-                let name = format!("{} / {}", m.backend_label(), m.model_name());
-                Choice::new(model_id(&m), name)
-            })
+            .filter(|m| m.configured)
+            .map(|m| Choice::new(m.id, format!("{} / {}", m.provider, m.model)))
             .collect::<Vec<_>>();
         if !models
             .iter()
             .any(|choice| choice.value.0.as_ref() == current)
         {
-            let reason = if configured(&self.backend) {
+            let reason = if self.is_configured() {
                 "本机已移除"
             } else {
                 "未配置密钥"

@@ -32,9 +32,10 @@ impl Handshake {
         self.capabilities
             .set(Arc::new(req.client_capabilities))
             .map_err(|_| Error::new(-32600, "此连接已初始化"))?;
-        let images = goldbot_core::session::settings::available_models()
+        let images = goldbot_core::ModelCatalog::current()
+            .models
             .iter()
-            .any(|backend| backend.supports_images());
+            .any(|model| model.configured && model.supports_images);
         let capabilities = AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(

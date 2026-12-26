@@ -104,7 +104,7 @@ Goldesk 另在本机记住用户手动选择的自动批准。重开同一会话
 
 ## 桌面端续聊
 
-在原工作区运行 `goldbot gui --session ID`，或从桌面侧栏选中会话。左侧列表由 `CoreEngine::list_conversations` 提供。选中会话后，桌面端使用 `OpenSessionRequest::desktop` 打开工作区，从 `SessionHandle::history()` 获取历史，并持续消费本会话的 `CoreEvent`。切换会话保留后台的事件接收任务和草稿。
+在原工作区运行 `goldbot gui --session ID`，或从桌面侧栏选中会话。左侧列表由 `CoreEngine::list_conversations` 提供。选中会话后，桌面端使用 `OpenSessionRequest::interactive_local` 打开工作区，从 `SessionHandle::history()` 获取历史，并持续消费本会话的 `CoreEvent`。切换会话保留后台的事件接收任务和草稿。
 
 当终端或编辑器已经提交了新版本，请在会话菜单选择「重新加载」。窗口会保留未发送的文字和附件，重新建立句柄和授权。旧的撤销栈不会转移。用菜单中的「复制续聊命令」可将已提交会话交回终端。
 

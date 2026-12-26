@@ -318,8 +318,8 @@ impl Goldesk {
                         })
                         .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?,
                 };
-                let mut req =
-                    OpenSessionRequest::desktop(&cwd).with_additional_directories(sources.clone());
+                let mut req = OpenSessionRequest::interactive_local(&cwd)
+                    .with_additional_directories(sources.clone());
                 req.policy.mcp = mcp;
                 if let Some(id) = id.clone() {
                     let base = engine.data_dir().to_owned();

@@ -74,6 +74,10 @@ impl SessionSettings {
         model_id(&self.backend)
     }
 
+    pub fn is_configured(&self) -> bool {
+        configured(&self.backend)
+    }
+
     pub fn check_ready(&self) -> Result<()> {
         if !configured(&self.backend) {
             return Err(SessionError::NotReady(format!(

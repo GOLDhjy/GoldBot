@@ -3,6 +3,7 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InteractionMode {
+    #[cfg(test)]
     Interactive,
     Headless,
     Hosted,
@@ -83,8 +84,8 @@ impl ExecutionPolicy {
         approval: ApprovalPolicy::HOSTED_STRICT,
     };
 
-    /// 本机桌面客户端（如 GPUI）默认策略：异步统一审批 + 限制文件越界 + 保留 Git 根目录发现与子代理模型覆写。
-    pub const DESKTOP: Self = Self {
+    /// 本机严格交互策略：异步统一审批 + 限制文件越界 + 保留 Git 根目录发现与子代理模型覆写。
+    pub const INTERACTIVE_LOCAL: Self = Self {
         project_scope: ProjectScope::GitRoot,
         restrict_files: true,
         allow_model_mode_change: false,
@@ -112,6 +113,7 @@ pub struct HostProfile {
 }
 
 impl HostProfile {
+    #[cfg(test)]
     pub const fn local(image_enabled: &'static str, image_disabled: &'static str) -> Self {
         Self {
             interaction: InteractionMode::Interactive,
@@ -121,6 +123,7 @@ impl HostProfile {
         }
     }
 
+    #[cfg(test)]
     pub const fn headless(hint: &'static str) -> Self {
         Self {
             interaction: InteractionMode::Headless,
@@ -128,6 +131,7 @@ impl HostProfile {
         }
     }
 
+    #[cfg(test)]
     pub const fn hosted(image_enabled: &'static str, image_disabled: &'static str) -> Self {
         Self::with_hosted_policy(ExecutionPolicy::HOSTED, image_enabled, image_disabled)
     }

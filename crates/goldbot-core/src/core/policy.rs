@@ -56,8 +56,8 @@ pub struct SessionPolicy {
 }
 
 impl SessionPolicy {
-    /// GPUI 等本机自研桌面客户端的推荐默认策略。
-    pub fn desktop_local() -> Self {
+    /// 本机交互式严格策略：Git 根目录发现、限制文件越界、逐项审批与本地 MCP。
+    pub fn interactive_local() -> Self {
         Self {
             project_scope: ProjectScope::GitRoot,
             restrict_files: true,
@@ -179,7 +179,7 @@ impl SessionPolicy {
 
 impl Default for SessionPolicy {
     fn default() -> Self {
-        Self::desktop_local()
+        Self::interactive_local()
     }
 }
 
@@ -236,14 +236,15 @@ pub struct OpenSessionRequest {
 }
 
 impl OpenSessionRequest {
-    pub fn desktop(cwd: impl Into<PathBuf>) -> Self {
+    /// 本机严格交互会话预设（使用 `SessionPolicy::interactive_local()`）。
+    pub fn interactive_local(cwd: impl Into<PathBuf>) -> Self {
         Self {
             cwd: cwd.into(),
             initial_settings: None,
             settings_override: None,
             additional_directories: Vec::new(),
             system_prompt_append: None,
-            policy: SessionPolicy::desktop_local(),
+            policy: SessionPolicy::interactive_local(),
             bridges: HostBridges::default(),
         }
     }

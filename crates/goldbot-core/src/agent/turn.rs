@@ -124,10 +124,6 @@ impl AgentState {
         (code, result)
     }
 
-    pub fn submit_text(&mut self, out: &mut dyn EventSink, text: String) -> Result<()> {
-        self.submit_turn(out, TurnInput::new(vec![HistoryEvent::user(text)])?)
-    }
-
     /// 先取得本轮租约，再替换临时状态。补答属于原任务，保留此前的文件版本和待验证改动。
     fn begin_turn(&mut self, out: &mut dyn EventSink, events: Vec<HistoryEvent>) -> Result<()> {
         self.turn_cancel = self.session.begin(events)?;

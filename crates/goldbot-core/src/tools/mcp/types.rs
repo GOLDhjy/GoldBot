@@ -111,6 +111,7 @@ pub struct McpDiscoveryWarning {
 }
 
 impl McpDiscoveryWarning {
+    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         &self.message
     }
