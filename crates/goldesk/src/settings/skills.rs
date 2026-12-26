@@ -1,5 +1,5 @@
 //! 主导航的技能库。只允许编辑项目目录中的技能，其他来源按会话快照展示。
-use goldbot_core::ManagedSkill;
+use goldbot_core::{ManagedSkill, RECOMMENDED_SKILL_TEMPLATES};
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState, Textarea},
     prelude::FluentBuilder,
@@ -34,30 +34,6 @@ enum Source {
     Session { command: bool },
     Template(&'static str),
 }
-
-// 内置模板只填充编辑器。用户保存前不下载、不写文件、不改变会话可用的技能。
-const TEMPLATES: &[(&str, &str, &str)] = &[
-    (
-        "review-changes",
-        "按风险审查当前变更，指出文件、行号和复现步骤",
-        "阅读工作区差异，优先寻找行为回归、数据丢失和遗漏的边界条件。按严重程度列出文件位置、触发条件和最小修复建议。只做审查，不修改文件。",
-    ),
-    (
-        "test-plan",
-        "根据代码变更梳理回归范围和验收用例",
-        "先阅读变更及相关测试。列出受影响的用户流程、失败路径和边界值，为每项提供最短复现步骤和预期结果。区分已验证结果和待验证的建议。",
-    ),
-    (
-        "project-guide",
-        "为新成员整理项目结构与本地运行指南",
-        "检查项目文档、依赖清单与入口。说明主要模块的调用关系，给出有出处的构建和测试方式，并标出需要本机配置的环节。不要复述凭据内容。",
-    ),
-    (
-        "release-notes",
-        "将近期提交整理成面向用户的版本说明",
-        "阅读指定版本范围内的提交，按新增、修复和兼容性变化整理。描述用户能感知的变化，标明迁移步骤，省略内部重构。没有明确范围时先询问。",
-    ),
-];
 
 impl Library {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Goldesk>) -> Self {
@@ -375,12 +351,15 @@ impl Goldesk {
                 },
             });
         }
-        for &(name, description, body) in TEMPLATES {
-            if !skills.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
+        for template in RECOMMENDED_SKILL_TEMPLATES {
+            if !skills
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(template.name))
+            {
                 skills.push(Skill {
-                    name: name.into(),
-                    description: description.into(),
-                    source: Source::Template(body),
+                    name: template.name.into(),
+                    description: template.description.into(),
+                    source: Source::Template(template.body),
                 });
             }
         }

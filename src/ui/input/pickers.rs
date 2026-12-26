@@ -527,11 +527,7 @@ fn update_model_choices(
     app.model_picker.labels = models
         .iter()
         .map(|m| {
-            let label = match (backend, m.as_str()) {
-                ("DeepSeek", "deepseek-flash") => "DeepSeek-V4.1-Flash",
-                ("DeepSeek", "deepseek-v4-pro") => "DeepSeek-V4-Pro",
-                _ => m.as_str(),
-            };
+            let label = goldbot_core::model_display_name(backend, m);
             if *m == current_model {
                 format!("{label}  ✓")
             } else {

@@ -82,10 +82,10 @@ impl Goldesk {
         status.ok.len()
             + status.failed.len()
             + status.disabled.len()
-            + session::external(s, &status).count()
+            + status.external_codex_servers(&s.codex_servers).count()
             + s.servers
                 .iter()
-                .filter(|v| !session::linked(&status, &v.name))
+                .filter(|v| !status.is_project_server_linked(&v.name))
                 .count()
     }
 

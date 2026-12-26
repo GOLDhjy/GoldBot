@@ -1,18 +1,19 @@
-//! 本地间隔调度。每次使用新的只读会话，不继承打开会话的授权、MCP 或草稿。
-mod store;
+//! 本地间隔调度桌面胶水。数据模型、持久化锁与无人值守只读执行均由 `goldbot-core::automation` 提供。
 mod view;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use goldbot_core::{CoreEngine, CoreEvent, OpenSessionRequest, SessionHandle, TurnStatus};
+use goldbot_core::{
+    SessionHandle,
+    automation::{AutomationStore, Book, Report, Rule, run_automation_rule},
+};
 use gpui_kit::{
     component::input::{InputState, TextareaState},
     *,
 };
 
 use crate::Goldesk;
-use store::{Book, Report, Rule, Store};
 
 pub struct Automations {
     pub visible: bool,
@@ -22,7 +23,7 @@ pub struct Automations {
     prompt: Entity<TextareaState>,
     minutes: i64,
     book: Book,
-    store: Option<Arc<Store>>,
+    store: Option<Arc<AutomationStore>>,
     busy: bool,
     pending: Option<(u64, Report)>,
     handle: Option<SessionHandle>,
@@ -59,62 +60,6 @@ impl Automations {
             }),
         }
     }
-}
-
-fn request(cwd: PathBuf) -> OpenSessionRequest {
-    OpenSessionRequest::unattended_readonly(cwd)
-}
-
-async fn execute(
-    engine: CoreEngine,
-    rule: Rule,
-    started: impl FnOnce(&SessionHandle) -> bool,
-) -> Report {
-    let failure = |status: &str| Report {
-        time: Utc::now().timestamp(),
-        status: status.into(),
-        session: None,
-    };
-    let Ok(mut opened) = engine.create_session(request(rule.cwd)).await else {
-        return failure("项目无法打开");
-    };
-    let h = opened.handle;
-    if h.submit_text(rule.prompt).await.is_err() {
-        let _ = h.close().await;
-        return failure("提交失败，请检查默认模型和项目配置");
-    }
-    if !started(&h) {
-        h.cancel_turn();
-    }
-    let mut report = failure("中断");
-    while let Some(event) = opened.events.recv().await {
-        match event {
-            CoreEvent::TurnFinished { status } => {
-                report.status = match status {
-                    TurnStatus::Completed => "已完成",
-                    TurnStatus::WaitingForAnswer => "等待补充",
-                    TurnStatus::Cancelled => "已取消",
-                    TurnStatus::LimitReached => "达到上限",
-                    TurnStatus::Failed => "执行失败",
-                    TurnStatus::ContextCleared => "上下文已清空",
-                }
-                .into();
-                if h.history().await.is_ok_and(|history| !history.is_empty()) {
-                    let _ = h.set_title(format!("自动化 · {}", rule.name)).await;
-                    report.session = Some(h.id().to_owned());
-                }
-                break;
-            }
-            // 非交互策略不应产生授权请求。遇到意外请求时取消，不自行代答。
-            CoreEvent::ApprovalRequested(_)
-            | CoreEvent::QuestionRequested(_)
-            | CoreEvent::McpConsentRequested(_) => h.cancel_turn(),
-            _ => {}
-        }
-    }
-    let _ = h.close().await;
-    report.time = Utc::now().timestamp();
-    report
 }
 
 impl Goldesk {
@@ -154,7 +99,8 @@ impl Goldesk {
         }
         a.busy = true;
         let dir = self.engine.data_dir().to_owned();
-        let task = cx.background_spawn(async move { Store::load(dir, Utc::now().timestamp()) });
+        let task =
+            cx.background_spawn(async move { AutomationStore::load(dir, Utc::now().timestamp()) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |desk, cx| {
@@ -232,7 +178,7 @@ impl Goldesk {
         self.automations.running = Some(id);
         self.automations.stop = false;
         cx.spawn(async move |this, cx| {
-            let outcome = execute(engine, rule, |handle| {
+            let outcome = run_automation_rule(&engine, &rule, |handle| {
                 this.update(cx, |desk, cx| {
                     desk.automations.handle = Some(handle.clone());
                     cx.notify();
@@ -268,9 +214,12 @@ impl Goldesk {
 
 #[cfg(test)]
 mod tests {
-    use super::{execute, request, store::Book};
     use crate::ui_tests::TestModel;
-    use goldbot_core::{CoreConfig, CoreEngine, McpPolicy, TurnStatus, types::AssistMode};
+    use goldbot_core::{
+        CoreConfig, CoreEngine, McpPolicy, OpenSessionRequest, TurnStatus,
+        automation::{Book, run_automation_rule},
+        types::AssistMode,
+    };
     use serde_json::json;
 
     #[test]
@@ -296,7 +245,7 @@ mod tests {
             .block_on(async {
                 let report = tokio::time::timeout(
                     std::time::Duration::from_secs(10),
-                    execute(engine.clone(), rule, |h| {
+                    run_automation_rule(&engine, &rule, |h| {
                         assert_eq!(h.snapshot().settings.mode, AssistMode::Plan);
                         true
                     }),
@@ -324,9 +273,10 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+
     #[test]
     fn unattended_work_is_plan_only_and_no_mcp() {
-        let req = request(std::env::temp_dir());
+        let req = OpenSessionRequest::unattended_readonly(std::env::temp_dir());
         assert_eq!(req.initial_settings.unwrap().mode, AssistMode::Plan);
         assert!(matches!(req.policy.mcp, McpPolicy::Disabled));
         assert!(req.policy.restrict_files && req.policy.non_interactive);

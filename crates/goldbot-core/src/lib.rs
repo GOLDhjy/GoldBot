@@ -9,7 +9,7 @@ pub mod session;
 pub mod tools;
 pub mod types;
 
-pub use crate::agent::provider::{ImageError, ImageInput, ImageLimits};
+pub use crate::agent::provider::{ImageError, ImageInput, ImageLimits, model_display_name};
 pub use crate::core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, AttachmentInput,
     CodexServerInfo, ContextUsage, CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff,
@@ -17,10 +17,11 @@ pub use crate::core::{
     MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, ManagedSkill, McpConsentId,
     McpConsentRequest, McpPolicy, McpStatusSummary, ModelCatalog, ModelEntry, NoticeKind,
     NoticeLevel, OpenSessionRequest, OpenedSession, PageRequest, PreparedSession,
-    ProjectConfiguration, ProviderSettings, QuestionId, QuestionRequest, RuntimeHandle,
-    ServerSetting, ServerTransport, SessionFileHostFactory, SessionFilter, SessionHandle,
-    SessionPage, SessionPolicy, SessionSnapshot, SessionTerminalFactory, SettingsOverride,
-    TerminalFactory, ToolCallRecord, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory,
+    ProjectConfiguration, ProviderSettings, QuestionId, QuestionRequest,
+    RECOMMENDED_SKILL_TEMPLATES, RuntimeHandle, ServerSetting, ServerTransport,
+    SessionFileHostFactory, SessionFilter, SessionHandle, SessionPage, SessionPolicy,
+    SessionSnapshot, SessionTerminalFactory, SettingsOverride, SkillTemplate, TerminalFactory,
+    ToolCallRecord, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory, automation,
     load_and_validate_attachments, load_attachment, validate_attachments,
 };
 pub use crate::session::{

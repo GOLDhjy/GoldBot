@@ -398,7 +398,7 @@ impl Goldesk {
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .child(backend.model_name().to_owned()),
+                                .child(backend.display_name().to_owned()),
                         )
                         .child(icon("chevron-down", 12.)),
                     p,

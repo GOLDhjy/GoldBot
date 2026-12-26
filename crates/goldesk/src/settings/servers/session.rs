@@ -14,30 +14,6 @@ struct SessionServer<'a> {
     tokens: Option<usize>,
 }
 
-pub(super) fn linked(status: &McpStatusSummary, name: &str) -> bool {
-    status.project.contains(name) && reported(status, name)
-}
-
-fn reported(status: &McpStatusSummary, name: &str) -> bool {
-    status.ok.iter().any(|(n, _)| n == name)
-        || status.failed.iter().any(|n| n == name)
-        || status.disabled.contains(name)
-}
-
-// 远程或停用的 Codex 配置不会被导入，同名的会话服务来自其他配置。
-pub(super) fn external<'a>(
-    s: &'a Settings,
-    status: &'a McpStatusSummary,
-) -> impl Iterator<Item = &'a goldbot_core::CodexServerInfo> {
-    s.codex_servers.iter().filter(|v| {
-        v.remote
-            || !v.enabled
-            || !reported(status, &v.name)
-            || status.project.contains(&v.name)
-            || status.builtin.contains(&v.name)
-    })
-}
-
 fn session_servers<'a>(
     status: &'a McpStatusSummary,
     only_failed: bool,
@@ -164,7 +140,7 @@ impl Goldesk {
         let mut any = false;
         for (i, server) in s.servers.iter().enumerate() {
             if filter
-                || linked(status, &server.name)
+                || status.is_project_server_linked(&server.name)
                 || !server.name.to_lowercase().contains(&query)
             {
                 continue;
@@ -229,7 +205,9 @@ impl Goldesk {
             }
         }
         if !filter {
-            let extra = external(s, status).filter(|v| v.name.to_lowercase().contains(&query));
+            let extra = status
+                .external_codex_servers(&s.codex_servers)
+                .filter(|v| v.name.to_lowercase().contains(&query));
             for (i, v) in extra.enumerate() {
                 if i == 0 {
                     rows = rows.child(

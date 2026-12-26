@@ -1,11 +1,11 @@
 use chrono::{DateTime, Local, Utc};
+use goldbot_core::automation::Rule;
 use gpui_kit::{
     component::input::{Input, Textarea},
     prelude::FluentBuilder,
     *,
 };
 
-use super::store::Rule;
 use crate::{Goldesk, style::*};
 
 fn local_time(timestamp: i64) -> String {

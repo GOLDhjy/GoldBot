@@ -170,6 +170,40 @@ impl From<McpStartupStatus> for McpStatusSummary {
     }
 }
 
+impl McpStatusSummary {
+    /// 判断指定名称的服务是否已在当前会话中登记（在线、失败或停用）。
+    pub fn contains_server(&self, name: &str) -> bool {
+        self.ok.iter().any(|(n, _)| n == name)
+            || self.failed.iter().any(|n| n == name)
+            || self.disabled.contains(name)
+    }
+
+    /// 判断项目配置文件中的同名服务是否已在当前会话中作为项目来源加载。
+    pub fn is_project_server_linked(&self, name: &str) -> bool {
+        self.project.contains(name) && self.contains_server(name)
+    }
+
+    /// 判断 Codex 全局配置中的服务是否属于“未接入当前会话”的外部只读条目。
+    /// 远程或停用的 Codex 服务不会被核心导入，与项目或内置服务同名的会话条目来自其他来源。
+    pub fn is_external_codex_server(&self, server: &crate::tools::mcp::CodexServerInfo) -> bool {
+        server.remote
+            || !server.enabled
+            || !self.contains_server(&server.name)
+            || self.project.contains(&server.name)
+            || self.builtin.contains(&server.name)
+    }
+
+    /// 过滤出未接入当前会话的外部 Codex 配置条目。
+    pub fn external_codex_servers<'a>(
+        &'a self,
+        codex_servers: &'a [crate::tools::mcp::CodexServerInfo],
+    ) -> impl Iterator<Item = &'a crate::tools::mcp::CodexServerInfo> {
+        codex_servers
+            .iter()
+            .filter(|server| self.is_external_codex_server(server))
+    }
+}
+
 /// 供界面零锁读取的会话运行态快照。
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {

@@ -284,7 +284,7 @@ impl Goldesk {
                 for (i, item) in self.picker.models.iter().enumerate() {
                     items = items.child(
                         option(i)
-                            .child(label(item.model.clone()))
+                            .child(label(item.display_name().to_owned()))
                             .child(
                                 div()
                                     .text_color(p.muted)

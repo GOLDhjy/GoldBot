@@ -302,6 +302,15 @@ pub const BACKEND_PRESETS: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// 面向界面的模型展示名称映射（TUI 与 GUI 共用同一真相来源；协议请求仍使用原始 `model_name()`）。
+pub fn model_display_name<'a>(backend_label: &str, model_name: &'a str) -> &'a str {
+    match (backend_label, model_name) {
+        ("DeepSeek", "deepseek-flash") => "DeepSeek-V4.1-Flash",
+        ("DeepSeek", "deepseek-v4-pro") => "DeepSeek-V4-Pro",
+        _ => model_name,
+    }
+}
+
 // GLM-5.4 官方上下文窗口为 1M（实测 coding 端点可接受 ~990K prompt tokens，无需 [1m] 后缀）。
 const DEFAULT_GLM_CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 const DEFAULT_KIMI_CONTEXT_WINDOW_TOKENS: u32 = 256_000;
@@ -617,6 +626,10 @@ impl LlmBackend {
 
     pub fn model_name(&self) -> &str {
         &self.model
+    }
+
+    pub fn display_name(&self) -> &str {
+        model_display_name(self.backend_label(), self.model_name())
     }
 
     pub(crate) fn context_window_tokens(&self) -> u32 {

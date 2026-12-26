@@ -29,6 +29,37 @@ pub struct ManagedSkill {
     pub source: String,
 }
 
+/// 核心内置的推荐技能模板（仅用于填充前端编辑器，保存前不写盘）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillTemplate {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub body: &'static str,
+}
+
+pub const RECOMMENDED_SKILL_TEMPLATES: &[SkillTemplate] = &[
+    SkillTemplate {
+        name: "review-changes",
+        description: "按风险审查当前变更，指出文件、行号和复现步骤",
+        body: "阅读工作区差异，优先寻找行为回归、数据丢失和遗漏的边界条件。按严重程度列出文件位置、触发条件和最小修复建议。只做审查，不修改文件。",
+    },
+    SkillTemplate {
+        name: "test-plan",
+        description: "根据代码变更梳理回归范围和验收用例",
+        body: "先阅读变更及相关测试。列出受影响的用户流程、失败路径和边界值，为每项提供最短复现步骤和预期结果。区分已验证结果和待验证的建议。",
+    },
+    SkillTemplate {
+        name: "project-guide",
+        description: "为新成员整理项目结构与本地运行指南",
+        body: "检查项目文档、依赖清单与入口。说明主要模块的调用关系，给出有出处的构建和测试方式，并标出需要本机配置的环节。不要复述凭据内容。",
+    },
+    SkillTemplate {
+        name: "release-notes",
+        description: "将近期提交整理成面向用户的版本说明",
+        body: "阅读指定版本范围内的提交，按新增、修复和兼容性变化整理。描述用户能感知的变化，标明迁移步骤，省略内部重构。没有明确范围时先询问。",
+    },
+];
+
 #[derive(Clone)]
 pub struct ServerSetting {
     pub name: String,
@@ -149,6 +180,11 @@ impl ServerFile {
 }
 
 impl ProjectConfiguration {
+    /// 返回内置推荐技能模板清单（不写盘，不修改项目配置）。
+    pub fn recommended_skill_templates() -> &'static [SkillTemplate] {
+        RECOMMENDED_SKILL_TEMPLATES
+    }
+
     /// 只读的外部配置清单，与项目配置、当前会话状态及本机启动偏好分别展示。
     pub fn codex_servers(&self) -> Vec<mcp::CodexServerInfo> {
         if !self.inherit_user_mcp {

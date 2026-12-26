@@ -2,6 +2,7 @@
 //! `CoreEngine` 内部持有独立的 Tokio 运行时句柄，外部前端无需处于 Tokio 上下文中即可安全调用。
 
 mod attachments;
+pub mod automation;
 mod configuration;
 pub use attachments::{
     AttachmentInput, LoadedAttachment, MAX_ATTACHMENTS, MAX_IMAGE_ATTACHMENT_BYTES,
@@ -14,7 +15,10 @@ mod handle;
 mod history;
 mod policy;
 mod project;
-pub use project::{ManagedSkill, ProjectConfiguration, ServerSetting, ServerTransport};
+pub use project::{
+    ManagedSkill, ProjectConfiguration, RECOMMENDED_SKILL_TEMPLATES, ServerSetting,
+    ServerTransport, SkillTemplate,
+};
 #[cfg(test)]
 mod tests;
 
@@ -126,6 +130,13 @@ pub struct ModelEntry {
     pub thought_levels: &'static [&'static str],
     pub supports_images: bool,
     pub configured: bool,
+}
+
+impl ModelEntry {
+    /// 面向界面展示的模型名称（由核心统一映射）。
+    pub fn display_name(&self) -> &str {
+        crate::agent::provider::model_display_name(self.provider, &self.model)
+    }
 }
 
 #[derive(Debug, Clone)]

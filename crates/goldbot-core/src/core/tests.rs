@@ -360,3 +360,110 @@ async fn mcp_discovery_failure_emits_structured_notice_kind() {
     opened.handle.close().await.unwrap();
     engine.shutdown().await;
 }
+
+#[test]
+fn recommended_skill_templates_and_model_display_names_are_consistent() {
+    let templates = ProjectConfiguration::recommended_skill_templates();
+    assert_eq!(templates.len(), 4);
+    assert_eq!(templates, RECOMMENDED_SKILL_TEMPLATES);
+    for template in templates {
+        assert!(!template.name.is_empty());
+        assert!(!template.description.is_empty());
+        assert!(!template.body.is_empty());
+    }
+    assert!(templates.iter().any(|t| t.name == "review-changes"));
+
+    assert_eq!(
+        crate::model_display_name("DeepSeek", "deepseek-flash"),
+        "DeepSeek-V4.1-Flash"
+    );
+    assert_eq!(
+        crate::model_display_name("DeepSeek", "deepseek-v4-pro"),
+        "DeepSeek-V4-Pro"
+    );
+    assert_eq!(crate::model_display_name("GLM", "glm-5.4"), "glm-5.4");
+    let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+    assert_eq!(backend.display_name(), "DeepSeek-V4.1-Flash");
+    let catalog = ModelCatalog::current();
+    let flash = catalog
+        .models
+        .iter()
+        .find(|m| m.id == "deepseek/deepseek-flash")
+        .unwrap();
+    assert_eq!(flash.display_name(), "DeepSeek-V4.1-Flash");
+}
+
+#[test]
+fn external_codex_server_filter_distinguishes_imported_project_builtin_and_skipped() {
+    let status = McpStatusSummary {
+        ok: vec![
+            ("imported".into(), 2),
+            ("proj".into(), 1),
+            ("builtin_minimax".into(), 3),
+        ],
+        failed: vec!["failed_local".into()],
+        disabled: std::sync::Arc::new(BTreeSet::from(["disabled_local".into()])),
+        project: std::sync::Arc::new(BTreeSet::from(["proj".into()])),
+        builtin: std::sync::Arc::new(BTreeSet::from(["builtin_minimax".into()])),
+        ..Default::default()
+    };
+    assert!(status.is_project_server_linked("proj"));
+    assert!(!status.is_project_server_linked("imported"));
+
+    let codex = vec![
+        CodexServerInfo {
+            name: "imported".into(),
+            remote: false,
+            enabled: true,
+        },
+        CodexServerInfo {
+            name: "failed_local".into(),
+            remote: false,
+            enabled: true,
+        },
+        CodexServerInfo {
+            name: "disabled_local".into(),
+            remote: false,
+            enabled: true,
+        },
+        CodexServerInfo {
+            name: "remote_srv".into(),
+            remote: true,
+            enabled: true,
+        },
+        CodexServerInfo {
+            name: "off_srv".into(),
+            remote: false,
+            enabled: false,
+        },
+        CodexServerInfo {
+            name: "unloaded".into(),
+            remote: false,
+            enabled: true,
+        },
+        CodexServerInfo {
+            name: "proj".into(),
+            remote: false,
+            enabled: true,
+        },
+        CodexServerInfo {
+            name: "builtin_minimax".into(),
+            remote: false,
+            enabled: true,
+        },
+    ];
+    let external: Vec<&str> = status
+        .external_codex_servers(&codex)
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(
+        external,
+        [
+            "remote_srv",
+            "off_srv",
+            "unloaded",
+            "proj",
+            "builtin_minimax"
+        ]
+    );
+}

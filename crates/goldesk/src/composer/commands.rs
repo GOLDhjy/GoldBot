@@ -54,7 +54,7 @@ pub fn command_rows(mut snapshot: SessionSnapshot, token: &str) -> Vec<(String, 
             let detail = match action {
                 Builtin::NewSession => "在当前项目中新建空白对话",
                 Builtin::Session => "浏览并恢复历史会话",
-                Builtin::Model => backend.model_name(),
+                Builtin::Model => backend.display_name(),
                 Builtin::Thinking => backend
                     .thought_level()
                     .map(super::picker::effort_label)
@@ -153,7 +153,7 @@ impl Goldesk {
                 let snapshot = chat.handle.snapshot();
                 chat.history.notice = Some(format!(
                     "{} · {} · {}\n{}",
-                    snapshot.settings.backend.model_name(),
+                    snapshot.settings.backend.display_name(),
                     mode_info(snapshot.settings.mode).1,
                     if snapshot.use_memory {
                         "已注入项目记忆"
