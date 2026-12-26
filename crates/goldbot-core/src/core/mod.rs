@@ -1,7 +1,13 @@
 //! 面向 GPUI / 桌面端 / 独立宿主的顶层引擎入口。
 //! `CoreEngine` 内部持有独立的 Tokio 运行时句柄，外部前端无需处于 Tokio 上下文中即可安全调用。
 
+mod attachments;
 mod configuration;
+pub use attachments::{
+    AttachmentInput, LoadedAttachment, MAX_ATTACHMENTS, MAX_IMAGE_ATTACHMENT_BYTES,
+    MAX_TEXT_ATTACHMENT_BYTES, load_and_validate_attachments, load_attachment,
+    validate_attachments,
+};
 pub use configuration::ProviderSettings;
 mod events;
 mod handle;

@@ -11,19 +11,26 @@ pub mod types;
 
 pub use crate::agent::provider::{ImageError, ImageInput, ImageLimits};
 pub use crate::core::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, CodexServerInfo,
-    ContextUsage, CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff, HistoryItem,
-    HostBridges, HttpClient, ManagedSkill, McpConsentId, McpConsentRequest, McpPolicy,
-    McpStatusSummary, ModelCatalog, ModelEntry, NoticeKind, NoticeLevel, OpenSessionRequest,
-    OpenedSession, PageRequest, PreparedSession, ProjectConfiguration, ProviderSettings,
-    QuestionId, QuestionRequest, RuntimeHandle, ServerSetting, ServerTransport,
-    SessionFileHostFactory, SessionFilter, SessionHandle, SessionPage, SessionPolicy,
-    SessionSnapshot, SessionTerminalFactory, SettingsOverride, TerminalFactory, ToolCallRecord,
-    ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, AttachmentInput,
+    CodexServerInfo, ContextUsage, CoreConfig, CoreEngine, CoreEvent, EventReceiver, FileDiff,
+    HistoryItem, HostBridges, HttpClient, LoadedAttachment, MAX_ATTACHMENTS,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, ManagedSkill, McpConsentId,
+    McpConsentRequest, McpPolicy, McpStatusSummary, ModelCatalog, ModelEntry, NoticeKind,
+    NoticeLevel, OpenSessionRequest, OpenedSession, PageRequest, PreparedSession,
+    ProjectConfiguration, ProviderSettings, QuestionId, QuestionRequest, RuntimeHandle,
+    ServerSetting, ServerTransport, SessionFileHostFactory, SessionFilter, SessionHandle,
+    SessionPage, SessionPolicy, SessionSnapshot, SessionTerminalFactory, SettingsOverride,
+    TerminalFactory, ToolCallRecord, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory,
+    load_and_validate_attachments, load_attachment, validate_attachments,
 };
 pub use crate::session::{
     ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionError, SessionInfo,
     TurnInput, TurnStatus, WorkerEvent, workspace,
 };
 pub use crate::tools::atomic_file::write_private_file;
+pub use crate::tools::workspace_index::{
+    WORKSPACE_FILE_LIMIT, WORKSPACE_MAX_MATCHES, WorkspaceSearchHandle, WorkspaceSearchOptions,
+    WorkspaceSearchReceiver, WorkspaceSearchResults, format_file_mention, list_workspace_files,
+    start_workspace_search, start_workspace_search_with_options,
+};
 pub use crate::tools::{command, git};

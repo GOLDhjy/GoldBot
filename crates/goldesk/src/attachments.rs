@@ -1,13 +1,10 @@
-use std::{
-    fs::File,
-    io::{Cursor, Read},
-    path::PathBuf,
-    sync::Arc,
-};
+//! 桌面端附件选择与预览适配；格式校验、位图转码与配额约束由 `goldbot-core` 统一提供。
+use std::{path::PathBuf, sync::Arc};
 
-use goldbot_core::{EmbeddedText, HistoryEvent, ImageError, ImageInput, ImageLimits};
+use goldbot_core::{
+    AttachmentInput, HistoryEvent, LoadedAttachment, load_and_validate_attachments,
+};
 use gpui_kit::*;
-use image::{DynamicImage, ImageDecoder, codecs::bmp::BmpDecoder};
 
 use crate::{Goldesk, style::*};
 
@@ -23,92 +20,39 @@ pub enum Source {
     Clipboard(Image),
 }
 
-const MAX_TEXT: usize = 256 * 1024;
-
-// Windows 截图常以 DIB 进入剪贴板，GPUI 已为它补上 BMP 文件头。
-// 解码前检查像素大小，单张图片的 4 MiB 限制由核心在转成 PNG 后检查。
-fn clipboard_bitmap(bytes: Vec<u8>) -> Result<ImageInput, ImageError> {
-    let invalid = |_| ImageError::Invalid("剪贴板位图解码失败，请重新截图");
-    let decoder = BmpDecoder::new(Cursor::new(bytes)).map_err(invalid)?;
-    let (width, height) = decoder.dimensions();
-    let (width, height) = (width as usize, height as usize);
-    ImageInput::rgba_len(width, height)?;
-    let pixels = DynamicImage::from_decoder(decoder)
-        .map_err(invalid)?
-        .into_rgba8();
-    ImageInput::from_rgba(width, height, &pixels)
+fn preview_format(mime_type: &str) -> Option<ImageFormat> {
+    match mime_type {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::Webp),
+        _ => None,
+    }
 }
 
-impl Attachment {
-    fn image(name: String, image: Image) -> Result<Self, ImageError> {
-        let (input, preview) = if image.format == ImageFormat::Bmp {
-            let input = clipboard_bitmap(image.bytes)?;
-            let preview = Image::from_bytes(ImageFormat::Png, input.decode_bytes()?);
-            (input, preview)
-        } else {
-            let input = ImageInput::from_bytes(image.format.mime_type(), &image.bytes)?;
-            (input, image)
-        };
-        Ok(Self {
-            name,
-            event: HistoryEvent::image(input),
-            preview: Some(Arc::new(preview)),
-        })
-    }
-
-    fn load(source: Source) -> Result<Self, String> {
-        let path = match source {
-            Source::Clipboard(image) => {
-                return Self::image("剪贴板图片".into(), image).map_err(|e| e.to_string());
+fn into_attachment(
+    loaded: LoadedAttachment,
+    original: Option<Image>,
+) -> Result<Attachment, String> {
+    let preview = match &loaded.event {
+        HistoryEvent::Image { image, .. } => {
+            if let Some(existing) = original
+                && existing.format != ImageFormat::Bmp
+            {
+                Some(Arc::new(existing))
+            } else {
+                let format = preview_format(image.mime_type())
+                    .ok_or_else(|| "不支持的图片预览格式".to_owned())?;
+                let bytes = image.decode_bytes().map_err(|e| e.to_string())?;
+                Some(Arc::new(Image::from_bytes(format, bytes)))
             }
-            Source::File(path) => path,
-        };
-        let name = path
-            .file_name()
-            .ok_or("无法确定文件名")?
-            .to_string_lossy()
-            .into_owned();
-        let format = match path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_lowercase()
-            .as_str()
-        {
-            "png" => Some(ImageFormat::Png),
-            "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
-            "webp" => Some(ImageFormat::Webp),
-            _ => None,
-        };
-        let max = if format.is_some() {
-            4 * 1024 * 1024
-        } else {
-            MAX_TEXT
-        };
-        if !path.is_file() {
-            return Err("请选择普通文件".into());
         }
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|_| format!("{name} 无法读取"))?;
-        if bytes.len() > max {
-            return Err(format!("{name} 超过大小限制（{} KiB）", max / 1024));
-        }
-        if let Some(format) = format {
-            return Self::image(name, Image::from_bytes(format, bytes)).map_err(|e| e.to_string());
-        }
-        let text = String::from_utf8(bytes)
-            .ok()
-            .filter(|s| !s.contains('\0'))
-            .ok_or("仅支持 UTF-8 文本、PNG、JPEG 和 WebP 文件")?;
-        let embedded = EmbeddedText::new(name.clone(), text, Some("text/plain".into()));
-        Ok(Self {
-            name,
-            event: HistoryEvent::embedded_resource(embedded),
-            preview: None,
-        })
-    }
+        _ => None,
+    };
+    Ok(Attachment {
+        name: loaded.name,
+        event: loaded.event,
+        preview,
+    })
 }
 
 fn extend_files(
@@ -116,28 +60,30 @@ fn extend_files(
     src: Vec<Source>,
     images: bool,
 ) -> Result<Vec<Attachment>, String> {
-    if files.len() + src.len() > 12 {
-        return Err("每条消息最多选择 12 个附件".into());
-    }
+    let existing: Vec<HistoryEvent> = files.iter().map(|f| f.event.clone()).collect();
+    let mut originals = Vec::with_capacity(src.len());
+    let mut inputs = Vec::with_capacity(src.len());
     for source in src {
-        files.push(Attachment::load(source)?);
-    }
-    let mut limits = ImageLimits::default();
-    let mut text_bytes = 0;
-    for f in &files {
-        match &f.event {
-            HistoryEvent::Image { image, .. } => {
-                if !images {
-                    return Err("当前模型不支持图片，请切换视觉模型".into());
-                }
-                limits.account(image).map_err(|e| e.to_string())?;
+        match source {
+            Source::File(path) => {
+                originals.push(None);
+                inputs.push(AttachmentInput::File(path));
             }
-            HistoryEvent::EmbeddedResource { resource, .. } => text_bytes += resource.text().len(),
-            _ => {}
+            Source::Clipboard(image) => {
+                let mime_type = image.format.mime_type().to_owned();
+                let bytes = image.bytes.clone();
+                originals.push(Some(image));
+                inputs.push(AttachmentInput::ImageBytes {
+                    name: "剪贴板图片".into(),
+                    mime_type,
+                    bytes,
+                });
+            }
         }
     }
-    if text_bytes > MAX_TEXT {
-        return Err("文本附件合计不能超过 256 KiB".into());
+    let loaded = load_and_validate_attachments(&existing, inputs, images)?;
+    for (item, original) in loaded.into_iter().zip(originals) {
+        files.push(into_attachment(item, original)?);
     }
     Ok(files)
 }
@@ -238,75 +184,40 @@ mod tests {
     use goldbot_core::HistoryEvent;
     use gpui_kit::{Image, ImageFormat};
 
-    use super::{Attachment, MAX_TEXT, Source, clipboard_bitmap};
+    use super::{Source, extend_files};
 
-    // GPUI 为 32 位 BI_RGB 截图补上文件头，像素按从下到上的 BGRX 顺序存放。
-    fn bitmap_header(width: u32, height: u32) -> Vec<u8> {
-        let mut bmp = vec![0; 54];
+    fn bitmap_2x1() -> Vec<u8> {
+        let mut bmp = vec![0; 54 + 2 * 4];
         bmp[..2].copy_from_slice(b"BM");
-        bmp[2..6].copy_from_slice(&(54 + width * height * 4).to_le_bytes());
+        bmp[2..6].copy_from_slice(&(62u32).to_le_bytes());
         bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
         bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-        bmp[18..22].copy_from_slice(&width.to_le_bytes());
-        bmp[22..26].copy_from_slice(&height.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
         bmp[26..30].copy_from_slice(&[1, 0, 32, 0]);
+        bmp[54..58].copy_from_slice(&[10, 20, 30, 0]);
         bmp
     }
 
     #[test]
-    fn clipboard_bitmap_preserves_colors_and_applies_size_limit_after_encoding() {
-        let mut bmp = bitmap_header(1024, 1024);
-        bmp.resize(54 + 4 * 1024 * 1024, 0);
-        bmp[54..58].copy_from_slice(&[10, 20, 30, 0]);
-        let source = Source::Clipboard(Image::from_bytes(ImageFormat::Bmp, bmp));
-        let attachment = Attachment::load(source).unwrap();
-        let HistoryEvent::Image { image, .. } = attachment.event else {
+    fn clipboard_bitmap_converts_to_png_preview_and_png_keeps_original_bytes() {
+        let bmp = Source::Clipboard(Image::from_bytes(ImageFormat::Bmp, bitmap_2x1()));
+        let files = extend_files(vec![], vec![bmp], true).unwrap();
+        let HistoryEvent::Image { image, .. } = &files[0].event else {
             panic!("截图应作为图片附件");
         };
         assert_eq!(image.mime_type(), "image/png");
-        let png = image.decode_bytes().unwrap();
-        let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-            .unwrap()
-            .into_rgba8();
-        assert_eq!(pixels.dimensions(), (1024, 1024));
-        assert_eq!(pixels.get_pixel(0, 1023).0, [30, 20, 10, 255]);
-    }
+        let preview = files[0].preview.as_ref().unwrap();
+        assert_eq!(preview.format, ImageFormat::Png);
+        assert_eq!(preview.bytes, image.decode_bytes().unwrap());
 
-    #[test]
-    fn clipboard_bitmap_rejects_truncated_and_oversized_images() {
-        assert!(clipboard_bitmap(bitmap_header(1, 1)).is_err());
-        for (w, h, limit) in [(8193, 1, "8192"), (8192, 8192, "64 MiB")] {
-            let error = clipboard_bitmap(bitmap_header(w, h)).unwrap_err();
-            assert!(error.to_string().contains(limit), "{error}");
-        }
-    }
-
-    #[test]
-    fn clipboard_png_keeps_original_bytes() {
         let png = include_bytes!("../assets/goldesk.png");
         let source = Source::Clipboard(Image::from_bytes(ImageFormat::Png, png.to_vec()));
-        let attachment = Attachment::load(source).unwrap();
-        let HistoryEvent::Image { image, .. } = attachment.event else {
+        let files = extend_files(vec![], vec![source], true).unwrap();
+        let HistoryEvent::Image { image, .. } = &files[0].event else {
             panic!("PNG 应作为图片附件");
         };
         assert_eq!(image.decode_bytes().unwrap(), png.as_slice());
-        assert_eq!(attachment.preview.unwrap().bytes, png.as_slice());
-    }
-
-    #[test]
-    fn non_images_must_be_small_utf8_files() {
-        let dir = std::env::temp_dir().join(format!("goldesk-input-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("代码.txt");
-        for bytes in [b"a\0b".to_vec(), vec![b'a'; MAX_TEXT + 1]] {
-            std::fs::write(&file, bytes).unwrap();
-            assert!(Attachment::load(Source::File(file.clone())).is_err());
-        }
-        std::fs::write(&file, "文本").unwrap();
-        let attached = Attachment::load(Source::File(file.clone())).unwrap();
-        assert!(
-            matches!(attached.event,HistoryEvent::EmbeddedResource{resource,..}if resource.text()=="文本")
-        );
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(files[0].preview.as_ref().unwrap().bytes, png.as_slice());
     }
 }

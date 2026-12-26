@@ -880,11 +880,15 @@ fn paste_bitmap(host: &Fixture, cx: &mut TestAppContext) -> String {
     use gpui_kit::{ClipboardItem, Image, ImageFormat};
 
     host.window(cx, |w, cx| {
-        let mut bmp = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(2, 1)
-            .write_to(&mut bmp, image::ImageFormat::Bmp)
-            .unwrap();
-        let screenshot = Image::from_bytes(ImageFormat::Bmp, bmp.into_inner());
+        let mut bmp = vec![0; 54 + 2 * 4];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&(62u32).to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bmp[26..30].copy_from_slice(&[1, 0, 32, 0]);
+        let screenshot = Image::from_bytes(ImageFormat::Bmp, bmp);
         cx.write_to_clipboard(ClipboardItem::new_image(&screenshot));
         let paste = if cfg!(target_os = "macos") {
             "cmd-v"

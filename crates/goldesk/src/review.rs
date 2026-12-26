@@ -65,7 +65,7 @@ fn perform(cwd: &Path, job: Job) -> Result<Loaded, String> {
         Job::Read(name) => git::preview_file(cwd, &name)
             .map(|s| Loaded::Detail(Detail::File(name, s)))
             .map_err(|e| e.to_string()),
-        Job::Files => Ok(Loaded::Files(crate::suggestions::project_files(cwd))),
+        Job::Files => Ok(Loaded::Files(goldbot_core::list_workspace_files(cwd))),
     }
 }
 
@@ -329,7 +329,7 @@ impl Review {
         if count == 0 && !self.busy {
             list = list.child(div().p_3().text_color(p.muted).child("没有匹配的文件"));
         }
-        if files.len() == crate::suggestions::FILE_LIMIT {
+        if files.len() == goldbot_core::WORKSPACE_FILE_LIMIT {
             list = list.child(
                 div()
                     .p_2()

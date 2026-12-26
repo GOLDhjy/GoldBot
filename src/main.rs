@@ -41,10 +41,11 @@ pub(crate) struct App {
     /// When Some, input is treated as an API key value for this env var name.
     pub pending_api_key_name: Option<String>,
     pub at_file: AtFilePickerState,
-    /// 全量文件路径索引（后台扫描一次，之后内存过滤）
-    pub at_file_index: Vec<std::path::PathBuf>,
-    /// 后台扫描线程的结果接收端
-    pub at_file_index_rx: Option<std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>>,
+    /// 复用核心的后台工作区文件索引与模糊匹配会话（按需启动并随工作区复用）。
+    pub at_file_search: Option<(
+        goldbot_core::WorkspaceSearchHandle,
+        goldbot_core::WorkspaceSearchReceiver,
+    )>,
 
     pub cmd_picker: CmdPickerState,
 
@@ -201,8 +202,7 @@ impl App {
             paste_chunks: Vec::new(),
             pending_api_key_name: None,
             at_file: AtFilePickerState::default(),
-            at_file_index: Vec::new(),
-            at_file_index_rx: None,
+            at_file_search: None,
             cmd_picker: CmdPickerState::default(),
             model_picker: ModelPickerState::default(),
             model_refresh: tokio::task::JoinSet::new(),
@@ -428,17 +428,8 @@ async fn run_loop(
             }
         }
 
-        // 轮询 @ 文件索引后台扫描结果
-        if let Some(rx) = &app.at_file_index_rx {
-            if let Ok(index) = rx.try_recv() {
-                app.at_file_index = index;
-                app.at_file_index_rx = None;
-                // @ picker 仍然活跃时，用新索引刷新候选
-                if app.at_file.query.is_some() {
-                    ui::input::apply_at_file_filter(app, screen);
-                }
-            }
-        }
+        // 轮询 @ 文件索引后台匹配结果
+        ui::input::poll_at_file_results(app, screen);
 
         let confirming = app.pending_confirm.is_some();
         runtime.poll(&mut app.core, screen);

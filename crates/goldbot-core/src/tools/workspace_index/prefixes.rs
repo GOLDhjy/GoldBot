@@ -6,11 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_channel::{Receiver, Sender};
 use ignore::DirEntry;
 use nucleo::Injector;
 
-use super::{MAX_MATCHES, Original, Rows, mention, original_path, scan};
+use super::{
+    LatestReceiver, LatestSender, Original, Rows, WORKSPACE_MAX_MATCHES, format_file_mention,
+    original_path, scan,
+};
 
 type Key = [char; 3];
 
@@ -59,19 +61,29 @@ pub(super) struct Preview {
 }
 
 // 同前缀下继续输入不打断查找。新前缀使用独立的结果列表，不会混入旧结果。
-pub(super) fn preview(cwd: &Path, extra: &[PathBuf], threads: usize, requests: Receiver<Preview>) {
-    while let Ok(request) = requests.recv_blocking() {
+pub(super) fn preview(
+    cwd: &Path,
+    extra: &[PathBuf],
+    threads: usize,
+    include_dirs: bool,
+    requests: LatestReceiver<Preview>,
+) {
+    while let Some(request) = requests.recv_blocking() {
         let prefix: String = request.key.iter().collect();
         let deadline = Instant::now() + Duration::from_secs(1);
         scan(
             cwd,
             extra,
             threads,
+            include_dirs,
             Some(&prefix),
-            || requests.is_closed() || !requests.is_empty() || Instant::now() >= deadline,
+            || requests.should_yield() || Instant::now() >= deadline,
             |path| {
                 if starts_with(basename(&path), &prefix) {
-                    let mut found = request.paths.lock().unwrap();
+                    let mut found = request
+                        .paths
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if found.len() < 4096 {
                         found.push(path);
                     }
@@ -121,11 +133,11 @@ pub(super) struct Prefixes {
 }
 
 impl Prefixes {
-    pub fn collect(&mut self, paths: &Injector<Original>, queries: &Receiver<String>) {
+    pub fn collect(&mut self, paths: &Injector<Original>, queries: &LatestReceiver<String>) {
         // 并行写入时，已分配序号的路径可能尚未就绪，下一次从原处接着读。
         let end = paths.injected_items();
         while self.seen < end {
-            if self.seen.is_multiple_of(256) && (queries.is_closed() || !queries.is_empty()) {
+            if self.seen.is_multiple_of(256) && queries.should_yield() {
                 return;
             }
             let Some(item) = paths.get(self.seen) else {
@@ -144,7 +156,7 @@ impl Prefixes {
         self.best.clear();
     }
 
-    pub fn prepare(&mut self, query: &str, requests: &Sender<Preview>) {
+    pub fn prepare(&mut self, query: &str, requests: &LatestSender<Preview>) {
         let Some(key) = key(query).filter(|_| !query.contains('/')) else {
             return;
         };
@@ -155,7 +167,7 @@ impl Prefixes {
             key,
             paths: Arc::default(),
         };
-        let _ = requests.force_send(preview.clone());
+        let _ = requests.send(preview.clone());
         self.preview = Some(preview);
     }
 
@@ -164,7 +176,7 @@ impl Prefixes {
         paths: &Injector<Original>,
         query: &str,
         finished: bool,
-        queries: &Receiver<String>,
+        queries: &LatestReceiver<String>,
     ) -> Rows {
         let Some(key) = key(query).filter(|_| !query.contains('/')) else {
             return Vec::new();
@@ -177,21 +189,24 @@ impl Prefixes {
             let Some(rank) = rank(path, query) else {
                 return;
             };
-            if self.best.len() == MAX_MATCHES
+            if self.best.len() == WORKSPACE_MAX_MATCHES
                 && let Some((worst, last)) = self.best.last()
                 && (rank, path) >= (*worst, last.as_str())
             {
                 return;
             }
             self.best.insert((rank, path.to_owned()));
-            if self.best.len() > MAX_MATCHES {
+            if self.best.len() > WORKSPACE_MAX_MATCHES {
                 self.best.pop_last();
             }
         };
         if let Some(preview) = &self.preview
             && preview.key == key
         {
-            let paths = preview.paths.lock().unwrap();
+            let paths = preview
+                .paths
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for path in &paths[self.preview_ranked..] {
                 consider(path);
             }
@@ -199,7 +214,7 @@ impl Prefixes {
         }
         if let Some(bucket) = self.buckets.get(&key) {
             for &i in &bucket[self.ranked..] {
-                if self.ranked.is_multiple_of(256) && (queries.is_closed() || !queries.is_empty()) {
+                if self.ranked.is_multiple_of(256) && queries.should_yield() {
                     return Vec::new();
                 }
                 if let Some(item) = paths.get(i) {
@@ -210,7 +225,7 @@ impl Prefixes {
         }
         self.best
             .iter()
-            .map(|(_, path)| (path.clone(), mention(path)))
+            .map(|(_, path)| (path.clone(), format_file_mention(path)))
             .collect()
     }
 }

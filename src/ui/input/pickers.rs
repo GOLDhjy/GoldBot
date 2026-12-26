@@ -92,46 +92,52 @@ pub(super) fn cancel_at_file_mode(app: &mut App, screen: &mut Screen) {
     screen.at_file_sel = 0;
 }
 
-pub(super) fn update_at_file_candidates(app: &mut App, screen: &mut Screen, _query: &str) {
-    if app.at_file_index.is_empty() && app.at_file_index_rx.is_none() {
-        let workspace = app.workspace.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut results = Vec::new();
-            collect_all_files(&workspace, &workspace, &mut results, 0);
-            let _ = tx.send(results);
-        });
-        app.at_file_index_rx = Some(rx);
-    }
-    apply_at_file_filter(app, screen);
+pub(super) fn update_at_file_candidates(app: &mut App, screen: &mut Screen, query: &str) {
+    let core = &app.core;
+    let (handle, _) = app.at_file_search.get_or_insert_with(|| {
+        goldbot_core::start_workspace_search_with_options(
+            core.workspace.clone(),
+            core.additional_directories.paths().to_vec(),
+            goldbot_core::WorkspaceSearchOptions {
+                include_dirs: false,
+            },
+        )
+    });
+    handle.search(format!("@{query}"));
+    poll_at_file_results(app, screen);
 }
 
-pub(crate) fn apply_at_file_filter(app: &mut App, screen: &mut Screen) {
-    let query_lower = app.at_file.query.as_deref().unwrap_or("").to_lowercase();
-    let mut matched: Vec<_> = app
-        .at_file_index
-        .iter()
-        .filter(|p| {
-            query_lower.is_empty() || p.to_string_lossy().to_lowercase().contains(&query_lower)
-        })
-        .cloned()
+pub(crate) fn poll_at_file_results(app: &mut App, screen: &mut Screen) {
+    let Some(query) = app.at_file.query.as_deref() else {
+        return;
+    };
+    let Some((_, rx)) = app.at_file_search.as_mut() else {
+        return;
+    };
+    let Some(results) = rx.try_recv() else {
+        return;
+    };
+    let expected_token = format!("@{query}");
+    if results.token != expected_token {
+        return;
+    }
+    let matched: Vec<std::path::PathBuf> = results
+        .rows
+        .into_iter()
+        .map(|(path, _)| std::path::PathBuf::from(path))
+        .take(8)
         .collect();
-    matched.sort_by(|a, b| {
-        a.components()
-            .count()
-            .cmp(&b.components().count())
-            .then_with(|| a.cmp(b))
-    });
-    matched.truncate(8);
-    app.at_file.candidates = matched;
-    app.at_file.sel = 0;
-    screen.at_file_sel = 0;
-    screen.at_file_labels = app
-        .at_file
-        .candidates
+    let labels: Vec<String> = matched
         .iter()
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect();
+    if screen.at_file_labels == labels && app.at_file.candidates == matched {
+        return;
+    }
+    app.at_file.candidates = matched;
+    app.at_file.sel = 0;
+    screen.at_file_sel = 0;
+    screen.at_file_labels = labels;
     screen.refresh();
 }
 
@@ -186,50 +192,6 @@ pub(super) fn attach_files_to_task(chunks: &[AtFileChunk], task: &str) -> String
         result.push_str(&format!("\n- {at_ref} ({abs_path})"));
     }
     result
-}
-
-fn collect_all_files(
-    base: &std::path::Path,
-    dir: &std::path::Path,
-    results: &mut Vec<std::path::PathBuf>,
-    depth: usize,
-) {
-    if depth > 6 || results.len() >= 20_000 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.')
-            || matches!(
-                name,
-                "target"
-                    | "node_modules"
-                    | "dist"
-                    | "build"
-                    | "out"
-                    | "obj"
-                    | "vendor"
-                    | "__pycache__"
-                    | "Binaries"
-                    | "Saved"
-                    | "Intermediate"
-                    | "DerivedDataCache"
-            )
-        {
-            continue;
-        }
-        if path.is_dir() {
-            collect_all_files(base, &path, results, depth + 1);
-        } else if path.is_file() {
-            if let Ok(rel) = path.strip_prefix(base) {
-                results.push(rel.to_path_buf());
-            }
-        }
-    }
 }
 
 pub(super) fn enter_command_mode(app: &mut App, screen: &mut Screen) {
@@ -915,5 +877,45 @@ mod tests {
             .collect();
         assert_eq!(after, before);
         assert!(app.pending_manual_compact);
+    }
+
+    #[test]
+    fn at_file_picker_uses_core_index_for_deep_fuzzy_and_gitignore_rules() {
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().expect("headless screen");
+        let root = std::env::temp_dir().join(format!("goldbot-at-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("a/b/c/d/e/f/g/h")).unwrap();
+        std::fs::create_dir_all(root.join(".goldbot/worktrees/tree")).unwrap();
+        std::fs::write(root.join(".gitignore"), "secret.rs\n").unwrap();
+        std::fs::write(root.join("secret.rs"), "").unwrap();
+        std::fs::write(root.join(".goldbot/worktrees/tree/CoreMinimal.h"), "").unwrap();
+        std::fs::write(root.join("a/b/c/d/e/f/g/h/CoreMinimal.h"), "").unwrap();
+
+        app.core.workspace = root.canonicalize().unwrap();
+        super::enter_at_file_mode(&mut app, &mut screen);
+        app.at_file.query = Some("CrMnml".into());
+        super::update_at_file_candidates(&mut app, &mut screen, "CrMnml");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while screen.at_file_labels.is_empty() && std::time::Instant::now() < deadline {
+            super::poll_at_file_results(&mut app, &mut screen);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(screen.at_file_labels, ["a/b/c/d/e/f/g/h/CoreMinimal.h"]);
+
+        app.at_file.query = Some("secret".into());
+        super::update_at_file_candidates(&mut app, &mut screen, "secret");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        super::poll_at_file_results(&mut app, &mut screen);
+        assert!(
+            !screen
+                .at_file_labels
+                .iter()
+                .any(|label| label.contains("secret.rs"))
+        );
+
+        app.at_file_search = None;
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

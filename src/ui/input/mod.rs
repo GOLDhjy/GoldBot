@@ -19,7 +19,7 @@ use self::paste::{coalesce_pasted_keys, log_raw_events};
 use self::pickers::{enter_at_file_mode, enter_command_mode};
 use self::submit::interrupt_llm_chat_loop;
 
-pub(crate) use self::pickers::apply_at_file_filter;
+pub(crate) use self::pickers::poll_at_file_results;
 pub(crate) use self::submit::handle_paste;
 
 pub(crate) fn handle_key(

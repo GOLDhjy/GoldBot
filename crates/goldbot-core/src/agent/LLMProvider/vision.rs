@@ -4,7 +4,8 @@ use std::{io::Cursor, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{
-    ExtendedColorType, ImageEncoder, ImageFormat, ImageReader, Limits, codecs::png::PngEncoder,
+    DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, Limits,
+    codecs::{bmp::BmpDecoder, png::PngEncoder},
 };
 use serde::{Deserialize, Serialize};
 
@@ -112,6 +113,42 @@ impl ImageInput {
             mime_type: "image/png".into(),
             data: STANDARD.encode(png).into(),
         })
+    }
+
+    /// 解码带 BMP 文件头（`BM`）或无文件头的 Windows `CF_DIB` / `CF_DIBV5` 位图，
+    /// 在像素分配前校验尺寸上限并编码为受限 PNG。
+    pub fn from_bitmap(bytes: &[u8]) -> Result<Self, ImageError> {
+        if bytes.starts_with(b"BM") {
+            Self::from_bmp(bytes)
+        } else {
+            Self::from_dib(bytes)
+        }
+    }
+
+    /// 解码含 `BITMAPFILEHEADER` 的 BMP 位图并转为受限 PNG。
+    pub fn from_bmp(bytes: &[u8]) -> Result<Self, ImageError> {
+        let decoder = BmpDecoder::new(Cursor::new(bytes))
+            .map_err(|_| ImageError::Invalid("剪贴板位图解码失败，请重新截图"))?;
+        Self::from_bmp_decoder(decoder)
+    }
+
+    /// 解码无文件头的 Windows `CF_DIB` / `CF_DIBV5` 位图并转为受限 PNG。
+    pub fn from_dib(bytes: &[u8]) -> Result<Self, ImageError> {
+        let decoder = BmpDecoder::new_without_file_header(Cursor::new(bytes))
+            .map_err(|_| ImageError::Invalid("剪贴板位图格式无效，请重新截图"))?;
+        Self::from_bmp_decoder(decoder)
+    }
+
+    fn from_bmp_decoder<R: std::io::BufRead + std::io::Seek>(
+        decoder: BmpDecoder<R>,
+    ) -> Result<Self, ImageError> {
+        let (width, height) = decoder.dimensions();
+        let (width, height) = (width as usize, height as usize);
+        Self::rgba_len(width, height)?;
+        let pixels = DynamicImage::from_decoder(decoder)
+            .map_err(|_| ImageError::Invalid("剪贴板位图解码失败，请重新截图"))?
+            .into_rgba8();
+        Self::from_rgba(width, height, &pixels)
     }
 }
 
@@ -449,5 +486,79 @@ mod tests {
         }
         msg.role = Role::Assistant;
         assert!(msg.validate_images().is_err());
+    }
+
+    fn bitmap_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bmp = vec![0; 54];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&(54 + width * height * 4).to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&width.to_le_bytes());
+        bmp[22..26].copy_from_slice(&height.to_le_bytes());
+        bmp[26..30].copy_from_slice(&[1, 0, 32, 0]);
+        bmp
+    }
+
+    fn dib_screenshot(v5: bool) -> Vec<u8> {
+        let header_len: u32 = if v5 { 124 } else { 40 };
+        let mut data = vec![0; header_len as usize];
+        data[0..4].copy_from_slice(&header_len.to_le_bytes());
+        data[4..8].copy_from_slice(&1i32.to_le_bytes());
+        data[8..12].copy_from_slice(&2i32.to_le_bytes());
+        data[12..16].copy_from_slice(&[1, 0, 32, 0]);
+        if v5 {
+            data[52..56].copy_from_slice(&0xff000000u32.to_le_bytes());
+        } else {
+            data[16..20].copy_from_slice(&3u32.to_le_bytes());
+            data[20..24].copy_from_slice(&8u32.to_le_bytes());
+            for mask in [0xff0000u32, 0xff00, 0xff] {
+                data.extend(mask.to_le_bytes());
+            }
+        }
+        data.extend([0, 0, 255, 255, 255, 0, 0, 255]);
+        data
+    }
+
+    #[test]
+    fn from_bitmap_decodes_bmp_with_header_and_enforces_limits() {
+        let mut bmp = bitmap_header(1024, 1024);
+        bmp.resize(54 + 4 * 1024 * 1024, 0);
+        bmp[54..58].copy_from_slice(&[10, 20, 30, 0]);
+        let image = ImageInput::from_bitmap(&bmp).unwrap();
+        assert_eq!(image.mime_type(), "image/png");
+        let png = image.decode_bytes().unwrap();
+        let pixels = image::load_from_memory_with_format(&png, ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(pixels.dimensions(), (1024, 1024));
+        assert_eq!(pixels.get_pixel(0, 1023).0, [30, 20, 10, 255]);
+
+        assert!(ImageInput::from_bitmap(&bitmap_header(1, 1)).is_err());
+        for (w, h, limit) in [(8193, 1, "8192"), (8192, 8192, "64 MiB")] {
+            let error = ImageInput::from_bitmap(&bitmap_header(w, h)).unwrap_err();
+            assert!(error.to_string().contains(limit), "{error}");
+        }
+    }
+
+    #[test]
+    fn from_bitmap_decodes_dib_and_dibv5_and_rejects_corrupt_or_oversized() {
+        for v5 in [false, true] {
+            let image = ImageInput::from_bitmap(&dib_screenshot(v5)).unwrap();
+            assert_eq!(image.mime_type(), "image/png");
+            let png = image.decode_bytes().unwrap();
+            let pixels = image::load_from_memory_with_format(&png, ImageFormat::Png)
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(pixels.dimensions(), (1, 2));
+            assert_eq!(pixels.into_raw(), [0, 0, 255, 255, 255, 0, 0, 255]);
+        }
+
+        let mut data = dib_screenshot(true);
+        data.pop();
+        assert!(ImageInput::from_dib(&data).is_err());
+        data[4..8].copy_from_slice(&8193i32.to_le_bytes());
+        let err = ImageInput::from_dib(&data).unwrap_err();
+        assert!(err.to_string().contains("8192"), "{err}");
     }
 }

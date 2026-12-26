@@ -11,6 +11,7 @@ pub mod skills;
 pub mod terminal;
 pub mod web_search;
 mod workspace;
+pub mod workspace_index;
 
 pub use workspace::AdditionalDirectories;
 pub(crate) use workspace::{resolve_unrestricted, workspace_path};

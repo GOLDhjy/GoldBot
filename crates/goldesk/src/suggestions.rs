@@ -1,10 +1,9 @@
 //! 输入框内的项目文件和命令补全。只在用户确认后插入路径，文件正文由附件或核心读取。
 mod add;
-mod files;
 
 use std::ops::Range;
 
-use goldbot_core::command::match_builtin;
+use goldbot_core::{WorkspaceSearchHandle, command::match_builtin, start_workspace_search};
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
 use crate::{
@@ -16,7 +15,6 @@ use crate::{
     style::*,
 };
 use add::Add;
-pub use files::{FILE_LIMIT, project_files};
 
 #[derive(Default)]
 pub struct Suggestions {
@@ -25,7 +23,7 @@ pub struct Suggestions {
     scroll: ScrollHandle,
     selected: usize,
     rows: Vec<(String, String)>,
-    file_updates: Option<async_channel::Sender<String>>,
+    file_updates: Option<WorkspaceSearchHandle>,
     _scan: Option<Task<()>>,
     searching: bool,
 }
@@ -134,9 +132,9 @@ impl Goldesk {
             let Some(chat) = self.chat() else { return };
             let cwd = chat.handle.cwd().to_owned();
             let extra = chat.handle.snapshot().additional_directories;
-            let (send, changes) = files::start(cwd, extra);
+            let (send, mut changes) = start_workspace_search(cwd, extra);
             let scan = cx.spawn(async move |this, cx| {
-                while let Ok(result) = changes.recv().await {
+                while let Some(result) = changes.recv().await {
                     let _ = this.update(cx, |desk, cx| {
                         let choices = &mut desk.suggestions;
                         if desk.menu != Some(Menu::Files) || choices.token != result.token {
@@ -179,7 +177,7 @@ impl Goldesk {
         choices.rows.clear();
         choices.searching = true;
         if let Some(send) = &choices.file_updates {
-            let _ = send.force_send(choices.token.clone());
+            send.search(choices.token.clone());
         }
     }
 
