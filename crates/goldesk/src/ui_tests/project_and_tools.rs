@@ -715,7 +715,7 @@ fn cancelling_a_folded_approval_stops_activity_and_unblocks_project_removal(
         w.press("escape", cx);
         w.input("撤回草稿", cx);
         w.render_frame(cx);
-        w.press("ctrl-a", cx);
+        w.press("secondary-a", cx);
         w.press("backspace", cx);
         w.render_frame(cx);
         assert!(

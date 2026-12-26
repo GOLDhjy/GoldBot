@@ -30,6 +30,12 @@ use crate::{Goldesk, Launch};
 
 mod project_and_tools;
 
+const MOVE_TO_END: &str = if cfg!(target_os = "macos") {
+    "cmd-down"
+} else {
+    "ctrl-end"
+};
+
 struct Fixture {
     view: Entity<Goldesk>,
     handle: WindowHandle<Root>,
@@ -421,7 +427,7 @@ fn skill_library_keeps_the_rail_filters_and_edits_only_project_skills(cx: &mut T
         w.click(("skill", 0usize), cx);
         assert!(w.try_find("skill-description").is_none());
         w.click("skill-body", cx);
-        w.press("ctrl-end", cx);
+        w.press(MOVE_TO_END, cx);
         w.input("再给出建议", cx);
         w.click("save-skill", cx);
     });

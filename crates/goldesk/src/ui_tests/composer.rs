@@ -109,7 +109,7 @@ fn slash_and_dollar_have_separate_suggestions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     host.window(cx, |w, cx| {
         assert!(host.view.read(cx).menu.is_none());
-        w.press("ctrl-a", cx);
+        w.press("secondary-a", cx);
     });
     host.type_suggestion("$isolated", cx);
     host.window(cx, |w, cx| {
@@ -153,7 +153,7 @@ fn at_menu_searches_paths_and_keeps_text_after_the_cursor(cx: &mut TestAppContex
             "查看@\"文 档/CoreMinimal.h\" 末尾"
         );
         assert!(chat.files.is_empty() && chat.history.lines.is_empty());
-        w.press("ctrl-end", cx);
+        w.press(MOVE_TO_END, cx);
         w.press("ctrl-u", cx);
         assert_eq!(host.view.read(cx).menu, Some(Menu::Files));
         assert!(!host.view.read(cx).suggestions.adding());

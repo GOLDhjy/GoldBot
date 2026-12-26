@@ -3,6 +3,7 @@
 set -euo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="$(mktemp -d "${TMPDIR:-/tmp}/goldbot-test-XXXXXXXX")"
+root="$(cd "$root" && pwd -P)"
 cleanup_goldbot_test() {
   if [[ -n "$root" && "$root" == /*/goldbot-test-???????? && -d "$root" ]]; then
     rm -rf -- "$root"

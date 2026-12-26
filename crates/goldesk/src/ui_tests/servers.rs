@@ -139,7 +139,7 @@ fn server_settings_preserve_other_entries_and_confirm_removal(cx: &mut TestAppCo
     host.window(cx, |w, cx| {
         w.click(("manage-server", 0usize), cx);
         w.click("server-name", cx);
-        w.press("ctrl-end", cx);
+        w.press(MOVE_TO_END, cx);
         w.input("-renamed", cx);
     });
     host.until(cx, settled);
