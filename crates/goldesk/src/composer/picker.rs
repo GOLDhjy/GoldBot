@@ -62,248 +62,254 @@ impl Menu {
     }
 }
 
-impl Goldesk {
-    fn picker_position(&self, menu: Menu) -> Option<(usize, usize)> {
-        let settings = self.chat()?.handle.snapshot().settings;
-        let (index, count) = match menu {
-            Menu::TreeBranch => {
-                let chat = self.chat()?;
-                let base = chat.planned_tree.as_ref()?.name();
-                (
-                    chat.tree_choices().position(|b| b == base),
-                    chat.tree_choices().count(),
-                )
-            }
-            Menu::Mode => (MODES.iter().position(|m| *m == settings.mode), MODES.len()),
-            Menu::Thinking => {
-                let levels = settings.backend.thought_levels();
-                (
-                    levels
-                        .iter()
-                        .position(|level| Some(*level) == settings.backend.thought_level()),
-                    levels.len(),
-                )
-            }
-            Menu::Model => {
-                let models = &self.picker.models;
-                (
-                    models
-                        .iter()
-                        .position(|model| model.id == settings.model_id()),
-                    models.len(),
-                )
-            }
-            _ => return None,
-        };
-        (count > 0).then_some((index.unwrap_or(0), count))
-    }
+fn picker_position(desk: &Goldesk, menu: Menu) -> Option<(usize, usize)> {
+    let settings = desk.chat()?.handle.snapshot().settings;
+    let (index, count) = match menu {
+        Menu::TreeBranch => {
+            let chat = desk.chat()?;
+            let base = chat.planned_tree.as_ref()?.name();
+            (
+                chat.tree_choices().position(|b| b == base),
+                chat.tree_choices().count(),
+            )
+        }
+        Menu::Mode => (MODES.iter().position(|m| *m == settings.mode), MODES.len()),
+        Menu::Thinking => {
+            let levels = settings.backend.thought_levels();
+            (
+                levels
+                    .iter()
+                    .position(|level| Some(*level) == settings.backend.thought_level()),
+                levels.len(),
+            )
+        }
+        Menu::Model => {
+            let models = &desk.ui.picker.models;
+            (
+                models
+                    .iter()
+                    .position(|model| model.id == settings.model_id()),
+                models.len(),
+            )
+        }
+        _ => return None,
+    };
+    (count > 0).then_some((index.unwrap_or(0), count))
+}
 
-    pub(crate) fn start_picker(&mut self, menu: Menu) {
-        if self.menu != Some(menu) {
-            self.picker.cursor = None;
-        }
-        self.picker.scroll = ScrollHandle::default();
-        if menu == Menu::Model {
-            self.picker.set_models(self.engine.catalog().models);
-            self.picker.refreshable = self
-                .engine
-                .provider_settings()
-                .into_iter()
-                .filter(|v| v.can_refresh && v.configured)
-                .map(|v| v.name)
-                .collect();
-        }
-        if let Some((active, _)) = self.picker_position(menu) {
-            self.picker
-                .scroll
-                .scroll_to_item(self.picker.cursor.unwrap_or(active));
-        }
+pub(crate) fn start(desk: &mut Goldesk, menu: Menu) {
+    if desk.ui.menu != Some(menu) {
+        desk.ui.picker.cursor = None;
     }
-
-    pub fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.menu.filter(|m| m.picker()) else {
-            return;
-        };
-        if self
-            .chat()
-            .is_none_or(|chat| chat.input.read(cx).is_composing())
-        {
-            return;
-        }
-        match key {
-            "escape" => self.menu = (menu == Menu::TreeBranch).then_some(Menu::Workspace),
-            "enter" => {
-                if let Some(index) = self.picker.cursor {
-                    self.pick_option(menu, index, w, cx);
-                } else {
-                    self.menu = None;
-                }
-            }
-            "up" | "down" => {
-                let Some((selected, len)) = self.picker_position(menu) else {
-                    return;
-                };
-                let base = self.picker.cursor.unwrap_or(selected);
-                let next = if key == "down" {
-                    (base + 1) % len
-                } else {
-                    (base + len - 1) % len
-                };
-                self.picker.cursor = Some(next);
-                self.picker.scroll.scroll_to_item(next);
-            }
-            _ => return,
-        }
-        w.prevent_default();
-        cx.stop_propagation();
-        cx.notify();
+    desk.ui.picker.scroll = ScrollHandle::default();
+    if menu == Menu::Model {
+        desk.ui.picker.set_models(desk.engine.catalog().models);
+        desk.ui.picker.refreshable = desk
+            .engine
+            .provider_settings()
+            .into_iter()
+            .filter(|v| v.can_refresh && v.configured)
+            .map(|v| v.name)
+            .collect();
     }
+    if let Some((active, _)) = picker_position(desk, menu) {
+        desk.ui
+            .picker
+            .scroll
+            .scroll_to_item(desk.ui.picker.cursor.unwrap_or(active));
+    }
+}
 
-    fn pick_option(&mut self, menu: Menu, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.menu != Some(menu) {
-            return;
-        }
-        let Some(chat) = self.chat() else { return };
-        match menu {
-            Menu::TreeBranch => self.plan_branch(Some(index), cx),
-            Menu::Mode => {
-                let Some(&mode) = MODES.get(index) else {
-                    return;
-                };
-                self.choose_mode(mode, cx);
+pub(super) fn handle_key(desk: &mut Goldesk, key: &str, w: &mut Window, cx: &mut Context<Goldesk>) {
+    let Some(menu) = desk.ui.menu.filter(|m| m.picker()) else {
+        return;
+    };
+    if desk
+        .chat()
+        .is_none_or(|chat| chat.input.read(cx).is_composing())
+    {
+        return;
+    }
+    match key {
+        "escape" => desk.ui.menu = (menu == Menu::TreeBranch).then_some(Menu::Workspace),
+        "enter" => {
+            if let Some(index) = desk.ui.picker.cursor {
+                pick_option(desk, menu, index, w, cx);
+            } else {
+                desk.ui.menu = None;
             }
-            Menu::Thinking => {
-                let levels = chat.handle.snapshot().settings.backend.thought_levels();
-                let Some(&level) = levels.get(index) else {
-                    return;
-                };
-                self.request(cx, move |handle| async move {
-                    handle.set_thought_level(level).await?;
+        }
+        "up" | "down" => {
+            let Some((selected, len)) = picker_position(desk, menu) else {
+                return;
+            };
+            let base = desk.ui.picker.cursor.unwrap_or(selected);
+            let next = if key == "down" {
+                (base + 1) % len
+            } else {
+                (base + len - 1) % len
+            };
+            desk.ui.picker.cursor = Some(next);
+            desk.ui.picker.scroll.scroll_to_item(next);
+        }
+        _ => return,
+    }
+    w.prevent_default();
+    cx.stop_propagation();
+    cx.notify();
+}
+
+fn pick_option(
+    desk: &mut Goldesk,
+    menu: Menu,
+    index: usize,
+    w: &mut Window,
+    cx: &mut Context<Goldesk>,
+) {
+    if desk.ui.menu != Some(menu) {
+        return;
+    }
+    let Some(chat) = desk.chat() else { return };
+    match menu {
+        Menu::TreeBranch => desk.plan_branch(Some(index), cx),
+        Menu::Mode => {
+            let Some(&mode) = MODES.get(index) else {
+                return;
+            };
+            desk.choose_mode(mode, cx);
+        }
+        Menu::Thinking => {
+            let levels = chat.handle.snapshot().settings.backend.thought_levels();
+            let Some(&level) = levels.get(index) else {
+                return;
+            };
+            desk.request(cx, move |handle| async move {
+                handle.set_thought_level(level).await?;
+                Ok(None)
+            });
+        }
+        Menu::Model => {
+            let Some(item) = desk.ui.picker.models.get(index) else {
+                return;
+            };
+            if !item.configured {
+                desk.setup_model(item.provider, w, cx);
+            } else {
+                let id = item.id.clone();
+                desk.request(cx, move |handle| async move {
+                    handle.set_model(id).await?;
                     Ok(None)
                 });
             }
-            Menu::Model => {
-                let Some(item) = self.picker.models.get(index) else {
-                    return;
-                };
-                if !item.configured {
-                    self.setup_model(item.provider, w, cx);
-                } else {
-                    let id = item.id.clone();
-                    self.request(cx, move |handle| async move {
-                        handle.set_model(id).await?;
-                        Ok(None)
-                    });
-                }
-            }
-            _ => {}
         }
+        _ => {}
     }
+}
 
-    pub(super) fn picker_items(
-        &self,
-        menu: Menu,
-        items: Stateful<Div>,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let settings = self.chat().unwrap().handle.snapshot().settings;
-        let mut items = items.track_scroll(&self.picker.scroll);
-        let option = |i: usize| {
-            let models = self.picker.models.clone();
-            control(
-                (
-                    if menu == Menu::TreeBranch {
-                        "tree-branch"
-                    } else {
-                        "option"
-                    },
-                    i,
-                ),
-                p,
-            )
-            .h(px(33.))
-            .w_full()
-            .gap_2()
-            .when(self.picker.cursor == Some(i), |el| el.bg(p.hover))
-            .on_click(cx.listener(move |this, _, w, cx| {
-                // 刷新期间按下的旧选项不能用它的下标选中新列表里的模型。
-                if menu != Menu::Model || Rc::ptr_eq(&models, &this.picker.models) {
-                    this.pick_option(menu, i, w, cx);
-                }
-            }))
-            .test_support()
-        };
-        let label = |text: String| div().min_w_0().flex_1().truncate().child(text);
-        let check = |selected: bool| icon("check", 15.).when(!selected, |el| el.opacity(0.));
-        match menu {
-            Menu::TreeBranch => {
-                let chat = self.chat().unwrap();
-                let selected = chat.planned_tree.as_ref().map(|plan| plan.name());
-                let current = chat
-                    .trees
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok())
-                    .map(|t| t.current.as_str());
-                for (i, branch) in chat.tree_choices().enumerate() {
-                    let full = branch.to_owned();
-                    items = items.child(
-                        option(i)
-                            .child(icon("git-branch", 15.))
-                            .child(label(full.clone()))
-                            .when(Some(branch) == current, |el| {
-                                el.child(div().text_color(p.muted).child("当前"))
-                            })
-                            .child(check(Some(branch) == selected))
-                            .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx)),
-                    );
-                }
+pub(super) fn render_items(
+    desk: &Goldesk,
+    menu: Menu,
+    items: Stateful<Div>,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Stateful<Div> {
+    let settings = desk.chat().unwrap().handle.snapshot().settings;
+    let mut items = items.track_scroll(&desk.ui.picker.scroll);
+    let option = |i: usize| {
+        let models = desk.ui.picker.models.clone();
+        control(
+            (
+                if menu == Menu::TreeBranch {
+                    "tree-branch"
+                } else {
+                    "option"
+                },
+                i,
+            ),
+            p,
+        )
+        .h(px(33.))
+        .w_full()
+        .gap_2()
+        .when(desk.ui.picker.cursor == Some(i), |el| el.bg(p.hover))
+        .on_click(cx.listener(move |this, _, w, cx| {
+            // 刷新期间按下的旧选项不能用它的下标选中新列表里的模型。
+            if menu != Menu::Model || Rc::ptr_eq(&models, &this.ui.picker.models) {
+                pick_option(this, menu, i, w, cx);
             }
-            Menu::Mode => {
-                for (i, mode) in MODES.into_iter().enumerate() {
-                    let (glyph, name, description) = mode_info(mode);
-                    items = items.child(
-                        option(i)
-                            .child(icon(glyph, 15.))
-                            .child(label(name.into()))
-                            .child(check(settings.mode == mode))
-                            .tooltip(move |w, cx| Tooltip::new(description).build(w, cx)),
-                    );
-                }
+        }))
+        .test_support()
+    };
+    let label = |text: String| div().min_w_0().flex_1().truncate().child(text);
+    let check = |selected: bool| icon("check", 15.).when(!selected, |el| el.opacity(0.));
+    match menu {
+        Menu::TreeBranch => {
+            let chat = desk.chat().unwrap();
+            let selected = chat.planned_tree.as_ref().map(|plan| plan.name());
+            let current = chat
+                .trees
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|t| t.current.as_str());
+            for (i, branch) in chat.tree_choices().enumerate() {
+                let full = branch.to_owned();
+                items = items.child(
+                    option(i)
+                        .child(icon("git-branch", 15.))
+                        .child(label(full.clone()))
+                        .when(Some(branch) == current, |el| {
+                            el.child(div().text_color(p.muted).child("当前"))
+                        })
+                        .child(check(Some(branch) == selected))
+                        .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx)),
+                );
             }
-            Menu::Thinking => {
-                for (i, &level) in settings.backend.thought_levels().iter().enumerate() {
-                    items = items.child(
-                        option(i)
-                            .child(label(effort_label(level).into()))
-                            .child(check(Some(level) == settings.backend.thought_level())),
-                    );
-                }
-            }
-            Menu::Model => {
-                for (i, item) in self.picker.models.iter().enumerate() {
-                    items = items.child(
-                        option(i)
-                            .child(label(item.display_name().to_owned()))
-                            .child(
-                                div()
-                                    .text_color(p.muted)
-                                    .text_size(px(12.))
-                                    .child(item.provider),
-                            )
-                            .when(!item.configured, |el| {
-                                el.child(icon("settings", 13.).text_color(p.muted)).tooltip(
-                                    |w, cx| Tooltip::new("尚未配置，点击设置凭据").build(w, cx),
-                                )
-                            })
-                            .child(check(item.id == settings.model_id())),
-                    );
-                }
-            }
-            _ => {}
         }
-        items
+        Menu::Mode => {
+            for (i, mode) in MODES.into_iter().enumerate() {
+                let (glyph, name, description) = mode_info(mode);
+                items = items.child(
+                    option(i)
+                        .child(icon(glyph, 15.))
+                        .child(label(name.into()))
+                        .child(check(settings.mode == mode))
+                        .tooltip(move |w, cx| Tooltip::new(description).build(w, cx)),
+                );
+            }
+        }
+        Menu::Thinking => {
+            for (i, &level) in settings.backend.thought_levels().iter().enumerate() {
+                items = items.child(
+                    option(i)
+                        .child(label(effort_label(level).into()))
+                        .child(check(Some(level) == settings.backend.thought_level())),
+                );
+            }
+        }
+        Menu::Model => {
+            for (i, item) in desk.ui.picker.models.iter().enumerate() {
+                items = items.child(
+                    option(i)
+                        .child(label(item.display_name().to_owned()))
+                        .child(
+                            div()
+                                .text_color(p.muted)
+                                .text_size(px(12.))
+                                .child(item.provider),
+                        )
+                        .when(!item.configured, |el| {
+                            el.child(icon("settings", 13.).text_color(p.muted))
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("尚未配置，点击设置凭据").build(w, cx)
+                                })
+                        })
+                        .child(check(item.id == settings.model_id())),
+                );
+            }
+        }
+        _ => {}
     }
+    items
 }
 
 #[cfg(test)]

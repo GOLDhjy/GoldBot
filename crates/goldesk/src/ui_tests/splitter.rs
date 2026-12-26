@@ -19,11 +19,11 @@ fn review_divider_drags_with_bounds_and_remembers_the_width(cx: &mut TestAppCont
             w.find("review-splitter").bounds().left(),
             px(SIDEBAR_WIDTH + 500.)
         );
-        assert!(host.view.read(cx).review_drag.is_none());
+        assert!(host.view.read(cx).ui.review_drag.is_none());
         let start = w.find("review-splitter").bounds().center();
         w.drag(start, point(start.x + px(40.), start.y), cx);
         assert_eq!(w.find("review-pane").bounds().size.width, px(454.));
-        assert!(host.view.read(cx).review_drag.is_none());
+        assert!(host.view.read(cx).ui.review_drag.is_none());
     });
     host.until(cx, |desk| {
         Preferences::load(desk.engine.data_dir()).review_width == Some(454)
@@ -36,7 +36,7 @@ fn review_divider_drags_with_bounds_and_remembers_the_width(cx: &mut TestAppCont
             if let Some(pane) = expected {
                 assert_eq!(w.find("review-pane").bounds().size.width, px(pane));
             }
-            assert_eq!(host.view.read(cx).prefs.review_width, Some(454));
+            assert_eq!(host.view.read(cx).workspace.prefs.review_width, Some(454));
         });
     }
     host.close(cx);

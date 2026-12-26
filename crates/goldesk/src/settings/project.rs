@@ -76,7 +76,9 @@ impl Goldesk {
         let Some(cwd) = self.chat().map(|c| c.handle.cwd().to_owned()) else {
             return;
         };
-        let Some(s) = &mut self.settings else { return };
+        let Some(s) = &mut self.ui.settings else {
+            return;
+        };
         if s.busy {
             return;
         }
@@ -96,7 +98,7 @@ impl Goldesk {
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |desk, w, cx| {
-                if let Some(s) = &mut desk.settings {
+                if let Some(s) = &mut desk.ui.settings {
                     s.busy = false;
                     match result {
                         Ok((data, notice)) => {
@@ -114,7 +116,7 @@ impl Goldesk {
                                     s.servers.sort_by(|a, b| a.name.cmp(&b.name));
                                     s.skills = skills.unwrap_or_default();
                                     if s.mcp.close_editor() {
-                                        w.focus(&desk.focus, cx);
+                                        w.focus(&desk.ui.focus, cx);
                                     }
                                 }
                             }
@@ -162,6 +164,7 @@ impl Goldesk {
                         .child(primary("add-memory", "添加", p).on_click(cx.listener(
                             |this, _, w, cx| {
                                 let value = this
+                                    .ui
                                     .settings
                                     .as_ref()
                                     .unwrap()
@@ -183,7 +186,7 @@ impl Goldesk {
                     .child(
                         button(("delete-note", i), "trash", "移除这条记忆", p).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = &mut this.settings {
+                                if let Some(s) = &mut this.ui.settings {
                                     s.confirm = Some(Confirmation::Memory(i));
                                 }
                                 cx.notify();

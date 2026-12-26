@@ -91,7 +91,7 @@ impl Goldesk {
 
     pub fn show_failed_servers(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.show_settings(Page::Servers, w, cx);
-        if let Some(s) = &mut self.settings
+        if let Some(s) = &mut self.ui.settings
             && s.page == Page::Servers
         {
             s.mcp.failures_only = true;
@@ -99,7 +99,7 @@ impl Goldesk {
     }
 
     pub fn cancel_server_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(s) = &mut self.settings else {
+        let Some(s) = &mut self.ui.settings else {
             return false;
         };
         if s.page != Page::Servers || s.busy {
@@ -118,7 +118,7 @@ impl Goldesk {
                 return false;
             }
         }
-        w.focus(&self.focus, cx);
+        w.focus(&self.ui.focus, cx);
         cx.notify();
         true
     }
@@ -213,7 +213,7 @@ impl Goldesk {
                     .child(icon(if filter { "check" } else { "list-filter" }, 14.))
                     .child(format!("只看失败 ({})", status.failed.len()))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(s) = &mut this.settings {
+                        if let Some(s) = &mut this.ui.settings {
                             s.mcp.failures_only = !s.mcp.failures_only;
                             s.mcp.expanded = None;
                             cx.notify();

@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::Goldesk;
+use crate::{Goldesk, style::Palette};
 
 pub struct Automations {
     pub visible: bool,
@@ -63,6 +63,14 @@ impl Automations {
 }
 
 impl Goldesk {
+    pub fn show_automations(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        view::show_automations(self, w, cx);
+    }
+
+    pub fn automation_page(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        view::automation_page(self, p, cx)
+    }
+
     pub fn start_scheduler(&mut self, cx: &mut Context<Self>) {
         self.read_rules(cx);
         cx.spawn(async move |this, cx| {
@@ -77,7 +85,11 @@ impl Goldesk {
                             && a.store.is_some()
                             && !a.busy
                             && a.running.is_none()
-                            && !desk.settings.as_ref().is_some_and(|s| s.saving_provider())
+                            && !desk
+                                .ui
+                                .settings
+                                .as_ref()
+                                .is_some_and(|s| s.saving_provider())
                             && let Some(id) = a.book.next_due(Utc::now().timestamp())
                         {
                             desk.run_rule(id, cx);

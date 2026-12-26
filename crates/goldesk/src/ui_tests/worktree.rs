@@ -84,7 +84,7 @@ fn choose_worktree_dir(host: &Fixture, cx: &mut TestAppContext) -> PathBuf {
     let trees = trees.canonicalize().unwrap();
     host.window(cx, |w, cx| {
         w.click("settings", cx);
-        assert!(host.view.read(cx).prefs.worktree_dir.is_none());
+        assert!(host.view.read(cx).workspace.prefs.worktree_dir.is_none());
         assert!(w.find("worktree-dir").visible());
         w.click("choose-worktree-dir", cx);
     });
@@ -101,13 +101,16 @@ fn choose_worktree_dir(host: &Fixture, cx: &mut TestAppContext) -> PathBuf {
     // 再次打开选择器后取消，不能丢掉上次已保存的位置。
     host.window(cx, |w, cx| w.click("choose-worktree-dir", cx));
     cx.simulate_path_prompt_response(|_| None);
-    host.until(cx, |d| d.settings.as_ref().is_some_and(|s| !s.busy()));
+    host.until(cx, |d| d.ui.settings.as_ref().is_some_and(|s| !s.busy()));
     // 拒绝将当前仓库自身用作工作树目录，保留上次选择。
     host.window(cx, |w, cx| w.click("choose-worktree-dir", cx));
     cx.simulate_path_prompt_response(|_| Some(vec![host.root.join("测试工作区")]));
-    host.until(cx, |d| d.settings.as_ref().is_some_and(|s| !s.busy()));
+    host.until(cx, |d| d.ui.settings.as_ref().is_some_and(|s| !s.busy()));
     host.window(cx, |w, cx| {
-        assert_eq!(host.view.read(cx).prefs.worktree_dir.as_ref(), Some(&trees));
+        assert_eq!(
+            host.view.read(cx).workspace.prefs.worktree_dir.as_ref(),
+            Some(&trees)
+        );
         w.press("escape", cx);
     });
     trees
@@ -116,7 +119,7 @@ fn choose_worktree_dir(host: &Fixture, cx: &mut TestAppContext) -> PathBuf {
 fn override_worktree_dir(host: &Fixture, cx: &mut TestAppContext, path: &Path) {
     host.window(cx, |_, cx| {
         host.view.update(cx, |desk, _| {
-            desk.prefs.worktree_dir = Some(path.canonicalize().unwrap());
+            desk.workspace.prefs.worktree_dir = Some(path.canonicalize().unwrap());
         });
     });
 }
@@ -136,16 +139,16 @@ fn first_message_uses_the_selected_branch_and_followups_reuse_it(cx: &mut TestAp
         assert!(host.view.read(cx).chat().unwrap().planned_tree.is_none());
         assert!(w.try_find("tree-base").is_none());
         w.click("tree-environment", cx);
-        assert_eq!(host.view.read(cx).menu, Some(Menu::Environment));
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Environment));
         w.click("env-back", cx);
-        assert_eq!(host.view.read(cx).menu, Some(Menu::Workspace));
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Workspace));
         w.click("new-tree", cx);
         assert!(w.find("tree-location").visible());
         assert!(w.find("tree-carry").visible());
         w.click("tree-base", cx);
         assert!(w.find(("tree-branch", 0usize)).visible());
         w.click(("tree-branch", 1usize), cx);
-        assert_eq!(host.view.read(cx).menu, Some(Menu::Workspace));
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Workspace));
         assert!(w.try_find("tree-carry").is_none());
         w.press("escape", cx);
         w.click("mode", cx);
@@ -167,7 +170,12 @@ fn first_message_uses_the_selected_branch_and_followups_reuse_it(cx: &mut TestAp
     host.window(cx, |w, cx| w.press("enter", cx));
     host.until(cx, |d| {
         let chat = d.chat().unwrap();
-        !d.loading && !chat.busy() && d.sessions.iter().any(|s| s.id == chat.handle.id())
+        !d.workspace.loading
+            && !chat.busy()
+            && d.workspace
+                .sessions
+                .iter()
+                .any(|s| s.id == chat.handle.id())
     });
     let id = host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
@@ -205,7 +213,7 @@ fn first_message_uses_the_selected_branch_and_followups_reuse_it(cx: &mut TestAp
     host.window(cx, |w, cx| {
         w.click("settings", cx);
         w.click("reset-worktree-dir", cx);
-        assert!(host.view.read(cx).prefs.worktree_dir.is_none());
+        assert!(host.view.read(cx).workspace.prefs.worktree_dir.is_none());
     });
     host.until(cx, |desk| {
         let saved = Preferences::load(desk.engine.data_dir());
@@ -236,12 +244,12 @@ fn failed_creation_keeps_the_draft_until_worktree_is_explicitly_disabled(cx: &mu
         w.click("send", cx);
         id
     });
-    host.until(cx, |d| !d.loading && !d.chat().unwrap().busy());
+    host.until(cx, |d| !d.workspace.loading && !d.chat().unwrap().busy());
     host.window(cx, |_, cx| {
         let desk = host.view.read(cx);
         let chat = desk.chat().unwrap();
         assert_eq!(desk.active, id);
-        assert!(chat.history.notice.is_some() || desk.notice.is_some());
+        assert!(chat.history.notice.is_some() || desk.ui.notice.is_some());
         assert!(chat.history.lines.is_empty() && chat.planned_tree.is_some());
         assert_eq!(chat.input.read(cx).value().as_str(), "请查看指定版本");
         assert_eq!(chat.files.len(), 1);
@@ -253,7 +261,9 @@ fn failed_creation_keeps_the_draft_until_worktree_is_explicitly_disabled(cx: &mu
         w.press("escape", cx);
         w.click("send", cx);
     });
-    host.until(cx, |d| !d.chat().unwrap().busy() && !d.sessions.is_empty());
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && !d.workspace.sessions.is_empty()
+    });
     cx.read(|cx| {
         let desk = host.view.read(cx);
         assert_eq!(desk.active, id);
@@ -284,7 +294,7 @@ fn disabling_local_changes_checks_out_only_the_current_commit(cx: &mut TestAppCo
         w.click("send", cx);
     });
     host.until(cx, |desk| {
-        !desk.chat().unwrap().busy() && !desk.sessions.is_empty()
+        !desk.chat().unwrap().busy() && !desk.workspace.sessions.is_empty()
     });
     let checkout = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.cwd().to_owned());
     assert_eq!(
@@ -327,7 +337,7 @@ fn stopping_before_first_send_reuses_the_prepared_checkout(cx: &mut TestAppConte
     open_menu(&host, cx);
     host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
-        assert!(desk.prefs.worktree_dir.is_none());
+        assert!(desk.workspace.prefs.worktree_dir.is_none());
         let source = desk
             .chat()
             .unwrap()
@@ -383,7 +393,7 @@ fn stopping_before_first_send_reuses_the_prepared_checkout(cx: &mut TestAppConte
         w.click("send", cx);
     });
     host.until(cx, |desk| {
-        !desk.chat().unwrap().busy() && !desk.sessions.is_empty()
+        !desk.chat().unwrap().busy() && !desk.workspace.sessions.is_empty()
     });
     host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
@@ -432,7 +442,13 @@ fn removed_worktree_can_return_home_without_losing_history(cx: &mut TestAppConte
     });
     host.until(cx, |desk| {
         let chat = desk.chat().unwrap();
-        !chat.busy() && !chat.checking_git && desk.sessions.iter().any(|s| s.id == chat.handle.id())
+        !chat.busy()
+            && !chat.checking_git
+            && desk
+                .workspace
+                .sessions
+                .iter()
+                .any(|s| s.id == chat.handle.id())
     });
     let handle = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.clone());
     let checkout = handle.cwd();
@@ -443,7 +459,7 @@ fn removed_worktree_can_return_home_without_losing_history(cx: &mut TestAppConte
     cx.read(|cx| {
         let desk = host.view.read(cx);
         assert_eq!(desk.visible_projects(), [root.as_path()]);
-        assert_eq!(desk.prefs.project_root(checkout), root);
+        assert_eq!(desk.workspace.prefs.project_root(checkout), root);
     });
     // 模拟外部工具注销工作树后，同名空目录仍可访问。
     let path = goldbot_core::paths::display_path(checkout);
@@ -501,7 +517,13 @@ fn deleted_worktree_reopens_as_read_only_history_without_recreating_it(cx: &mut 
     });
     host.until(cx, |desk| {
         let chat = desk.chat().unwrap();
-        !chat.busy() && !chat.checking_git && desk.sessions.iter().any(|s| s.id == chat.handle.id())
+        !chat.busy()
+            && !chat.checking_git
+            && desk
+                .workspace
+                .sessions
+                .iter()
+                .any(|s| s.id == chat.handle.id())
     });
     let (id, checkout) = cx.read(|cx| {
         let desk = host.view.read(cx);
@@ -515,7 +537,7 @@ fn deleted_worktree_reopens_as_read_only_history_without_recreating_it(cx: &mut 
             w.click("close-thread", cx);
         });
         host.until(cx, |d| {
-            !d.loading && !d.refreshing && !d.chats.contains_key(&id)
+            !d.workspace.loading && !d.workspace.refreshing && !d.chats.contains_key(&id)
         });
     };
     let row = SharedString::from(format!("thread-{id}"));
@@ -529,11 +551,11 @@ fn deleted_worktree_reopens_as_read_only_history_without_recreating_it(cx: &mut 
     let path = goldbot_core::paths::display_path(&checkout);
     git(&root, &["worktree", "remove", "--", path.to_str().unwrap()]);
     host.window(cx, |w, cx| w.click(row, cx));
-    host.until(cx, |desk| !desk.loading);
+    host.until(cx, |desk| !desk.workspace.loading);
     host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
         assert!(w.find("worktree-history").visible());
-        let Some(crate::projects::Popup::WorktreeHistory(view)) = &desk.project_popup else {
+        let Some(crate::projects::Popup::WorktreeHistory(view)) = &desk.ui.project_popup else {
             panic!("没有打开历史回放");
         };
         assert_eq!(view.id, id);
@@ -544,7 +566,7 @@ fn deleted_worktree_reopens_as_read_only_history_without_recreating_it(cx: &mut 
     host.ready(cx);
     cx.read(|cx| {
         let desk = host.view.read(cx);
-        assert!(desk.project_popup.is_none());
+        assert!(desk.ui.project_popup.is_none());
         assert_eq!(desk.chat().unwrap().handle.cwd(), root);
         assert_ne!(desk.chat().unwrap().handle.id(), id);
     });
@@ -574,7 +596,7 @@ fn selecting_a_detached_worktree_keeps_the_original_sidebar_project(cx: &mut Tes
     open_menu(&host, cx);
     host.window(cx, |w, cx| w.click(("worktree", 1usize), cx));
     host.until(cx, |desk| {
-        !desk.loading && !desk.chat().unwrap().checking_git
+        !desk.workspace.loading && !desk.chat().unwrap().checking_git
     });
     host.window(cx, |w, cx| {
         let desk = host.view.read(cx);

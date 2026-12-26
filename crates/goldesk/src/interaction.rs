@@ -3,10 +3,10 @@ mod question;
 
 pub(crate) use question::AnswerForm;
 
-use goldbot_core::{ApprovalDecision, ApprovalId, ApprovalKind, McpConsentId};
+use goldbot_core::{ApprovalDecision, ApprovalId, ApprovalKind, McpConsentId, QuestionId};
 use gpui_kit::*;
 
-use crate::{Goldesk, conversation::outputs, style::*};
+use crate::{Chat, Goldesk, conversation::outputs, style::*};
 
 fn describe(kind: &ApprovalKind) -> String {
     match kind {
@@ -21,29 +21,48 @@ fn describe(kind: &ApprovalKind) -> String {
     }
 }
 
+impl Chat {
+    pub(crate) fn respond_approval(&mut self, id: ApprovalId, choice: ApprovalDecision) -> bool {
+        if !self.history.approvals.iter().any(|r| r.id == id) {
+            return false;
+        }
+        if let Err(e) = self.handle.respond_approval(id, choice) {
+            self.history.notice = Some(e.to_string());
+        }
+        self.history.approvals.retain(|r| r.id != id);
+        true
+    }
+}
+
 impl Goldesk {
+    pub(crate) fn sync_question(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        question::sync_question(self, key, w, cx);
+    }
+
+    pub(crate) fn question_keys(&self, cx: &App) -> Option<QuestionId> {
+        question::question_keys(self, cx)
+    }
+
+    pub(crate) fn question_field(&self, id: QuestionId, field: Div, cx: &mut Context<Self>) -> Div {
+        question::question_field(id, field, cx)
+    }
+
     fn approve(&mut self, id: ApprovalId, choice: ApprovalDecision, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
-            return;
-        };
-        if !chat.history.approvals.iter().any(|r| r.id == id) {
-            return;
+        if let Some(chat) = self.active_chat_mut()
+            && chat.respond_approval(id, choice)
+        {
+            cx.notify();
         }
-        if let Err(e) = chat.handle.respond_approval(id, choice) {
-            chat.history.notice = Some(e.to_string());
-        }
-        chat.history.approvals.retain(|r| r.id != id);
-        cx.notify();
     }
 
     fn consent(&mut self, id: McpConsentId, allow: bool, remember: bool, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+        if self.workspace.loading {
+            return;
+        }
+        let Some(chat) = self.active_chat_mut() else {
             return;
         };
-        if self.loading
-            || chat.changing
-            || chat.stale
-            || !chat.history.consent.as_ref().is_some_and(|r| r.id == id)
+        if chat.changing || chat.stale || !chat.history.consent.as_ref().is_some_and(|r| r.id == id)
         {
             return;
         }
@@ -132,7 +151,7 @@ impl Goldesk {
             );
         }
         if let (Some(request), Some(form)) = (&history.question, &chat.answer) {
-            return Some(self.question_card(request, form, card, w, p, cx));
+            return Some(question::render_card(self, request, form, card, w, p, cx));
         }
         if let Some(req) = &history.consent {
             let id = req.id;

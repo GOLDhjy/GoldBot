@@ -6,7 +6,7 @@ use crate::{Chat, Goldesk, navigation::elapsed, projects::Popup, style::*};
 
 impl Goldesk {
     pub fn prompt_archive(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.loading {
+        if !self.workspace.loading {
             self.show_project_popup(Popup::Archive(id.to_owned()), w, cx);
         }
     }
@@ -16,15 +16,7 @@ impl Goldesk {
             .chat()
             .filter(|chat| chat.handle.id() == id)
             .ok_or("当前会话已切换，请重新确认。")?;
-        if chat.stale {
-            return Err("会话已更新，请重新加载后再删除。");
-        }
-        if let Some(reason) = chat.close_blocker(cx) {
-            return Err(reason);
-        }
-        if chat.history.lines.is_empty() {
-            return Err("当前会话还没有历史记录，无需删除。");
-        }
+        chat.can_delete(cx)?;
         Ok(chat)
     }
 
@@ -32,7 +24,7 @@ impl Goldesk {
         let Some(id) = self.active.as_deref() else {
             return;
         };
-        if self.loading {
+        if self.workspace.loading {
             return;
         }
         match self.deletable_chat(id, cx) {
@@ -41,41 +33,32 @@ impl Goldesk {
                 self.show_project_popup(Popup::DeleteSession(handle), w, cx);
             }
             Err(reason) => {
-                self.notice = Some(reason.into());
+                self.ui.notice = Some(reason.into());
                 cx.notify();
             }
         }
     }
 
     fn confirm_delete_session(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Popup::DeleteSession(handle)) = &self.project_popup else {
+        let Some(Popup::DeleteSession(handle)) = &self.ui.project_popup else {
             return;
         };
-        if self.loading || handle.id() != id {
+        if self.workspace.loading || handle.id() != id {
             return;
         }
         if let Err(reason) = self.deletable_chat(id, cx) {
             self.dismiss_project_popup(w, cx);
-            self.notice = Some(reason.into());
+            self.ui.notice = Some(reason.into());
             return;
         }
-        // 始终使用打开弹窗时的句柄。若会话已重载，不能按同一个 ID 删除新版本。
+        // 始终使用打开弹窗时的句柄。核心删除时会自动清理对应的 session-modes 记录。
         let handle = handle.clone();
-        let base = self.engine.data_dir().to_owned();
-        self.loading = true;
+        self.workspace.loading = true;
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let result = handle.delete().await;
-            if result.is_ok() {
-                let deleted = handle.clone();
-                let _ = cx
-                    .background_spawn(async move {
-                        crate::preferences::AutoApproval::forget(&base, &deleted)
-                    })
-                    .await;
-            }
             let _ = this.update_in(cx, |desk, w, cx| {
-                desk.loading = false;
+                desk.workspace.loading = false;
                 match result {
                     Ok(()) => {
                         desk.forget_saved_chat(handle.id());
@@ -97,14 +80,11 @@ impl Goldesk {
 
     fn forget_saved_chat(&mut self, id: &str) {
         self.forget_chat(id);
-        self.sessions.retain(|item| item.id != id);
-        if self.prefs.pinned.remove(id) {
-            self.save_preferences();
-        }
+        self.workspace.forget_session(id, true);
     }
 
     pub fn show_archived(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.workspace.loading {
             return;
         }
         self.show_project_popup(Popup::Archived(None), w, cx);
@@ -112,14 +92,14 @@ impl Goldesk {
         cx.spawn_in(w, async move |this, cx| {
             let result = engine.list_archived_sessions().await;
             let _ = this.update_in(cx, |desk, w, cx| {
-                if !matches!(desk.project_popup, Some(Popup::Archived(None))) {
+                if !matches!(desk.ui.project_popup, Some(Popup::Archived(None))) {
                     return;
                 }
                 match result {
-                    Ok(sessions) => desk.project_popup = Some(Popup::Archived(Some(sessions))),
+                    Ok(sessions) => desk.ui.project_popup = Some(Popup::Archived(Some(sessions))),
                     Err(err) => {
                         desk.dismiss_project_popup(w, cx);
-                        desk.notice = Some(err.to_string());
+                        desk.ui.notice = Some(err.to_string());
                     }
                 }
                 cx.notify();
@@ -133,21 +113,21 @@ impl Goldesk {
         if chat.stale {
             return Some("会话已更新，请重新加载后再归档。");
         }
-        if self.active.as_deref() == Some(id) && self.settings.is_some() {
+        if self.active.as_deref() == Some(id) && self.ui.settings.is_some() {
             return Some("请先退出插件页，再归档当前会话。");
         }
         chat.close_blocker(cx)
     }
 
     fn change_archive(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.workspace.loading {
             return;
         }
-        let restore = match &self.project_popup {
+        let restore = match &self.ui.project_popup {
             Some(Popup::Archive(target)) if target == id => {
                 if let Some(reason) = self.archive_blocker(id, cx) {
                     self.dismiss_project_popup(w, cx);
-                    self.notice = Some(reason.into());
+                    self.ui.notice = Some(reason.into());
                     return;
                 }
                 None
@@ -162,7 +142,7 @@ impl Goldesk {
         };
         let engine = self.engine.clone();
         let id = id.to_owned();
-        self.loading = true;
+        self.workspace.loading = true;
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let result = if restore.is_some() {
@@ -171,28 +151,28 @@ impl Goldesk {
                 engine.archive_session(id.clone()).await
             };
             let _ = this.update_in(cx, |desk, w, cx| {
-                desk.loading = false;
+                desk.workspace.loading = false;
                 if let Err(err) = result {
                     if matches!(err, SessionError::Stale)
                         && let Some(chat) = desk.chats.get_mut(&id)
                     {
                         chat.stale = true;
                     }
-                    desk.notice = Some(err.to_string());
+                    desk.ui.notice = Some(err.to_string());
                 } else if let Some(path) = restore {
-                    let project = desk.prefs.project_root(&path);
-                    desk.collapsed.remove(project);
-                    desk.notice = Some(if let Some(chat) = desk.chats.get_mut(&id) {
+                    let project = desk.workspace.prefs.project_root(&path).to_owned();
+                    desk.workspace.collapsed.remove(&project);
+                    desk.ui.notice = Some(if let Some(chat) = desk.chats.get_mut(&id) {
                         chat.stale = true;
                         "会话已恢复，请重新加载后继续。草稿会保留。".into()
-                    } else if desk.prefs.removed_projects.contains(project) {
+                    } else if desk.workspace.prefs.removed_projects.contains(&project) {
                         "会话已恢复。请从「已移除」恢复所属项目后查看。".into()
                     } else {
                         "会话已恢复到原项目。".into()
                     });
                 } else {
                     desk.forget_saved_chat(&id);
-                    desk.notice = Some("已归档会话，可在侧栏「已归档」中恢复。".into());
+                    desk.ui.notice = Some("已归档会话，可在侧栏「已归档」中恢复。".into());
                 }
                 desk.dismiss_project_popup(w, cx);
                 desk.refresh(cx);
@@ -207,7 +187,7 @@ impl Goldesk {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let delete = matches!(self.project_popup, Some(Popup::DeleteSession(_)));
+        let delete = matches!(self.ui.project_popup, Some(Popup::DeleteSession(_)));
         col()
             .id(if delete {
                 "delete-session-dialog"
@@ -246,7 +226,7 @@ impl Goldesk {
 
     fn session_target(&self, id: &str, p: Palette) -> Div {
         let live = self.chats.get(id);
-        let item = self.sessions.iter().find(|s| s.id == id);
+        let item = self.workspace.sessions.iter().find(|s| s.id == id);
         let title = live
             .and_then(|c| c.handle.snapshot().title)
             .or_else(|| item.and_then(|s| s.title.clone()))
@@ -282,7 +262,7 @@ impl Goldesk {
             .child(div().text_color(p.muted).child(
                 "删除后将新建对话。所有入口都将无法继续此会话，也无法从「已归档」恢复。项目文件会保留。",
             ));
-        if self.loading {
+        if self.workspace.loading {
             return card.child(div().text_color(p.muted).child("正在删除…"));
         }
         let id = id.to_owned();
@@ -326,7 +306,7 @@ impl Goldesk {
                 );
         }
         let id = id.to_owned();
-        if self.loading {
+        if self.workspace.loading {
             actions = actions.child(div().text_color(p.muted).child("正在归档…"));
         } else {
             actions = actions
@@ -359,7 +339,7 @@ impl Goldesk {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let card = self.session_card("已归档的会话", p, cx);
-        if self.loading {
+        if self.workspace.loading {
             return card.child(div().text_color(p.muted).child("正在恢复…"));
         }
         let Some(sessions) = sessions else {

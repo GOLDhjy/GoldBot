@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use crate::{
     agent::provider::ImageInput,
     session::{ActivityState, EmbeddedText, HistoryEvent, Turn, TurnStatus, WorkerEvent},
-    types::{CommandTiming, TodoItem, TodoStatus, ToolCategory},
+    types::{CommandTiming, TodoItem, TodoStatus, ToolCategory, ToolOrigin},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +92,7 @@ pub struct ToolCallRecord {
     pub title: String,
     pub status: ToolStatus,
     pub category: Option<ToolCategory>,
+    pub origin: ToolOrigin,
     pub input: Option<Value>,
     pub locations: Vec<PathBuf>,
     pub outputs: Vec<ToolOutputPart>,
@@ -214,6 +215,17 @@ pub(crate) fn parse_tool_call(id: &str, title: &str, extra: &Map<String, Value>)
         .get("kind")
         .and_then(Value::as_str)
         .and_then(parse_category);
+    let origin = match extra.get("origin").and_then(Value::as_str) {
+        Some("mcp") => ToolOrigin::Mcp,
+        Some("builtin") => ToolOrigin::Builtin,
+        // 兼容未保存结构化 origin 字段的历史旧会话快照。
+        _ if name.as_deref().is_some_and(|n| n.starts_with("mcp__"))
+            || title.starts_with("MCP ") =>
+        {
+            ToolOrigin::Mcp
+        }
+        _ => ToolOrigin::Builtin,
+    };
     let input = extra.get("rawInput").cloned();
     let locations = extra
         .get("locations")
@@ -229,6 +241,7 @@ pub(crate) fn parse_tool_call(id: &str, title: &str, extra: &Map<String, Value>)
         title: title.to_owned(),
         status,
         category,
+        origin,
         input,
         locations,
         outputs,
@@ -285,6 +298,10 @@ fn encode_outputs(outputs: &[ToolOutputPart]) -> Value {
 }
 
 impl ToolCallRecord {
+    pub fn is_mcp(&self) -> bool {
+        self.origin == ToolOrigin::Mcp
+    }
+
     pub fn to_history_event(&self) -> HistoryEvent {
         let mut extra = Map::new();
         if let Some(name) = &self.name {
@@ -293,6 +310,9 @@ impl ToolCallRecord {
         extra.insert("status".into(), serde_json::json!(self.status.as_str()));
         if let Some(category) = self.category {
             extra.insert("kind".into(), serde_json::json!(category));
+        }
+        if self.origin != ToolOrigin::Builtin {
+            extra.insert("origin".into(), serde_json::json!(self.origin));
         }
         if let Some(input) = &self.input {
             extra.insert("rawInput".into(), input.clone());

@@ -57,38 +57,22 @@ impl Render for ProjectPreview {
 }
 
 impl Goldesk {
-    pub fn visible_projects(&self) -> Vec<&Path> {
-        // 排序记录不决定可见性。已移除的项目和不再有会话的历史目录仍按原规则隐藏。
-        let mut visible: HashSet<_> = self
-            .prefs
-            .projects
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(self.prefs.project_settings.keys().map(PathBuf::as_path))
-            .chain(self.sessions.iter().map(|s| s.cwd.as_path()))
-            .chain(self.chats.values().map(|c| c.handle.cwd()))
-            .filter_map(|path| self.prefs.visible_project_root(path))
-            .collect();
-        self.prefs
-            .project_order
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|path| visible.remove(*path))
-            .collect()
+    pub fn pick_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        editor::open_editor(self, None, w, cx);
     }
 
     pub fn show_project_popup(&mut self, popup: Popup, w: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
-        self.project_popup = Some(popup);
-        w.focus(&self.focus, cx);
+        self.ui.menu = None;
+        self.ui.project_popup = Some(popup);
+        w.focus(&self.ui.focus, cx);
         cx.notify();
     }
 
     pub fn dismiss_project_popup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.project_popup, Some(Popup::Removing(_)))
-            || (self.loading
+        if matches!(self.ui.project_popup, Some(Popup::Removing(_)))
+            || (self.workspace.loading
                 && matches!(
-                    self.project_popup,
+                    self.ui.project_popup,
                     Some(
                         Popup::Archive(_)
                             | Popup::DeleteSession(_)
@@ -99,10 +83,10 @@ impl Goldesk {
         {
             return;
         }
-        self.project_popup = None;
-        if self.searching {
-            self.search.update(cx, |s, cx| s.focus(w, cx));
-        } else if self.settings.is_none() {
+        self.ui.project_popup = None;
+        if self.ui.searching {
+            self.ui.search.update(cx, |s, cx| s.focus(w, cx));
+        } else if self.ui.settings.is_none() {
             self.focus_content(w, cx);
         }
         cx.notify();
@@ -126,9 +110,9 @@ impl Goldesk {
             path: path.to_owned(),
             index: i,
         };
-        let name = self.prefs.project_name(path);
+        let name = self.workspace.prefs.project_name(path);
         let full = display(path);
-        let extra = self.prefs.additional_directories(path);
+        let extra = self.workspace.prefs.additional_directories(path);
         let tooltip = std::iter::once(full.clone())
             .chain(extra.iter().map(|dir| display(dir)))
             .chain(std::iter::once("拖动项目名调整顺序".to_owned()))
@@ -187,8 +171,8 @@ impl Goldesk {
                         cx.new(|_| ProjectPreview(name.clone()))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed.remove(&toggle) {
-                            this.collapsed.insert(toggle.clone());
+                        if !this.workspace.collapsed.remove(&toggle) {
+                            this.workspace.collapsed.insert(toggle.clone());
                         }
                         cx.notify();
                     }))
@@ -229,7 +213,7 @@ impl Goldesk {
                 }
             })
             .on_drop(cx.listener(move |desk, drag: &ProjectDrag, _, cx| {
-                if desk.prefs.move_project(&drag.path, &target) {
+                if desk.workspace.prefs.move_project(&drag.path, &target) {
                     desk.save_preferences();
                     cx.notify();
                 }
@@ -258,21 +242,19 @@ impl Goldesk {
     }
 
     fn restore_project(&mut self, path: &Path, w: &mut Window, cx: &mut Context<Self>) {
-        self.prefs.remember(path);
-        self.save_preferences();
-        self.collapsed.remove(self.prefs.project_root(path));
-        self.searching = false;
+        self.workspace.remember_project(path, None);
+        self.ui.searching = false;
         self.dismiss_project_popup(w, cx);
         self.refresh(cx);
     }
 
-    fn project_close_blocker(&self, path: &Path, cx: &App) -> Option<&'static str> {
+    pub(super) fn project_close_blocker(&self, path: &Path, cx: &App) -> Option<&'static str> {
         // 调整源文件夹只影响使用同一实际工作区的句柄。
         self.close_blocker_for(cx, |cwd| cwd == path)
     }
 
     fn removal_blocker(&self, path: &Path, cx: &App) -> Option<&'static str> {
-        self.close_blocker_for(cx, |cwd| self.prefs.project_root(cwd) == path)
+        self.close_blocker_for(cx, |cwd| self.workspace.prefs.project_root(cwd) == path)
     }
 
     fn close_blocker_for(
@@ -280,11 +262,11 @@ impl Goldesk {
         cx: &App,
         affected: impl Fn(&Path) -> bool,
     ) -> Option<&'static str> {
-        if self.loading {
+        if self.workspace.loading {
             return Some("请等待会话加载完成。");
         }
         if self.chat().is_some_and(|c| affected(c.handle.cwd())) {
-            if self.settings.as_ref().is_some_and(|s| s.busy()) {
+            if self.ui.settings.as_ref().is_some_and(|s| s.busy()) {
                 return Some("请等待项目设置加载完成。");
             }
             if self.editing_skill() {
@@ -298,7 +280,7 @@ impl Goldesk {
     }
 
     fn remove_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Popup::Confirm(path)) = &self.project_popup else {
+        let Some(Popup::Confirm(path)) = &self.ui.project_popup else {
             return;
         };
         if self.removal_blocker(path, cx).is_some() {
@@ -308,11 +290,11 @@ impl Goldesk {
         let handles: Vec<_> = self
             .chats
             .values()
-            .filter(|c| self.prefs.project_root(c.handle.cwd()) == path)
+            .filter(|c| self.workspace.prefs.project_root(c.handle.cwd()) == path)
             .map(|c| c.handle.clone())
             .collect();
-        self.project_popup = Some(Popup::Removing(path.clone()));
-        self.loading = true;
+        self.ui.project_popup = Some(Popup::Removing(path.clone()));
+        self.workspace.loading = true;
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             // 先回收本窗口的闲置句柄。异常时仅清理由本次操作关闭的句柄，保留项目入口。
@@ -326,18 +308,20 @@ impl Goldesk {
                 }
             }
             let _ = this.update_in(cx, |desk, w, cx| {
-                desk.loading = false;
-                desk.project_popup = None;
+                desk.workspace.loading = false;
+                desk.ui.project_popup = None;
                 desk.chats.retain(|id, _| !closed.contains(id));
-                desk.back.retain(|id| !closed.contains(id));
-                desk.forward.retain(|id| !closed.contains(id));
+                for id in &closed {
+                    desk.git.end_write(id);
+                }
+                desk.workspace.back.retain(|id| !closed.contains(id));
+                desk.workspace.forward.retain(|id| !closed.contains(id));
                 if desk.active.as_ref().is_some_and(|id| closed.contains(id)) {
                     desk.active = None;
-                    desk.settings = None;
-                    desk.suggestions = Default::default();
-                    desk.searching = false;
-                    desk.notice = None;
+                    desk.ui.settings = None;
+                    desk.ui.clear_for_chat_switch();
                     let next = desk
+                        .workspace
                         .back
                         .iter()
                         .rev()
@@ -345,16 +329,16 @@ impl Goldesk {
                         .cloned()
                         .or_else(|| desk.chats.keys().next().cloned());
                     if let Some(id) = next {
-                        desk.back.retain(|key| key != &id);
+                        desk.workspace.back.retain(|key| key != &id);
                         desk.select(id, false, w, cx);
                     }
                 }
                 if let Some(error) = error {
-                    desk.notice = Some(format!("未能移除项目，关闭会话失败。{error}"));
+                    desk.ui.notice = Some(format!("未能移除项目，关闭会话失败。{error}"));
                 } else {
-                    desk.prefs.remove_project(&path);
-                    desk.collapsed.remove(&path);
-                    desk.shown.remove(&path);
+                    desk.workspace.prefs.remove_project(&path);
+                    desk.workspace.collapsed.remove(&path);
+                    desk.workspace.shown.remove(&path);
                     desk.save_preferences();
                 }
                 desk.dismiss_project_popup(w, cx);
@@ -386,9 +370,9 @@ impl Goldesk {
                 control("edit-project", p)
                     .child(icon("folder-pen", 15.))
                     .child("编辑项目")
-                    .on_click(
-                        cx.listener(move |this, _, w, cx| this.project_editor(Some(&edit), w, cx)),
-                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        editor::open_editor(this, Some(&edit), w, cx)
+                    }))
                     .test_support(),
             )
             .child(
@@ -426,7 +410,7 @@ impl Goldesk {
 
     fn removed_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut list = col().id("removed-list").overflow_y_scroll().max_h(px(280.));
-        for (i, path) in self.prefs.removed_projects.iter().enumerate() {
+        for (i, path) in self.workspace.prefs.removed_projects.iter().enumerate() {
             let restore = path.clone();
             let full = display(path);
             list = list.child(
@@ -436,7 +420,11 @@ impl Goldesk {
                     .child(
                         col()
                             .flex_1()
-                            .child(div().truncate().child(self.prefs.project_name(path)))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(self.workspace.prefs.project_name(path)),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -537,7 +525,7 @@ impl Goldesk {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let popup = self.project_popup.as_ref()?;
+        let popup = self.ui.project_popup.as_ref()?;
         let layer = div()
             .id("project-overlay")
             .absolute()
@@ -554,7 +542,7 @@ impl Goldesk {
                 .child(card.test_support())
         };
         let layer = match popup {
-            Popup::Editor(form) => layer.child(dialog(self.project_dialog(form, w, p, cx))),
+            Popup::Editor(form) => layer.child(dialog(editor::render_dialog(self, form, w, p, cx))),
             Popup::Actions(_, point) | Popup::Restore(point) => {
                 let panel = match popup {
                     Popup::Actions(path, _) => self.project_actions(path, p, cx),

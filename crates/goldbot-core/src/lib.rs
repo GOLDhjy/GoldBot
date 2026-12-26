@@ -21,12 +21,12 @@ pub use crate::core::{
     RECOMMENDED_SKILL_TEMPLATES, RuntimeHandle, ServerSetting, ServerTransport,
     SessionFileHostFactory, SessionFilter, SessionHandle, SessionPage, SessionPolicy,
     SessionSnapshot, SessionTerminalFactory, SettingsOverride, SkillTemplate, TerminalFactory,
-    ToolCallRecord, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory, automation,
-    load_and_validate_attachments, load_attachment, validate_attachments,
+    ToolCallRecord, ToolOrigin, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory,
+    automation, load_and_validate_attachments, load_attachment, validate_attachments,
 };
 pub use crate::session::{
-    ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionError, SessionInfo,
-    TurnInput, TurnStatus, WorkerEvent, workspace,
+    ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionAutoApproval,
+    SessionError, SessionInfo, TurnInput, TurnStatus, WorkerEvent, workspace,
 };
 pub use crate::tools::atomic_file::write_private_file;
 pub use crate::tools::workspace_index::{

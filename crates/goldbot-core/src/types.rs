@@ -152,6 +152,15 @@ pub enum ToolCategory {
     Other,
 }
 
+/// 工具来源分类，区分内置工具与 MCP 外部工具，避免前端通过标题前缀猜测语义。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOrigin {
+    #[default]
+    Builtin,
+    Mcp,
+}
+
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     /// 核心产生的可回放事件，实时交付与重新加载使用同一份数据。

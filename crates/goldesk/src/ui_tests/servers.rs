@@ -1,7 +1,7 @@
 use super::*;
 
 fn settled(desk: &Goldesk) -> bool {
-    desk.settings.as_ref().is_some_and(|s| !s.busy())
+    desk.ui.settings.as_ref().is_some_and(|s| !s.busy())
 }
 
 fn open_servers(host: &Fixture, cx: &mut TestAppContext) {
@@ -45,7 +45,7 @@ fn settings_and_sidebar_share_one_plugins_page(cx: &mut TestAppContext) {
             w.click("tab-mcp", cx);
             assert!(w.find("mcp-search").visible());
             w.press("escape", cx);
-            assert!(host.view.read(cx).settings.is_none());
+            assert!(host.view.read(cx).ui.settings.is_none());
         });
     }
     host.close(cx);
@@ -203,7 +203,7 @@ fn compact_server_editor_returns_to_list_without_writing(cx: &mut TestAppContext
         assert!(w.try_find("server-name").is_none());
         w.press("escape", cx);
         let desk = host.view.read(cx);
-        assert!(desk.settings.is_none());
+        assert!(desk.ui.settings.is_none());
         assert_eq!(
             desk.chat().unwrap().input.read(cx).value().as_str(),
             "保留对话草稿"

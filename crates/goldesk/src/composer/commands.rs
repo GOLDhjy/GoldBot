@@ -81,75 +81,85 @@ pub fn command_rows(mut snapshot: SessionSnapshot, token: &str) -> Vec<(String, 
         .collect()
 }
 
-impl Goldesk {
-    pub(super) fn toggle_memory(&mut self, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat() else { return };
-        let enable = !chat.handle.snapshot().use_memory;
-        self.request(cx, move |h| async move {
-            h.set_use_memory(enable).await?;
-            Ok(Some(
-                if enable {
-                    "已开启项目记忆注入"
-                } else {
-                    "已关闭项目记忆注入"
-                }
-                .into(),
-            ))
-        });
-    }
-
-    pub(super) fn compact_context(&mut self, cx: &mut Context<Self>) {
-        self.request(cx, |h| async move {
-            let summary = h.compact().await?;
-            Ok(Some(
-                summary
-                    .map(|(_, n)| format!("已压缩 {n} 条记录"))
-                    .unwrap_or_else(|| "当前无需压缩".into()),
-            ))
-        });
-    }
-
-    pub(crate) fn run_builtin(&mut self, action: Builtin, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
-            return;
-        };
-        if self.loading || chat.stale || chat.busy() || chat.attaching {
-            return;
-        }
-        self.menu = None;
-        self.suggestions = Default::default();
-        chat.input.update(cx, |input, cx| {
-            input.set_value("", w, cx);
-            input.focus(w, cx);
-        });
-        match action {
-            Builtin::NewSession => self.new_thread(w, cx),
-            Builtin::Session => {
-                self.searching = false;
-                self.search_threads(w, cx);
+pub(super) fn toggle_memory(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
+    let Some(chat) = desk.chat() else { return };
+    let enable = !chat.handle.snapshot().use_memory;
+    desk.request(cx, move |h| async move {
+        h.set_use_memory(enable).await?;
+        Ok(Some(
+            if enable {
+                "已开启项目记忆注入"
+            } else {
+                "已关闭项目记忆注入"
             }
-            Builtin::Model => self.toggle_menu(Menu::Model, cx),
-            Builtin::Thinking
-                if chat
-                    .handle
+            .into(),
+        ))
+    });
+}
+
+pub(super) fn compact_context(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
+    desk.request(cx, |h| async move {
+        let summary = h.compact().await?;
+        Ok(Some(
+            summary
+                .map(|(_, n)| format!("已压缩 {n} 条记录"))
+                .unwrap_or_else(|| "当前无需压缩".into()),
+        ))
+    });
+}
+
+pub(crate) fn run_builtin(
+    desk: &mut Goldesk,
+    action: Builtin,
+    w: &mut Window,
+    cx: &mut Context<Goldesk>,
+) {
+    if desk.workspace.loading {
+        return;
+    }
+    let Some(chat) = desk.active_chat_mut() else {
+        return;
+    };
+    if chat.stale || chat.busy() || chat.attaching {
+        return;
+    }
+    chat.input.update(cx, |input, cx| {
+        input.set_value("", w, cx);
+        input.focus(w, cx);
+    });
+    desk.ui.dismiss_menu();
+    match action {
+        Builtin::NewSession => desk.new_thread(w, cx),
+        Builtin::Session => {
+            desk.ui.searching = false;
+            desk.search_threads(w, cx);
+        }
+        Builtin::Model => desk.toggle_menu(Menu::Model, cx),
+        Builtin::Thinking
+            if desk.chat().is_some_and(|c| {
+                c.handle
                     .snapshot()
                     .settings
                     .backend
                     .thought_levels()
-                    .is_empty() =>
-            {
+                    .is_empty()
+            }) =>
+        {
+            if let Some(chat) = desk.active_chat_mut() {
                 chat.history.notice = Some("当前模型不支持调整推理强度。".into());
             }
-            Builtin::Thinking => self.toggle_menu(Menu::Thinking, cx),
-            Builtin::Compact => self.compact_context(cx),
-            Builtin::Clear => self.toggle_menu(Menu::Clear, cx),
-            Builtin::Undo => self.preview_undo(cx),
-            Builtin::Memory => self.show_settings(Page::Memory, w, cx),
-            Builtin::NoMemory => self.toggle_memory(cx),
-            Builtin::Skills => self.show_settings(Page::Skills, w, cx),
-            Builtin::Mcp => self.show_settings(Page::Servers, w, cx),
-            Builtin::Help => self.show_settings(Page::Keys, w, cx),
-            Builtin::Status => {
+        }
+        Builtin::Thinking => desk.toggle_menu(Menu::Thinking, cx),
+        Builtin::Compact => compact_context(desk, cx),
+        Builtin::Clear => desk.toggle_menu(Menu::Clear, cx),
+        Builtin::Undo => desk.preview_undo(cx),
+        Builtin::Memory => desk.show_settings(Page::Memory, w, cx),
+        Builtin::NoMemory => toggle_memory(desk, cx),
+        Builtin::Skills => desk.show_settings(Page::Skills, w, cx),
+        Builtin::Mcp => desk.show_settings(Page::Servers, w, cx),
+        Builtin::Help => desk.show_settings(Page::Keys, w, cx),
+        Builtin::Status => {
+            if let Some(chat) = desk.active_chat_mut() {
                 let snapshot = chat.handle.snapshot();
                 chat.history.notice = Some(format!(
                     "{} · {} · {}\n{}",
@@ -163,8 +173,8 @@ impl Goldesk {
                     display_path(&snapshot.cwd).display()
                 ));
             }
-            Builtin::DeleteSession => self.prompt_delete_session(w, cx),
         }
-        cx.notify();
+        Builtin::DeleteSession => desk.prompt_delete_session(w, cx),
     }
+    cx.notify();
 }

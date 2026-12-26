@@ -4,7 +4,7 @@ use gpui_kit::*;
 use vt100::{Color, Screen};
 
 use crate::{
-    Goldesk,
+    Chat, Goldesk,
     pty::{Event, Shell},
     style::*,
 };
@@ -269,101 +269,107 @@ impl Render for Terminal {
     }
 }
 
-impl Goldesk {
-    pub fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
-            return;
-        };
-        chat.show_terminal = !chat.show_terminal;
-        if chat.show_terminal {
-            if chat.terminal.as_ref().is_none_or(|t| !t.read(cx).running()) {
-                let path = chat.handle.cwd().to_owned();
-                chat.terminal = Some(cx.new(|cx| Terminal::start(path, cx)));
+impl Chat {
+    pub(crate) fn toggle_terminal(&mut self, w: &mut Window, cx: &mut App) {
+        self.show_terminal = !self.show_terminal;
+        if self.show_terminal {
+            if self.terminal.as_ref().is_none_or(|t| !t.read(cx).running()) {
+                let path = self.handle.cwd().to_owned();
+                self.terminal = Some(cx.new(|cx| Terminal::start(path, cx)));
             }
-            if let Some(term) = &chat.terminal {
+            if let Some(term) = &self.terminal {
                 w.focus(&term.read(cx).focus.clone(), cx);
             }
         } else {
-            chat.input.update(cx, |s, cx| s.focus(w, cx));
+            self.input.update(cx, |s, cx| s.focus(w, cx));
         }
-        cx.notify();
     }
 
-    pub fn terminal_area(&self, w: &Window, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let term = self.chat().filter(|c| c.show_terminal)?.terminal.as_ref()?;
-        let available =
-            f32::from(w.viewport_size().width) - if self.prefs.hide_sidebar { 0. } else { 252. };
-        let cols = ((available - 28.) / 8.1).clamp(32., 330.) as u16;
-        let rows = ((f32::from(w.viewport_size().height) - 400.) / 24.).clamp(5., 12.) as u16;
-        let terminal = term.read(cx);
-        if terminal.size != (rows, cols) {
-            term.update(cx, |terminal, _| {
-                terminal.size = (rows, cols);
-                terminal.shell.resize(rows, cols);
+    pub(crate) fn stop_terminal(&mut self, w: &mut Window, cx: &mut App) {
+        if let Some(terminal) = self.terminal.take() {
+            terminal.update(cx, |t, _| {
+                t.shell.stop();
             });
         }
-        let term_copy = term.clone();
-        Some(
-            col()
-                .w_full()
-                .flex_shrink_0()
-                .h(px(18. * rows as f32 + 48.))
-                .border_t_1()
-                .border_color(p.line)
-                .child(
-                    row()
-                        .px_3()
-                        .h(px(36.))
-                        .gap_2()
-                        .text_size(px(13.))
-                        .child(icon("square-terminal", 15.))
-                        .child("终端")
-                        .child(div().text_color(p.muted).child(if cfg!(windows) {
-                            "PowerShell"
-                        } else {
-                            "Shell"
-                        }))
-                        .child(div().flex_1())
-                        .child(button("copy-terminal", "copy", "复制当前屏幕", p).on_click(
-                            move |_, _, cx| {
-                                let text = term_copy
-                                    .read(cx)
-                                    .shell
-                                    .display
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .screen()
-                                    .contents();
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            },
-                        ))
-                        .child(
-                            button("stop-terminal", "trash", "结束终端进程", p).on_click(
-                                cx.listener(|this, _, w, cx| {
-                                    if let Some(chat) =
-                                        this.active.as_ref().and_then(|id| this.chats.get_mut(id))
-                                    {
-                                        if let Some(terminal) = chat.terminal.take() {
-                                            terminal.update(cx, |t, _| {
-                                                t.shell.stop();
-                                            });
-                                        }
-                                        chat.show_terminal = false;
-                                        chat.input.update(cx, |s, cx| s.focus(w, cx));
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            button("hide-terminal", "chevron-down", "隐藏终端", p).on_click(
-                                cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx)),
-                            ),
-                        ),
-                )
-                .child(term.clone()),
-        )
+        self.show_terminal = false;
+        self.input.update(cx, |s, cx| s.focus(w, cx));
     }
+}
+
+pub(crate) fn render_pane(
+    desk: &Goldesk,
+    w: &Window,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Option<Div> {
+    let term = desk.chat().filter(|c| c.show_terminal)?.terminal.as_ref()?;
+    let available = f32::from(w.viewport_size().width)
+        - if desk.workspace.prefs.hide_sidebar {
+            0.
+        } else {
+            252.
+        };
+    let cols = ((available - 28.) / 8.1).clamp(32., 330.) as u16;
+    let rows = ((f32::from(w.viewport_size().height) - 400.) / 24.).clamp(5., 12.) as u16;
+    let terminal = term.read(cx);
+    if terminal.size != (rows, cols) {
+        term.update(cx, |terminal, _| {
+            terminal.size = (rows, cols);
+            terminal.shell.resize(rows, cols);
+        });
+    }
+    let term_copy = term.clone();
+    Some(
+        col()
+            .w_full()
+            .flex_shrink_0()
+            .h(px(18. * rows as f32 + 48.))
+            .border_t_1()
+            .border_color(p.line)
+            .child(
+                row()
+                    .px_3()
+                    .h(px(36.))
+                    .gap_2()
+                    .text_size(px(13.))
+                    .child(icon("square-terminal", 15.))
+                    .child("终端")
+                    .child(div().text_color(p.muted).child(if cfg!(windows) {
+                        "PowerShell"
+                    } else {
+                        "Shell"
+                    }))
+                    .child(div().flex_1())
+                    .child(button("copy-terminal", "copy", "复制当前屏幕", p).on_click(
+                        move |_, _, cx| {
+                            let text = term_copy
+                                .read(cx)
+                                .shell
+                                .display
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .screen()
+                                .contents();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        },
+                    ))
+                    .child(
+                        button("stop-terminal", "trash", "结束终端进程", p).on_click(cx.listener(
+                            |this, _, w, cx| {
+                                if let Some(chat) = this.active_chat_mut() {
+                                    chat.stop_terminal(w, cx);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        button("hide-terminal", "chevron-down", "隐藏终端", p)
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+                    ),
+            )
+            .child(term.clone()),
+    )
 }
 
 #[cfg(test)]

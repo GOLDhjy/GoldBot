@@ -58,7 +58,7 @@ fn update_settings_persist_and_manual_check_does_not_require_auto(cx: &mut TestA
     host.window(cx, |w, cx| {
         w.click("settings", cx);
         w.click("auto-update", cx);
-        assert!(host.view.read(cx).prefs.disable_update_checks);
+        assert!(host.view.read(cx).workspace.prefs.disable_update_checks);
         // 单测程序没有正式安装目录，检查会在本地拒绝，不能发起 GitHub 请求。
         w.click("check-update", cx);
     });

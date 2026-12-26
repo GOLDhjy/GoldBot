@@ -49,6 +49,7 @@ pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::agent::profile::ApprovalPolicy;
 pub use crate::tools::mcp::CodexServerInfo;
+pub use crate::types::ToolOrigin;
 use crate::{
     agent::{
         provider::{LlmBackend, build_http_client},
@@ -56,7 +57,7 @@ use crate::{
     },
     paths,
     session::{
-        self, SessionError, SessionInfo, SessionManager,
+        self, SessionAutoApproval, SessionError, SessionInfo, SessionManager,
         settings::{configured, model_id},
         workspace,
     },
@@ -64,7 +65,7 @@ use crate::{
         AdditionalDirectories,
         mcp::{McpRegistry, ProjectMcpBundle},
     },
-    types::SessionSettings,
+    types::{AssistMode, SessionSettings},
 };
 
 #[derive(Debug, Clone)]
@@ -291,6 +292,32 @@ impl CoreEngine {
 
     pub fn data_dir(&self) -> &Path {
         self.inner.manager.data_dir()
+    }
+
+    /// 保存或清除指定会话的自动批准（Yolo）目录范围记录。
+    pub fn save_session_auto_approval(
+        &self,
+        id: &str,
+        mode: AssistMode,
+        cwd: &Path,
+        additional_directories: &[PathBuf],
+    ) -> std::io::Result<()> {
+        SessionAutoApproval::save(self.data_dir(), id, mode, cwd, additional_directories)
+    }
+
+    /// 删除指定会话的自动批准记录（含旧 `goldesk-modes` 路径）。
+    pub fn forget_session_auto_approval(&self, id: &str) -> std::io::Result<()> {
+        SessionAutoApproval::forget(self.data_dir(), id)
+    }
+
+    /// 核对指定会话是否记录了与当前工作区及附加目录完全匹配的自动批准范围。
+    pub fn matches_session_auto_approval(
+        &self,
+        id: &str,
+        cwd: &Path,
+        additional_directories: &[PathBuf],
+    ) -> bool {
+        SessionAutoApproval::matches(self.data_dir(), id, cwd, additional_directories)
     }
 
     /// 仅为此引擎句柄新打开的本机会话跳过主目录与环境变量中的 MCP 配置。

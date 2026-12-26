@@ -67,7 +67,7 @@ impl Goldesk {
     pub fn start_updates(mut self, restarted: Option<bool>, cx: &mut Context<Self>) -> Self {
         if restarted == Some(false) {
             self.update = Status::RolledBack;
-        } else if restarted.is_none() && !self.prefs.disable_update_checks {
+        } else if restarted.is_none() && !self.workspace.prefs.disable_update_checks {
             self.check_update(cx);
         }
         self
@@ -144,12 +144,16 @@ impl Goldesk {
     }
 
     fn update_blocker(&self, cx: &App) -> Option<&'static str> {
-        if self.loading || self.updating_automation() {
+        if self.workspace.loading || self.updating_automation() {
             return Some("请等待项目加载或自动化任务完成。");
         }
-        if self.project_popup.is_some()
-            || self.settings.as_ref().is_some_and(Settings::blocks_update)
-            || matches!(self.menu, Some(Menu::Rename))
+        if self.ui.project_popup.is_some()
+            || self
+                .ui
+                .settings
+                .as_ref()
+                .is_some_and(Settings::blocks_update)
+            || matches!(self.ui.menu, Some(Menu::Rename))
             || self.automations.has_draft(cx)
         {
             return Some("请先处理未完成的表单或自动化草稿。");

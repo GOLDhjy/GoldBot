@@ -5,90 +5,92 @@ use gpui_kit::{component::tooltip::Tooltip, *};
 
 use crate::{Goldesk, style::*};
 
-pub(super) struct ImagePreview {
+pub(crate) struct ImagePreview {
     image: Arc<Image>,
     previous_focus: Option<FocusHandle>,
 }
 
-impl Goldesk {
-    pub(super) fn thumbnail(
-        id: impl Into<ElementId>,
-        image: Arc<Image>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Img> {
-        img(image.clone())
-            .id(id)
-            .object_fit(ObjectFit::Contain)
-            .cursor_pointer()
-            .tooltip(|w, cx| Tooltip::new("查看大图").build(w, cx))
-            .on_mouse_down(MouseButton::Left, |_, w, cx| {
-                w.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |desk, _, w, cx| {
-                desk.menu = None;
-                desk.image_preview = Some(ImagePreview {
-                    image: image.clone(),
-                    previous_focus: w.focused(cx),
-                });
-                w.focus(&desk.focus, cx);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-    }
-
-    pub(super) fn close_image_preview(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(preview) = self.image_preview.take() {
-            if let Some(focus) = preview.previous_focus {
-                w.focus(&focus, cx);
-            }
+pub(crate) fn thumbnail(
+    id: impl Into<ElementId>,
+    image: Arc<Image>,
+    cx: &mut Context<Goldesk>,
+) -> Stateful<Img> {
+    img(image.clone())
+        .id(id)
+        .object_fit(ObjectFit::Contain)
+        .cursor_pointer()
+        .tooltip(|w, cx| Tooltip::new("查看大图").build(w, cx))
+        .on_mouse_down(MouseButton::Left, |_, w, cx| {
+            w.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |desk, _, w, cx| {
+            desk.ui.menu = None;
+            desk.ui.image_preview = Some(ImagePreview {
+                image: image.clone(),
+                previous_focus: w.focused(cx),
+            });
+            w.focus(&desk.ui.focus, cx);
+            cx.stop_propagation();
             cx.notify();
-        }
-    }
+        }))
+}
 
-    pub(super) fn image_overlay(&self, p: Palette, cx: &mut Context<Self>) -> Option<Deferred> {
-        let preview = self.image_preview.as_ref()?;
-        let dismiss = || {
-            cx.listener(|desk, _, w, cx| {
-                cx.stop_propagation();
-                desk.close_image_preview(w, cx);
-            })
-        };
-        let layer = div()
-            .id("image-overlay")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(black().opacity(0.82))
-            .p(px(48.))
-            .on_click(dismiss())
-            .child(
-                img(preview.image.clone())
-                    .id("preview-image")
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .with_fallback(|| {
-                        row()
-                            .size_full()
-                            .justify_center()
-                            .text_color(white())
-                            .child("无法显示这张图片")
-                            .into_any_element()
-                    })
-                    .test_support(),
-            )
-            .child(
-                button("close-image-preview", "x", "关闭预览  Esc", p)
-                    .absolute()
-                    .top_3()
-                    .right_3()
-                    .rounded_full()
-                    .bg(p.field)
-                    .on_click(dismiss())
-                    .test_support(),
-            )
-            .test_support();
-        // 工作树历史弹窗也会渲染消息，预览应盖在其上且不替换它。
-        Some(deferred(layer).with_priority(6))
+pub(crate) fn close(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>) {
+    if let Some(preview) = desk.ui.image_preview.take() {
+        if let Some(focus) = preview.previous_focus {
+            w.focus(&focus, cx);
+        }
+        cx.notify();
     }
+}
+
+pub(crate) fn render_overlay(
+    desk: &Goldesk,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Option<Deferred> {
+    let preview = desk.ui.image_preview.as_ref()?;
+    let dismiss = || {
+        cx.listener(|desk, _, w, cx| {
+            cx.stop_propagation();
+            close(desk, w, cx);
+        })
+    };
+    let layer = div()
+        .id("image-overlay")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(black().opacity(0.82))
+        .p(px(48.))
+        .on_click(dismiss())
+        .child(
+            img(preview.image.clone())
+                .id("preview-image")
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(|| {
+                    row()
+                        .size_full()
+                        .justify_center()
+                        .text_color(white())
+                        .child("无法显示这张图片")
+                        .into_any_element()
+                })
+                .test_support(),
+        )
+        .child(
+            button("close-image-preview", "x", "关闭预览  Esc", p)
+                .absolute()
+                .top_3()
+                .right_3()
+                .rounded_full()
+                .bg(p.field)
+                .on_click(dismiss())
+                .test_support(),
+        )
+        .test_support();
+    // 工作树历史弹窗也会渲染消息，预览应盖在其上且不替换它。
+    Some(deferred(layer).with_priority(6))
 }

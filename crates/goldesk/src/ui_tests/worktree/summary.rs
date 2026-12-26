@@ -12,7 +12,9 @@ fn open_checkout(host: &Fixture, cx: &mut TestAppContext) -> (PathBuf, PathBuf) 
         host.view
             .update(cx, |desk, cx| desk.open_worktree(&tree, &root, w, cx));
     });
-    host.until(cx, |d| !d.loading && !d.chat().unwrap().checking_git);
+    host.until(cx, |d| {
+        !d.workspace.loading && !d.chat().unwrap().checking_git
+    });
     host.window(cx, |w, cx| w.click("review", cx));
     host.until(cx, |d| d.chat().unwrap().summary.ready());
     (root, tree)

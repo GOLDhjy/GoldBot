@@ -175,7 +175,7 @@ impl Skill {
                         Source::Project { index, .. } => this.edit_skill(Some(index), w, cx),
                         Source::Template(body) => {
                             this.edit_skill(None, w, cx);
-                            if let Some(s) = &mut this.settings
+                            if let Some(s) = &mut this.ui.settings
                                 && !s.busy
                             {
                                 s.name.update(cx, |input, cx| {
@@ -191,12 +191,12 @@ impl Skill {
                             }
                         }
                         Source::Session { .. } => {
-                            if let Some(s) = &mut this.settings
+                            if let Some(s) = &mut this.ui.settings
                                 && !s.busy
                                 && let Some(library) = &mut s.library
                             {
                                 library.view = View::Detail(skill.clone());
-                                w.focus(&this.focus, cx);
+                                w.focus(&this.ui.focus, cx);
                                 cx.notify();
                             }
                         }
@@ -214,6 +214,7 @@ impl Skill {
                     .text_color(if enabled { p.accent } else { p.muted })
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if let Some(skill) = this
+                            .ui
                             .settings
                             .as_ref()
                             .and_then(|s| s.skills.get(index))
@@ -231,18 +232,15 @@ impl Skill {
 
 impl Goldesk {
     pub fn editing_skill(&self) -> bool {
-        self.settings
+        self.ui
+            .settings
             .as_ref()
             .and_then(|s| s.library.as_ref())
             .is_some_and(|l| matches!(l.view, View::Edit(_)))
     }
 
-    pub fn showing_plugins(&self) -> bool {
-        self.settings.as_ref().is_some_and(Settings::is_plugins)
-    }
-
     pub fn cancel_skill_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(s) = &mut self.settings else {
+        let Some(s) = &mut self.ui.settings else {
             return false;
         };
         if s.busy || s.library.as_ref().is_none_or(Library::browsing) {
@@ -250,7 +248,7 @@ impl Goldesk {
         }
         s.clear(w, cx);
         s.notice = None;
-        w.focus(&self.focus, cx);
+        w.focus(&self.ui.focus, cx);
         cx.notify();
         true
     }
@@ -261,7 +259,9 @@ impl Goldesk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = &mut self.settings else { return };
+        let Some(s) = &mut self.ui.settings else {
+            return;
+        };
         if s.busy {
             return;
         }
@@ -286,7 +286,9 @@ impl Goldesk {
     }
 
     fn save_skill(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = &mut self.settings else { return };
+        let Some(s) = &mut self.ui.settings else {
+            return;
+        };
         let Some(View::Edit(index)) = s.library.as_ref().map(|lib| &lib.view) else {
             return;
         };
@@ -476,7 +478,7 @@ impl Goldesk {
                                 ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(library) =
-                                        this.settings.as_mut().and_then(|s| s.library.as_mut())
+                                        this.ui.settings.as_mut().and_then(|s| s.library.as_mut())
                                     {
                                         library.show_all = !library.show_all;
                                         cx.notify();
@@ -544,7 +546,7 @@ impl Goldesk {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     cmd.trim_end().to_string(),
                                 ));
-                                if let Some(s) = &mut this.settings {
+                                if let Some(s) = &mut this.ui.settings {
                                     s.notice = Some("命令已复制，现有草稿已保留。".into());
                                 }
                                 cx.notify();
@@ -594,7 +596,7 @@ impl Goldesk {
     pub fn skills_page(&self, s: &Settings, w: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
         let library = s.library.as_ref().expect("技能页有独立的搜索和编辑状态");
         let available = w.viewport_size().width
-            - px(if self.prefs.hide_sidebar {
+            - px(if self.workspace.prefs.hide_sidebar {
                 0.
             } else {
                 SIDEBAR_WIDTH
@@ -661,7 +663,7 @@ impl Goldesk {
                         .on_click(cx.listener(|this, _, w, cx| this.pick_project(w, cx))),
                 );
         };
-        let project = self.prefs.project_name(chat.handle.cwd());
+        let project = self.workspace.prefs.project_name(chat.handle.cwd());
         content = content.child(match &library.view {
             View::Browse => self.skill_grid(
                 s,

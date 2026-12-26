@@ -451,7 +451,7 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use goldbot_core::{NoticeLevel, ToolOutputPart, ToolUpdateRecord};
+    use goldbot_core::{NoticeLevel, ToolOrigin, ToolOutputPart, ToolUpdateRecord};
     fn call() -> HistoryItem {
         HistoryItem::ToolCall(ToolCallRecord {
             id: "0".into(),
@@ -459,6 +459,7 @@ mod tests {
             title: "读取文件".into(),
             status: ToolStatus::InProgress,
             category: None,
+            origin: ToolOrigin::Builtin,
             input: None,
             locations: vec![],
             outputs: vec![],

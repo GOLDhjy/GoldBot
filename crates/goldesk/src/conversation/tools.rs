@@ -16,7 +16,7 @@ use crate::{
     timeline::{Line, Timeline, ToolDetail, ToolStep},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Read,
     Edit,
@@ -28,7 +28,7 @@ enum Kind {
 
 impl Kind {
     fn of(call: &ToolCallRecord) -> Self {
-        if call.title.starts_with("MCP ") || call.name.as_deref() == Some("skill") {
+        if call.is_mcp() || call.name.as_deref() == Some("skill") {
             return Self::Other;
         }
         match call.category {
@@ -404,143 +404,175 @@ pub(super) fn progress(chat: &Chat, p: Palette) -> Option<impl IntoElement> {
     Some(status.test_support())
 }
 
-impl Goldesk {
-    pub(super) fn tool_group(
-        &self,
-        id: &str,
-        history: &Timeline,
-        row_index: usize,
-        steps: &[ToolStep],
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let group_id = id.to_owned();
-        let open = history.expanded.contains(&row_index);
-        let summary = summarize(steps);
-        let waiting = history.waiting().filter(|_| summary.running);
-        let mut head = control(("tool-group", row_index), p)
+pub(super) fn tool_group(
+    id: &str,
+    history: &Timeline,
+    row_index: usize,
+    steps: &[ToolStep],
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    let group_id = id.to_owned();
+    let open = history.expanded.contains(&row_index);
+    let summary = summarize(steps);
+    let waiting = history.waiting().filter(|_| summary.running);
+    let mut head = control(("tool-group", row_index), p)
+        .max_w_full()
+        .px_1()
+        .gap_2()
+        .text_size(px(14.))
+        .text_color(p.muted)
+        .on_click(
+            cx.listener(move |desk, _, _, cx| desk.toggle_detail(&group_id, row_index, None, cx)),
+        );
+    if let Some(waiting) = waiting {
+        head = head
+            .child(icon("clock", 16.).text_color(p.warn))
+            .child(waiting);
+    } else {
+        head = if summary.running {
+            head.child(spinner(p))
+        } else {
+            head.child(icon(summary.glyph, 16.))
+        };
+        head = head.child(div().min_w_0().truncate().child(summary.label));
+        if summary.running {
+            head = head.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .child(elapsed(history)),
+            );
+        }
+    }
+    if summary.failed > 0 {
+        head = head.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(p.bad)
+                .child(format!("{} 项失败", summary.failed)),
+        );
+    }
+    if summary.interrupted > 0 {
+        head = head.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .child(format!("{} 项中断", summary.interrupted)),
+        );
+    }
+    let block = col()
+        .w_full()
+        .items_start()
+        .py_1()
+        .child(head.child(icon(arrow(open), 14.)).test_support());
+    if !open {
+        return block;
+    }
+    let mut details = col()
+        .flex_shrink_0()
+        .w_full()
+        .border_l_1()
+        .border_color(p.line)
+        .pl(px(12.))
+        .gap(px(1.))
+        .items_start();
+    for (i, step) in steps.iter().enumerate() {
+        let id = id.to_owned();
+        let kind = Kind::of(&step.call);
+        let awaiting_approval = history.awaiting_approval(step);
+        let (glyph, color) = if awaiting_approval {
+            ("clock", p.warn)
+        } else if step.interrupted {
+            ("circle-stop", p.muted)
+        } else if step.call.status == ToolStatus::Failed {
+            ("circle-x", p.bad)
+        } else {
+            (kind.icon(), p.muted)
+        };
+        let mut line = control(SharedString::from(format!("tool-step-{row_index}-{i}")), p)
             .max_w_full()
+            .h(px(31.))
             .px_1()
             .gap_2()
-            .text_size(px(14.))
-            .text_color(p.muted)
-            .on_click(cx.listener(move |desk, _, _, cx| {
-                desk.toggle_detail(&group_id, row_index, None, cx)
-            }));
-        if let Some(waiting) = waiting {
-            head = head
-                .child(icon("clock", 16.).text_color(p.warn))
-                .child(waiting);
-        } else {
-            head = if summary.running {
-                head.child(spinner(p))
-            } else {
-                head.child(icon(summary.glyph, 16.))
-            };
-            head = head.child(div().min_w_0().truncate().child(summary.label));
-            if summary.running {
-                head = head.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(12.))
-                        .child(elapsed(history)),
-                );
-            }
-        }
-        if summary.failed > 0 {
-            head = head.child(
+            .text_size(px(13.))
+            .text_color(color)
+            .child(icon(glyph, 15.))
+            .child(
                 div()
-                    .flex_shrink_0()
-                    .text_size(px(12.))
-                    .text_color(p.bad)
-                    .child(format!("{} 项失败", summary.failed)),
+                    .min_w_0()
+                    .truncate()
+                    .child(step_title(step, awaiting_approval)),
+            )
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.toggle_detail(&id, row_index, Some(i), cx)),
             );
-        }
-        if summary.interrupted > 0 {
-            head = head.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(12.))
-                    .child(format!("{} 项中断", summary.interrupted)),
-            );
-        }
-        let block = col()
-            .w_full()
-            .items_start()
-            .py_1()
-            .child(head.child(icon(arrow(open), 14.)).test_support());
-        if !open {
-            return block;
-        }
-        let mut details = col()
-            .flex_shrink_0()
-            .w_full()
-            .border_l_1()
-            .border_color(p.line)
-            .pl(px(12.))
-            .gap(px(1.))
-            .items_start();
-        for (i, step) in steps.iter().enumerate() {
-            let id = id.to_owned();
-            let kind = Kind::of(&step.call);
-            let awaiting_approval = history.awaiting_approval(step);
-            let (glyph, color) = if awaiting_approval {
-                ("clock", p.warn)
-            } else if step.interrupted {
-                ("circle-stop", p.muted)
-            } else if step.call.status == ToolStatus::Failed {
-                ("circle-x", p.bad)
-            } else {
-                (kind.icon(), p.muted)
-            };
-            let mut line = control(SharedString::from(format!("tool-step-{row_index}-{i}")), p)
-                .max_w_full()
-                .h(px(31.))
-                .px_1()
-                .gap_2()
-                .text_size(px(13.))
-                .text_color(color)
-                .child(icon(glyph, 15.))
+        if step.call.status == ToolStatus::Completed
+            && let Some((added, removed)) = *step.stat.get_or_init(|| diff_stat(&step.call.outputs))
+        {
+            line = line
                 .child(
                     div()
-                        .min_w_0()
-                        .truncate()
-                        .child(step_title(step, awaiting_approval)),
+                        .flex_shrink_0()
+                        .text_color(p.good)
+                        .child(format!("+{added}")),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_detail(&id, row_index, Some(i), cx)
-                }));
-            if step.call.status == ToolStatus::Completed
-                && let Some((added, removed)) =
-                    *step.stat.get_or_init(|| diff_stat(&step.call.outputs))
-            {
-                line = line
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(p.good)
-                            .child(format!("+{added}")),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(p.bad)
-                            .child(format!("-{removed}")),
-                    );
-            }
-            if let Some(ms) = step.duration_ms {
-                let duration = if ms < 1000 {
-                    format!("{ms} ms")
-                } else {
-                    format!("{:.1} 秒", ms as f64 / 1000.)
-                };
-                line = line.child(div().flex_shrink_0().text_size(px(12.)).child(duration));
-            }
-            details = details.child(line.child(icon(arrow(step.expanded), 12.)).test_support());
-            if step.expanded {
-                details = details.child(step_output(step, &format!("{row_index}-{i}"), p, cx));
-            }
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.bad)
+                        .child(format!("-{removed}")),
+                );
         }
-        block.child(div().w_full().pl(px(12.)).mt_1().child(details))
+        if let Some(ms) = step.duration_ms {
+            let duration = if ms < 1000 {
+                format!("{ms} ms")
+            } else {
+                format!("{:.1} 秒", ms as f64 / 1000.)
+            };
+            line = line.child(div().flex_shrink_0().text_size(px(12.)).child(duration));
+        }
+        details = details.child(line.child(icon(arrow(step.expanded), 12.)).test_support());
+        if step.expanded {
+            details = details.child(step_output(step, &format!("{row_index}-{i}"), p, cx));
+        }
+    }
+    block.child(div().w_full().pl(px(12.)).mt_1().child(details))
+}
+
+#[cfg(test)]
+mod tests {
+    use goldbot_core::{ToolCallRecord, ToolOrigin, ToolStatus, types::ToolCategory};
+
+    use super::Kind;
+
+    #[test]
+    fn kind_uses_structured_origin_instead_of_title_prefix() {
+        let mcp_call = ToolCallRecord {
+            id: "1".into(),
+            name: Some("custom_tool".into()),
+            title: "查询接口文档".into(),
+            status: ToolStatus::Completed,
+            category: Some(ToolCategory::Read),
+            origin: ToolOrigin::Mcp,
+            input: None,
+            locations: vec![],
+            outputs: vec![],
+        };
+        assert_eq!(Kind::of(&mcp_call), Kind::Other);
+
+        let builtin_call = ToolCallRecord {
+            id: "2".into(),
+            name: Some("read".into()),
+            title: "MCP 配置说明.md".into(),
+            status: ToolStatus::Completed,
+            category: Some(ToolCategory::Read),
+            origin: ToolOrigin::Builtin,
+            input: None,
+            locations: vec![],
+            outputs: vec![],
+        };
+        assert_eq!(Kind::of(&builtin_call), Kind::Read);
     }
 }

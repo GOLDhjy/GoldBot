@@ -6,11 +6,8 @@ use crate::{Goldesk, composer::Menu, style::*, timeline::Timeline};
 
 impl Goldesk {
     pub fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.prefs.pinned.remove(id) {
-            self.prefs.pinned.insert(id.to_owned());
-        }
-        self.menu = None;
-        self.save_preferences();
+        self.workspace.toggle_pin(id);
+        self.ui.menu = None;
         self.refresh(cx);
         cx.notify();
     }
@@ -28,15 +25,18 @@ impl Goldesk {
     }
 
     pub(crate) fn preview_undo(&mut self, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+        if self.workspace.loading {
+            return;
+        }
+        let origin = self.ui.menu;
+        let Some(chat) = self.active_chat_mut() else {
             return;
         };
-        if self.loading || chat.busy() || chat.stale {
+        if chat.busy() || chat.stale {
             return;
         }
         chat.changing = true;
         let handle = chat.handle.clone();
-        let origin = self.menu;
         let id = handle.id().to_owned();
         cx.spawn(async move |this, cx| {
             let result = handle.undo_preview().await;
@@ -45,17 +45,17 @@ impl Goldesk {
                     return;
                 };
                 chat.changing = false;
-                if desk.active.as_ref() != Some(&id) || desk.menu != origin {
+                if desk.active.as_ref() != Some(&id) || desk.ui.menu != origin {
                     return;
                 }
-                desk.menu = None;
+                desk.ui.menu = None;
                 match result {
                     Ok(files) if files.is_empty() => {
                         chat.history.notice = Some("本窗口没有可撤销的原生文件编辑。".into())
                     }
                     Ok(files) => {
                         chat.undo_files = files;
-                        desk.menu = Some(Menu::Undo);
+                        desk.ui.menu = Some(Menu::Undo);
                     }
                     Err(e) => chat.report(e),
                 }
@@ -67,17 +67,20 @@ impl Goldesk {
     }
 
     fn edit_context(&mut self, menu: Menu, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
-            return;
-        };
-        if self.loading || chat.busy() || chat.stale || self.menu != Some(menu) {
+        if self.workspace.loading || self.ui.menu != Some(menu) {
             return;
         }
-        self.menu = None;
+        let Some(chat) = self.active_chat_mut() else {
+            return;
+        };
+        if chat.busy() || chat.stale {
+            return;
+        }
         chat.changing = true;
         let handle = chat.handle.clone();
         let id = handle.id().to_owned();
         let preview = std::mem::take(&mut chat.undo_files);
+        self.ui.menu = None;
         cx.spawn(async move |this, cx| {
             let result = match menu {
                 Menu::Clear => handle.clear_context().await,
@@ -133,14 +136,14 @@ impl Goldesk {
             .text_size(px(13.));
         let close =
             button("dismiss-thread", "x", "关闭", p).on_click(cx.listener(|this, _, _, cx| {
-                this.menu = None;
+                this.ui.menu = None;
                 cx.notify()
             }));
         if menu == Menu::Thread {
             let mut actions = col().gap(px(1.));
             if committed {
                 let id = chat.handle.id().to_owned();
-                let pinned = self.prefs.pinned.contains(&id);
+                let pinned = self.workspace.prefs.pinned.contains(&id);
                 actions = actions.child(
                     control("pin-thread", p)
                         .child(icon(if pinned { "pin-off" } else { "pin" }, 14.))
@@ -289,7 +292,7 @@ impl Goldesk {
                     control("cancel-operation", p)
                         .child("取消")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.menu = None;
+                            this.ui.menu = None;
                             cx.notify();
                         })),
                 )
@@ -316,11 +319,11 @@ impl Goldesk {
                 "goldbot --session {}",
                 chat.handle.id()
             )));
-            self.notice = Some("续聊命令已复制，请在相同工作区执行".into());
+            self.ui.notice = Some("续聊命令已复制，请在相同工作区执行".into());
         } else {
-            self.notice = Some("首次提交后即可从终端续聊。".into());
+            self.ui.notice = Some("首次提交后即可从终端续聊。".into());
         }
-        self.menu = None;
+        self.ui.menu = None;
         cx.notify();
     }
 }

@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use crate::{
-    Goldesk,
+    Chat, Goldesk,
     conversation::{copy_button, markdown},
     style::*,
     summary::Tab,
@@ -576,42 +576,10 @@ fn fenced(path: &str, text: &str) -> String {
     format!("{fence}{lang}\n{text}\n{fence}\n")
 }
 
-impl Goldesk {
-    pub fn toggle_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.review_drag = None;
-        let compact = self.work_width(w) < px(890.);
-        self.close_git_menu(cx);
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
-            return;
-        };
-        chat.show_review = !chat.show_review || (chat.summary.automatic && compact);
-        chat.summary.automatic = false;
-        if chat.show_review {
-            let tab = chat.summary.tab;
-            self.show_tab(tab, w, cx);
-        } else {
-            chat.input.update(cx, |s, cx| s.focus(w, cx));
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn show_tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Context<Self>) {
-        self.close_git_menu(cx);
-        let Some(id) = self.active.clone() else {
-            return;
-        };
-        if matches!(tab, Tab::Review | Tab::Files) && self.git_writing(self.chats[&id].handle.cwd())
-        {
-            self.notice = Some("请等待当前 Git 操作完成。".to_owned());
-            cx.notify();
-            return;
-        }
-        let Some(chat) = self.chats.get_mut(&id) else {
-            return;
-        };
-        let mut tab = tab;
+impl Chat {
+    pub(crate) fn open_review_tab(&mut self, mut tab: Tab, w: &mut Window, cx: &mut App) -> Tab {
         if matches!(tab, Tab::Review | Tab::Files)
-            && let Some(review) = &chat.review
+            && let Some(review) = &self.review
         {
             let panel = review.read(cx);
             if panel.busy || panel.confirm.is_some() {
@@ -622,39 +590,33 @@ impl Goldesk {
                 };
             }
         }
-        self.menu = None;
-        chat.summary.tab = tab;
-        chat.summary.automatic = false;
-        chat.show_review = true;
-        w.focus(&self.focus, cx);
+        self.summary.tab = tab;
+        self.summary.automatic = false;
+        self.show_review = true;
         if matches!(tab, Tab::Review | Tab::Files) {
             let job = if tab == Tab::Review {
                 Job::Changes
             } else {
                 Job::Files
             };
-            if let Some(review) = &chat.review {
+            if let Some(review) = &self.review {
                 review.update(cx, |r, cx| {
                     if r.confirm.is_none() {
                         r.run(job, w, cx)
                     }
                 });
             } else {
-                let cwd = chat.handle.cwd().to_owned();
-                chat.review = Some(cx.new(|cx| Review::new(cwd, job, w, cx)));
+                let cwd = self.handle.cwd().to_owned();
+                self.review = Some(cx.new(|cx| Review::new(cwd, job, w, cx)));
             }
-        } else if tab == Tab::Summary {
-            self.load_summary(&id, cx);
         }
-        cx.notify();
+        tab
     }
 
-    pub(crate) fn start_commit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.show_tab(Tab::Review, w, cx);
-        if let Some(chat) = self.chat()
-            && chat.summary.tab == Tab::Review
-            && !matches!(&chat.trees, Some(Ok(trees)) if trees.is_detached())
-            && let Some(review) = &chat.review
+    pub(crate) fn show_commit_hint(&self, cx: &mut App) {
+        if self.summary.tab == Tab::Review
+            && !matches!(&self.trees, Some(Ok(trees)) if trees.is_detached())
+            && let Some(review) = &self.review
         {
             review.update(cx, |panel, cx| {
                 if panel.confirm.is_none() {
@@ -665,35 +627,43 @@ impl Goldesk {
             });
         }
     }
+}
 
-    pub fn work_area(&self, w: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut area = row().flex_1().min_h_0().items_stretch();
-        let available = self.work_width(w);
-        let compact = available < px(890.);
-        let review = self
-            .chat()
-            .filter(|c| c.show_review && !(compact && c.summary.automatic));
-        if !compact || review.is_none() {
-            area = area.child(self.body(w, p, cx));
-        }
-        if let Some(chat) = review {
-            if !compact {
-                area = area.child(self.review_splitter(cx));
-            }
-            area = area.child(
-                col()
-                    .id("review-pane")
-                    .overflow_hidden()
-                    .when(compact, |el| el.flex_1())
-                    .when(!compact, |el| {
-                        el.flex_shrink_0().w(self.review_width(available))
-                    })
-                    .child(self.side_panel(chat, p, cx))
-                    .test_support(),
-            );
-        }
-        area
+pub(crate) fn render_work_area(
+    desk: &Goldesk,
+    w: &Window,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    let mut area = row().flex_1().min_h_0().items_stretch();
+    let available = crate::splitter::work_width(&desk.workspace.prefs, w);
+    let compact = available < px(890.);
+    let review = desk
+        .chat()
+        .filter(|c| c.show_review && !(compact && c.summary.automatic));
+    if !compact || review.is_none() {
+        area = area.child(desk.body(w, p, cx));
     }
+    if let Some(chat) = review {
+        if !compact {
+            area = area.child(crate::splitter::render_review_splitter(desk, cx));
+        }
+        area = area.child(
+            col()
+                .id("review-pane")
+                .overflow_hidden()
+                .when(compact, |el| el.flex_1())
+                .when(!compact, |el| {
+                    el.flex_shrink_0().w(crate::splitter::review_width(
+                        &desk.workspace.prefs,
+                        available,
+                    ))
+                })
+                .child(desk.side_panel(chat, p, cx))
+                .test_support(),
+        );
+    }
+    area
 }
 
 #[cfg(test)]

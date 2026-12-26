@@ -80,16 +80,10 @@ impl Chat {
         }
         None
     }
-}
-
-impl Goldesk {
-    pub fn receive(&mut self, id: &str, batch: Vec<CoreEvent>, cx: &mut Context<Self>) {
-        let Some(chat) = self.chats.get_mut(id) else {
-            return;
-        };
+    pub fn apply_event_batch(&mut self, batch: Vec<CoreEvent>, is_active: bool) -> (bool, bool) {
         let mut refresh = false;
-        let had_workers = !chat.history.worker_rows.is_empty();
-        let previous = chat.history.lines.len();
+        let had_workers = !self.history.worker_rows.is_empty();
+        let previous = self.history.lines.len();
         for event in batch {
             if matches!(
                 event,
@@ -98,9 +92,9 @@ impl Goldesk {
                 refresh = true;
             }
             if matches!(event, CoreEvent::TurnStarted { .. }) {
-                chat.scroll.set_follow_mode(FollowMode::Tail);
+                self.scroll.set_follow_mode(FollowMode::Tail);
             }
-            if self.active.as_deref() != Some(id)
+            if !is_active
                 && matches!(
                     event,
                     CoreEvent::TurnFinished { .. }
@@ -108,17 +102,34 @@ impl Goldesk {
                         | CoreEvent::ApprovalRequested(_)
                 )
             {
-                chat.unread = true;
+                self.unread = true;
             }
-            if let Some(i) = chat.history.updated_row(&event)
+            if let Some(i) = self.history.updated_row(&event)
                 && i + 1 < previous
-                && chat.history.expanded.contains(&i)
+                && self.history.expanded.contains(&i)
             {
-                chat.scroll.remeasure_items(i..i + 1);
+                self.scroll.remeasure_items(i..i + 1);
             }
-            chat.history.apply(event);
+            self.history.apply(event);
         }
-        let count = chat.history.lines.len();
+        let count = self.history.lines.len();
+        if count != previous {
+            self.scroll.splice(previous..previous, count - previous);
+        }
+        self.scroll
+            .remeasure_items(previous.saturating_sub(1)..count + 1);
+        let first_worker = !had_workers && self.history.active_workers() > 0;
+        (refresh, first_worker)
+    }
+}
+
+impl Goldesk {
+    pub fn receive(&mut self, id: &str, batch: Vec<CoreEvent>, cx: &mut Context<Self>) {
+        let is_active = self.active.as_deref() == Some(id);
+        let Some(chat) = self.chats.get_mut(id) else {
+            return;
+        };
+        let (refresh, first_worker) = chat.apply_event_batch(batch, is_active);
         // 即使系统启用了减少动态效果，等待模型期间也每秒更新一次耗时。
         // 计时任务跟随会话，结束轮次或关闭会话时立即释放。
         if chat.history.started.is_none() {
@@ -143,12 +154,6 @@ impl Goldesk {
                 }
             }));
         }
-        if count != previous {
-            chat.scroll.splice(previous..previous, count - previous);
-        }
-        chat.scroll
-            .remeasure_items(previous.saturating_sub(1)..count + 1);
-        let first_worker = !had_workers && chat.history.active_workers() > 0;
         if first_worker && !chat.show_review {
             chat.summary.automatic = true;
             chat.show_review = true;
@@ -168,29 +173,32 @@ impl Goldesk {
 
     pub fn forget_chat(&mut self, id: &str) {
         self.chats.remove(id);
-        self.back.retain(|key| key != id);
-        self.forward.retain(|key| key != id);
+        self.git.end_write(id);
+        self.workspace.forget_session(id, false);
         if self.active.as_deref() == Some(id) {
-            self.image_preview = None;
+            self.ui.image_preview = None;
             self.active = self
+                .workspace
                 .back
                 .iter()
                 .rev()
                 .find(|key| self.chats.contains_key(*key))
                 .cloned();
-            self.back.retain(|key| Some(key) != self.active.as_ref());
-            self.suggestions = Default::default();
-            if let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) {
+            self.workspace
+                .back
+                .retain(|key| Some(key) != self.active.as_ref());
+            self.ui.suggestions = Default::default();
+            if let Some(chat) = self.active_chat_mut() {
                 chat.unread = false;
             }
         }
     }
 
     pub fn close_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.workspace.loading {
             return;
         }
-        self.menu = None;
+        self.ui.menu = None;
         let Some(id) = self.active.clone() else {
             return;
         };
@@ -198,16 +206,16 @@ impl Goldesk {
             return;
         };
         if let Some(reason) = chat.close_blocker(cx) {
-            self.notice = Some(reason.into());
+            self.ui.notice = Some(reason.into());
         } else {
             let handle = chat.handle.clone();
-            self.loading = true;
+            self.workspace.loading = true;
             cx.spawn_in(window, async move |this, cx| {
                 let result = handle.close().await;
                 let _ = this.update_in(cx, |desk, w, cx| {
-                    desk.loading = false;
+                    desk.workspace.loading = false;
                     if let Err(e) = result {
-                        desk.notice = Some(e.to_string())
+                        desk.ui.notice = Some(e.to_string())
                     } else {
                         desk.forget_chat(&id);
                         desk.focus_content(w, cx);
@@ -221,20 +229,26 @@ impl Goldesk {
         cx.notify();
     }
 
-    fn toggle_detail(&mut self, id: &str, row: usize, step: Option<usize>, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_detail(
+        &mut self,
+        id: &str,
+        row: usize,
+        step: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         // 回放窗口与底下的会话各自保留展开状态和滚动位置。
-        let (history, scroll) = if let Some(Popup::WorktreeHistory(view)) = &mut self.project_popup
-        {
-            if view.id != id {
-                return;
-            }
-            (&mut view.history, &view.scroll)
-        } else {
-            let Some(chat) = self.chats.get_mut(id) else {
-                return;
+        let (history, scroll) =
+            if let Some(Popup::WorktreeHistory(view)) = &mut self.ui.project_popup {
+                if view.id != id {
+                    return;
+                }
+                (&mut view.history, &view.scroll)
+            } else {
+                let Some(chat) = self.chats.get_mut(id) else {
+                    return;
+                };
+                (&mut chat.history, &chat.scroll)
             };
-            (&mut chat.history, &chat.scroll)
-        };
         let opening = match (history.lines.get_mut(row), step) {
             (Some(Line::Tools(steps)), Some(i)) => {
                 let Some(step) = steps.get_mut(i) else {
@@ -298,7 +312,7 @@ impl Goldesk {
         match line {
             Line::Picture(picture) => match picture.preview() {
                 Some(preview) => block.items_end().py_1().child(
-                    Self::thumbnail(("sent-image", i), preview, cx)
+                    crate::image_preview::thumbnail(("sent-image", i), preview, cx)
                         .max_w_full()
                         .w(px(288.))
                         .h(px(184.))
@@ -323,7 +337,7 @@ impl Goldesk {
                         .child(
                             Label::new(text.clone())
                                 .id(("user-text", i))
-                                .line_height(px(self.prefs.font() + 10.))
+                                .line_height(px(self.workspace.prefs.font() + 10.))
                                 .text_color(p.text)
                                 .cursor_text()
                                 .selectable(true),
@@ -336,7 +350,7 @@ impl Goldesk {
                 .py_2()
                 .child(markdown(format!("md-{id}-{i}").into(), text.clone(), p))
                 .child(row().child(copy_button(("copy", i), text.clone(), p))),
-            Line::Tools(steps) => self.tool_group(id, history, i, steps, p, cx),
+            Line::Tools(steps) => tools::tool_group(id, history, i, steps, p, cx),
             Line::Plan(items) => {
                 block = block.py_2().gap_1();
                 for item in items {
@@ -401,8 +415,8 @@ impl Goldesk {
                     .items_center()
                     .px_6()
                     .pb_1()
-                    .text_size(px(desk.prefs.font()))
-                    .line_height(px(desk.prefs.font() + 10.));
+                    .text_size(px(desk.workspace.prefs.font()))
+                    .line_height(px(desk.workspace.prefs.font() + 10.));
                 if i == 0 {
                     container = container.pt_4();
                 }
@@ -457,7 +471,7 @@ impl Goldesk {
                         .font_weight(FontWeight::MEDIUM)
                         .child("Goldesk"),
                 )
-                .child(if self.loading {
+                .child(if self.workspace.loading {
                     div().text_color(p.muted).child("正在打开项目…")
                 } else {
                     div().child(
@@ -495,7 +509,8 @@ impl Goldesk {
                 ))
                 .child(div().flex_1())
                 .when(
-                    self.loading || (chat.planned_tree.is_some() && chat.history.submitting),
+                    self.workspace.loading
+                        || (chat.planned_tree.is_some() && chat.history.submitting),
                     |el| {
                         el.child(div().text_color(p.muted).child(
                             if chat.planned_tree.is_some() && chat.history.submitting {
@@ -531,14 +546,16 @@ impl Goldesk {
                     button("review", "panel-right", "摘要、变更与子智能体  Ctrl+J", p)
                         .when(
                             chat.show_review
-                                && !(chat.summary.automatic && self.work_width(w) < px(890.)),
+                                && !(chat.summary.automatic
+                                    && crate::splitter::work_width(&self.workspace.prefs, w)
+                                        < px(890.)),
                             |el| el.bg(p.selected),
                         )
                         .on_click(cx.listener(|this, _, w, cx| this.toggle_review(w, cx)))
                         .test_support(),
                 ),
         );
-        let center = if let Some(menu) = self.menu.filter(|m| m.thread()) {
+        let center = if let Some(menu) = self.ui.menu.filter(|m| m.thread()) {
             center.child(div().w_full().px_5().child(self.thread_panel(menu, p, cx)))
         } else {
             center
@@ -568,12 +585,11 @@ impl Goldesk {
                                 .max_w_full()
                                 .h(px(38.))
                                 .text_color(p.muted)
-                                .child(
-                                    div().min_w_0().truncate().child(
-                                        self.prefs
-                                            .project_name(self.prefs.project_root(&snapshot.cwd)),
+                                .child(div().min_w_0().truncate().child(
+                                    self.workspace.prefs.project_name(
+                                        self.workspace.prefs.project_root(&snapshot.cwd),
                                     ),
-                                )
+                                ))
                                 .child(icon("chevron-down", 18.)),
                             p,
                             cx,
@@ -602,13 +618,19 @@ impl Goldesk {
         lower = lower
             .children(self.interaction(w, p, cx))
             .child(self.composer(p, cx));
-        let available_width = self.work_width(w);
+        let available_width = crate::splitter::work_width(&self.workspace.prefs, w);
         let body_width = if chat.show_review && available_width >= px(890.) {
-            available_width - self.review_width(available_width) - px(6.)
+            available_width
+                - crate::splitter::review_width(&self.workspace.prefs, available_width)
+                - px(6.)
         } else {
             available_width
         };
-        let in_worktree = self.prefs.worktree_projects.contains_key(&snapshot.cwd);
+        let in_worktree = self
+            .workspace
+            .prefs
+            .worktree_projects
+            .contains_key(&snapshot.cwd);
         let mut status = row()
             .w_full()
             .max_w(px(740.))
@@ -645,8 +667,9 @@ impl Goldesk {
                         .when(body_width >= px(570.), |el| {
                             el.child(icon("folder", 14.)).child(
                                 div().max_w(px(122.)).truncate().child(
-                                    self.prefs
-                                        .project_name(self.prefs.project_root(&snapshot.cwd)),
+                                    self.workspace.prefs.project_name(
+                                        self.workspace.prefs.project_root(&snapshot.cwd),
+                                    ),
                                 ),
                             )
                         })

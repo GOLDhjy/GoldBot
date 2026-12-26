@@ -10,14 +10,14 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
     host.window(cx, |w, cx| {
         w.press("enter", cx);
         let desk = host.view.read(cx);
-        assert!(desk.project_popup.is_none());
+        assert!(desk.ui.project_popup.is_none());
         assert_eq!(desk.active.as_ref(), Some(&id));
         assert!(desk.chat().unwrap().input.read(cx).value().is_empty());
         w.input("保存这条会话", cx);
         w.click("send", cx);
     });
     host.until(cx, |d| {
-        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+        !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == id)
     });
     host.window(cx, |w, cx| {
         w.click("thread-settings", cx);
@@ -29,7 +29,7 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
         assert!(w.find("delete-session-dialog").visible());
         w.press("escape", cx);
         let desk = host.view.read(cx);
-        assert!(desk.project_popup.is_none() && desk.prefs.pinned.contains(&id));
+        assert!(desk.ui.project_popup.is_none() && desk.workspace.prefs.pinned.contains(&id));
         let chat = desk.chat().unwrap();
         let cwd = chat.handle.cwd().to_owned();
         let input = chat.input.clone();
@@ -39,8 +39,8 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
         input.update(cx, |s, cx| s.set_value("保留这条草稿", w, cx));
         w.click("confirm-operation", cx);
         assert_eq!(input.read(cx).value().as_str(), "保留这条草稿");
-        assert!(host.view.read(cx).project_popup.is_none());
-        assert!(!host.view.read(cx).loading);
+        assert!(host.view.read(cx).ui.project_popup.is_none());
+        assert!(!host.view.read(cx).workspace.loading);
         input.update(cx, |s, cx| s.set_value("", w, cx));
         cwd
     });
@@ -49,11 +49,11 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
         w.press("enter", cx);
         w.click("confirm-operation", cx);
     });
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     cx.read(|cx| {
         let desk = host.view.read(cx);
-        assert!(desk.project_popup.is_none() && desk.sessions.is_empty());
-        assert!(!desk.chats.contains_key(&id) && !desk.prefs.pinned.contains(&id));
+        assert!(desk.ui.project_popup.is_none() && desk.workspace.sessions.is_empty());
+        assert!(!desk.chats.contains_key(&id) && !desk.workspace.prefs.pinned.contains(&id));
         let chat = desk.chat().unwrap();
         assert_ne!(chat.handle.id(), id);
         assert_eq!(chat.handle.cwd(), cwd);
@@ -73,7 +73,7 @@ fn delete_session_keeps_a_newer_version_from_another_window(cx: &mut TestAppCont
         w.click("send", cx);
     });
     host.until(cx, |d| {
-        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+        !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == id)
     });
     host.type_suggestion("/delete-session", cx);
     host.window(cx, |w, cx| {
@@ -92,13 +92,14 @@ fn delete_session_keeps_a_newer_version_from_another_window(cx: &mut TestAppCont
             other.shutdown().await;
         });
     host.window(cx, |w, cx| w.click("confirm-operation", cx));
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     cx.read(|cx| {
         let desk = host.view.read(cx);
         assert!(desk.chat().unwrap().stale);
         assert_eq!(desk.active.as_ref(), Some(&id));
         assert!(
-            desk.sessions
+            desk.workspace
+                .sessions
                 .iter()
                 .any(|s| s.id == id && s.title.as_deref() == Some("新版本"))
         );
@@ -118,7 +119,7 @@ fn archive_from_another_window_hides_saved_rows_and_protects_local_edits(cx: &mu
         w.click("send", cx);
     });
     host.until(cx, |d| {
-        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+        !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == id)
     });
     let other = CoreEngine::start(CoreConfig::with_data_dir(host.root.join("data"))).unwrap();
     tokio::runtime::Builder::new_current_thread()
@@ -129,7 +130,7 @@ fn archive_from_another_window_hides_saved_rows_and_protects_local_edits(cx: &mu
             other.shutdown().await;
         });
     host.window(cx, |w, cx| w.click("refresh", cx));
-    host.until(cx, |d| !d.refreshing);
+    host.until(cx, |d| !d.workspace.refreshing);
     host.window(cx, |w, cx| {
         assert!(host.view.read(cx).chat().unwrap().stale);
         assert!(w.try_find(row.clone()).is_none());
@@ -138,10 +139,10 @@ fn archive_from_another_window_hides_saved_rows_and_protects_local_edits(cx: &mu
         w.click("archived-sessions", cx);
     });
     host.until(cx, |d| {
-        matches!(d.project_popup, Some(Popup::Archived(Some(_))))
+        matches!(d.ui.project_popup, Some(Popup::Archived(Some(_))))
     });
     host.window(cx, |w, cx| w.click(("restore-session", 0usize), cx));
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     host.window(cx, |w, cx| {
         assert!(host.view.read(cx).chat().unwrap().stale);
         w.click("thread-settings", cx);
@@ -172,7 +173,7 @@ fn sidebar_archive_keeps_the_active_draft_and_restores_history(cx: &mut TestAppC
         w.click("send", cx);
     });
     host.until(cx, |d| {
-        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+        !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == id)
     });
     host.window(cx, |w, cx| w.click("new", cx));
     host.ready(cx);
@@ -194,22 +195,22 @@ fn sidebar_archive_keeps_the_active_draft_and_restores_history(cx: &mut TestAppC
         assert!(buttons.0.right() <= buttons.1.left());
         assert!(buttons.1.right() <= w.find(row.clone()).bounds().right());
         w.click(pin.clone(), cx);
-        assert!(host.view.read(cx).prefs.pinned.contains(&id));
+        assert!(host.view.read(cx).workspace.prefs.pinned.contains(&id));
         assert_eq!(host.view.read(cx).active.as_ref(), Some(&draft));
         w.click(pin.clone(), cx);
-        assert!(!host.view.read(cx).prefs.pinned.contains(&id));
+        assert!(!host.view.read(cx).workspace.prefs.pinned.contains(&id));
         w.click(pin, cx);
         w.click(archive.clone(), cx);
         assert!(w.find("archive-dialog").visible());
         assert_eq!(host.view.read(cx).active.as_ref(), Some(&draft));
         w.press("escape", cx);
-        assert!(host.view.read(cx).project_popup.is_none());
+        assert!(host.view.read(cx).ui.project_popup.is_none());
         assert!(host.view.read(cx).chats.contains_key(&id));
         w.hover(row.clone(), cx);
         w.click(archive.clone(), cx);
         w.click("confirm-operation", cx);
     });
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
         assert_eq!(desk.active.as_ref(), Some(&draft));
@@ -217,14 +218,14 @@ fn sidebar_archive_keeps_the_active_draft_and_restores_history(cx: &mut TestAppC
             desk.chat().unwrap().input.read(cx).value().as_str(),
             "保持当前的输入"
         );
-        assert!(!desk.prefs.pinned.contains(&id));
-        assert!(!desk.chats.contains_key(&id) && !desk.back.contains(&id));
+        assert!(!desk.workspace.prefs.pinned.contains(&id));
+        assert!(!desk.chats.contains_key(&id) && !desk.workspace.back.contains(&id));
         assert!(w.try_find(row.clone()).is_none());
         w.click("archived-sessions", cx);
     });
-    host.until(cx, |d| matches!(&d.project_popup, Some(Popup::Archived(Some(items))) if items.len() == 1 && items[0].id == id));
+    host.until(cx, |d| matches!(&d.ui.project_popup, Some(Popup::Archived(Some(items))) if items.len() == 1 && items[0].id == id));
     host.window(cx, |w, cx| w.click(("restore-session", 0usize), cx));
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     host.window(cx, |w, cx| {
         assert_eq!(host.view.read(cx).active.as_ref(), Some(&draft));
         assert!(!host.view.read(cx).chats.contains_key(&id));
@@ -239,7 +240,7 @@ fn sidebar_archive_keeps_the_active_draft_and_restores_history(cx: &mut TestAppC
         w.click("thread-settings", cx);
         w.click("close-thread", cx);
     });
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     // 已关闭的会话同样可以直接从侧栏归档，不应打开新句柄或切走草稿。
     host.window(cx, |w, cx| {
         assert!(!host.view.read(cx).chats.contains_key(&id));
@@ -247,10 +248,10 @@ fn sidebar_archive_keeps_the_active_draft_and_restores_history(cx: &mut TestAppC
         w.click(archive, cx);
         w.click("confirm-operation", cx);
     });
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     cx.read(|cx| {
         let desk = host.view.read(cx);
-        assert!(desk.sessions.is_empty() && desk.chats.len() == 1);
+        assert!(desk.workspace.sessions.is_empty() && desk.chats.len() == 1);
         assert_eq!(desk.active.as_ref(), Some(&draft));
         assert_eq!(
             desk.chat().unwrap().input.read(cx).value().as_str(),

@@ -403,7 +403,8 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
         LlmAction::Skill { name } => call(ToolCategory::Read, format!("加载技能 {name}")),
         LlmAction::Mcp { tool, arguments } => {
             let Some(spec) = app.mcp_registry.resolve_tool_spec(tool) else {
-                return call(ToolCategory::Other, tool.clone());
+                return call(ToolCategory::Other, tool.clone())
+                    .with_origin(crate::types::ToolOrigin::Mcp);
             };
             // 冲突时优先展示破坏性操作。注解只影响分类，不放宽审批或计划模式。
             let kind = if spec.destructive_hint == Some(true) {
@@ -417,6 +418,7 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
                 kind,
                 format!("MCP {} / {}", spec.server_name, spec.tool_name),
             )
+            .with_origin(crate::types::ToolOrigin::Mcp)
             .with_input(arguments.clone())
         }
         LlmAction::Memory { note } => call(ToolCategory::Other, format!("保存项目记忆：{note}")),

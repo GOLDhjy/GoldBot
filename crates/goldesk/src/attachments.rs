@@ -90,7 +90,7 @@ fn extend_files(
 
 impl Goldesk {
     pub fn pick_files(&mut self, cx: &mut Context<Self>) {
-        self.menu = None;
+        self.ui.menu = None;
         let Some(id) = self.active.clone() else {
             return;
         };
@@ -114,7 +114,7 @@ impl Goldesk {
         let Some(chat) = self.chats.get_mut(&id) else {
             return;
         };
-        if self.loading || chat.attaching || chat.history.submitting {
+        if self.workspace.loading || chat.attaching || chat.history.submitting {
             return;
         }
         chat.attaching = true;
@@ -145,7 +145,7 @@ impl Goldesk {
                 let mut chip = row().pl_2().gap_1().bg(p.rail).rounded_lg();
                 chip = if let Some(image) = &file.preview {
                     chip.child(
-                        Self::thumbnail(("draft-image", i), image.clone(), cx)
+                        crate::image_preview::thumbnail(("draft-image", i), image.clone(), cx)
                             .size(px(40.))
                             .rounded_md()
                             .test_support(),

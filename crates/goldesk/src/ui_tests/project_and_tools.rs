@@ -1,7 +1,7 @@
 use super::*;
 use crate::{preferences::Preferences, timeline::Line};
 use goldbot_core::{
-    ToolCallRecord, ToolOutputPart, ToolStatus, ToolUpdateRecord, types::ToolCategory,
+    ToolCallRecord, ToolOrigin, ToolOutputPart, ToolStatus, ToolUpdateRecord, types::ToolCategory,
 };
 use gpui_kit::{MouseButton, VisualTestContext};
 
@@ -24,7 +24,7 @@ fn remove_project_from_either_menu_retains_files_history_and_can_restore(cx: &mu
         w.click("send", cx);
     });
     host.until(cx, |d| {
-        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == handle.id())
+        !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == handle.id())
     });
     host.window(cx, |w, cx| {
         w.right_click(("project", 0usize), cx);
@@ -37,19 +37,25 @@ fn remove_project_from_either_menu_retains_files_history_and_can_restore(cx: &mu
         start_removal(w, cx, 0);
         w.click("confirm-remove", cx);
     });
-    host.until(cx, |d| !d.loading && !d.refreshing && d.active.is_none());
+    host.until(cx, |d| {
+        !d.workspace.loading && !d.workspace.refreshing && d.active.is_none()
+    });
     assert_eq!(fs::read_to_string(&file).unwrap(), "原始内容");
     host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
         assert!(desk.visible_projects().is_empty());
-        assert!(desk.prefs.projects.is_empty());
-        assert!(desk.prefs.removed_projects.contains(&path));
-        assert!(desk.sessions.iter().any(|s| s.id == handle.id()));
-        assert!(desk.chats.is_empty() && desk.back.is_empty() && desk.forward.is_empty());
+        assert!(desk.workspace.prefs.projects.is_empty());
+        assert!(desk.workspace.prefs.removed_projects.contains(&path));
+        assert!(desk.workspace.sessions.iter().any(|s| s.id == handle.id()));
+        assert!(
+            desk.chats.is_empty()
+                && desk.workspace.back.is_empty()
+                && desk.workspace.forward.is_empty()
+        );
         assert!(w.try_find(("project", 0usize)).is_none());
         w.click("refresh", cx);
     });
-    host.until(cx, |d| !d.refreshing);
+    host.until(cx, |d| !d.workspace.refreshing);
     host.window(cx, |w, cx| {
         assert!(host.view.read(cx).visible_projects().is_empty());
         w.click("removed-projects", cx);
@@ -58,7 +64,14 @@ fn remove_project_from_either_menu_retains_files_history_and_can_restore(cx: &mu
                 >= w.find("removed-projects").bounds().bottom()
         );
         w.click(("restore-project", 0usize), cx);
-        assert!(host.view.read(cx).prefs.removed_projects.is_empty());
+        assert!(
+            host.view
+                .read(cx)
+                .workspace
+                .prefs
+                .removed_projects
+                .is_empty()
+        );
         assert!(w.try_find(("project", 0usize)).is_some());
         host.view.update(cx, |desk, cx| {
             desk.open(path.clone(), Some(handle.id().to_owned()), w, cx)
@@ -96,11 +109,11 @@ fn project_removal_checks_all_drafts_and_disambiguates_workspaces(cx: &mut TestA
         start_removal(w, cx, 1);
         assert!(w.try_find("confirm-remove").is_none());
         w.press("escape", cx);
-        assert!(host.view.read(cx).project_popup.is_none());
+        assert!(host.view.read(cx).ui.project_popup.is_none());
         start_removal(w, cx, 0);
         w.click("confirm-remove", cx);
     });
-    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
         assert_eq!(desk.visible_projects(), vec![first.as_path()]);
@@ -109,14 +122,14 @@ fn project_removal_checks_all_drafts_and_disambiguates_workspaces(cx: &mut TestA
             desk.chat().unwrap().input.read(cx).value().as_str(),
             "不要丢弃的草稿"
         );
-        assert!(desk.prefs.removed_projects.contains(&other));
+        assert!(desk.workspace.prefs.removed_projects.contains(&other));
         host.view
             .update(cx, |desk, cx| desk.open(other.clone(), None, w, cx));
     });
     host.ready(cx);
     cx.read(|cx| {
         let desk = host.view.read(cx);
-        assert!(desk.prefs.removed_projects.is_empty());
+        assert!(desk.workspace.prefs.removed_projects.is_empty());
         assert_eq!(desk.visible_projects().len(), 2);
     });
     host.close(cx);
@@ -154,7 +167,7 @@ fn project_order_survives_new_threads_and_header_drags(cx: &mut TestAppContext) 
         assert_eq!(desk.visible_projects(), [c, b, a]);
         let active = desk.active.clone();
         w.click(("project", 1usize), cx);
-        assert!(host.view.read(cx).collapsed.contains(b));
+        assert!(host.view.read(cx).workspace.collapsed.contains(b));
         let header = |w: &Window, i: usize| w.find(("project", i)).bounds().center();
         w.drag(header(w, 0), header(w, 2), cx);
         assert_eq!(host.view.read(cx).visible_projects(), [b, a, c]);
@@ -164,10 +177,10 @@ fn project_order_survives_new_threads_and_header_drags(cx: &mut TestAppContext) 
         let desk = host.view.read(cx);
         assert_eq!(desk.visible_projects(), [a, b, c]);
         assert_eq!(desk.active, active);
-        assert_eq!(desk.collapsed.len(), 1);
-        assert!(desk.collapsed.contains(b));
+        assert_eq!(desk.workspace.collapsed.len(), 1);
+        assert!(desk.workspace.collapsed.contains(b));
         w.click(("project", 1usize), cx);
-        assert!(host.view.read(cx).collapsed.is_empty());
+        assert!(host.view.read(cx).workspace.collapsed.is_empty());
         w.click(("new-thread", 2usize), cx);
         w.input("第三个项目的草稿", cx);
         w.click("new", cx);
@@ -199,6 +212,7 @@ fn tool_started(i: usize) -> CoreEvent {
         name: Some("shell".into()),
         title: format!("查看文件 {i}"),
         category: Some(ToolCategory::Execute),
+        origin: ToolOrigin::Builtin,
         status: ToolStatus::InProgress,
         input: None,
         locations: vec![],
@@ -295,6 +309,7 @@ fn expanded_edit_colors_changed_lines_and_copies_the_original_patch(cx: &mut Tes
             name: Some("update".into()),
             title: "修改 docs/说明.md 第 2 行".into(),
             category: Some(ToolCategory::Edit),
+            origin: ToolOrigin::Builtin,
             status: ToolStatus::InProgress,
             input: None,
             locations: vec![],
@@ -372,6 +387,7 @@ fn completed_new_file_diff_scrolls_and_copies_all_lines(cx: &mut TestAppContext)
             name: Some("write".into()),
             title: "新建 main.rs".into(),
             category: Some(ToolCategory::Edit),
+            origin: ToolOrigin::Builtin,
             status: ToolStatus::Completed,
             input: None,
             locations: vec![],
@@ -673,7 +689,7 @@ fn skipping_a_question_with_an_interjection_does_not_resume_the_batch(cx: &mut T
     host.window(cx, |w, cx| w.input("/clear", cx));
     cx.run_until_parked();
     host.window(cx, |w, cx| {
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
         w.press("enter", cx);
     });
     host.until(cx, |d| d.chat().unwrap().history.submitting);

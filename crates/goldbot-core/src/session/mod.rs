@@ -4,6 +4,7 @@
 mod cancel;
 mod history;
 mod legacy;
+pub mod modes;
 pub mod settings;
 mod store;
 
@@ -27,6 +28,7 @@ pub use history::{
     ActivityState, EmbeddedText, HistoryEvent, SessionContext, SessionInfo, Turn, TurnInput,
     TurnStatus, WorkerEvent,
 };
+pub use modes::SessionAutoApproval;
 use store::{Lease, Revision, SessionStore};
 
 pub type Result<T> = std::result::Result<T, SessionError>;

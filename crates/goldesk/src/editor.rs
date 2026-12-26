@@ -5,31 +5,11 @@ use std::{
 };
 
 use goldbot_core::paths::display_path;
-use gpui_kit::{AppContext, Context};
-
-use crate::Goldesk;
-
-impl Goldesk {
-    pub fn editor(&mut self, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat() else { return };
-        let dir = chat.handle.cwd().to_path_buf();
-        let launch = cx.background_spawn(async move { open_editor(&dir) });
-        cx.spawn(async move |this, cx| {
-            if let Err(message) = launch.await {
-                let _ = this.update(cx, |desk, cx| {
-                    desk.notice = Some(message);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-}
 
 const NOT_FOUND: &str =
     "找不到 VS Code。请安装 VS Code 或把 GOLDESK_EDITOR 设为编辑器可执行文件的绝对路径。";
 
-fn open_editor(dir: &Path) -> Result<(), String> {
+pub(crate) fn open_editor(dir: &Path) -> Result<(), String> {
     let custom = std::env::var_os("GOLDESK_EDITOR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());

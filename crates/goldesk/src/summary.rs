@@ -1,12 +1,7 @@
 //! 右栏摘要。Git 信息来自当前项目，子智能体和来源只读当前会话。
 mod operations;
 
-use std::{
-    cell::Cell,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
 
 use goldbot_core::{
     git::{self, PushTarget, Worktrees},
@@ -38,13 +33,17 @@ pub(crate) struct Summary {
     pub tab: Tab,
     pub automatic: bool,
     pub writing: bool,
-    // 由发起会话持有。执行期间新打开的会话同样受保护。
-    write_roots: Vec<PathBuf>,
     loading: bool,
     refresh_again: bool,
     repo: Option<Repository>,
     menu: Option<Panel>,
     notice: Option<Result<&'static str, String>>,
+}
+
+impl Summary {
+    pub(crate) fn repo_root(&self) -> Option<&Path> {
+        self.repo.as_ref().map(|repo| repo.trees.root())
+    }
 }
 
 struct Repository {
@@ -126,19 +125,64 @@ impl Write {
     }
 }
 
-fn worktree_root(chat: &Chat) -> Option<&Path> {
-    match &chat.trees {
-        Some(Ok(trees)) => Some(trees.root()),
-        _ => chat.summary.repo.as_ref().map(|repo| repo.trees.root()),
-    }
-}
-
-// 子目录通常与上级项目共用文件，但嵌套的工作树独立检出。Git 信息尚未就绪时保留原保护。
-fn affects(scope: &Path, path: &Path, root: Option<&Path>) -> bool {
-    path.starts_with(scope) && root.is_none_or(|root| scope.starts_with(root))
-}
-
 impl Goldesk {
+    pub(crate) fn git_writing(&self, path: &Path) -> bool {
+        let root = self
+            .chats
+            .values()
+            .filter(|c| c.handle.cwd() == path)
+            .find_map(Chat::worktree_root);
+        self.git.is_writing(path, root)
+    }
+
+    pub fn toggle_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.ui.review_drag = None;
+        let compact = crate::splitter::work_width(&self.workspace.prefs, w) < px(890.);
+        self.close_git_menu(cx);
+        let Some(chat) = self.active_chat_mut() else {
+            return;
+        };
+        chat.show_review = !chat.show_review || (chat.summary.automatic && compact);
+        chat.summary.automatic = false;
+        if chat.show_review {
+            let tab = chat.summary.tab;
+            self.show_tab(tab, w, cx);
+        } else {
+            chat.input.update(cx, |s, cx| s.focus(w, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn show_tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_git_menu(cx);
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        if matches!(tab, Tab::Review | Tab::Files) && self.git_writing(self.chats[&id].handle.cwd())
+        {
+            self.ui.notice = Some("请等待当前 Git 操作完成。".to_owned());
+            cx.notify();
+            return;
+        }
+        self.ui.menu = None;
+        w.focus(&self.ui.focus, cx);
+        let Some(chat) = self.chats.get_mut(&id) else {
+            return;
+        };
+        let resolved = chat.open_review_tab(tab, w, cx);
+        if resolved == Tab::Summary {
+            self.load_summary(&id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_commit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(Tab::Review, w, cx);
+        if let Some(chat) = self.chat() {
+            chat.show_commit_hint(cx);
+        }
+    }
+
     pub(crate) fn load_summary(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(chat) = self.chats.get_mut(id) else {
             return;
@@ -152,7 +196,7 @@ impl Goldesk {
         summary.refresh_again = false;
         let cwd = chat.handle.cwd().to_owned();
         let key = id.to_owned();
-        let home = self.prefs.worktree_projects.get(&cwd).cloned();
+        let home = self.workspace.prefs.worktree_projects.get(&cwd).cloned();
         let task = cx.background_spawn(async move { Repository::load(&cwd, home.as_deref()) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -199,12 +243,12 @@ impl Goldesk {
     }
 
     fn git_menu(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        if let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id))
+        if let Some(chat) = self.active_chat_mut()
             && !chat.summary.writing
             && !chat.summary.loading
         {
             chat.summary.menu = Some(panel);
-            self.menu = None;
+            self.ui.menu = None;
             cx.notify();
         }
     }
@@ -266,7 +310,7 @@ impl Goldesk {
                 panel.child(div().p_3().text_color(p.muted).child("正在更新工作区…"))
             }
             Tab::Review | Tab::Files => panel.children(chat.review.clone()),
-            Tab::Workers => panel.child(self.worker_panel(chat, p, cx)),
+            Tab::Workers => panel.child(crate::workers::render_panel(chat, p, cx)),
             Tab::Summary => panel.child(
                 col()
                     .id("summary-list")
@@ -278,8 +322,8 @@ impl Goldesk {
                     .pb_4()
                     .gap_4()
                     .child(self.git_summary(chat, p, cx))
-                    .child(self.worker_summary(chat, p, cx))
-                    .child(self.source_summary(chat, p, cx)),
+                    .child(crate::workers::render_summary(chat, p, cx))
+                    .child(crate::sources::render_summary(self, chat, p, cx)),
             ),
         }
     }
@@ -302,13 +346,13 @@ impl Goldesk {
         );
         if let Some(repo) = &summary.repo {
             let cwd = chat.handle.cwd();
-            let project = self.prefs.project_root(cwd);
+            let project = self.workspace.prefs.project_root(cwd);
             let name = if cwd != project && repo.trees.is_detached() {
                 "分离状态的工作树".to_owned()
             } else {
                 format!(
                     "{} · {}",
-                    self.prefs.project_name(project),
+                    self.workspace.prefs.project_name(project),
                     repo.trees.current
                 )
             };
@@ -453,13 +497,15 @@ impl Goldesk {
                         .child("取消")
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.close_git_menu(cx);
-                            w.focus(&this.focus, cx);
+                            w.focus(&this.ui.focus, cx);
                         }))
                         .test_support(),
                 )
                 .child(
                     primary("git-confirm", title, p)
-                        .on_click(cx.listener(|this, _, w, cx| this.confirm_git(w, cx)))
+                        .on_click(
+                            cx.listener(|this, _, w, cx| operations::confirm_git(this, w, cx)),
+                        )
                         .test_support(),
                 )
         };
@@ -495,14 +541,18 @@ impl Goldesk {
                 if repo.trees.is_detached() {
                     body = body.child(
                         action("git-create-branch", "git-branch-plus", "创建分支")
-                            .on_click(cx.listener(|this, _, w, cx| this.new_branch_form(w, cx)))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                operations::new_branch_form(this, w, cx)
+                            }))
                             .test_support(),
                     );
                 }
                 if repo.trees.can_handoff() {
                     body = body.child(
                         action("git-handoff", "arrow-left", "将更改带回主项目")
-                            .on_click(cx.listener(|this, _, _, cx| this.preview_handoff(cx)))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| operations::preview_handoff(this, cx)),
+                            )
                             .test_support(),
                     );
                 }
@@ -732,7 +782,8 @@ impl Goldesk {
 
 #[cfg(test)]
 mod tests {
-    use super::{Path, affects};
+    use super::Path;
+    use crate::git_coordinator::affects;
 
     #[test]
     fn git_operations_cover_subdirectories_but_not_nested_worktrees() {

@@ -104,10 +104,10 @@ impl Fixture {
         host
     }
     fn ready(&self, cx: &mut TestAppContext) {
-        self.until(cx, |desk| !desk.loading);
+        self.until(cx, |desk| !desk.workspace.loading);
         cx.read(|cx| {
             let desk = self.view.read(cx);
-            assert!(desk.chat().is_some(), "{:?}", desk.notice);
+            assert!(desk.chat().is_some(), "{:?}", desk.ui.notice);
         });
     }
 
@@ -192,9 +192,9 @@ fn desktop_starters_drafts_and_compact_layout(cx: &mut TestAppContext) {
         w.press("ctrl-j", cx);
         assert!(!host.view.read(cx).chat().unwrap().show_review);
         w.click("settings", cx);
-        assert!(host.view.read(cx).settings.is_some());
+        assert!(host.view.read(cx).ui.settings.is_some());
         w.press("escape", cx);
-        assert!(host.view.read(cx).settings.is_none());
+        assert!(host.view.read(cx).ui.settings.is_none());
     });
     host.close(cx);
 }
@@ -234,7 +234,7 @@ fn popup_menus_follow_their_buttons_without_moving_the_composer(cx: &mut TestApp
             for (id, menu) in buttons {
                 let trigger = w.find(id).bounds();
                 w.click(id, cx);
-                assert_eq!(host.view.read(cx).menu, Some(menu));
+                assert_eq!(host.view.read(cx).ui.menu, Some(menu));
                 assert_eq!(send, w.find("send").bounds(), "{id}");
                 let popup = w.find("popup").bounds();
                 assert!(
@@ -261,13 +261,13 @@ fn popup_menus_follow_their_buttons_without_moving_the_composer(cx: &mut TestApp
                     );
                 }
                 w.click(id, cx);
-                assert!(host.view.read(cx).menu.is_none(), "重复点击未关闭 {id}");
+                assert!(host.view.read(cx).ui.menu.is_none(), "重复点击未关闭 {id}");
             }
             w.click("mode", cx);
             w.click("model", cx);
-            assert_eq!(host.view.read(cx).menu, Some(Menu::Model));
+            assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Model));
             w.press("escape", cx);
-            assert!(host.view.read(cx).menu.is_none());
+            assert!(host.view.read(cx).ui.menu.is_none());
         });
     }
     host.close(cx);
@@ -312,7 +312,7 @@ fn popup_choices_update_the_active_session_without_sending(cx: &mut TestAppConte
         w.input("菜单选择保留草稿", cx);
         w.click("mode", cx);
         w.click(("option", 0usize), cx);
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
     });
     host.until(cx, |desk| !desk.chat().unwrap().changing);
     let level = host.window(cx, |w, cx| {
@@ -332,7 +332,7 @@ fn popup_choices_update_the_active_session_without_sending(cx: &mut TestAppConte
         {
             w.click("think", cx);
             w.click(("option", index), cx);
-            assert!(host.view.read(cx).menu.is_none());
+            assert!(host.view.read(cx).ui.menu.is_none());
             Some(levels[index])
         } else {
             None
@@ -351,12 +351,12 @@ fn popup_choices_update_the_active_session_without_sending(cx: &mut TestAppConte
         assert_eq!(chat.input.read(cx).value().as_str(), "菜单选择保留草稿");
         w.click("model", cx);
         w.click("theme", cx);
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
         w.click("model", cx);
         w.click("configure-model", cx);
-        assert!(host.view.read(cx).settings.is_some());
+        assert!(host.view.read(cx).ui.settings.is_some());
         w.press("escape", cx);
-        assert!(host.view.read(cx).settings.is_none());
+        assert!(host.view.read(cx).ui.settings.is_none());
     });
     host.close(cx);
 }
@@ -372,7 +372,7 @@ fn popup_keyboard_selection_and_ime_keep_the_draft(cx: &mut TestAppContext) {
         w.click("mode", cx);
         w.press("enter", cx);
         let desk = host.view.read(cx);
-        assert!(desk.menu.is_none());
+        assert!(desk.ui.menu.is_none());
         let chat = desk.chat().unwrap();
         assert!(!chat.busy() && chat.history.lines.is_empty());
         assert_eq!(chat.input.read(cx).value().as_str(), "保留中文草稿");
@@ -380,7 +380,7 @@ fn popup_keyboard_selection_and_ime_keep_the_draft(cx: &mut TestAppContext) {
         w.click("mode", cx);
         w.press("down", cx);
         w.press("enter", cx);
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
     });
     host.until(cx, |desk| !desk.chat().unwrap().changing);
     host.window(cx, |w, cx| {
@@ -390,7 +390,7 @@ fn popup_keyboard_selection_and_ime_keep_the_draft(cx: &mut TestAppContext) {
         w.click("model", cx);
         w.press("up", cx);
         w.press("escape", cx);
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
 
         // 模拟输入法预编辑和提交，确保选词不会切换权限或发送消息。
         w.click("mode", cx);
@@ -407,7 +407,7 @@ fn popup_keyboard_selection_and_ime_keep_the_draft(cx: &mut TestAppContext) {
     // 输入处理器直接提交文本，Change 订阅在窗口更新结束后才执行。
     cx.run_until_parked();
     cx.read(|cx| {
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Plan);
         assert!(chat.history.lines.is_empty() && !chat.busy());
@@ -416,7 +416,7 @@ fn popup_keyboard_selection_and_ime_keep_the_draft(cx: &mut TestAppContext) {
 }
 
 fn open_skill_library(host: &Fixture, cx: &mut TestAppContext) {
-    let ready = |d: &Goldesk| d.settings.as_ref().is_some_and(|s| !s.busy());
+    let ready = |d: &Goldesk| d.ui.settings.as_ref().is_some_and(|s| !s.busy());
     host.window(cx, |w, cx| w.click("plugins-link", cx));
     host.until(cx, ready);
     host.window(cx, |w, cx| w.click("tab-skills", cx));
@@ -429,7 +429,7 @@ fn skill_library_keeps_the_rail_filters_and_edits_only_project_skills(cx: &mut T
     let root = host.root.join("测试工作区");
     let stored = root.join(".agents/skills/goldesk-sample/SKILL.md");
     let settled = |d: &Goldesk| {
-        d.settings
+        d.ui.settings
             .as_ref()
             .is_some_and(|s| s.is_plugins() && !s.busy())
     };
@@ -483,7 +483,7 @@ fn skill_library_keeps_the_rail_filters_and_edits_only_project_skills(cx: &mut T
         w.press("escape", cx);
         assert!(host.view.read(cx).showing_plugins());
         w.press("escape", cx);
-        assert!(host.view.read(cx).settings.is_none());
+        assert!(host.view.read(cx).ui.settings.is_none());
         assert_eq!(
             host.view
                 .read(cx)
@@ -572,14 +572,16 @@ fn template_is_previewed_before_creation_and_can_be_cancelled(cx: &mut TestAppCo
         w.click(("skill", 0usize), cx);
         w.click("save-skill", cx);
     });
-    host.until(cx, |desk| desk.settings.as_ref().is_some_and(|s| !s.busy()));
+    host.until(cx, |desk| {
+        desk.ui.settings.as_ref().is_some_and(|s| !s.busy())
+    });
     assert!(fs::read_to_string(file).unwrap().contains("只做审查"));
     host.window(cx, |w, cx| {
         assert!(w.find(("toggle-skill", 0usize)).visible());
         assert!(w.try_find(("skill", 1usize)).is_none());
         w.click("automations", cx);
         assert!(host.view.read(cx).automations.visible);
-        assert!(host.view.read(cx).settings.is_none());
+        assert!(host.view.read(cx).ui.settings.is_none());
     });
     host.close(cx);
 }
@@ -598,7 +600,7 @@ fn completion_list_stays_on_screen_above_a_long_draft(cx: &mut TestAppContext) {
         w.input("1\n2\n3\n4\n5\n6\n7\n8\n@sample", cx);
     });
     host.until(cx, |desk| {
-        desk.menu == Some(Menu::Files) && desk.suggestions.has_choices()
+        desk.ui.menu == Some(Menu::Files) && desk.ui.suggestions.has_choices()
     });
     host.window(cx, |w, cx| {
         let popup = w.find("suggestions").bounds();
@@ -626,7 +628,7 @@ fn project_mentions_replace_only_the_token_and_never_send(cx: &mut TestAppContex
     fs::write(project.join("src/界面二.rs"), "另一份文件").unwrap();
     host.window(cx, |w, cx| w.input("比较 @界面", cx));
     host.until(cx, |desk| {
-        desk.menu == Some(Menu::Files) && desk.suggestions.has_choices()
+        desk.ui.menu == Some(Menu::Files) && desk.ui.suggestions.has_choices()
     });
     host.window(cx, |w, cx| {
         assert!(w.find(("suggestion", 0usize)).visible());
@@ -634,13 +636,13 @@ fn project_mentions_replace_only_the_token_and_never_send(cx: &mut TestAppContex
         w.press("enter", cx);
         let desk = host.view.read(cx);
         let chat = desk.chat().unwrap();
-        assert!(desk.menu.is_none());
+        assert!(desk.ui.menu.is_none());
         assert_eq!(chat.input.read(cx).value().as_str(), "比较 @src/界面二.rs ");
         assert!(!chat.busy() && chat.history.lines.is_empty() && chat.files.is_empty());
         w.input("和 @示例", cx);
     });
     host.until(cx, |desk| {
-        desk.menu == Some(Menu::Files) && desk.suggestions.has_choices()
+        desk.ui.menu == Some(Menu::Files) && desk.ui.suggestions.has_choices()
     });
     host.window(cx, |w, cx| {
         w.press("tab", cx);
@@ -659,15 +661,15 @@ fn project_mentions_replace_only_the_token_and_never_send(cx: &mut TestAppContex
         assert_eq!(field.cursor(), value.len());
     });
     host.until(cx, |desk| {
-        desk.menu == Some(Menu::Files) && desk.suggestions.has_choices()
+        desk.ui.menu == Some(Menu::Files) && desk.ui.suggestions.has_choices()
     });
     host.window(cx, |w, cx| {
         w.press("escape", cx);
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
         w.input(" name@example.com", cx);
     });
     cx.run_until_parked();
-    cx.read(|cx| assert!(host.view.read(cx).menu.is_none()));
+    cx.read(|cx| assert!(host.view.read(cx).ui.menu.is_none()));
     host.close(cx);
 }
 
@@ -677,16 +679,16 @@ fn slash_command_only_fills_the_prompt_and_escape_keeps_it(cx: &mut TestAppConte
     let host = Fixture::start(cx);
     host.window(cx, |w, cx| w.input("/commi", cx));
     host.until(cx, |desk| {
-        desk.menu == Some(Menu::Commands) && desk.suggestions.has_choices()
+        desk.ui.menu == Some(Menu::Commands) && desk.ui.suggestions.has_choices()
     });
     host.window(cx, |w, cx| {
         assert!(w.find(("suggestion", 0usize)).visible());
         w.press("escape", cx);
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
         w.input("t", cx);
     });
     host.until(cx, |desk| {
-        desk.menu == Some(Menu::Commands) && desk.suggestions.has_choices()
+        desk.ui.menu == Some(Menu::Commands) && desk.ui.suggestions.has_choices()
     });
     host.window(cx, |w, cx| {
         w.click(("suggestion", 0usize), cx);
@@ -694,7 +696,7 @@ fn slash_command_only_fills_the_prompt_and_escape_keeps_it(cx: &mut TestAppConte
         let chat = desk.chat().unwrap();
         assert_eq!(chat.input.read(cx).value().as_str(), "/commit ");
         assert!(!chat.busy() && chat.history.lines.is_empty());
-        assert!(desk.menu.is_none());
+        assert!(desk.ui.menu.is_none());
     });
     host.close(cx);
 }
@@ -1048,7 +1050,7 @@ fn interactive_edit_undo_question_and_reload_preserve_the_draft(cx: &mut TestApp
         w.click("thread-settings", cx);
         w.click("preview-undo", cx);
     });
-    host.until(cx, |desk| desk.menu == Some(crate::composer::Menu::Undo));
+    host.until(cx, |desk| desk.ui.menu == Some(crate::composer::Menu::Undo));
     assert!(file.exists());
     host.window(cx, |w, cx| w.click("confirm-operation", cx));
     host.until(cx, |desk| !desk.chat().unwrap().busy());
@@ -1087,7 +1089,14 @@ fn interactive_edit_undo_question_and_reload_preserve_the_draft(cx: &mut TestApp
     host.window(cx, |w, cx| {
         w.click("thread-settings", cx);
         w.click("pin-thread", cx);
-        assert!(host.view.read(cx).prefs.pinned.contains(handle.id()));
+        assert!(
+            host.view
+                .read(cx)
+                .workspace
+                .prefs
+                .pinned
+                .contains(handle.id())
+        );
         w.click("thread-settings", cx);
         w.click("archive-thread", cx);
         w.click("confirm-operation", cx);
@@ -1104,8 +1113,8 @@ fn interactive_edit_undo_question_and_reload_preserve_the_draft(cx: &mut TestApp
         w.click("archive-thread", cx);
         w.click("confirm-operation", cx);
     });
-    host.until(cx, |desk| desk.active.is_none() && !desk.loading);
-    assert!(cx.read(|cx| host.view.read(cx).prefs.pinned.is_empty()));
+    host.until(cx, |desk| desk.active.is_none() && !desk.workspace.loading);
+    assert!(cx.read(|cx| host.view.read(cx).workspace.prefs.pinned.is_empty()));
     host.close(cx);
     let requests = model.requests();
     let reply = requests.last().unwrap()["messages"]

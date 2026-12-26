@@ -467,3 +467,118 @@ fn external_codex_server_filter_distinguishes_imported_project_builtin_and_skipp
         ]
     );
 }
+
+#[tokio::test]
+async fn delete_session_cleans_up_new_and_legacy_auto_approval_files() {
+    use crate::session::{HistoryEvent, SessionContext, TurnStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let engine =
+        CoreEngine::with_runtime(CoreConfig::with_data_dir(&data), RuntimeHandle::current())
+            .unwrap();
+
+    // 1. 通过 CoreEngine::delete_session 删除已提交会话，自动清理 session-modes 与旧 goldesk-modes。
+    let saved = engine
+        .inner
+        .manager
+        .create(project.clone(), SessionSettings::defaults())
+        .unwrap();
+    saved.begin_edit(vec![HistoryEvent::user("hello")]).unwrap();
+    saved
+        .finish(TurnStatus::Completed, SessionContext::default())
+        .unwrap();
+    let id = saved.id().to_owned();
+    let cwd = saved.info().unwrap().cwd;
+    drop(saved);
+
+    engine
+        .save_session_auto_approval(&id, AssistMode::Yolo, &cwd, &[])
+        .unwrap();
+    let legacy = data.join("goldesk-modes").join(format!("{id}.json"));
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&legacy, br#"{"cwd":"x","additional_directories":[]}"#).unwrap();
+    assert!(
+        data.join("session-modes")
+            .join(format!("{id}.json"))
+            .is_file()
+    );
+    assert!(legacy.is_file());
+
+    engine.delete_session(id.clone()).await.unwrap();
+    assert!(
+        !data
+            .join("session-modes")
+            .join(format!("{id}.json"))
+            .exists()
+    );
+    assert!(!legacy.exists());
+    assert!(!engine.matches_session_auto_approval(&id, &cwd, &[]));
+
+    // 2. 通过活动句柄 SessionHandle::delete 删除会话，同样自动清理模式记录。
+    let opened = engine
+        .create_session(OpenSessionRequest::desktop(&project))
+        .await
+        .unwrap();
+    let active_id = opened.handle.id().to_owned();
+    let active_cwd = opened.handle.cwd().to_path_buf();
+    engine
+        .save_session_auto_approval(&active_id, AssistMode::Yolo, &active_cwd, &[])
+        .unwrap();
+    assert!(engine.matches_session_auto_approval(&active_id, &active_cwd, &[]));
+    opened.handle.delete().await.unwrap();
+    assert!(
+        !data
+            .join("session-modes")
+            .join(format!("{active_id}.json"))
+            .exists()
+    );
+    assert!(!engine.matches_session_auto_approval(&active_id, &active_cwd, &[]));
+}
+
+#[test]
+fn tool_call_record_preserves_structured_origin_and_falls_back_for_legacy_history() {
+    use crate::session::HistoryEvent;
+    use crate::types::ToolCategory;
+
+    // 1. 结构化 MCP 工具即使标题不含 "MCP " 前缀，也能被准确识别并往返序列化。
+    let event = HistoryEvent::pending_tool("custom_tool", ToolCategory::Read, "自定义标题".into())
+        .with_origin(ToolOrigin::Mcp);
+    let HistoryItem::ToolCall(record) = HistoryItem::from_event(&event) else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(record.origin, ToolOrigin::Mcp);
+    assert!(record.is_mcp());
+
+    let roundtrip = HistoryItem::from_event(&record.to_history_event());
+    let HistoryItem::ToolCall(parsed) = roundtrip else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(parsed.origin, ToolOrigin::Mcp);
+    assert!(parsed.is_mcp());
+
+    // 2. 内置工具默认 Builtin，即使后续未显式写入 origin。
+    let builtin = HistoryEvent::pending_tool("read", ToolCategory::Read, "读取 main.rs".into());
+    let HistoryItem::ToolCall(builtin_record) = HistoryItem::from_event(&builtin) else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(builtin_record.origin, ToolOrigin::Builtin);
+    assert!(!builtin_record.is_mcp());
+
+    // 3. 兼容旧会话 JSON 快照（缺少 origin 字段时仍安全回退识别旧版 MCP 记录）。
+    let legacy_mcp: HistoryEvent = serde_json::from_value(serde_json::json!({
+        "event": "tool",
+        "toolCallId": "legacy-1",
+        "title": "MCP docs / search",
+        "status": "completed",
+        "kind": "read"
+    }))
+    .unwrap();
+    let HistoryItem::ToolCall(legacy_record) = HistoryItem::from_event(&legacy_mcp) else {
+        panic!("expected ToolCall");
+    };
+    assert_eq!(legacy_record.origin, ToolOrigin::Mcp);
+    assert!(legacy_record.is_mcp());
+}

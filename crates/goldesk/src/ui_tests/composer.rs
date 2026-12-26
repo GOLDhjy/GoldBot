@@ -5,7 +5,7 @@ impl Fixture {
     // 输入更新回到事件循环后，下一次按键才会经过新菜单的捕获处理器。
     pub(super) fn type_suggestion(&self, text: &str, cx: &mut TestAppContext) {
         self.window(cx, |w, cx| w.input(text, cx));
-        self.until(cx, |desk| desk.suggestions.has_choices());
+        self.until(cx, |desk| desk.ui.suggestions.has_choices());
     }
 }
 
@@ -48,7 +48,7 @@ fn recall_skips_attachments_and_restores_the_draft_and_caret(cx: &mut TestAppCon
         ] {
             w.press(key, cx);
             assert_eq!(input.read(cx).value().as_str(), expected);
-            assert!(host.view.read(cx).menu.is_none());
+            assert!(host.view.read(cx).ui.menu.is_none());
         }
         assert_eq!(input.read(cx).cursor(), "草".len());
         w.press("up", cx);
@@ -98,7 +98,7 @@ fn recall_respects_multiline_editing_and_suggestion_keys(cx: &mut TestAppContext
     host.type_suggestion("@", cx);
     host.window(cx, |w, cx| {
         w.press("up", cx);
-        assert_eq!(host.view.read(cx).menu, Some(Menu::Files));
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Files));
         assert_eq!(input.read(cx).value().as_str(), "@");
     });
     host.close(cx);
@@ -112,7 +112,9 @@ fn recall_from_reloaded_history_can_be_edited_and_resent(cx: &mut TestAppContext
         w.input("分析光照", cx);
         w.click("send", cx);
     });
-    host.until(cx, |d| !d.chat().unwrap().busy() && !d.sessions.is_empty());
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && !d.workspace.sessions.is_empty()
+    });
     host.window(cx, |w, cx| {
         w.click("thread-settings", cx);
         w.click("reload-history", cx);
@@ -145,7 +147,7 @@ fn slash_keyboard_click_and_submit_dispatch_locally(cx: &mut TestAppContext) {
     host.window(cx, |w, cx| {
         w.press("enter", cx);
         let desk = host.view.read(cx);
-        assert_eq!(desk.menu, Some(Menu::Model));
+        assert_eq!(desk.ui.menu, Some(Menu::Model));
         assert!(desk.chat().unwrap().input.read(cx).value().is_empty());
         assert!(w.find("popup").visible());
         w.press("escape", cx);
@@ -154,13 +156,13 @@ fn slash_keyboard_click_and_submit_dispatch_locally(cx: &mut TestAppContext) {
     host.window(cx, |w, cx| {
         w.press("tab", cx);
         let desk = host.view.read(cx);
-        assert!(desk.menu.is_none());
+        assert!(desk.ui.menu.is_none());
         assert_eq!(
             desk.chat().unwrap().input.read(cx).value().as_str(),
             "/clear "
         );
         w.click("send", cx);
-        assert_eq!(host.view.read(cx).menu, Some(Menu::Clear));
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Clear));
         assert!(w.find("confirm-operation").visible());
         w.press("escape", cx);
     });
@@ -198,7 +200,7 @@ fn new_command_keeps_the_committed_chat_and_starts_a_blank_one(cx: &mut TestAppC
         host.view.read(cx).active.clone().unwrap()
     });
     host.until(cx, |d| {
-        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+        !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == id)
     });
     host.type_suggestion("/new", cx);
     host.window(cx, |w, cx| w.press("enter", cx));
@@ -237,12 +239,12 @@ fn slash_and_dollar_have_separate_suggestions(cx: &mut TestAppContext) {
     host.window(cx, |w, cx| w.input("/isolated-sample", cx));
     cx.run_until_parked();
     host.window(cx, |w, cx| {
-        assert!(host.view.read(cx).menu.is_none());
+        assert!(host.view.read(cx).ui.menu.is_none());
         w.press("secondary-a", cx);
     });
     host.type_suggestion("$isolated", cx);
     host.window(cx, |w, cx| {
-        assert!(host.view.read(cx).suggestions.skills());
+        assert!(host.view.read(cx).ui.suggestions.skills());
         w.press("enter", cx);
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(chat.input.read(cx).value().as_str(), "$isolated-sample ");
@@ -265,14 +267,14 @@ fn at_menu_searches_paths_and_keeps_text_after_the_cursor(cx: &mut TestAppContex
     });
     host.type_suggestion("＠", cx);
     host.window(cx, |w, cx| {
-        assert!(host.view.read(cx).suggestions.adding());
+        assert!(host.view.read(cx).ui.suggestions.adding());
         assert!(w.find(("suggestion", 3usize)).visible());
         w.click(("suggestion", 0usize), cx);
-        assert!(!host.view.read(cx).suggestions.adding());
+        assert!(!host.view.read(cx).ui.suggestions.adding());
         w.input("CrMnml.h", cx);
     });
     host.until(cx, |d| {
-        d.menu == Some(Menu::Files) && d.suggestions.has_choices()
+        d.ui.menu == Some(Menu::Files) && d.ui.suggestions.has_choices()
     });
     host.window(cx, |w, cx| {
         w.press("enter", cx);
@@ -284,11 +286,11 @@ fn at_menu_searches_paths_and_keeps_text_after_the_cursor(cx: &mut TestAppContex
         assert!(chat.files.is_empty() && chat.history.lines.is_empty());
         w.press(MOVE_TO_END, cx);
         w.press("ctrl-u", cx);
-        assert_eq!(host.view.read(cx).menu, Some(Menu::Files));
-        assert!(!host.view.read(cx).suggestions.adding());
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Files));
+        assert!(!host.view.read(cx).ui.suggestions.adding());
         w.input("文档", cx);
     });
-    host.until(cx, |d| d.suggestions.has_choices());
+    host.until(cx, |d| d.ui.suggestions.has_choices());
     host.window(cx, |w, cx| {
         w.press("tab", cx);
         let chat = host.view.read(cx).chat().unwrap();
@@ -315,7 +317,7 @@ fn at_search_refines_a_filename_outside_git(cx: &mut TestAppContext) {
             w.input(ch, cx);
         }
     });
-    host.until(cx, |d| d.suggestions.has_choices());
+    host.until(cx, |d| d.ui.suggestions.has_choices());
     host.window(cx, |w, cx| {
         w.press("tab", cx);
         let chat = host.view.read(cx).chat().unwrap();
@@ -343,7 +345,7 @@ fn at_attachment_and_plugin_actions_preserve_the_draft(cx: &mut TestAppContext) 
     for (index, search) in [(2usize, "mcp-search"), (3, "skill-search")] {
         host.type_suggestion("@", cx);
         host.window(cx, |w, cx| w.click(("suggestion", index), cx));
-        host.until(cx, |d| d.settings.as_ref().is_some_and(|s| !s.busy()));
+        host.until(cx, |d| d.ui.settings.as_ref().is_some_and(|s| !s.busy()));
         host.window(cx, |w, cx| {
             assert!(w.find(search).visible());
             w.press("escape", cx);
@@ -373,7 +375,7 @@ fn file_results_scroll_past_five_entries_and_escape_preserves_draft(cx: &mut Tes
     host.window(cx, |w, cx| {
         w.press("escape", cx);
         let desk = host.view.read(cx);
-        assert!(desk.menu.is_none());
+        assert!(desk.ui.menu.is_none());
         assert_eq!(
             desk.chat().unwrap().input.read(cx).value().as_str(),
             "检查@target7.rs @"
@@ -398,7 +400,7 @@ fn reopening_remembers_only_the_mode_chosen_for_that_chat(cx: &mut TestAppContex
             id
         });
         host.until(cx, |d| {
-            !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+            !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == id)
         });
         id
     };
@@ -409,7 +411,7 @@ fn reopening_remembers_only_the_mode_chosen_for_that_chat(cx: &mut TestAppContex
             w.click("close-thread", cx);
         });
         host.until(cx, |d| {
-            !d.loading && !d.refreshing && !d.chats.contains_key(id)
+            !d.workspace.loading && !d.workspace.refreshing && !d.chats.contains_key(id)
         });
         host.window(cx, |w, cx| {
             w.click(SharedString::from(format!("thread-{id}")), cx);

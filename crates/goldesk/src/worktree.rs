@@ -46,24 +46,129 @@ impl WorktreeHistory {
     }
 }
 
+/// 新工作树首发的多阶段生命周期状态，清晰表达创建、取消与失败重试边界。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeStage {
+    /// 已配置基础分支与携带变更选项，尚未在磁盘上创建工作树。
+    Configured,
+    /// 正在后台检出/校验工作树并创建目标会话。
+    Preparing { created: Option<PathBuf> },
+    /// 用户请求取消，等待后台 Git 操作自然结束后保留工作树与草稿。
+    Cancelling { created: Option<PathBuf> },
+    /// 工作树已创建但尚未完成首发，重试时直接复用该目录。
+    Created(PathBuf),
+}
+
+impl WorktreeStage {
+    fn created_path(&self) -> Option<&Path> {
+        match self {
+            Self::Configured => None,
+            Self::Preparing { created } | Self::Cancelling { created } => created.as_deref(),
+            Self::Created(path) => Some(path.as_path()),
+        }
+    }
+
+    fn begin_prepare(&mut self) {
+        let created = self.created_path().map(Path::to_path_buf);
+        *self = Self::Preparing { created };
+    }
+
+    fn record_created(&mut self, path: PathBuf) -> bool {
+        match self {
+            Self::Cancelling { .. } => {
+                *self = Self::Created(path);
+                false
+            }
+            _ => {
+                *self = Self::Preparing {
+                    created: Some(path),
+                };
+                true
+            }
+        }
+    }
+
+    fn request_cancel(&mut self) -> bool {
+        match self {
+            Self::Preparing { created } => {
+                *self = Self::Cancelling {
+                    created: created.clone(),
+                };
+                true
+            }
+            Self::Cancelling { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn is_cancelling(&self) -> bool {
+        matches!(self, Self::Cancelling { .. })
+    }
+
+    fn settle_interrupted(&mut self) {
+        *self = match self.created_path().map(Path::to_path_buf) {
+            Some(path) => Self::Created(path),
+            None => Self::Configured,
+        };
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Plan {
     source: Arc<Worktrees>,
     branch: Option<String>,
     // 只对当前检出生效。临时改选其他分支时保留用户在本次草稿中的选择。
     carry: bool,
-    // 打开会话失败或点击停止时，重试要使用已创建的工作树。
-    created: Option<PathBuf>,
-    pub cancelled: bool,
+    stage: WorktreeStage,
 }
 
 impl Plan {
+    fn new(source: Arc<Worktrees>, branch: Option<String>, carry: bool) -> Self {
+        Self {
+            source,
+            branch,
+            carry,
+            stage: WorktreeStage::Configured,
+        }
+    }
+
     pub fn name(&self) -> &str {
         self.branch.as_deref().unwrap_or(&self.source.current)
     }
 
     fn carry_changes(&self) -> bool {
         self.branch.is_none() && self.carry
+    }
+
+    fn created_path(&self) -> Option<&Path> {
+        self.stage.created_path()
+    }
+
+    fn can_toggle_carry(&self) -> bool {
+        self.branch.is_none() && self.created_path().is_none()
+    }
+
+    pub(crate) fn begin_prepare(&mut self) {
+        self.stage.begin_prepare();
+    }
+
+    /// 后台工作树创建/校验完成后记录路径；返回 `true` 表示继续打开会话，
+    /// 返回 `false` 表示用户已取消（此时回退到 `Created` 状态并保留工作树）。
+    fn record_created(&mut self, path: PathBuf) -> bool {
+        self.stage.record_created(path)
+    }
+
+    /// 尝试标记取消；仅在准备阶段有效。
+    fn request_cancel(&mut self) -> bool {
+        self.stage.request_cancel()
+    }
+
+    fn is_cancelling(&self) -> bool {
+        self.stage.is_cancelling()
+    }
+
+    fn settle_interrupted(&mut self) {
+        self.stage.settle_interrupted();
     }
 }
 
@@ -84,6 +189,52 @@ impl Chat {
     fn can_plan(&self) -> bool {
         self.history.lines.is_empty() && !self.stale && !self.busy()
     }
+
+    pub(crate) fn plan_branch(&mut self, index: Option<usize>) -> bool {
+        if !self.can_plan() {
+            return false;
+        }
+        if let Some(index) = index {
+            let Some(Ok(trees)) = &self.trees else {
+                return false;
+            };
+            let Some(name) = self.tree_choices().nth(index) else {
+                return false;
+            };
+            let branch = (name != trees.current).then(|| name.to_owned());
+            let carry = self.planned_tree.as_ref().is_none_or(|plan| plan.carry);
+            self.planned_tree = Some(Plan::new(trees.clone(), branch, carry));
+        } else {
+            self.planned_tree = None;
+        }
+        true
+    }
+
+    pub(crate) fn toggle_tree_changes(&mut self) -> bool {
+        if self.can_plan()
+            && let Some(plan) = &mut self.planned_tree
+            && plan.can_toggle_carry()
+        {
+            plan.carry = !plan.carry;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn stop_sending(&mut self) -> bool {
+        if self.history.submitting
+            && let Some(plan) = self.planned_tree.as_mut()
+            && plan.request_cancel()
+        {
+            // 已交给 Git 的检出让它正常结束，避免留下损坏的工作树。
+            self.history.notice = Some("已取消发送，正在等待 Git 完成。".into());
+            return true;
+        }
+        if self.handle.snapshot().running || self.history.submitting {
+            self.handle.cancel_turn();
+        }
+        false
+    }
 }
 
 impl Goldesk {
@@ -95,15 +246,7 @@ impl Goldesk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if path != home
-            && !self.prefs.project_settings.contains_key(path)
-            && !self.prefs.worktree_projects.contains_key(path)
-        {
-            self.prefs
-                .worktree_projects
-                .insert(path.to_owned(), home.to_owned());
-            self.prefs.include_projects(std::iter::empty());
-        }
+        self.workspace.register_worktree(path, home);
         self.open(path.to_owned(), None, w, cx);
     }
 
@@ -115,6 +258,7 @@ impl Goldesk {
     ) -> Stateful<Div> {
         let home = view.home.clone();
         let title = self
+            .workspace
             .sessions
             .iter()
             .find(|s| s.id == view.id)
@@ -123,7 +267,7 @@ impl Goldesk {
         let messages = list(
             view.scroll.clone(),
             cx.processor(move |desk, i, _, cx| {
-                let Some(Popup::WorktreeHistory(view)) = &desk.project_popup else {
+                let Some(Popup::WorktreeHistory(view)) = &desk.ui.project_popup else {
                     return div().into_any_element();
                 };
                 desk.playback_line(&view.id, &view.history, i, p, cx)
@@ -173,7 +317,7 @@ impl Goldesk {
                 row().justify_end().child(
                     primary(
                         "history-home",
-                        format!("返回主项目 · {}", self.prefs.project_name(&home)),
+                        format!("返回主项目 · {}", self.workspace.prefs.project_name(&home)),
                         p,
                     )
                     .on_click(cx.listener(move |desk, _, w, cx| {
@@ -194,7 +338,7 @@ impl Goldesk {
         }
         chat.checking_git = true;
         let cwd = chat.handle.cwd().to_owned();
-        let home = self.prefs.worktree_projects.get(&cwd).cloned();
+        let home = self.workspace.prefs.worktree_projects.get(&cwd).cloned();
         let task = cx.background_spawn(async move { inspect(&cwd, home.as_deref()) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -207,13 +351,14 @@ impl Goldesk {
                 let path = chat.handle.cwd();
                 if let Some(Ok(trees)) = &chat.trees
                     && (trees.can_handoff() || trees.current.starts_with("goldesk/"))
-                    && trees.main_project() != desk.prefs.project_root(path)
+                    && trees.main_project() != desk.workspace.prefs.project_root(path)
                     && trees.main_project() != path
                 {
-                    desk.prefs
+                    desk.workspace
+                        .prefs
                         .worktree_projects
                         .insert(path.to_owned(), trees.main_project());
-                    desk.prefs.include_projects(std::iter::empty());
+                    desk.workspace.prefs.include_projects(std::iter::empty());
                     desk.save_preferences();
                 }
                 cx.notify();
@@ -224,15 +369,15 @@ impl Goldesk {
 
     pub fn workspace_menu(&mut self, cx: &mut Context<Self>) {
         if matches!(
-            self.menu,
+            self.ui.menu,
             Some(Menu::TreeBranch | Menu::Environment | Menu::WorkspaceProjects)
         ) {
-            self.menu = None;
+            self.ui.menu = None;
             cx.notify();
             return;
         }
         self.toggle_menu(Menu::Workspace, cx);
-        if self.menu.is_some()
+        if self.ui.menu.is_some()
             && let Some(id) = self.active.clone()
         {
             self.query_worktrees(id, cx);
@@ -259,7 +404,7 @@ impl Goldesk {
             .child(
                 action("env-folder", "folder-open", "打开项目文件夹").on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.menu = None;
+                        this.ui.menu = None;
                         this.close_git_menu(cx);
                         cx.open_with_system(&cwd);
                         cx.notify();
@@ -269,7 +414,7 @@ impl Goldesk {
             .child(
                 action("env-terminal", "square-terminal", "切换项目终端").on_click(cx.listener(
                     |this, _, w, cx| {
-                        this.menu = None;
+                        this.ui.menu = None;
                         this.close_git_menu(cx);
                         this.toggle_terminal(w, cx);
                     },
@@ -278,7 +423,7 @@ impl Goldesk {
             .child(
                 action("env-plugins", "blocks", "管理项目 MCP 服务").on_click(cx.listener(
                     |this, _, w, cx| {
-                        this.menu = None;
+                        this.ui.menu = None;
                         this.close_git_menu(cx);
                         this.show_settings(Page::Servers, w, cx);
                     },
@@ -287,41 +432,23 @@ impl Goldesk {
     }
 
     pub(crate) fn plan_branch(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+        if self.workspace.loading {
+            return;
+        }
+        let Some(chat) = self.active_chat_mut() else {
             return;
         };
-        if self.loading || !chat.can_plan() {
-            return;
+        if chat.plan_branch(index) {
+            self.ui.menu = Some(Menu::Workspace);
+            cx.notify();
         }
-        if let Some(index) = index {
-            let Some(Ok(trees)) = &chat.trees else { return };
-            let Some(name) = chat.tree_choices().nth(index) else {
-                return;
-            };
-            let branch = (name != trees.current).then(|| name.to_owned());
-            chat.planned_tree = Some(Plan {
-                source: trees.clone(),
-                branch,
-                carry: chat.planned_tree.as_ref().is_none_or(|plan| plan.carry),
-                created: None,
-                cancelled: false,
-            });
-        } else {
-            chat.planned_tree = None;
-        }
-        self.menu = Some(Menu::Workspace);
-        cx.notify();
     }
 
     fn toggle_tree_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.loading
-            && let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id))
-            && chat.can_plan()
-            && let Some(plan) = &mut chat.planned_tree
-            && plan.branch.is_none()
-            && plan.created.is_none()
+        if !self.workspace.loading
+            && let Some(chat) = self.active_chat_mut()
+            && chat.toggle_tree_changes()
         {
-            plan.carry = !plan.carry;
             cx.notify();
         }
     }
@@ -346,10 +473,14 @@ impl Goldesk {
                 .child(text)
         };
         // 即使 Git 无法读取当前目录，也能回到主项目或另选项目。原会话保持原工作区。
-        let home = self.prefs.worktree_projects.get(chat.handle.cwd());
+        let home = self
+            .workspace
+            .prefs
+            .worktree_projects
+            .get(chat.handle.cwd());
         if let Some(home) = home {
             let home = home.clone();
-            let label = self.prefs.project_name(&home);
+            let label = self.workspace.prefs.project_name(&home);
             items = items.child(
                 control("worktree-home", p)
                     .w_full()
@@ -362,7 +493,7 @@ impl Goldesk {
                             .child(format!("返回主项目 · {label}")),
                     )
                     .on_click(cx.listener(move |desk, _, w, cx| {
-                        desk.menu = None;
+                        desk.ui.menu = None;
                         desk.open(home.clone(), None, w, cx);
                     }))
                     .test_support(),
@@ -396,7 +527,7 @@ impl Goldesk {
         if chat.history.lines.is_empty() {
             let available = (enabled || chat.tree_choices().next().is_some())
                 && chat.can_plan()
-                && !self.loading;
+                && !self.workspace.loading;
             items = items.child(
                 control("new-tree", p)
                     .w_full()
@@ -413,7 +544,7 @@ impl Goldesk {
                     .test_support(),
             );
             if let Some(plan) = &chat.planned_tree {
-                if let Some(path) = &plan.created {
+                if let Some(path) = plan.created_path() {
                     items = items.child(hint(format!(
                         "已创建，重新发送时使用 {}",
                         display_path(path).display()
@@ -421,6 +552,7 @@ impl Goldesk {
                 } else {
                     let current = plan.branch.is_none();
                     let directory = self
+                        .workspace
                         .prefs
                         .worktree_dir
                         .clone()
@@ -531,7 +663,7 @@ impl Goldesk {
                         .when(selected, |el| el.child(icon("check", 15.)))
                         .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
                         .on_click(cx.listener(move |this, _, w, cx| {
-                            this.menu = None;
+                            this.ui.menu = None;
                             if !selected {
                                 this.open_worktree(&cwd, &project, w, cx);
                             }
@@ -545,18 +677,10 @@ impl Goldesk {
     }
 
     pub(crate) fn stop_sending(&mut self, cx: &mut Context<Self>) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
-            return;
-        };
-        if chat.history.submitting
-            && let Some(plan) = chat.planned_tree.as_mut()
+        if let Some(chat) = self.active_chat_mut()
+            && chat.stop_sending()
         {
-            // 已交给 Git 的检出让它正常结束，避免留下损坏的工作树。
-            plan.cancelled = true;
-            chat.history.notice = Some("已取消发送，正在等待 Git 完成。".into());
             cx.notify();
-        } else if chat.handle.snapshot().running || chat.history.submitting {
-            chat.handle.cancel_turn();
         }
     }
 
@@ -572,14 +696,15 @@ impl Goldesk {
         let engine = self
             .engine
             .clone()
-            .with_disabled_mcp_servers(self.prefs.disabled_mcp_servers.clone());
-        let directory = self.prefs.worktree_dir.clone();
+            .with_disabled_mcp_servers(self.workspace.prefs.disabled_mcp_servers.clone());
+        let directory = self.workspace.prefs.worktree_dir.clone();
         let project = plan.source.main_project();
         let snapshot = self.chats[&id].handle.snapshot();
         let mcp = self.mcp.clone();
+        let created_existing = plan.created_path().map(Path::to_path_buf);
         let task = cx.background_spawn(async move {
             let input = TurnInput::new(events)?;
-            let path = match plan.created {
+            let path = match created_existing {
                 Some(path) => {
                     plan.source
                         .verify_managed(&path, plan.branch.as_deref())
@@ -603,10 +728,12 @@ impl Goldesk {
                 let proceed = this
                     .update(cx, |desk, _| {
                         let plan = desk.chats.get_mut(&id)?.planned_tree.as_mut()?;
-                        plan.created = Some(path.clone());
-                        let proceed = !plan.cancelled;
+                        let proceed = plan.record_created(path.clone());
                         // 在首次挂接会话之前记住归属。停止后重试和重启也沿用原项目。
-                        desk.prefs.worktree_projects.insert(path.clone(), project);
+                        desk.workspace
+                            .prefs
+                            .worktree_projects
+                            .insert(path.clone(), project);
                         desk.save_preferences();
                         Some(proceed)
                     })
@@ -635,17 +762,27 @@ impl Goldesk {
                 let cancelled = source
                     .planned_tree
                     .as_ref()
-                    .is_some_and(|plan| plan.cancelled);
+                    .is_some_and(Plan::is_cancelling);
                 let (opened, input) = match prepared {
                     Err(e) => {
+                        if let Some(plan) = source.planned_tree.as_mut() {
+                            plan.settle_interrupted();
+                        }
                         source.history.notice = Some(format!("消息未发送，草稿已保留。{e}"));
                         return None;
                     }
                     Ok(ready) if cancelled => {
+                        if let Some(plan) = source.planned_tree.as_mut() {
+                            plan.settle_interrupted();
+                        }
                         source.history.notice = Some("已取消发送，工作树和草稿已保留。".into());
                         return ready.map(|(opened, _)| opened.handle);
                     }
-                    Ok(ready) => ready?,
+                    Ok(Some(ready)) => ready,
+                    Ok(None) => {
+                        source.history.notice = Some("已取消发送，工作树和草稿已保留。".into());
+                        return None;
+                    }
                 };
                 source.planned_tree = None;
                 let files = std::mem::take(&mut source.files);
@@ -660,8 +797,8 @@ impl Goldesk {
                     .input
                     .update(cx, |s, cx| s.set_value(text.clone(), w, cx));
                 if desk.active.as_ref() == Some(&id)
-                    && !desk.loading
-                    && desk.settings.is_none()
+                    && !desk.workspace.loading
+                    && desk.ui.settings.is_none()
                     && !desk.automations.visible
                 {
                     desk.select(key.clone(), true, w, cx);
@@ -676,5 +813,40 @@ impl Goldesk {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::WorktreeStage;
+
+    #[test]
+    fn worktree_stage_transitions_cover_prepare_cancel_and_retry_reuse() {
+        let mut stage = WorktreeStage::Configured;
+        assert!(!stage.request_cancel());
+        assert_eq!(stage.created_path(), None);
+
+        // 首次准备过程中收到取消请求，后台检出结束后转为 Created 保留工作树。
+        stage.begin_prepare();
+        assert!(stage.request_cancel());
+        assert!(stage.is_cancelling());
+        let created_dir = PathBuf::from("/tmp/wt-1");
+        assert!(!stage.record_created(created_dir.clone()));
+        assert_eq!(stage, WorktreeStage::Created(created_dir.clone()));
+        assert_eq!(stage.created_path(), Some(created_dir.as_path()));
+
+        // 重试时复用已创建目录；若中途失败回落到 Created 而非退回 Configured。
+        stage.begin_prepare();
+        assert_eq!(
+            stage,
+            WorktreeStage::Preparing {
+                created: Some(created_dir.clone())
+            }
+        );
+        assert!(stage.record_created(created_dir.clone()));
+        stage.settle_interrupted();
+        assert_eq!(stage, WorktreeStage::Created(created_dir));
     }
 }

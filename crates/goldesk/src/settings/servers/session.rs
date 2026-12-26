@@ -172,7 +172,11 @@ impl Goldesk {
                 .iter()
                 .enumerate()
                 .find(|(_, v)| v.name == server.name && status.project.contains(server.name));
-            let enabled = !self.prefs.disabled_mcp_servers.contains(server.name);
+            let enabled = !self
+                .workspace
+                .prefs
+                .disabled_mcp_servers
+                .contains(server.name);
             let actions = if let Some((index, v)) = project
                 && enabled
                 && !server.disabled
@@ -250,7 +254,7 @@ impl Goldesk {
     }
 
     fn expand_server(&mut self, name: &str, expanded: bool, cx: &mut Context<Self>) {
-        if let Some(s) = &mut self.settings {
+        if let Some(s) = &mut self.ui.settings {
             s.mcp.expanded = (!expanded).then(|| name.to_owned());
             cx.notify();
         }
@@ -258,12 +262,15 @@ impl Goldesk {
 
     fn set_server_enabled(&mut self, name: &str, enabled: bool, cx: &mut Context<Self>) {
         if enabled {
-            self.prefs.disabled_mcp_servers.remove(name);
+            self.workspace.prefs.disabled_mcp_servers.remove(name);
         } else {
-            self.prefs.disabled_mcp_servers.insert(name.to_owned());
+            self.workspace
+                .prefs
+                .disabled_mcp_servers
+                .insert(name.to_owned());
         }
         self.save_preferences();
-        if let Some(s) = &mut self.settings {
+        if let Some(s) = &mut self.ui.settings {
             s.notice = Some("已更新 Goldesk 的同名服务器设置。新建或重新打开会话后生效。".into());
         }
         cx.notify();

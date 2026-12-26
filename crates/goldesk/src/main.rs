@@ -6,6 +6,7 @@ mod automations;
 mod composer;
 mod conversation;
 mod editor;
+mod git_coordinator;
 mod image_preview;
 mod interaction;
 mod navigation;
@@ -23,22 +24,23 @@ mod summary;
 mod terminal;
 mod thread;
 mod timeline;
+mod ui_state;
 #[cfg(test)]
 mod ui_tests;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod update;
 mod workers;
+mod workspace;
 mod worktree;
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::HashMap,
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc::Sender,
 };
 
-use goldbot_core::{CoreConfig, CoreEngine, McpPolicy, SessionHandle, SessionInfo};
+use goldbot_core::{CoreConfig, CoreEngine, McpPolicy, SessionHandle};
 use gpui_kit::{
     component::TitleBar,
     component::{
@@ -87,40 +89,55 @@ impl Chat {
     fn updating(&self) -> bool {
         self.changing || self.history.submitting || self.summary.writing
     }
+
     fn report(&mut self, error: goldbot_core::SessionError) {
         if matches!(error, goldbot_core::SessionError::Stale) {
             self.stale = true;
         }
         self.history.notice = Some(error.to_string());
     }
+
+    pub(crate) fn worktree_root(&self) -> Option<&Path> {
+        match &self.trees {
+            Some(Ok(trees)) => Some(trees.root()),
+            _ => self.summary.repo_root(),
+        }
+    }
+
+    pub(crate) fn is_blank_reusable(&self, path: &Path, sources: &[PathBuf], cx: &App) -> bool {
+        self.handle.cwd() == path
+            && !self.stale
+            && self.planned_tree.is_none()
+            && self.history.lines.is_empty()
+            && self.files.is_empty()
+            && !self.attaching
+            && !self.busy()
+            && self.input.read(cx).value().is_empty()
+            && self.handle.snapshot().additional_directories == sources
+    }
+
+    pub(crate) fn can_delete(&self, cx: &App) -> Result<(), &'static str> {
+        if self.stale {
+            return Err("会话已更新，请重新加载后再删除。");
+        }
+        if let Some(reason) = self.close_blocker(cx) {
+            return Err(reason);
+        }
+        if self.history.lines.is_empty() {
+            return Err("当前会话还没有历史记录，无需删除。");
+        }
+        Ok(())
+    }
 }
 
 struct Goldesk {
     engine: CoreEngine,
     mcp: McpPolicy,
-    prefs: Preferences,
-    save: Option<Sender<Preferences>>,
-    sessions: Vec<SessionInfo>,
-    refreshing: bool,
-    refresh_again: bool,
+    workspace: workspace::WorkspaceState,
+    git: git_coordinator::GitCoordinator,
     chats: HashMap<String, Chat>,
     active: Option<String>,
-    loading: bool,
-    review_drag: Option<Pixels>,
-    focus: FocusHandle,
-    search: Entity<InputState>,
-    searching: bool,
-    collapsed: HashSet<PathBuf>,
-    shown: HashMap<PathBuf, usize>,
-    project_popup: Option<projects::Popup>,
-    image_preview: Option<image_preview::ImagePreview>,
-    notice: Option<String>,
-    back: Vec<String>,
-    forward: Vec<String>,
-    menu: Option<composer::Menu>,
-    picker: composer::Picker,
-    suggestions: suggestions::Suggestions,
-    settings: Option<settings::Settings>,
+    ui: ui_state::UiState,
     automations: automations::Automations,
     #[cfg(all(windows, target_arch = "x86_64"))]
     update: update::Status,
@@ -153,7 +170,7 @@ impl Goldesk {
         let (save, finished) = Preferences::writer(engine.data_dir().to_owned());
         // 断开偏好队列后等待最后一次写入，关闭窗口时也要保留刚更改的置顶和主题。
         cx.on_app_quit(move |desk, _| {
-            desk.save.take();
+            desk.workspace.close_saver();
             let finished = finished.clone();
             async move {
                 let _ = finished.recv().await;
@@ -163,31 +180,13 @@ impl Goldesk {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut desk = Self {
-            focus,
             engine,
             mcp,
-            prefs,
-            save: Some(save),
-            sessions: Vec::new(),
-            refreshing: false,
-            refresh_again: false,
+            workspace: workspace::WorkspaceState::new(prefs, save),
+            git: git_coordinator::GitCoordinator::default(),
             chats: HashMap::new(),
             active: None,
-            loading: false,
-            review_drag: None,
-            search,
-            searching: false,
-            collapsed: HashSet::new(),
-            shown: HashMap::new(),
-            project_popup: None,
-            image_preview: None,
-            notice: None,
-            back: vec![],
-            forward: vec![],
-            menu: None,
-            picker: Default::default(),
-            suggestions: Default::default(),
-            settings: None,
+            ui: ui_state::UiState::new(focus, search),
             automations: automations::Automations::new(window, cx),
             #[cfg(all(windows, target_arch = "x86_64"))]
             update: update::Status::Idle,
@@ -196,7 +195,7 @@ impl Goldesk {
         desk.refresh(cx);
         if let Some(path) = launch
             .project
-            .or_else(|| desk.prefs.projects.first().cloned())
+            .or_else(|| desk.workspace.prefs.projects.first().cloned())
         {
             desk.open(path, launch.session, window, cx);
         }
@@ -214,15 +213,49 @@ impl Goldesk {
         self.active.as_ref().and_then(|id| self.chats.get(id))
     }
 
+    fn active_chat_mut(&mut self) -> Option<&mut Chat> {
+        let id = self.active.as_deref()?;
+        self.chats.get_mut(id)
+    }
+
+    fn showing_plugins(&self) -> bool {
+        self.ui.showing_plugins()
+    }
+
     fn save_preferences(&self) {
-        if let Some(save) = &self.save {
-            let _ = save.send(self.prefs.clone());
+        self.workspace.save_preferences();
+    }
+
+    pub fn visible_projects(&self) -> Vec<&Path> {
+        self.workspace
+            .visible_projects(self.chats.values().map(|c| c.handle.cwd()))
+    }
+
+    pub fn editor(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat() else { return };
+        let dir = chat.handle.cwd().to_path_buf();
+        let launch = cx.background_spawn(async move { editor::open_editor(&dir) });
+        cx.spawn(async move |this, cx| {
+            if let Err(message) = launch.await {
+                let _ = this.update(cx, |desk, cx| {
+                    desk.ui.notice = Some(message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat) = self.active_chat_mut() {
+            chat.toggle_terminal(w, cx);
+            cx.notify();
         }
     }
 
     fn switch_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = !Theme::global(cx).is_dark();
-        self.prefs.dark = Some(dark);
+        self.workspace.prefs.dark = Some(dark);
         Theme::change(
             if dark {
                 ThemeMode::Dark
@@ -249,9 +282,9 @@ impl Render for Goldesk {
                 .text_color(p.text)
                 .child("正在重启 Goldesk…");
         }
-        let show_rail = !self.prefs.hide_sidebar;
+        let show_rail = !self.workspace.prefs.hide_sidebar;
         let mut root = col()
-            .track_focus(&self.focus)
+            .track_focus(&self.ui.focus)
             .size_full()
             .bg(p.rail)
             .text_color(p.text)
@@ -275,7 +308,7 @@ impl Render for Goldesk {
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)),
             )
             .child(self.title_bar(p, cx));
-        if let Some(settings) = &self.settings
+        if let Some(settings) = &self.ui.settings
             && !settings.is_plugins()
         {
             return root
@@ -299,7 +332,7 @@ impl Render for Goldesk {
         .then(|| self.update.description());
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         let update_notice = None::<String>;
-        if let Some(msg) = update_notice.as_ref().or(self.notice.as_ref()) {
+        if let Some(msg) = update_notice.as_ref().or(self.ui.notice.as_ref()) {
             main = main.child(
                 row()
                     .p_2()
@@ -314,24 +347,24 @@ impl Render for Goldesk {
                             match &mut this.update {
                                 update::Status::RolledBack => this.update = update::Status::Idle,
                                 update::Status::Available(_, err) if err.is_some() => *err = None,
-                                _ => this.notice = None,
+                                _ => this.ui.notice = None,
                             }
                             #[cfg(not(all(windows, target_arch = "x86_64")))]
                             {
-                                this.notice = None;
+                                this.ui.notice = None;
                             }
                             cx.notify();
                         },
                     ))),
             );
         }
-        main = if let Some(settings) = &self.settings {
+        main = if let Some(settings) = &self.ui.settings {
             main.child(self.plugins_page(settings, window, p, cx))
         } else if self.automations.visible {
             main.child(self.automation_page(p, cx))
         } else {
-            main.child(self.work_area(window, p, cx))
-                .children(self.terminal_area(window, p, cx))
+            main.child(review::render_work_area(self, window, p, cx))
+                .children(terminal::render_pane(self, window, p, cx))
         };
         #[cfg(all(windows, target_arch = "x86_64"))]
         if !show_rail && let Some(update) = self.update_button(p, cx) {
@@ -341,7 +374,7 @@ impl Render for Goldesk {
             .relative()
             .child(content.child(main))
             .children(self.project_overlay(window, p, cx))
-            .children(self.image_overlay(p, cx));
+            .children(image_preview::render_overlay(self, p, cx));
         root
     }
 }

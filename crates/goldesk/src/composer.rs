@@ -1,6 +1,6 @@
 use goldbot_core::{
-    HistoryEvent, SessionHandle, SessionResult, TurnInput, command::match_builtin,
-    types::AssistMode,
+    HistoryEvent, SessionAutoApproval, SessionHandle, SessionResult, TurnInput,
+    command::match_builtin, types::AssistMode,
 };
 use gpui_kit::{
     component::{input::Textarea, tooltip::Tooltip},
@@ -8,7 +8,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::{Chat, Goldesk, preferences::AutoApproval, style::*, timeline::Line};
+use crate::{Chat, Goldesk, style::*, timeline::Line};
 
 pub(crate) mod commands;
 mod menus;
@@ -30,11 +30,37 @@ impl Chat {
 }
 
 impl Goldesk {
+    pub fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        menus::toggle(self, menu, cx);
+    }
+
+    pub fn menu_trigger(
+        &self,
+        menu: Menu,
+        trigger: Stateful<Div>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        menus::render_trigger(self, menu, trigger, p, cx)
+    }
+
+    pub fn suggestions_popup(&self, p: Palette, cx: &mut Context<Self>) -> Option<Deferred> {
+        menus::render_suggestions_popup(self, p, cx)
+    }
+
+    pub(crate) fn start_picker(&mut self, menu: Menu) {
+        picker::start(self, menu);
+    }
+
+    pub fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
+        picker::handle_key(self, key, w, cx);
+    }
+
     pub(super) fn recall_input(&mut self, older: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.is_some() || self.project_popup.is_some() || self.image_preview.is_some() {
+        if self.ui.has_modal() {
             return;
         }
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+        let Some(chat) = self.active_chat_mut() else {
             return;
         };
         let input = chat.input.read(cx);
@@ -92,14 +118,19 @@ impl Goldesk {
             .chat()
             .is_some_and(|chat| self.git_writing(chat.handle.cwd()))
         {
-            self.notice = Some("此工作树正在执行 Git 操作，请稍后再发送。".into());
+            self.ui.notice = Some("此工作树正在执行 Git 操作，请稍后再发送。".into());
             cx.notify();
             return;
         }
         let Some(chat) = self.chats.get_mut(&id) else {
             return;
         };
-        if self.loading || chat.stale || chat.attaching || !chat.has_input(cx) || chat.updating() {
+        if self.workspace.loading
+            || chat.stale
+            || chat.attaching
+            || !chat.has_input(cx)
+            || chat.updating()
+        {
             return;
         }
         let text = chat.input.read(cx).value().to_string();
@@ -109,7 +140,7 @@ impl Goldesk {
             }
             // 仅空闲时分派命令，轮内补充按原文发送。
             if let Some(action) = match_builtin(&text) {
-                self.run_builtin(action, window, cx);
+                commands::run_builtin(self, action, window, cx);
                 return;
             }
         }
@@ -122,8 +153,7 @@ impl Goldesk {
             cx.notify();
             return;
         }
-        self.menu = None;
-        self.suggestions = Default::default();
+        self.ui.dismiss_menu();
         chat.recall = None;
         chat.history.notice = None;
         chat.scroll.set_follow_mode(FollowMode::Tail);
@@ -133,12 +163,13 @@ impl Goldesk {
             events.push(HistoryEvent::user(text.clone()));
         }
         if let Some(plan) = chat.planned_tree.as_mut() {
-            plan.cancelled = false;
+            plan.begin_prepare();
             let plan = plan.clone();
             self.prepare_worktree(id, plan, text, events, window, cx);
             return;
         }
         let checkout = self
+            .workspace
             .prefs
             .worktree_projects
             .get(chat.handle.cwd())
@@ -224,7 +255,10 @@ impl Goldesk {
             handle.set_mode(mode).await?;
             // 只有用户亲自选择且核心已接受的模式才会写入，点击已选中的默认值也算。
             let result = executor
-                .spawn(async move { AutoApproval::save(&base, &handle, mode) })
+                .spawn(async move {
+                    let dirs = handle.snapshot().additional_directories;
+                    SessionAutoApproval::save(&base, handle.id(), mode, handle.cwd(), &dirs)
+                })
                 .await;
             Ok(result
                 .err()
@@ -237,11 +271,14 @@ impl Goldesk {
         F: FnOnce(SessionHandle) -> Fut + 'static,
         Fut: Future<Output = SessionResult<Option<String>>> + 'static,
     {
-        self.menu = None;
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+        self.ui.menu = None;
+        if self.workspace.loading {
+            return;
+        }
+        let Some(chat) = self.active_chat_mut() else {
             return;
         };
-        if self.loading || chat.changing || chat.stale || chat.history.submitting {
+        if chat.changing || chat.stale || chat.history.submitting {
             return;
         }
         chat.changing = true;
@@ -276,8 +313,11 @@ impl Goldesk {
         } else {
             p.muted
         };
-        let ready =
-            !self.loading && !chat.stale && !chat.attaching && !chat.updating() && has_input;
+        let ready = !self.workspace.loading
+            && !chat.stale
+            && !chat.attaching
+            && !chat.updating()
+            && has_input;
         let mut panel = col()
             .gap(px(8.))
             .w_full()

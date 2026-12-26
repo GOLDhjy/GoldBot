@@ -89,9 +89,8 @@ impl Goldesk {
             .filter(|_| input.selected_range().is_empty() && !input.is_composing())
             .filter(|(_, word)| chat.history.started.is_none() || !word.starts_with(['/', '$']))
         else {
-            if matches!(self.menu, Some(Menu::Files | Menu::Commands)) {
-                self.menu = None;
-                self.suggestions = Suggestions::default();
+            if matches!(self.ui.menu, Some(Menu::Files | Menu::Commands)) {
+                self.ui.dismiss_menu();
             }
             return;
         };
@@ -102,8 +101,8 @@ impl Goldesk {
                 snapshot.commands.clear();
             }
             let rows = command_rows(snapshot, &word);
-            self.menu = (!rows.is_empty()).then_some(Menu::Commands);
-            self.suggestions = Suggestions {
+            self.ui.menu = (!rows.is_empty()).then_some(Menu::Commands);
+            self.ui.suggestions = Suggestions {
                 token: word,
                 range,
                 rows,
@@ -112,12 +111,12 @@ impl Goldesk {
             return;
         }
         if word == "@"
-            && (self.menu != Some(Menu::Files)
-                || self.suggestions.token != "@"
-                || self.suggestions.file_updates.is_none())
+            && (self.ui.menu != Some(Menu::Files)
+                || self.ui.suggestions.token != "@"
+                || self.ui.suggestions.file_updates.is_none())
         {
-            self.menu = Some(Menu::Files);
-            self.suggestions = Suggestions {
+            self.ui.menu = Some(Menu::Files);
+            self.ui.suggestions = Suggestions {
                 token: word,
                 range,
                 ..Default::default()
@@ -127,8 +126,13 @@ impl Goldesk {
         self.search_paths(range, word, cx);
     }
 
-    fn search_paths(&mut self, range: Range<usize>, word: String, cx: &mut Context<Self>) {
-        if self.menu != Some(Menu::Files) || self.suggestions.file_updates.is_none() {
+    pub(super) fn search_paths(
+        &mut self,
+        range: Range<usize>,
+        word: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.menu != Some(Menu::Files) || self.ui.suggestions.file_updates.is_none() {
             let Some(chat) = self.chat() else { return };
             let cwd = chat.handle.cwd().to_owned();
             let extra = chat.handle.snapshot().additional_directories;
@@ -136,8 +140,8 @@ impl Goldesk {
             let scan = cx.spawn(async move |this, cx| {
                 while let Some(result) = changes.recv().await {
                     let _ = this.update(cx, |desk, cx| {
-                        let choices = &mut desk.suggestions;
-                        if desk.menu != Some(Menu::Files) || choices.token != result.token {
+                        let choices = &mut desk.ui.suggestions;
+                        if desk.ui.menu != Some(Menu::Files) || choices.token != result.token {
                             return;
                         }
                         let rows = result.rows;
@@ -159,14 +163,14 @@ impl Goldesk {
                     });
                 }
             });
-            self.suggestions = Suggestions {
+            self.ui.suggestions = Suggestions {
                 file_updates: Some(send),
                 _scan: Some(scan),
                 ..Default::default()
             };
-            self.menu = Some(Menu::Files);
+            self.ui.menu = Some(Menu::Files);
         }
-        let choices = &mut self.suggestions;
+        let choices = &mut self.ui.suggestions;
         choices.range = range;
         if choices.token == word {
             return;
@@ -197,28 +201,27 @@ impl Goldesk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.menu, Some(Menu::Files | Menu::Commands)) {
+        if !matches!(self.ui.menu, Some(Menu::Files | Menu::Commands)) {
             return;
         }
         let Some(chat) = self.chat() else { return };
         let input = chat.input.clone();
         let state = input.read(cx);
         let draft = state.value();
-        let choices = &self.suggestions;
+        let choices = &self.ui.suggestions;
         if state.is_composing()
             || !state.selected_range().is_empty()
             || token(&draft, state.cursor())
                 .is_none_or(|(range, word)| range != choices.range || word != choices.token)
         {
-            self.menu = None;
-            self.suggestions = Suggestions::default();
+            self.ui.dismiss_menu();
             cx.notify();
             return;
         }
         let index = index.unwrap_or(choices.selected);
         if choices.adding() {
             if let Some(action) = Add::ALL.get(index) {
-                self.choose_add(*action, w, cx);
+                add::choose(self, *action, w, cx);
             }
             return;
         }
@@ -226,7 +229,7 @@ impl Goldesk {
             return;
         };
         if execute && let Some(action) = match_builtin(insert) {
-            self.run_builtin(action, w, cx);
+            crate::composer::commands::run_builtin(self, action, w, cx);
             return;
         }
         let insert = insert.clone();
@@ -234,8 +237,7 @@ impl Goldesk {
         if draft[range.end..].starts_with(' ') {
             range.end += 1;
         }
-        self.menu = None;
-        self.suggestions = Suggestions::default();
+        self.ui.dismiss_menu();
         input.update(cx, |state, cx| {
             state.set_selected_range(range, cx);
             state.replace(insert, w, cx);
@@ -248,17 +250,17 @@ impl Goldesk {
         use gpui_kit::base::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
         let field = div()
             .px_1()
-            .text_size(px(self.prefs.font()))
+            .text_size(px(self.workspace.prefs.font()))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 let key = &event.keystroke;
                 let m = key.modifiers;
                 if key.key == "u" && (m.control || m.platform) && !m.alt && !m.shift {
-                    this.file_shortcut(w, cx);
+                    add::file_shortcut(this, w, cx);
                     w.prevent_default();
                     cx.stop_propagation();
                 }
             }));
-        if self.menu.is_some_and(Menu::picker) {
+        if self.ui.menu.is_some_and(Menu::picker) {
             return field
                 .capture_action(cx.listener(|this, _: &MoveUp, w, cx| this.picker_key("up", w, cx)))
                 .capture_action(
@@ -276,7 +278,7 @@ impl Goldesk {
         if let Some(id) = self.question_keys(cx) {
             return self.question_field(id, field, cx);
         }
-        if !matches!(self.menu, Some(Menu::Files | Menu::Commands)) {
+        if !matches!(self.ui.menu, Some(Menu::Files | Menu::Commands)) {
             return field
                 .capture_action(
                     cx.listener(|this, _: &MoveUp, w, cx| this.recall_input(true, w, cx)),
@@ -304,7 +306,7 @@ impl Goldesk {
     }
 
     fn suggestion_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.menu, Some(Menu::Files | Menu::Commands)) {
+        if !matches!(self.ui.menu, Some(Menu::Files | Menu::Commands)) {
             return;
         }
         if self
@@ -313,12 +315,11 @@ impl Goldesk {
         {
             return;
         }
-        let choices = &mut self.suggestions;
+        let choices = &mut self.ui.suggestions;
         let n = choices.count();
         match key {
             "escape" => {
-                self.menu = None;
-                self.suggestions = Suggestions::default();
+                self.ui.dismiss_menu();
             }
             "up" | "down" if n > 0 => {
                 let offset = if key == "up" { n - 1 } else { 1 };
@@ -339,9 +340,9 @@ impl Goldesk {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let c = &self.suggestions;
+        let c = &self.ui.suggestions;
         if c.adding() {
-            return self.add_list(items, p, cx);
+            return add::render_list(self, items, p, cx);
         }
         if !c.has_choices() {
             return items.child(div().p_2().text_color(p.muted).child(if c.searching {
@@ -354,7 +355,7 @@ impl Goldesk {
         for (index, (name, insert)) in c.rows.iter().enumerate() {
             let target = insert.clone();
             let action = match_builtin(insert);
-            let (glyph, title, detail) = if self.menu == Some(Menu::Files) {
+            let (glyph, title, detail) = if self.ui.menu == Some(Menu::Files) {
                 let path = name.trim_end_matches('/');
                 let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
                 (
@@ -409,7 +410,7 @@ impl Goldesk {
                                 .child(insert.trim().to_owned()),
                         )
                     })
-                    .when(self.menu == Some(Menu::Files), |el| {
+                    .when(self.ui.menu == Some(Menu::Files), |el| {
                         let path = name.clone();
                         el.tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
                     })
@@ -424,6 +425,7 @@ impl Goldesk {
                     .on_click(cx.listener(move |this, _, w, cx| {
                         // 扫描仍在更新排序，按用户看到的路径选择，不能套用旧行号。
                         if let Some(current) = this
+                            .ui
                             .suggestions
                             .rows
                             .iter()

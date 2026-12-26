@@ -1402,6 +1402,7 @@ impl Reviewer for ActorHost {
                 title: "工具调用".into(),
                 status: ToolStatus::Pending,
                 category: None,
+                origin: crate::types::ToolOrigin::Builtin,
                 input: None,
                 locations: Vec::new(),
                 outputs: Vec::new(),

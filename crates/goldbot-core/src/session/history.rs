@@ -271,6 +271,15 @@ impl HistoryEvent {
         self
     }
 
+    pub fn with_origin(mut self, origin: crate::types::ToolOrigin) -> Self {
+        if let Self::Tool { extra, .. } = &mut self
+            && origin != crate::types::ToolOrigin::Builtin
+        {
+            extra.insert("origin".into(), json!(origin));
+        }
+        self
+    }
+
     pub(crate) fn with_target(
         mut self,
         path: &std::path::Path,

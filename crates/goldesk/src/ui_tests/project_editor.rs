@@ -50,9 +50,9 @@ fn create_one_project_from_multiple_picks_and_reopen_its_history(cx: &mut TestAp
     host.ready(cx);
     let id = host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
-        assert!(desk.project_popup.is_none(), "{:?}", desk.notice);
+        assert!(desk.ui.project_popup.is_none(), "{:?}", desk.ui.notice);
         assert_eq!(desk.visible_projects().len(), 2);
-        assert_eq!(desk.prefs.project_name(&root), "游戏开发");
+        assert_eq!(desk.workspace.prefs.project_name(&root), "游戏开发");
         let chat = desk.chat().unwrap();
         assert_eq!(chat.handle.cwd(), root);
         assert_eq!(
@@ -63,7 +63,7 @@ fn create_one_project_from_multiple_picks_and_reopen_its_history(cx: &mut TestAp
         w.input("查看 @场景", cx);
         id
     });
-    host.until(cx, |d| d.suggestions.has_choices());
+    host.until(cx, |d| d.ui.suggestions.has_choices());
     host.window(cx, |w, cx| {
         w.press("tab", cx);
         let chat = host.view.read(cx).chat().unwrap();
@@ -71,7 +71,7 @@ fn create_one_project_from_multiple_picks_and_reopen_its_history(cx: &mut TestAp
         w.click("send", cx);
     });
     host.until(cx, |d| {
-        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+        !d.chat().unwrap().busy() && d.workspace.sessions.iter().any(|s| s.id == id)
     });
     host.window(cx, |w, cx| {
         host.view.update(cx, |desk, cx| desk.reload_chat(w, cx));
@@ -184,7 +184,7 @@ fn editing_an_existing_project_reuses_its_draft_and_isolates_other_roots(cx: &mu
         let chat = desk.chat().unwrap();
         assert_eq!(chat.handle.cwd(), other);
         assert!(chat.handle.snapshot().additional_directories.is_empty());
-        assert_eq!(desk.prefs.project_name(&other), "其他项目");
+        assert_eq!(desk.workspace.prefs.project_name(&other), "其他项目");
         assert_eq!(desk.visible_projects().len(), 2);
     });
     host.close(cx);
@@ -214,7 +214,7 @@ fn cancel_or_invalid_folder_keeps_the_current_project_and_draft(cx: &mut TestApp
         assert!(w.find("confirm-project").bounds().bottom() <= px(500.));
         assert!(w.find("project-name").bounds().top() >= px(0.));
         w.press("escape", cx);
-        assert!(host.view.read(cx).project_popup.is_none());
+        assert!(host.view.read(cx).ui.project_popup.is_none());
         w.click(("project-options", 0usize), cx);
         w.click("edit-project", cx);
     });
@@ -235,7 +235,7 @@ fn cancel_or_invalid_folder_keeps_the_current_project_and_draft(cx: &mut TestApp
         w.click("close-project-dialog", cx);
         let desk = host.view.read(cx);
         assert_eq!(desk.visible_projects().len(), 1);
-        assert!(desk.prefs.project_settings.is_empty());
+        assert!(desk.workspace.prefs.project_settings.is_empty());
         assert_eq!(
             desk.chat().unwrap().input.read(cx).value().as_str(),
             "保留未发内容"

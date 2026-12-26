@@ -6,6 +6,8 @@ mod servers;
 mod skills;
 mod worktree;
 
+pub(crate) use models::refresh_models_button;
+
 use goldbot_core::{ManagedSkill, ProviderSettings, ServerSetting};
 use gpui_kit::{
     component::{
@@ -118,17 +120,30 @@ impl Settings {
     }
 }
 impl Goldesk {
+    pub fn setup_model(&mut self, name: &str, w: &mut Window, cx: &mut Context<Self>) {
+        models::setup_model(self, name, w, cx);
+    }
+
+    pub fn plugins_page(
+        &self,
+        s: &Settings,
+        w: &Window,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        plugins::plugins_page(self, s, w, p, cx)
+    }
+
     pub fn show_settings(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
-        if self.loading || self.settings.as_ref().is_some_and(Settings::busy) {
+        if self.workspace.loading || self.ui.settings.as_ref().is_some_and(Settings::busy) {
             return;
         }
         let plugins = matches!(page, Page::Skills | Page::Servers);
         if plugins {
             self.automations.visible = false;
         }
-        self.menu = None;
-        self.suggestions = Default::default();
-        self.searching = false;
+        self.ui.dismiss_menu();
+        self.ui.searching = false;
         let providers = self.engine.provider_settings();
         let active = self
             .chat()
@@ -177,8 +192,8 @@ impl Goldesk {
         if page == Page::Models {
             state.pick_provider(provider, w, cx);
         }
-        self.settings = Some(state);
-        w.focus(&self.focus, cx);
+        self.ui.settings = Some(state);
+        w.focus(&self.ui.focus, cx);
         if matches!(page, Page::Memory | Page::Servers | Page::Skills) {
             self.project_job(project::Job::Load, w, cx);
         }
@@ -186,10 +201,10 @@ impl Goldesk {
     }
 
     pub fn hide_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.as_ref().is_some_and(Settings::busy) {
+        if self.ui.settings.as_ref().is_some_and(Settings::busy) {
             return;
         }
-        self.settings = None;
+        self.ui.settings = None;
         self.focus_content(w, cx);
         cx.notify();
     }
@@ -285,34 +300,32 @@ impl Goldesk {
                 let cwd = goldbot_core::paths::display_path(chat.handle.cwd())
                     .display()
                     .to_string();
-                content = content.child(
-                    row()
-                        .gap_2()
-                        .child(icon("folder", 16.))
-                        .child(
-                            col()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .child(self.prefs.project_name(chat.handle.cwd())),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .text_color(p.muted)
-                                        .child(cwd),
-                                ),
-                        )
-                        .child(
-                            button("refresh-settings", "refresh-cw", "重新读取配置", p).on_click(
-                                cx.listener(|this, _, w, cx| {
-                                    this.project_job(project::Job::Load, w, cx)
-                                }),
+                content =
+                    content.child(
+                        row()
+                            .gap_2()
+                            .child(icon("folder", 16.))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .child(div().truncate().child(
+                                        self.workspace.prefs.project_name(chat.handle.cwd()),
+                                    ))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted)
+                                            .child(cwd),
+                                    ),
+                            )
+                            .child(
+                                button("refresh-settings", "refresh-cw", "重新读取配置", p)
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.project_job(project::Job::Load, w, cx)
+                                    })),
                             ),
-                        ),
-                );
+                    );
             } else {
                 content = content.child(hint("返回对话，先打开一个项目。", p));
             }
@@ -387,7 +400,7 @@ impl Goldesk {
                         control("cancel-setting", p)
                             .child("取消")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(s) = &mut this.settings {
+                                if let Some(s) = &mut this.ui.settings {
                                     s.confirm = None;
                                 }
                                 cx.notify();
@@ -396,10 +409,12 @@ impl Goldesk {
                     .child(
                         primary("confirm-setting", "确认", p)
                             .on_click(cx.listener(|this, _, w, cx| {
-                                let Some(s) = &mut this.settings else { return };
+                                let Some(s) = &mut this.ui.settings else {
+                                    return;
+                                };
                                 match s.confirm.take() {
                                     Some(Confirmation::Endpoint(url)) => {
-                                        this.save_provider(Some(url), w, cx)
+                                        models::save_provider(this, Some(url), w, cx)
                                     }
                                     Some(Confirmation::Memory(i)) => {
                                         let note = s.notes[i].clone();
@@ -424,9 +439,11 @@ impl Goldesk {
             size = size.child(
                 control(("font", n as usize), p)
                     .child(n.to_string())
-                    .when(n as f32 == self.prefs.font(), |el| el.bg(p.selected))
+                    .when(n as f32 == self.workspace.prefs.font(), |el| {
+                        el.bg(p.selected)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prefs.text_size = Some(n);
+                        this.workspace.prefs.text_size = Some(n);
                         for chat in this.chats.values() {
                             chat.scroll.remeasure();
                         }
@@ -452,13 +469,13 @@ impl Goldesk {
                         .rounded_lg()
                         .p_3()
                         .bg(p.rail)
-                        .text_size(px(self.prefs.font()))
+                        .text_size(px(self.workspace.prefs.font()))
                         .child("在同一个项目里继续上次的工作。"),
                 ),
         );
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
-            let enabled = !self.prefs.disable_update_checks;
+            let enabled = !self.workspace.prefs.disable_update_checks;
             let mut check = control("check-update", p).bg(p.rail).child("检查更新");
             if self.update.busy() {
                 check = check.opacity(0.5);
@@ -479,8 +496,8 @@ impl Goldesk {
                                 })
                                 .child(switch_track(enabled, p))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.prefs.disable_update_checks =
-                                        !this.prefs.disable_update_checks;
+                                    this.workspace.prefs.disable_update_checks =
+                                        !this.workspace.prefs.disable_update_checks;
                                     this.save_preferences();
                                     cx.notify();
                                 }))
@@ -497,7 +514,7 @@ impl Goldesk {
                     ),
             );
         }
-        panel = panel.child(self.worktree_location(p, cx));
+        panel = panel.child(worktree::render_location(self, p, cx));
         if let Some(chat) = self.chat() {
             use goldbot_core::types::AssistMode;
             let mode = chat.handle.snapshot().settings.mode;
@@ -557,16 +574,16 @@ impl Goldesk {
             entry("发送消息", "切换发送快捷键，Shift + Enter 始终换行。", p).child(
                 control("shortcut-send", p)
                     .bg(p.rail)
-                    .child(if self.prefs.ctrl_enter {
+                    .child(if self.workspace.prefs.ctrl_enter {
                         format!("{modifier} + Enter")
                     } else {
                         "Enter".into()
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.ctrl_enter = !this.prefs.ctrl_enter;
+                        this.workspace.prefs.ctrl_enter = !this.workspace.prefs.ctrl_enter;
                         for c in this.chats.values() {
                             c.input.update(cx, |s, cx| {
-                                s.set_submit_on_enter(!this.prefs.ctrl_enter, cx)
+                                s.set_submit_on_enter(!this.workspace.prefs.ctrl_enter, cx)
                             });
                         }
                         this.save_preferences();

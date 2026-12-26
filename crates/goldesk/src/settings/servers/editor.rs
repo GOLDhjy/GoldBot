@@ -66,7 +66,9 @@ impl Goldesk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = &mut self.settings else { return };
+        let Some(s) = &mut self.ui.settings else {
+            return;
+        };
         if s.busy || s.confirm.is_some() {
             return;
         }
@@ -106,7 +108,9 @@ impl Goldesk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(s) = &mut self.settings else { return };
+        let Some(s) = &mut self.ui.settings else {
+            return;
+        };
         if s.busy {
             return;
         }
@@ -132,7 +136,7 @@ impl Goldesk {
                 }
                 _ => return,
             }
-            w.focus(&self.focus, cx);
+            w.focus(&self.ui.focus, cx);
         } else {
             let first = input(if matches!(kind, Rows::Env) { "键" } else { "" }, w, cx);
             first.update(cx, |state, cx| state.focus(w, cx));
@@ -146,7 +150,7 @@ impl Goldesk {
     }
 
     fn save_server(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(s) = &self.settings else { return };
+        let Some(s) = &self.ui.settings else { return };
         if s.busy || s.confirm.is_some() {
             return;
         }
@@ -327,7 +331,7 @@ impl Goldesk {
                             .child(icon("trash", 15.))
                             .child("移除服务器")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = &mut this.settings
+                                if let Some(s) = &mut this.ui.settings
                                     && !s.busy
                                 {
                                     s.confirm = Some(Confirmation::RemoveServer(current.clone()));
@@ -408,7 +412,7 @@ fn transport_picker(remote: bool, p: Palette, cx: &mut Context<Goldesk>) -> Div 
                 .when(remote != value, |el| el.text_color(p.muted))
                 .child(transport(value))
                 .on_click(cx.listener(move |this, _, w, cx| {
-                    if let Some(s) = &mut this.settings
+                    if let Some(s) = &mut this.ui.settings
                         && !s.busy
                         && let Some(Editor::Add { remote, url, .. }) = &mut s.mcp.editor
                     {
