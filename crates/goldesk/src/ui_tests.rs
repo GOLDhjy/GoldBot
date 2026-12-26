@@ -556,37 +556,6 @@ fn skill_details_fill_at_the_end_without_submitting(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn template_is_previewed_before_creation_and_can_be_cancelled(cx: &mut TestAppContext) {
-    let host = Fixture::start(cx);
-    let file = host
-        .root
-        .join("测试工作区/.agents/skills/review-changes/SKILL.md");
-    open_skill_library(&host, cx);
-    host.window(cx, |w, cx| {
-        w.click("skill-search", cx);
-        w.input("按风险审查当前变更", cx);
-        w.click(("skill", 0usize), cx);
-        assert!(w.find("skill-description").visible());
-        w.click("cancel-skill", cx);
-        assert!(!file.exists());
-        w.click(("skill", 0usize), cx);
-        w.click("save-skill", cx);
-    });
-    host.until(cx, |desk| {
-        desk.ui.settings.as_ref().is_some_and(|s| !s.busy())
-    });
-    assert!(fs::read_to_string(file).unwrap().contains("只做审查"));
-    host.window(cx, |w, cx| {
-        assert!(w.find(("toggle-skill", 0usize)).visible());
-        assert!(w.try_find(("skill", 1usize)).is_none());
-        w.click("automations", cx);
-        assert!(host.view.read(cx).automations.visible);
-        assert!(host.view.read(cx).ui.settings.is_none());
-    });
-    host.close(cx);
-}
-
-#[gpui_kit::test]
 fn completion_list_stays_on_screen_above_a_long_draft(cx: &mut TestAppContext) {
     use crate::composer::Menu;
     let host = Fixture::start(cx);

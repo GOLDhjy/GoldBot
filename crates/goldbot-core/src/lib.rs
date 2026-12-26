@@ -17,12 +17,11 @@ pub use crate::core::{
     MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, ManagedSkill, McpConsentId,
     McpConsentRequest, McpPolicy, McpStatusSummary, ModelCatalog, ModelEntry, NoticeKind,
     NoticeLevel, OpenSessionRequest, OpenedSession, PageRequest, PreparedSession,
-    ProjectConfiguration, ProviderSettings, QuestionId, QuestionRequest,
-    RECOMMENDED_SKILL_TEMPLATES, RuntimeHandle, ServerSetting, ServerTransport,
-    SessionFileHostFactory, SessionFilter, SessionHandle, SessionPage, SessionPolicy,
-    SessionSnapshot, SessionTerminalFactory, SettingsOverride, SkillTemplate, TerminalFactory,
-    ToolCallRecord, ToolOrigin, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory,
-    automation, load_and_validate_attachments, load_attachment, validate_attachments,
+    ProjectConfiguration, ProviderSettings, QuestionId, QuestionRequest, RuntimeHandle,
+    ServerSetting, ServerTransport, SessionFileHostFactory, SessionFilter, SessionHandle,
+    SessionPage, SessionPolicy, SessionSnapshot, SessionTerminalFactory, SettingsOverride,
+    TerminalFactory, ToolCallRecord, ToolOrigin, ToolOutputPart, ToolStatus, ToolUpdateRecord,
+    TurnHistory, automation, load_and_validate_attachments, load_attachment, validate_attachments,
 };
 pub use crate::session::{
     ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionAutoApproval,

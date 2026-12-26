@@ -1,5 +1,5 @@
 //! 主导航的技能库。只允许编辑项目目录中的技能，其他来源按会话快照展示。
-use goldbot_core::{ManagedSkill, RECOMMENDED_SKILL_TEMPLATES};
+use goldbot_core::ManagedSkill;
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState, Textarea},
     prelude::FluentBuilder,
@@ -32,7 +32,6 @@ struct Skill {
 enum Source {
     Project { index: usize, enabled: bool },
     Session { command: bool },
-    Template(&'static str),
 }
 
 impl Library {
@@ -68,7 +67,6 @@ impl Skill {
             Source::Project { enabled: true, .. } => "项目技能",
             Source::Session { .. } => "已安装",
             Source::Project { enabled: false, .. } => "已停用",
-            Source::Template(_) => "推荐模板",
         }
     }
 
@@ -165,7 +163,6 @@ impl Skill {
                             match self.source {
                                 Source::Project { .. } => "square-pen",
                                 Source::Session { .. } => "chevron-right",
-                                Source::Template(_) => "plus",
                             },
                             15.,
                         )
@@ -173,23 +170,6 @@ impl Skill {
                     )
                     .on_click(cx.listener(move |this, _, w, cx| match skill.source {
                         Source::Project { index, .. } => this.edit_skill(Some(index), w, cx),
-                        Source::Template(body) => {
-                            this.edit_skill(None, w, cx);
-                            if let Some(s) = &mut this.ui.settings
-                                && !s.busy
-                            {
-                                s.name.update(cx, |input, cx| {
-                                    input.set_value(skill.name.clone(), w, cx)
-                                });
-                                s.value.update(cx, |input, cx| {
-                                    input.set_value(skill.description.clone(), w, cx)
-                                });
-                                s.body.update(cx, |input, cx| {
-                                    input.set_value(body, w, cx);
-                                    input.focus(w, cx);
-                                });
-                            }
-                        }
                         Source::Session { .. } => {
                             if let Some(s) = &mut this.ui.settings
                                 && !s.busy
@@ -353,25 +333,13 @@ impl Goldesk {
                 },
             });
         }
-        for template in RECOMMENDED_SKILL_TEMPLATES {
-            if !skills
-                .iter()
-                .any(|s| s.name.eq_ignore_ascii_case(template.name))
-            {
-                skills.push(Skill {
-                    name: template.name.into(),
-                    description: template.description.into(),
-                    source: Source::Template(template.body),
-                });
-            }
-        }
         skills.retain(|skill| skill.matches(query));
         skills
     }
 
     pub(super) fn skill_count(&self, s: &Settings) -> usize {
         let Some(chat) = self.chat() else { return 0 };
-        // 同名项优先展示项目版本。推荐模板未安装，搜索条件也不影响标签数量。
+        // 同名项优先展示项目版本，搜索条件不影响标签数量。
         s.skills.len()
             + chat
                 .handle
@@ -435,7 +403,7 @@ impl Goldesk {
                     .test_support(),
             );
         }
-        for section in ["项目技能", "已安装", "已停用", "推荐模板"] {
+        for section in ["项目技能", "已安装", "已停用"] {
             let group: Vec<_> = items
                 .iter()
                 .enumerate()

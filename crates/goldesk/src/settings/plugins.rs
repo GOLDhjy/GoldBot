@@ -228,7 +228,7 @@ fn plugin_catalog(desk: &Goldesk, s: &Settings, p: Palette, cx: &mut Context<Gol
             "blocks",
             "技能",
             format!(
-                "{} 个技能 · 管理项目技能、浏览已安装技能及推荐模板",
+                "{} 个技能 · 管理项目技能与浏览已安装技能",
                 desk.skill_count(s)
             ),
         ),

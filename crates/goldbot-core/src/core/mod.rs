@@ -15,10 +15,7 @@ mod handle;
 mod history;
 mod policy;
 mod project;
-pub use project::{
-    ManagedSkill, ProjectConfiguration, RECOMMENDED_SKILL_TEMPLATES, ServerSetting,
-    ServerTransport, SkillTemplate,
-};
+pub use project::{ManagedSkill, ProjectConfiguration, ServerSetting, ServerTransport};
 #[cfg(test)]
 mod tests;
 

@@ -362,17 +362,7 @@ async fn mcp_discovery_failure_emits_structured_notice_kind() {
 }
 
 #[test]
-fn recommended_skill_templates_and_model_display_names_are_consistent() {
-    let templates = ProjectConfiguration::recommended_skill_templates();
-    assert_eq!(templates.len(), 4);
-    assert_eq!(templates, RECOMMENDED_SKILL_TEMPLATES);
-    for template in templates {
-        assert!(!template.name.is_empty());
-        assert!(!template.description.is_empty());
-        assert!(!template.body.is_empty());
-    }
-    assert!(templates.iter().any(|t| t.name == "review-changes"));
-
+fn model_display_names_are_consistent() {
     assert_eq!(
         crate::model_display_name("DeepSeek", "deepseek-flash"),
         "DeepSeek-V4.1-Flash"
