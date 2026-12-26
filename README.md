@@ -67,6 +67,31 @@ cargo run --locked -p goldesk -- --project .
 
 > **新会话默认使用 Yolo。** 终端、桌面交互、单次任务和 ACP 客户端未指定模式时，GoldBot 会自动批准文件读写、Shell 命令、MCP 调用、联网搜索和记忆写入。仅在可信项目中使用。命令拦截和文件版本检查始终生效。
 
+### MiMo 和模型能力配置
+
+MiMo 默认使用 `mimo-v2.6-pro`，也可选 `mimo-v2.6-flash` 和需单独开通的 `mimo-v2.6-pro-ultraspeed`。三款都支持图片和 1M 上下文。[小米聊天接口](https://mimo.mi.com/docs/zh-CN/api/chat/openai-api-post)支持关闭思考和深度思考。新会话默认关闭，可在 `~/.goldbot/.env` 设置 `MIMO_EFFORT=on`。若以前指定了已下线的 `MIMO_MODEL`，请更新或删除该行。旧会话要在模型菜单里切换。
+
+在终端 `/model → Mimo → 刷新模型列表` 或 Goldesk 模型菜单点击刷新。GoldBot 仅在手动刷新时请求已保存地址的 [`/models`](https://mimo.mi.com/docs/zh-CN/api/model/list-models-get)，过滤已知语音和下线型号，保留内置预设和当前选择。其他入口重启后读取同一数据目录下的缓存。也可用 `MIMO_MODELS=Team/Chat,Team/Fast` 手动追加模型。
+
+新发现的未知型号默认由服务端控制思考，按 256000 token 估算上下文，图片输入默认关闭。确认网关能力后，可在数据目录的 `models.toml` 中按完整 ID 添加或覆盖模型，重启生效。下面的示例适用于**已确认支持分档推理的自定义网关**。
+
+```toml
+["mimo/Team/Chat"]
+thinking = "graded"
+context_window_tokens = 128000
+images = true
+```
+
+| `thinking` | 可选档位 |
+| --- | --- |
+| `server` | 由服务端决定，不传思考开关和强度 |
+| `toggle` | off / on |
+| `graded` | off / low / medium / high |
+| `effort` | low / high / max |
+| `effort_with_off` | off / low / high / max |
+
+开关使用 `thinking.type`，分档开启时同时发送 `reasoning_effort`。模型级上下文设置优先于厂商配置。全局 `GOLDBOT_CONTEXT_WINDOW_TOKENS` 和 `GOLDBOT_IMAGE_MODELS` 仍有最高优先级。
+
 ## 终端与跨端续聊
 
 | 操作 | 命令或按键 |
@@ -139,7 +164,7 @@ goldbot --session SESSION_ID -p "继续上次的分析"
 
 图片支持 PNG、JPEG、WebP，每轮最多 4 张，单张最多 4 MiB，合计最多 8 MiB，最长边 8192 像素，解码分配上限 64 MiB。大小按 Base64 解码后的文件计算。当前上下文含图时，只能选择支持图片的模型。音频和内嵌二进制资源暂不支持。
 
-默认视觉模型为 `deepseek/deepseek-flash`、`glm/glm-5.4`、`kimi/kimi-k2.5` 和 `kimi/kimi-for-coding`。可用 `GOLDBOT_IMAGE_MODELS` 指定逗号分隔的模型 ID 替换列表，设为空值可禁用。自定义网关需支持 `image_url` 内联图片。
+默认视觉模型为 `deepseek/deepseek-flash`、`glm/glm-5.4`、`kimi/kimi-k2.5`、`kimi/kimi-for-coding` 和三款 MiMo V2.6 预设。可用 `GOLDBOT_IMAGE_MODELS` 指定逗号分隔的模型 ID 替换列表，设为空值可禁用。自定义网关需支持 `image_url` 内联图片。
 
 ## 文件修改与验证
 

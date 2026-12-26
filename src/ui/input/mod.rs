@@ -133,6 +133,7 @@ pub(crate) async fn handle_terminal_events(
     app: &mut App,
     screen: &mut Screen,
 ) -> anyhow::Result<()> {
+    pickers::poll_model_refresh(app, screen);
     if !event::poll(Duration::from_millis(50))? {
         return Ok(());
     }

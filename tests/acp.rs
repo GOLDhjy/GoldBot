@@ -156,6 +156,8 @@ impl Client {
             .env("MIMO_API_KEY", "local-mimo")
             .env("MIMO_BASE_URL", &url)
             .env("MIMO_MODEL", "mimo-v2-pro")
+            .env_remove("MIMO_EFFORT")
+            .env_remove("MIMO_MODELS")
             .env("KIMI_API_KEY", "your_kimi_api_key_here")
             .env("KIMI_BASE_URL", &url)
             .env("KIMI_MODEL", "kimi-k2.5")

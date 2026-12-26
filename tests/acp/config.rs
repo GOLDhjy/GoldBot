@@ -443,6 +443,93 @@ fn change_during_compaction_is_used_by_the_following_request() {
 }
 
 #[test]
+fn mimo_catalog_merges_presets_and_preserves_gateway_model_ids() {
+    let mut c = Client::configured(
+        None,
+        &[
+            ("LLM_PROVIDER", "mimo"),
+            ("MIMO_MODEL", "  "),
+            ("MIMO_EFFORT", "on"),
+            (
+                "MIMO_MODELS",
+                " MiMo-V2-6-Flash , ,Team/Next,Team/Next,bad id",
+            ),
+        ],
+    );
+    let cwd = c.root.clone();
+    let options = c.options(&cwd, None);
+    assert_eq!(current(&options, "model"), "mimo/mimo-v2.6-pro");
+    let models = option(&options, "model")["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["value"].as_str().unwrap().strip_prefix("mimo/"))
+        .collect::<Vec<_>>();
+    assert_eq!(models.len(), 4);
+    for model in [
+        "mimo-v2.6-pro",
+        "mimo-v2.6-flash",
+        "mimo-v2.6-pro-ultraspeed",
+        "Team/Next",
+    ] {
+        assert!(models.contains(&model), "{models:?}");
+    }
+
+    let id = c.session("mimo-gateway");
+    assert_eq!(current(&options, "thought_level"), "on");
+    let body = c.ask_and_capture(&id);
+    assert_eq!(body["model"], "mimo-v2.6-pro");
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert!(body.get("reasoning_effort").is_none());
+    let unknown = c.select(&id, "model", "mimo/Team/Next");
+    assert!(option(&unknown, "thought_level").is_null());
+    let body = c.ask_and_capture(&id);
+    assert_eq!(body["model"], "Team/Next");
+    assert!(body.get("thinking").is_none() && body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn mimo_gateway_levels_follow_the_model_profile_and_do_not_leak_to_official_models() {
+    let home = std::env::temp_dir().join(format!("goldbot-mimo-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("models.toml"),
+        r#"
+        ["mimo/Team/Chat"]
+        thinking = "graded"
+        context_window_tokens = 128000
+        images = false
+    "#,
+    )
+    .unwrap();
+    let mut c = Client::configured(
+        Some(home.clone()),
+        &[
+            ("LLM_PROVIDER", "mimo"),
+            ("MIMO_MODEL", "Team/Chat"),
+            ("MIMO_EFFORT", "medium"),
+        ],
+    );
+    let id = c.session("mimo-effort");
+    let picked = c.select(&id, "model", "mimo/Team/Chat");
+    assert_eq!(current(&picked, "thought_level"), "medium");
+    for level in ["low", "medium", "high"] {
+        c.select(&id, "thought_level", level);
+        let body = c.ask_and_capture(&id);
+        assert_eq!(body["model"], "Team/Chat");
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["reasoning_effort"], level);
+    }
+    let picked = c.select(&id, "model", "mimo/mimo-v2.6-flash");
+    assert_eq!(current(&picked, "thought_level"), "off");
+    let body = c.ask_and_capture(&id);
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body.get("reasoning_effort").is_none());
+    drop(c);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn removed_custom_model_keeps_history_accessible_but_requires_a_new_selection() {
     let mut first = Client::configured(None, &[("MIMO_MODEL", "custom-v1")]);
     let id = first.session("removed");

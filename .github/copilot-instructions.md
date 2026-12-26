@@ -47,7 +47,7 @@ Execution rules live in the core; frontends handle input, rendering, and authori
 
 ### Providers, Memory, MCP & Safety
 
-- **Providers** (`crates/goldbot-core/src/agent/LLMProvider/`): `glm.rs` (`glm-5.4`), `kimi.rs`, `mimo.rs` (`mimo-v2.5-pro` default), `deepseek.rs` (`deepseek-flash` default), `minimax.rs` (`MiniMax-M2.5` default), plus `vision.rs` for image validation and model allowlist (`GOLDBOT_IMAGE_MODELS`).
+- **Providers** (`crates/goldbot-core/src/agent/LLMProvider/`): `glm.rs` (`glm-5.4`), `kimi.rs`, `mimo.rs` (`mimo-v2.6-pro` default), `deepseek.rs` (`deepseek-flash` default), `minimax.rs` (`MiniMax-M2.5` default), `catalog.rs` for model profiles and discovery, plus `vision.rs` for image validation and model allowlist (`GOLDBOT_IMAGE_MODELS`).
 - **Project memory** (`crates/goldbot-core/src/memory/project.rs`): Workspace-scoped long-term notes persisted at `<data_dir>/memory/<project-key>/MEMORY.md` (default `<data_dir>` is `~/.goldbot`, overridable via `GOLDBOT_MEMORY_DIR`).
 - **Safety** (`crates/goldbot-core/src/tools/safety.rs`): Shell commands are classified into `Block`, `Confirm`, or `Safe`. `Block` commands are always rejected, including in `yolo` mode.
 - **MCP** (`crates/goldbot-core/src/tools/mcp/`): Supports local stdio and remote Streamable HTTP servers. Local TUI reads `~/.goldbot/mcp_servers.json` (plus discovered configs); ACP connects only to client-provided servers.

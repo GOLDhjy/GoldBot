@@ -1,5 +1,7 @@
 //! 鼠标和键盘共享同一组选项。方向键只移动高亮，确认前不修改会话。
-use goldbot_core::types::AssistMode;
+use std::rc::Rc;
+
+use goldbot_core::{ModelEntry, types::AssistMode};
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
 use super::Menu;
@@ -9,13 +11,28 @@ use crate::{Goldesk, style::*};
 pub struct Picker {
     cursor: Option<usize>,
     scroll: ScrollHandle,
+    models: Rc<[ModelEntry]>,
+    pub(super) refreshable: Vec<&'static str>,
+    pub(crate) refreshing: Option<(&'static str, Task<()>)>,
+}
+
+impl Picker {
+    fn set_models(&mut self, models: Vec<ModelEntry>) {
+        // 刷新期间仍可移动高亮。原模型已不在列表时，回车不再选中任何项。
+        self.cursor = self.cursor.and_then(|i| {
+            let id = &self.models.get(i)?.id;
+            models.iter().position(|item| &item.id == id)
+        });
+        self.models = models.into();
+    }
 }
 
 pub fn effort_label(raw: &'static str) -> &'static str {
     match raw {
-        "off" => "关闭",
-        "on" => "开启",
+        "off" => "关闭思考",
+        "on" => "深度思考",
         "low" => "低",
+        "medium" => "中",
         "high" => "高",
         "max" => "最高",
         other => other,
@@ -68,7 +85,7 @@ impl Goldesk {
                 )
             }
             Menu::Model => {
-                let models = self.engine.catalog().models;
+                let models = &self.picker.models;
                 (
                     models
                         .iter()
@@ -81,10 +98,25 @@ impl Goldesk {
         (count > 0).then_some((index.unwrap_or(0), count))
     }
 
-    pub(super) fn start_picker(&mut self, menu: Menu) {
-        self.picker = Picker::default();
+    pub(crate) fn start_picker(&mut self, menu: Menu) {
+        if self.menu != Some(menu) {
+            self.picker.cursor = None;
+        }
+        self.picker.scroll = ScrollHandle::default();
+        if menu == Menu::Model {
+            self.picker.set_models(self.engine.catalog().models);
+            self.picker.refreshable = self
+                .engine
+                .provider_settings()
+                .into_iter()
+                .filter(|v| v.can_refresh && v.configured)
+                .map(|v| v.name)
+                .collect();
+        }
         if let Some((active, _)) = self.picker_position(menu) {
-            self.picker.scroll.scroll_to_item(active);
+            self.picker
+                .scroll
+                .scroll_to_item(self.picker.cursor.unwrap_or(active));
         }
     }
 
@@ -151,14 +183,15 @@ impl Goldesk {
                 });
             }
             Menu::Model => {
-                let Some(item) = self.engine.catalog().models.into_iter().nth(index) else {
+                let Some(item) = self.picker.models.get(index) else {
                     return;
                 };
                 if !item.configured {
                     self.setup_model(item.provider, w, cx);
                 } else {
+                    let id = item.id.clone();
                     self.request(cx, move |handle| async move {
-                        handle.set_model(item.id).await?;
+                        handle.set_model(id).await?;
                         Ok(None)
                     });
                 }
@@ -177,6 +210,7 @@ impl Goldesk {
         let settings = self.chat().unwrap().handle.snapshot().settings;
         let mut items = items.track_scroll(&self.picker.scroll);
         let option = |i: usize| {
+            let models = self.picker.models.clone();
             control(
                 (
                     if menu == Menu::TreeBranch {
@@ -192,7 +226,12 @@ impl Goldesk {
             .w_full()
             .gap_2()
             .when(self.picker.cursor == Some(i), |el| el.bg(p.hover))
-            .on_click(cx.listener(move |this, _, w, cx| this.pick_option(menu, i, w, cx)))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                // 刷新期间按下的旧选项不能用它的下标选中新列表里的模型。
+                if menu != Menu::Model || Rc::ptr_eq(&models, &this.picker.models) {
+                    this.pick_option(menu, i, w, cx);
+                }
+            }))
             .test_support()
         };
         let label = |text: String| div().min_w_0().flex_1().truncate().child(text);
@@ -242,10 +281,10 @@ impl Goldesk {
                 }
             }
             Menu::Model => {
-                for (i, item) in self.engine.catalog().models.into_iter().enumerate() {
+                for (i, item) in self.picker.models.iter().enumerate() {
                     items = items.child(
                         option(i)
-                            .child(label(item.model))
+                            .child(label(item.model.clone()))
                             .child(
                                 div()
                                     .text_color(p.muted)
@@ -264,5 +303,30 @@ impl Goldesk {
             _ => {}
         }
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelEntry, Picker};
+
+    #[test]
+    fn refreshing_models_preserves_keyboard_target_by_id_or_clears_it() {
+        let model = |id: &str| ModelEntry {
+            id: id.into(),
+            provider: "demo",
+            model: id.into(),
+            required_key_name: "DEMO_API_KEY",
+            thought_levels: &[],
+            supports_images: false,
+            configured: true,
+        };
+        let mut picker = Picker::default();
+        picker.set_models(vec![model("demo/a"), model("demo/b")]);
+        picker.cursor = Some(1);
+        picker.set_models(vec![model("demo/b"), model("demo/c")]);
+        assert_eq!(picker.cursor, Some(0));
+        picker.set_models(vec![model("demo/c")]);
+        assert_eq!(picker.cursor, None);
     }
 }

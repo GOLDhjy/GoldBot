@@ -13,7 +13,6 @@ pub(super) fn request_params(model: &str, thinking: RequestThinking) -> Generati
     }
 }
 
-/// 归一化模型名：仅接受官方模型，未知值回落默认模型。
 fn normalize_deepseek_model(model: &str) -> String {
     super::normalize_deepseek_model_name(model).unwrap_or_else(super::default_deepseek_model)
 }
@@ -77,18 +76,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_model_falls_back_to_default() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        unsafe {
-            std::env::set_var("DEEPSEEK_MODEL", "deepseek-v4-pro");
-        }
-        assert_eq!(normalize_deepseek_model("gpt-4o"), "deepseek-v4-pro");
-        unsafe {
-            std::env::remove_var("DEEPSEEK_MODEL");
-        }
-    }
-
-    #[test]
     fn build_request_includes_effort_and_thinking_switch() {
         let _guard = ENV_LOCK.lock().unwrap();
         let previous_model = std::env::var_os("DEEPSEEK_MODEL");
@@ -101,6 +88,8 @@ mod tests {
 
         let backend =
             crate::agent::provider::LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        let custom = request_params("Gateway/DeepSeek:Next", backend.request_thinking(true));
+        assert_eq!(custom.model, "Gateway/DeepSeek:Next");
         let body = request_params(" DeepSeek-Flash ", backend.request_thinking(true));
         assert_eq!(body.model, "deepseek-flash");
         assert_eq!(body.reasoning_effort.as_deref(), Some("max"));

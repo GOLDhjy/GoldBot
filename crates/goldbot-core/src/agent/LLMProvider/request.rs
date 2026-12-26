@@ -4,7 +4,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{
-    IMAGE_LABEL, LlmBackend, Message, Provider, Role, ToolCall, deepseek, glm, kimi, mimo, minimax,
+    IMAGE_LABEL, LlmBackend, Message, Provider, Role, ThinkingMode, ToolCall, deepseek, glm, kimi,
+    mimo, minimax,
 };
 
 #[derive(Serialize)]
@@ -132,13 +133,26 @@ impl<'a> ApiRequest<'a> {
         let thinking = backend.request_thinking(options.show_thinking);
         let provider = backend.provider;
         let model = &backend.model;
-        let params = match provider {
+        let mut params = match provider {
             Provider::Glm => glm::request_params(model, thinking),
             Provider::DeepSeek => deepseek::request_params(model, thinking),
             Provider::Kimi => kimi::request_params(model, thinking),
             Provider::Mimo => mimo::request_params(model, thinking),
             Provider::MiniMax => minimax::request_params(model),
         };
+        // 只有明确指定的模型使用协议覆盖。其他模型仍由原厂请求构造器处理。
+        if let Some(mode) = backend.profile.thinking {
+            let level = backend.thought_level();
+            let enabled = mode == ThinkingMode::Effort
+                || level.map_or(options.show_thinking, |level| level != "off");
+            params.thinking = (mode != ThinkingMode::Server).then(|| ThinkingParam::new(enabled));
+            let graded = matches!(
+                mode,
+                ThinkingMode::Effort | ThinkingMode::EffortWithOff | ThinkingMode::Graded
+            );
+            params.reasoning_effort =
+                (enabled && graded).then(|| level.unwrap_or("high").to_owned());
+        }
         let replay =
             !tools.is_empty() && params.thinking.as_ref().is_none_or(|p| p.kind == "enabled");
         let messages = messages
@@ -149,10 +163,16 @@ impl<'a> ApiRequest<'a> {
                 let assistant = replay && message.role == Role::Assistant;
                 let reasoning = &message.reasoning;
                 let same_provider = assistant && reasoning.provider == Some(provider);
-                // DeepSeek 思考模式带工具时要求每条助手消息都有此字段。旧快照没有思考数据。
+                // 思考模式下 DeepSeek 要求所有助手消息、MiMo 要求工具调用消息带此字段。
+                // 旧快照不保存私有思考，切换后端时也不得借用其他模型的内容。
                 let reasoning_content = if same_provider && !reasoning.content.is_empty() {
                     Some(reasoning.content.as_str())
-                } else if assistant && provider == Provider::DeepSeek {
+                } else if assistant
+                    && (provider == Provider::DeepSeek
+                        || (provider == Provider::Mimo
+                            && params.thinking.is_some()
+                            && !message.tool_calls.is_empty()))
+                {
                     Some("")
                 } else {
                     None
@@ -204,6 +224,19 @@ mod tests {
             .tool_calls
             .push(ToolCall::new("call_1", "glob", r#"{"pattern":"*.rs"}"#));
         message
+    }
+
+    #[test]
+    fn every_provider_preserves_the_custom_model_id_in_requests() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let custom = "Gateway/Next-Model:V2";
+        for &(label, _) in BACKEND_PRESETS {
+            let mut backend = LlmBackend::from_label(label, custom).unwrap();
+            backend.use_session_defaults();
+            let request = ApiRequest::new(&backend, &[], &[], options(false));
+            let body = serde_json::to_value(request).unwrap();
+            assert_eq!(body["model"], custom, "{label}");
+        }
     }
 
     #[test]
@@ -297,6 +330,42 @@ mod tests {
             serde_json::to_value(ApiRequest::new(&deepseek, &loaded, &tools(), options(true)))
                 .unwrap();
         assert_eq!(body["messages"][0]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn mimo_replays_tool_reasoning_only_when_available_and_enabled() {
+        let backend = LlmBackend::from_label("Mimo", "mimo-v2.6-pro").unwrap();
+        let mut call = call_message();
+        call.reasoning.provider = Some(Provider::Mimo);
+        call.reasoning.content = "private".into();
+        let request = |call: Message, enabled| {
+            let messages = [
+                call,
+                Message::tool("call_1", "main.rs"),
+                Message::assistant("done"),
+            ];
+            serde_json::to_value(ApiRequest::new(
+                &backend,
+                &messages,
+                &tools(),
+                options(enabled),
+            ))
+            .unwrap()
+        };
+        let body = request(call.clone(), true);
+        assert_eq!(body["messages"][0]["reasoning_content"], "private");
+        assert!(body["messages"][2].get("reasoning_content").is_none());
+        assert!(
+            request(call.clone(), false)["messages"][0]
+                .get("reasoning_content")
+                .is_none()
+        );
+        assert_eq!(
+            request(call.session_snapshot(), true)["messages"][0]["reasoning_content"],
+            ""
+        );
+        call.reasoning.provider = Some(Provider::DeepSeek);
+        assert_eq!(request(call, true)["messages"][0]["reasoning_content"], "");
     }
 
     #[test]

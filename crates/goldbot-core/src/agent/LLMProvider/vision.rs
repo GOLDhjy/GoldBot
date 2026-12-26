@@ -8,7 +8,7 @@ use image::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{LlmBackend, Message, Provider, Role};
+use super::{LlmBackend, Message, Provider, Role, mimo};
 
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 8 * 1024 * 1024;
@@ -272,6 +272,12 @@ impl LlmBackend {
                 })
             });
         }
+        if let Some(images) = self.profile.images {
+            return images;
+        }
+        if self.provider == Provider::Mimo {
+            return mimo::supports_images(&self.model);
+        }
         matches!(
             (self.provider, self.model.as_str()),
             (Provider::DeepSeek, "deepseek-flash")
@@ -379,13 +385,17 @@ mod tests {
             (Provider::Kimi, "kimi-k2.5", true),
             (Provider::Kimi, "kimi-for-coding", true),
             (Provider::Mimo, "mimo-v2-pro", false),
+            (Provider::Mimo, "mimo-v2.6-pro", true),
+            (Provider::Mimo, "mimo-v2.6-flash", true),
+            (Provider::Mimo, "mimo-v2.6-pro-ultraspeed", true),
+            (Provider::Mimo, "mimo-v2.6-custom", false),
         ] {
             let backend = LlmBackend::new(provider, name.to_owned());
             assert_eq!(backend.image_model_allowed(None), supported, "{name}");
             assert!(!backend.image_model_allowed(Some("")));
             assert_eq!(
                 backend.image_model_allowed(Some(" custom/model , mimo/mimo-v2-pro ")),
-                provider == Provider::Mimo,
+                provider == Provider::Mimo && name == "mimo-v2-pro",
             );
         }
     }

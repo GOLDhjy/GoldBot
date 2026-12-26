@@ -179,10 +179,48 @@ fn image_only_and_question_answer_are_sent_as_structured_input() {
 }
 
 #[test]
+fn mimo_vision_models_accept_inline_images() {
+    let mut c = Client::configured(
+        None,
+        &[
+            ("BIGMODEL_API_KEY", ""),
+            ("DEEPSEEK_API_KEY", ""),
+            ("LLM_PROVIDER", "mimo"),
+            ("MIMO_MODEL", ""),
+        ],
+    );
+    assert!(c.image_capable);
+    let id = c.session("mimo-vision");
+    let photo = attachment(ImageFormat::Png);
+    c.request(
+        3,
+        "session/prompt",
+        json!({"sessionId":id,"prompt":[photo]}),
+    );
+    let (stream, req) = c.accept();
+    assert_eq!(req["model"], "mimo-v2.6-pro");
+    assert_eq!(req["messages"][1]["content"], json!([wire_image(&photo)]));
+    Client::reply(stream, "好");
+    c.finished(3, "好");
+
+    // 已有图片的会话只允许切换到兼容模型。
+    for model in ["mimo/mimo-v2.6-flash", "mimo/mimo-v2.6-pro-ultraspeed"] {
+        select_model(&mut c, &id, model);
+        c.result(41);
+    }
+}
+
+#[test]
 fn image_capability_depends_on_available_models_and_checks_the_selected_model() {
     let photo = attachment(ImageFormat::Png);
-    let unavailable =
-        Client::configured(None, &[("BIGMODEL_API_KEY", ""), ("DEEPSEEK_API_KEY", "")]);
+    let unavailable = Client::configured(
+        None,
+        &[
+            ("BIGMODEL_API_KEY", ""),
+            ("DEEPSEEK_API_KEY", ""),
+            ("MIMO_API_KEY", ""),
+        ],
+    );
     assert!(!unavailable.image_capable);
     let mut c = Client::configured(None, &[("GOLDBOT_IMAGE_MODELS", " mimo/mimo-v2-pro ")]);
     assert!(c.image_capable);

@@ -40,6 +40,7 @@ impl Picture {
 
 pub enum Line {
     Picture(Picture),
+    Resource(String),
     User(String),
     Assistant(String),
     Tools(Vec<ToolStep>),
@@ -256,7 +257,7 @@ impl Timeline {
 
     fn add_resource(&mut self, name: &str) {
         self.source_rows.push((self.lines.len(), name.to_owned()));
-        self.lines.push(Line::User(format!("附件 · {name}")));
+        self.lines.push(Line::Resource(format!("附件 · {name}")));
     }
 
     fn append(&mut self, item: HistoryItem) {

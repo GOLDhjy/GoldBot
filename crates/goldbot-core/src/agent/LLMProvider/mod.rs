@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod catalog;
 mod deepseek;
 mod glm;
 mod kimi;
@@ -11,6 +12,8 @@ mod request;
 mod response;
 mod vision;
 
+use catalog::{ModelProfile, ThinkingMode};
+pub use catalog::{can_refresh_models, load_model_cache, refresh_models};
 use request::ApiRequest;
 pub(super) use request::ChatOptions;
 pub(crate) use response::incomplete_reason;
@@ -281,19 +284,12 @@ pub fn build_http_client() -> Result<reqwest::Client> {
 /// 格式：(backend_label, &[model_name, ...])
 const GLM_MODEL_PRESETS: &[&str] = &["glm-5.4"];
 const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
-const DEFAULT_MIMO_MODEL: &str = "mimo-v2.5-pro";
 const DEFAULT_MINIMAX_MODEL: &str = "MiniMax-M2.5";
-const MIMO_MODEL_PRESETS: &[&str] = &[
-    DEFAULT_MIMO_MODEL,
-    "mimo-v2-pro",
-    "mimo-v2-flash",
-    "mimo-v2-omni",
-];
 
 pub const BACKEND_PRESETS: &[(&str, &[&str])] = &[
     ("GLM", GLM_MODEL_PRESETS),
     ("Kimi", &["kimi-for-coding"]),
-    ("Mimo", MIMO_MODEL_PRESETS),
+    ("Mimo", mimo::PRESETS),
     ("DeepSeek", &[DEFAULT_DEEPSEEK_MODEL, "deepseek-v4-pro"]),
     (
         "MiniMax",
@@ -309,8 +305,6 @@ pub const BACKEND_PRESETS: &[(&str, &[&str])] = &[
 // GLM-5.4 官方上下文窗口为 1M（实测 coding 端点可接受 ~990K prompt tokens，无需 [1m] 后缀）。
 const DEFAULT_GLM_CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 const DEFAULT_KIMI_CONTEXT_WINDOW_TOKENS: u32 = 256_000;
-const DEFAULT_MIMO_CONTEXT_WINDOW_TOKENS: u32 = 256_000;
-const MIMO_V2_5_PRO_CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 const DEFAULT_DEEPSEEK_CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 const DEFAULT_MINIMAX_CONTEXT_WINDOW_TOKENS: u32 = 204_800;
 
@@ -329,17 +323,21 @@ fn default_glm_model() -> String {
 }
 
 fn normalize_glm_model_name(model: &str) -> Option<String> {
-    match model.trim().to_ascii_lowercase().as_str() {
-        // 当前仅接受 GLM-5.4 官方模型名。
-        "glm-5.4" => Some("glm-5.4".to_string()),
-        _ => None,
+    let model = model.trim();
+    if model.eq_ignore_ascii_case("glm-5.4") {
+        Some("glm-5.4".to_string())
+    } else {
+        valid_model_id(model).then(|| model.to_owned())
     }
 }
 
-fn default_mimo_model() -> String {
-    crate::agent::credentials::resolve_env("MIMO_MODEL")
-        .map(|model| normalize_mimo_model_name(&model))
-        .unwrap_or_else(|| DEFAULT_MIMO_MODEL.to_string())
+/// 本机设置和模型列表共用的模型 ID 校验。网关名可以包含命名空间。
+pub(crate) fn valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 256
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@+".contains(c))
 }
 
 /// DeepSeek 默认模型：`DEEPSEEK_MODEL` 或最新版 Flash（当前为 V4.1-Flash-1017）。
@@ -355,28 +353,11 @@ pub(crate) fn deepseek_base_url() -> String {
 }
 
 fn normalize_deepseek_model_name(model: &str) -> Option<String> {
-    match model.trim().to_ascii_lowercase().as_str() {
+    let model = model.trim();
+    match model.to_ascii_lowercase().as_str() {
         DEFAULT_DEEPSEEK_MODEL | "deepseek-v4-flash" => Some(DEFAULT_DEEPSEEK_MODEL.to_string()),
         "deepseek-v4-pro" => Some("deepseek-v4-pro".to_string()),
-        _ => None,
-    }
-}
-
-fn normalize_mimo_model_name(model: &str) -> String {
-    let trimmed = model.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "mimo-v2.5-pro" | "mimo-v2-5-pro" => DEFAULT_MIMO_MODEL.to_string(),
-        "mimo-v2-pro" => "mimo-v2-pro".to_string(),
-        "mimo-v2-flash" => "mimo-v2-flash".to_string(),
-        "mimo-v2-omni" => "mimo-v2-omni".to_string(),
-        _ => trimmed.to_string(),
-    }
-}
-
-fn default_mimo_context_window_tokens(model: &str) -> u32 {
-    match normalize_mimo_model_name(model).as_str() {
-        DEFAULT_MIMO_MODEL => MIMO_V2_5_PRO_CONTEXT_WINDOW_TOKENS,
-        _ => DEFAULT_MIMO_CONTEXT_WINDOW_TOKENS,
+        _ => valid_model_id(model).then(|| model.to_owned()),
     }
 }
 
@@ -392,6 +373,16 @@ enum Provider {
 }
 
 impl Provider {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Glm => "GLM",
+            Self::Kimi => "Kimi",
+            Self::Mimo => "Mimo",
+            Self::DeepSeek => "DeepSeek",
+            Self::MiniMax => "MiniMax",
+        }
+    }
+
     fn from_label(label: &str) -> Option<Self> {
         match label {
             "GLM" => Some(Self::Glm),
@@ -431,7 +422,7 @@ impl Provider {
             Self::Glm => default_glm_model(),
             Self::Kimi => crate::agent::credentials::resolve_env("KIMI_MODEL")
                 .unwrap_or_else(default_kimi_model),
-            Self::Mimo => default_mimo_model(),
+            Self::Mimo => mimo::default_model(),
             Self::DeepSeek => default_deepseek_model(),
             Self::MiniMax => crate::agent::credentials::resolve_env("MINIMAX_MODEL")
                 .unwrap_or_else(|| DEFAULT_MINIMAX_MODEL.into()),
@@ -459,12 +450,18 @@ pub struct LlmBackend {
     provider: Provider,
     model: String,
     thinking: Thinking,
+    profile: ModelProfile,
 }
 
 impl LlmBackend {
     fn new(provider: Provider, model: String) -> Self {
+        let model = match provider {
+            Provider::Mimo => mimo::normalize(&model).to_owned(),
+            _ => model,
+        };
         Self {
             provider,
+            profile: catalog::profile(provider.label(), &model),
             model,
             thinking: Thinking::Terminal,
         }
@@ -479,12 +476,16 @@ impl LlmBackend {
         Some(Self::new(Provider::from_label(label)?, model.to_owned()))
     }
 
-    /// 子代理覆盖同一后端的模型时，保留调用会话的思考设置。
+    /// 子代理换模型时只保留兼容的思考等级。历史恢复同样按目标模型校验。
     pub fn with_model(&self, model: &str) -> Self {
-        Self {
-            model: model.to_owned(),
-            ..*self
+        let mut next = Self::new(self.provider, model.to_owned());
+        if self.thinking != Thinking::Terminal {
+            next.use_session_defaults();
+            if let Some(level) = self.thought_level() {
+                next.set_thought_level(level);
+            }
         }
+        next
     }
 
     /// 只允许客户端从已知模型及本机明确配置的模型中选择。
@@ -500,8 +501,12 @@ impl LlmBackend {
                 } else {
                     presets
                 };
+            let extra = catalog::extra_models(label);
             // 自动回退到其他可用后端时，也要优先使用该后端的本机默认模型。
-            for model in std::iter::once(configured.as_str()).chain(presets.iter().copied()) {
+            for model in std::iter::once(configured.as_str())
+                .chain(presets.iter().copied())
+                .chain(extra.iter().map(String::as_str))
+            {
                 let mut backend = Self::new(provider, model.to_owned());
                 backend.use_session_defaults();
                 if !models
@@ -517,36 +522,52 @@ impl LlmBackend {
 
     pub(crate) fn use_session_defaults(&mut self) {
         self.model = match (self.provider, self.model.trim()) {
-            (Provider::Mimo, "") => DEFAULT_MIMO_MODEL,
+            (Provider::Mimo, "") => mimo::PRESETS[0],
             (Provider::MiniMax, "") => DEFAULT_MINIMAX_MODEL,
             (Provider::Kimi, "") => "kimi-k2.5",
             (_, model) => model,
         }
         .to_owned();
-        self.thinking = match self.provider {
-            Provider::Glm => {
-                Thinking::Selected(effort_from_env("BIGMODEL_EFFORT", false).unwrap_or("high"))
+        if self.provider == Provider::Kimi && kimi::coding_endpoint_from_env() {
+            self.model = kimi::normalize_model_for_endpoint(&self.model, true);
+            self.thinking = Thinking::Fixed;
+        }
+        let mode = self.thinking_mode();
+        let levels = mode.levels();
+        let configured = match self.provider {
+            Provider::Glm => Some("BIGMODEL_EFFORT"),
+            Provider::DeepSeek => Some("DEEPSEEK_EFFORT"),
+            Provider::Mimo => Some("MIMO_EFFORT"),
+            _ => None,
+        }
+        .and_then(crate::agent::credentials::resolve_env)
+        .and_then(|raw| {
+            levels
+                .iter()
+                .copied()
+                .find(|level| level.eq_ignore_ascii_case(raw.trim()))
+        });
+        self.thinking = match mode {
+            ThinkingMode::Server => Thinking::Fixed,
+            ThinkingMode::Toggle => Thinking::Selected(configured.unwrap_or("off")),
+            ThinkingMode::Effort | ThinkingMode::EffortWithOff | ThinkingMode::Graded => {
+                Thinking::Selected(configured.unwrap_or("high"))
             }
-            Provider::DeepSeek => {
-                Thinking::Selected(effort_from_env("DEEPSEEK_EFFORT", true).unwrap_or("high"))
-            }
-            Provider::Kimi if kimi::coding_endpoint_from_env() => {
-                self.model = kimi::normalize_model_for_endpoint(&self.model, true);
-                Thinking::Fixed
-            }
-            Provider::Kimi | Provider::Mimo => Thinking::Selected("off"),
-            Provider::MiniMax => Thinking::Fixed,
         };
     }
 
+    fn thinking_mode(&self) -> ThinkingMode {
+        self.profile.thinking.unwrap_or(match self.provider {
+            Provider::Glm => ThinkingMode::Effort,
+            Provider::DeepSeek => ThinkingMode::EffortWithOff,
+            Provider::Kimi if self.thinking == Thinking::Fixed => ThinkingMode::Server,
+            Provider::Kimi | Provider::Mimo => ThinkingMode::Toggle,
+            Provider::MiniMax => ThinkingMode::Server,
+        })
+    }
+
     pub fn thought_levels(&self) -> &'static [&'static str] {
-        match self.provider {
-            Provider::Glm => &["low", "high", "max"],
-            Provider::DeepSeek => &["off", "low", "high", "max"],
-            Provider::Kimi if self.thinking == Thinking::Fixed => &[],
-            Provider::Kimi | Provider::Mimo => &["off", "on"],
-            Provider::MiniMax => &[],
-        }
+        self.thinking_mode().levels()
     }
 
     pub fn thought_level(&self) -> Option<&'static str> {
@@ -591,13 +612,7 @@ impl LlmBackend {
     }
 
     pub fn backend_label(&self) -> &'static str {
-        match self.provider {
-            Provider::Glm => "GLM",
-            Provider::Kimi => "Kimi",
-            Provider::Mimo => "Mimo",
-            Provider::DeepSeek => "DeepSeek",
-            Provider::MiniMax => "MiniMax",
-        }
+        self.provider.label()
     }
 
     pub fn model_name(&self) -> &str {
@@ -606,6 +621,7 @@ impl LlmBackend {
 
     pub(crate) fn context_window_tokens(&self) -> u32 {
         env_u32("GOLDBOT_CONTEXT_WINDOW_TOKENS")
+            .or(self.profile.context_window_tokens)
             .or_else(|| match self.provider {
                 Provider::Glm => env_u32("BIGMODEL_CONTEXT_WINDOW_TOKENS")
                     .or_else(|| env_u32("BIGMODEL_CODING_CONTEXT_WINDOW_TOKENS")),
@@ -617,7 +633,7 @@ impl LlmBackend {
             .unwrap_or_else(|| match self.provider {
                 Provider::Glm => DEFAULT_GLM_CONTEXT_WINDOW_TOKENS,
                 Provider::Kimi => DEFAULT_KIMI_CONTEXT_WINDOW_TOKENS,
-                Provider::Mimo => default_mimo_context_window_tokens(&self.model),
+                Provider::Mimo => mimo::context_window(&self.model),
                 Provider::DeepSeek => DEFAULT_DEEPSEEK_CONTEXT_WINDOW_TOKENS,
                 Provider::MiniMax => DEFAULT_MINIMAX_CONTEXT_WINDOW_TOKENS,
             })
@@ -675,8 +691,7 @@ impl LlmBackend {
             Provider::Kimi => kimi::base_url_from_env(),
             Provider::MiniMax => crate::agent::credentials::resolve_env("MINIMAX_BASE_URL")
                 .unwrap_or_else(|| "https://api.minimaxi.com/v1".to_string()),
-            Provider::Mimo => crate::agent::credentials::resolve_env("MIMO_BASE_URL")
-                .unwrap_or_else(|| "https://api.xiaomimimo.com/v1".to_string()),
+            Provider::Mimo => mimo::base_url(),
             Provider::DeepSeek => deepseek_base_url(),
         }
     }
@@ -742,11 +757,7 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BACKEND_PRESETS, DEFAULT_MIMO_CONTEXT_WINDOW_TOKENS, DEFAULT_MIMO_MODEL, LlmBackend,
-        MIMO_V2_5_PRO_CONTEXT_WINDOW_TOKENS, Utf8StreamDecoder, default_glm_model,
-        default_mimo_context_window_tokens, normalize_mimo_model_name,
-    };
+    use super::{BACKEND_PRESETS, LlmBackend, Utf8StreamDecoder, default_glm_model};
 
     use super::ENV_LOCK;
 
@@ -761,6 +772,7 @@ mod tests {
                 "DeepSeek" => &["off", "low", "high", "max"],
                 "MiniMax" => &[],
                 "Kimi" if super::kimi::coding_endpoint_from_env() => &[],
+                "Mimo" if backend.profile.thinking == Some(super::ThinkingMode::Server) => &[],
                 "Kimi" | "Mimo" => &["off", "on"],
                 _ => panic!("模型目录包含未知后端"),
             };
@@ -934,7 +946,8 @@ mod tests {
             (Some(" DeepSeek-Flash "), "deepseek-flash"),
             (Some("DeepSeek-V4-Pro"), "deepseek-v4-pro"),
             (Some("deepseek-v4-flash"), "deepseek-flash"),
-            (Some("unknown-model"), "deepseek-flash"),
+            (Some(" Gateway/DeepSeek:Next "), "Gateway/DeepSeek:Next"),
+            (Some("bad model"), "deepseek-flash"),
         ] {
             unsafe {
                 match configured {
@@ -986,37 +999,13 @@ mod tests {
             .map(|(_, models)| *models)
             .expect("Mimo backend preset should exist");
 
-        assert_eq!(mimo_models.first(), Some(&DEFAULT_MIMO_MODEL));
-        assert!(mimo_models.contains(&"mimo-v2.5-pro"));
-        assert!(mimo_models.contains(&"mimo-v2-pro"));
-        assert!(mimo_models.contains(&"mimo-v2-flash"));
-        assert!(mimo_models.contains(&"mimo-v2-omni"));
-    }
-
-    #[test]
-    fn mimo_model_aliases_normalize_to_api_tag() {
-        assert_eq!(normalize_mimo_model_name("MiMo-V2.5-Pro"), "mimo-v2.5-pro");
-        assert_eq!(normalize_mimo_model_name("mimo-v2-5-pro"), "mimo-v2.5-pro");
-        assert_eq!(normalize_mimo_model_name("mimo-v2-pro"), "mimo-v2-pro");
         assert_eq!(
-            normalize_mimo_model_name("custom-mimo-model"),
-            "custom-mimo-model"
-        );
-    }
-
-    #[test]
-    fn mimo_context_window_defaults_follow_selected_model() {
-        assert_eq!(
-            default_mimo_context_window_tokens("mimo-v2.5-pro"),
-            MIMO_V2_5_PRO_CONTEXT_WINDOW_TOKENS
-        );
-        assert_eq!(
-            default_mimo_context_window_tokens("mimo-v2-5-pro"),
-            MIMO_V2_5_PRO_CONTEXT_WINDOW_TOKENS
-        );
-        assert_eq!(
-            default_mimo_context_window_tokens("mimo-v2-pro"),
-            DEFAULT_MIMO_CONTEXT_WINDOW_TOKENS
+            mimo_models,
+            [
+                "mimo-v2.6-pro",
+                "mimo-v2.6-flash",
+                "mimo-v2.6-pro-ultraspeed"
+            ]
         );
     }
 

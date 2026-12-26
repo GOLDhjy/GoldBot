@@ -67,6 +67,31 @@ The release binaries appear together in `target/release`. The Windows names end 
 
 > **New sessions default to Yolo.** In the TUI, interactive desktop sessions, single-task runs and ACP clients, GoldBot automatically approves file reads and edits, shell commands, MCP calls, web searches and memory writes. Use Yolo only in trusted projects. GoldBot still blocks prohibited commands and checks file versions.
 
+### MiMo and per-model settings
+
+MiMo defaults to `mimo-v2.6-pro`. The other presets are `mimo-v2.6-flash` and `mimo-v2.6-pro-ultraspeed` (requires access). All three support images and a 1M context window. The [Chat Completions API](https://mimo.mi.com/docs/zh-CN/api/chat/openai-api-post) supports thinking on or off. To enable thinking for new sessions, set `MIMO_EFFORT=on` in `~/.goldbot/.env`. Update or remove an old `MIMO_MODEL` pin and switch existing sessions in the model picker.
+
+Use the refresh action in the terminal's `/model → Mimo` picker or Goldesk's model menu. GoldBot requests [`/models`](https://mimo.mi.com/docs/zh-CN/api/model/list-models-get) only on demand. It filters known speech and retired models, preserves presets and keeps the current selection. Other clients read the shared cache on restart. To add gateway IDs manually, set `MIMO_MODELS=Team/Chat,Team/Fast`.
+
+Newly discovered models use server-controlled thinking, a 256000-token budget and text input by default. To add a model or override its capabilities, use its full ID in `models.toml` in the data directory and restart. The example below assumes a gateway that supports graded reasoning.
+
+```toml
+["mimo/Team/Chat"]
+thinking = "graded"
+context_window_tokens = 128000
+images = true
+```
+
+| `thinking` | Available settings |
+| --- | --- |
+| `server` | Omit thinking and effort parameters |
+| `toggle` | off / on |
+| `graded` | off / low / medium / high |
+| `effort` | low / high / max |
+| `effort_with_off` | off / low / high / max |
+
+The switch uses `thinking.type`. Enabled strength levels also send `reasoning_effort`. Per-model context budgets override provider defaults. Global `GOLDBOT_CONTEXT_WINDOW_TOKENS` and `GOLDBOT_IMAGE_MODELS` take precedence.
+
 ## Terminal controls and cross-client sessions
 
 | Action | Command or key |
@@ -139,7 +164,7 @@ You can send text, resource links, embedded text and images. GoldBot does not do
 
 Attach up to 4 PNG, JPEG or WebP images per turn. After Base64 decoding, each file can be up to 4 MiB and the total up to 8 MiB. The longest side is limited to 8192 pixels and the decoder can allocate up to 64 MiB. While images remain in context, you can select only vision models. Audio and embedded binary resources are unsupported.
 
-The default vision models are `deepseek/deepseek-flash`, `glm/glm-5.4`, `kimi/kimi-k2.5` and `kimi/kimi-for-coding`. Set `GOLDBOT_IMAGE_MODELS` to a comma-separated list of model IDs to replace these defaults. An empty value disables images. Custom gateways must accept inline images via `image_url`.
+The default vision models are `deepseek/deepseek-flash`, `glm/glm-5.4`, `kimi/kimi-k2.5`, `kimi/kimi-for-coding` and all three MiMo V2.6 presets. Set `GOLDBOT_IMAGE_MODELS` to a comma-separated list of model IDs to replace these defaults. An empty value disables images. Custom gateways must accept inline images via `image_url`.
 
 ## File edits and verification
 

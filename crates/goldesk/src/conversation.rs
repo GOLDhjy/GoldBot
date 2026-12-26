@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use goldbot_core::{CoreEvent, FileDiff, ToolOutputPart, types::TodoStatus};
 use gpui_kit::{
-    component::{Sizable, progress::ProgressCircle, text::TextView, tooltip::Tooltip},
+    component::{
+        Sizable, label::Label, progress::ProgressCircle, text::TextView, tooltip::Tooltip,
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -312,15 +314,28 @@ impl Goldesk {
                     .text_color(p.muted)
                     .child("无法显示这张图片"),
             },
-            Line::User(text) => block.items_end().py_3().child(
-                div()
-                    .bg(p.user)
-                    .rounded(px(20.))
-                    .px_4()
-                    .py(px(10.))
-                    .max_w(relative(0.84))
-                    .child(text.clone()),
-            ),
+            Line::User(text) | Line::Resource(text) => block
+                .items_end()
+                .py_2()
+                .child(
+                    div()
+                        .bg(p.user)
+                        .rounded(px(20.))
+                        .px_4()
+                        .py(px(10.))
+                        .max_w(relative(0.84))
+                        .child(
+                            Label::new(text.clone())
+                                .id(("user-text", i))
+                                .line_height(px(self.prefs.font() + 10.))
+                                .text_color(p.text)
+                                .cursor_text()
+                                .selectable(true),
+                        ),
+                )
+                .when(matches!(line, Line::User(_)), |block| {
+                    block.child(copy_button(("copy-user", i), text.clone(), p).test_support())
+                }),
             Line::Assistant(text) => block
                 .py_2()
                 .child(markdown(format!("md-{id}-{i}").into(), text.clone(), p))

@@ -78,9 +78,10 @@ impl SessionSettingsExt for SessionSettings {
                 .iter()
                 .map(|&value| {
                     let label = match value {
-                        "off" => "关闭",
-                        "on" => "开启",
+                        "off" => "关闭思考",
+                        "on" => "深度思考",
                         "low" => "低",
+                        "medium" => "中",
                         "high" => "高",
                         "max" => "最高",
                         _ => value,

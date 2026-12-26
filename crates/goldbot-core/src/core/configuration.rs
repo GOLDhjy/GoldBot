@@ -3,7 +3,10 @@ use anyhow::{Context, Result, ensure};
 
 use super::CoreEngine;
 use crate::{
-    agent::{credentials, provider::LlmBackend},
+    agent::{
+        credentials,
+        provider::{self, LlmBackend, valid_model_id},
+    },
     types::SessionSettings,
 };
 
@@ -12,7 +15,7 @@ pub struct ProviderSettings {
     pub name: &'static str,
     pub model: String,
     pub models: Vec<String>,
-    pub custom_model: bool,
+    pub can_refresh: bool,
     pub base_url: String,
     pub configured: bool,
     pub is_default: bool,
@@ -70,7 +73,7 @@ impl CoreEngine {
                 name: entry.provider,
                 model: entry.model.clone(),
                 models: vec![entry.model],
-                custom_model: matches!(entry.provider, "Mimo" | "Kimi" | "MiniMax"),
+                can_refresh: provider::can_refresh_models(entry.provider),
                 base_url: endpoint(&backend.display_info().1).unwrap_or_default(),
                 configured: entry.configured,
                 is_default: entry.provider == default.backend.backend_label(),
@@ -80,6 +83,23 @@ impl CoreEngine {
             });
         }
         list
+    }
+
+    /// 非 Tokio 宿主也可等待刷新。宿主取消等待时随 JoinSet 一起取消网络请求。
+    pub async fn refresh_models(&self, provider: &str) -> Result<usize> {
+        let mut tasks = tokio::task::JoinSet::new();
+        let client = self.inner.http.clone();
+        let data_dir = self.data_dir().to_owned();
+        let provider = provider.to_owned();
+        tasks.spawn_on(
+            async move { provider::refresh_models(&provider, &client, &data_dir).await },
+            &self.inner.runtime,
+        );
+        tasks
+            .join_next()
+            .await
+            .context("未启动模型刷新任务")?
+            .map_err(|_| anyhow::anyhow!("模型刷新任务中止"))?
     }
 
     /// 保存本机默认模型。已有会话的模型仍需宿主明确选择。
@@ -97,18 +117,7 @@ impl CoreEngine {
             .find(|v| v.name == name)
             .context("未知模型供应商")?;
         let model = model.trim();
-        ensure!(
-            !model.is_empty()
-                && model.len() <= 256
-                && model
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./:@+".contains(c)),
-            "请填写有效的模型 ID"
-        );
-        ensure!(
-            provider.custom_model || provider.models.iter().any(|m| m == model),
-            "此后端只能使用预设模型"
-        );
+        ensure!(valid_model_id(model), "请填写有效的模型 ID");
         let remote = endpoint(base_url)?;
         ensure!(
             !remote.ends_with("/chat/completions"),

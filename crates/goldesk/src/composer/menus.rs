@@ -353,8 +353,19 @@ impl Goldesk {
             })
             .child(items)
             .when(menu == Menu::Model, |el| {
+                let mut footer = col().pt_1().mt_1().border_t_1().border_color(p.line);
+                let refreshing = self.picker.refreshing.as_ref().map(|(name, _)| *name);
+                for (i, &name) in self.picker.refreshable.iter().enumerate() {
+                    footer = footer.child(Self::refresh_models_button(
+                        i,
+                        name,
+                        refreshing == Some(name),
+                        p,
+                        cx,
+                    ));
+                }
                 el.child(
-                    col().pt_1().mt_1().border_t_1().border_color(p.line).child(
+                    footer.child(
                         control("configure-model", p)
                             .child(icon("settings", 14.))
                             .child("模型与凭据")

@@ -1,11 +1,14 @@
 use gpui_kit::{
-    component::input::{Input, InputState},
+    component::{
+        input::{Input, InputState},
+        tooltip::Tooltip,
+    },
     prelude::FluentBuilder,
     *,
 };
 
 use super::{Confirmation, Goldesk, Settings, card, hint};
-use crate::style::*;
+use crate::{composer::Menu, style::*};
 
 impl Settings {
     pub(super) fn pick_provider(&mut self, i: usize, w: &mut Window, cx: &mut Context<Goldesk>) {
@@ -39,6 +42,7 @@ impl Settings {
         for (i, v) in self.providers.iter().enumerate() {
             bar = bar.child(
                 control(("provider", i), p)
+                    .test_support()
                     .child(div().size(px(6.)).rounded_full().bg(if v.configured {
                         p.good
                     } else {
@@ -58,6 +62,7 @@ impl Settings {
             let name = m.clone();
             models = models.child(
                 control(("preset", i), p)
+                    .test_support()
                     .text_size(px(12.))
                     .bg(p.rail)
                     .child(name.clone())
@@ -75,6 +80,15 @@ impl Settings {
                     .child(provider.name)
                     .when(provider.is_default, |el| el.child(hint("默认", p)))
                     .child(div().flex_1())
+                    .when(provider.can_refresh && provider.configured, |el| {
+                        el.child(Goldesk::refresh_models_button(
+                            self.provider,
+                            provider.name,
+                            false,
+                            p,
+                            cx,
+                        ))
+                    })
                     .child(
                         div()
                             .text_color(if provider.configured { p.good } else { p.warn })
@@ -86,7 +100,12 @@ impl Settings {
                     ),
             )
             .child("模型 ID")
-            .child(Input::new(&self.name).disabled(!provider.custom_model))
+            .child(
+                div()
+                    .id("model-id")
+                    .child(Input::new(&self.name))
+                    .test_support(),
+            )
             .child(models)
             .child("服务基础地址")
             .child(Input::new(&self.value))
@@ -117,6 +136,69 @@ impl Settings {
 }
 
 impl Goldesk {
+    pub(crate) fn refresh_models_button(
+        i: usize,
+        name: &'static str,
+        refreshing: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        control(("refresh-models", i), p)
+            .child(icon("refresh-cw", 14.))
+            .child(if refreshing {
+                format!("正在刷新 {name} 模型…")
+            } else {
+                format!("刷新 {name} 模型")
+            })
+            .tooltip(|w, cx| {
+                Tooltip::new("使用已保存的地址和密钥。新模型未声明思考能力时使用服务端默认值。")
+                    .build(w, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.refresh_models(name, cx)))
+            .test_support()
+    }
+
+    fn refresh_models(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        if self.picker.refreshing.is_some() || self.settings.as_ref().is_some_and(Settings::busy) {
+            return;
+        }
+        if let Some(s) = &mut self.settings {
+            s.notice = Some(format!("正在使用已保存的配置刷新 {name} 模型…"));
+        }
+        let engine = self.engine.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = engine.refresh_models(name).await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.picker.refreshing = None;
+                let notice = match result {
+                    Ok(count) => {
+                        if desk.menu == Some(Menu::Model) {
+                            desk.start_picker(Menu::Model);
+                        }
+                        if let Some(s) = &mut desk.settings
+                            && s.page == super::Page::Models
+                        {
+                            // 不重填表单，保留尚未保存的地址、模型和密钥。
+                            s.providers = desk.engine.provider_settings();
+                        }
+                        format!("已刷新 {name} 模型列表，发现 {count} 个模型。")
+                    }
+                    Err(e) => format!("刷新 {name} 模型失败，{e}"),
+                };
+                if let Some(s) = &mut desk.settings
+                    && s.page == super::Page::Models
+                {
+                    s.notice = Some(notice);
+                } else {
+                    desk.notice = Some(notice);
+                }
+                cx.notify();
+            });
+        });
+        self.picker.refreshing = Some((name, task));
+        cx.notify();
+    }
+
     pub fn setup_model(&mut self, name: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.show_settings(super::Page::Models, w, cx);
         if let Some(s) = &mut self.settings
@@ -135,6 +217,11 @@ impl Goldesk {
         let updating_automation = self.updating_automation();
         let Some(s) = &mut self.settings else { return };
         if s.busy {
+            return;
+        }
+        if self.picker.refreshing.is_some() {
+            s.notice = Some("请等模型列表刷新完成后再保存配置。".into());
+            cx.notify();
             return;
         }
         if updating_automation

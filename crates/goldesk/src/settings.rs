@@ -526,6 +526,7 @@ impl Goldesk {
         );
         for (title, key) in [
             ("引用文件和文件夹", "U"),
+            ("复制选中的消息文字", "C"),
             ("新建对话", "N"),
             ("创建项目", "O"),
             ("搜索会话", "K"),
@@ -546,6 +547,7 @@ impl Goldesk {
             ("打开快捷命令", "/"),
             ("选择技能", "$"),
             ("选择候选项", "↑ ↓"),
+            ("在输入框首行或末行翻看已发送的消息", "↑ ↓"),
             ("补全输入", "Tab"),
         ] {
             list = list.child(row().justify_between().child(title).child(hint(key, p)));

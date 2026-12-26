@@ -7,13 +7,20 @@ use gpui_kit::{
     *,
 };
 
-use crate::{Chat, Goldesk, preferences::AutoApproval, style::*};
+use crate::{Chat, Goldesk, preferences::AutoApproval, style::*, timeline::Line};
 
 pub(crate) mod commands;
 mod menus;
 mod picker;
 pub use menus::Menu;
 pub use picker::Picker;
+
+/// 只保留当前会话翻历史前的草稿，已发送内容直接从时间线读取。
+pub(super) struct Recall {
+    row: usize,
+    draft: SharedString,
+    cursor: usize,
+}
 
 impl Chat {
     fn has_input(&self, cx: &App) -> bool {
@@ -22,6 +29,60 @@ impl Chat {
 }
 
 impl Goldesk {
+    pub(super) fn recall_input(&mut self, older: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() || self.project_popup.is_some() || self.image_preview.is_some() {
+            return;
+        }
+        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+            return;
+        };
+        let input = chat.input.read(cx);
+        if input.is_composing() || !input.selected_range().is_empty() {
+            return;
+        }
+        // 软换行也算一行，输入框内部的上下移动仍交给文本控件。
+        let cursor = input.cursor();
+        let display = input.display_map();
+        let row = display.offset_to_display_row(cursor, false);
+        if (older && row > 0) || (!older && row + 1 < display.display_row_count()) {
+            return;
+        }
+
+        let lines = &chat.history.lines;
+        let draft = input.value();
+        // 调出的内容已被编辑或替换时，从新草稿开始浏览。
+        if let Some(saved) = &chat.recall
+            && !matches!(lines.get(saved.row), Some(Line::User(text)) if text == draft.as_str())
+        {
+            chat.recall = None;
+        }
+        let index = chat.recall.as_ref().map_or(lines.len(), |s| s.row);
+        let user = |i: usize| match &lines[i] {
+            Line::User(text) if !text.trim().is_empty() => Some((i, text)),
+            _ => None,
+        };
+        let next = if older {
+            (0..index).rev().find_map(user)
+        } else {
+            (index + 1..lines.len()).find_map(user)
+        };
+        let (value, caret) = if let Some((row, text)) = next {
+            chat.recall.get_or_insert(Recall { row, draft, cursor }).row = row;
+            (SharedString::from(text.clone()), text.len())
+        } else if !older && let Some(saved) = chat.recall.take() {
+            (saved.draft, saved.cursor)
+        } else {
+            return;
+        };
+        chat.input.update(cx, |input, cx| {
+            input.set_value(value, w, cx);
+            input.set_selected_range(caret..caret, cx);
+        });
+        w.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active.clone() else {
             return;
@@ -62,6 +123,7 @@ impl Goldesk {
         }
         self.menu = None;
         self.suggestions = Default::default();
+        chat.recall = None;
         chat.history.notice = None;
         chat.scroll.set_follow_mode(FollowMode::Tail);
         chat.history.submitting = true;

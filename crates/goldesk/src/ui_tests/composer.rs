@@ -10,6 +10,135 @@ impl Fixture {
 }
 
 #[gpui_kit::test]
+fn recall_skips_attachments_and_restores_the_draft_and_caret(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        let older = "附件 · 这是我的原话";
+        let latest = "再看一下 @src";
+        let batch = vec![
+            CoreEvent::TurnStarted {
+                input: vec![HistoryItem::UserText { text: older.into() }],
+            },
+            CoreEvent::HistoryAppended(HistoryItem::AssistantText {
+                text: "回复".into(),
+            }),
+            CoreEvent::HistoryAppended(HistoryItem::UserResource {
+                name: "说明.md".into(),
+                uri: "file:///说明.md".into(),
+            }),
+            CoreEvent::HistoryAppended(HistoryItem::UserText {
+                text: latest.into(),
+            }),
+            CoreEvent::TurnFinished {
+                status: TurnStatus::Completed,
+            },
+        ];
+        host.view
+            .update(cx, |desk, cx| desk.receive(&id, batch, cx));
+        let input = host.view.read(cx).chat().unwrap().input.clone();
+        w.input("草稿", cx);
+        w.press("left", cx);
+        for (key, expected) in [
+            ("up", latest),
+            ("up", older),
+            ("up", older),
+            ("down", latest),
+            ("down", "草稿"),
+        ] {
+            w.press(key, cx);
+            assert_eq!(input.read(cx).value().as_str(), expected);
+            assert!(host.view.read(cx).menu.is_none());
+        }
+        assert_eq!(input.read(cx).cursor(), "草".len());
+        w.press("up", cx);
+        assert_eq!(input.read(cx).cursor(), latest.len());
+        w.input(" 的实现", cx);
+        w.press("up", cx);
+        w.press("down", cx);
+        assert_eq!(input.read(cx).value().as_str(), "再看一下 @src 的实现");
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn recall_respects_multiline_editing_and_suggestion_keys(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let input = cx.read(|cx| host.view.read(cx).chat().unwrap().input.clone());
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        host.view.update(cx, |desk, cx| {
+            desk.receive(
+                &id,
+                vec![CoreEvent::HistoryAppended(HistoryItem::UserText {
+                    text: "历史输入".into(),
+                })],
+                cx,
+            );
+        });
+        w.input("第一行", cx);
+        w.press("shift-enter", cx);
+        w.input("下一行", cx);
+        w.press("up", cx);
+        assert_eq!(input.read(cx).value().as_str(), "第一行\n下一行");
+        assert!(input.read(cx).cursor() <= "第一行".len());
+        w.press("up", cx);
+        assert_eq!(input.read(cx).value().as_str(), "历史输入");
+        w.press("down", cx);
+        assert_eq!(input.read(cx).value().as_str(), "第一行\n下一行");
+        let wrapped = "自动换行的长草稿".repeat(24);
+        input.update(cx, |s, cx| s.set_value(wrapped.clone(), w, cx));
+        w.render_frame(cx);
+        w.press(MOVE_TO_END, cx);
+        w.press("up", cx);
+        assert_eq!(input.read(cx).value().as_str(), wrapped);
+        assert!(input.read(cx).cursor() < wrapped.len());
+        w.press("secondary-a", cx);
+    });
+    host.type_suggestion("@", cx);
+    host.window(cx, |w, cx| {
+        w.press("up", cx);
+        assert_eq!(host.view.read(cx).menu, Some(Menu::Files));
+        assert_eq!(input.read(cx).value().as_str(), "@");
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn recall_from_reloaded_history_can_be_edited_and_resent(cx: &mut TestAppContext) {
+    let model = TestModel::new(vec![json!({"role":"assistant","content":"收到"}); 2]);
+    let host = Fixture::open(cx, Some(&model));
+    host.window(cx, |w, cx| {
+        w.input("分析光照", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().busy() && !d.sessions.is_empty());
+    host.window(cx, |w, cx| {
+        w.click("thread-settings", cx);
+        w.click("reload-history", cx);
+        w.click("confirm-operation", cx);
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        let input = host.view.read(cx).chat().unwrap().input.clone();
+        w.press("up", cx);
+        assert_eq!(input.read(cx).value().as_str(), "分析光照");
+        w.input("和阴影", cx);
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().busy());
+    host.window(cx, |w, cx| {
+        let input = host.view.read(cx).chat().unwrap().input.clone();
+        w.press("up", cx);
+        assert_eq!(input.read(cx).value().as_str(), "分析光照和阴影");
+        w.press("down", cx);
+        assert!(input.read(cx).value().is_empty());
+    });
+    host.close(cx);
+    assert_eq!(model.requests().len(), 2);
+}
+
+#[gpui_kit::test]
 fn slash_keyboard_click_and_submit_dispatch_locally(cx: &mut TestAppContext) {
     let host = Fixture::start(cx);
     host.type_suggestion("/模型", cx);
@@ -165,6 +294,35 @@ fn at_menu_searches_paths_and_keeps_text_after_the_cursor(cx: &mut TestAppContex
         let chat = host.view.read(cx).chat().unwrap();
         assert!(chat.input.read(cx).value().ends_with("末尾 @\"文 档/\" "));
         assert!(chat.files.is_empty() && chat.history.lines.is_empty());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn at_search_refines_a_filename_outside_git(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let project = host.root.join("测试工作区");
+    let path = "FYGame/Source/FY/QuestSystem/Tasks/Bases/QuestTaskBase.cpp";
+    let file = project.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "").unwrap();
+    fs::write(project.join(".gitignore"), "FY*/\n").unwrap();
+    fs::write(project.join("QuestTaskBase.h"), "").unwrap();
+
+    host.type_suggestion("查看 @QuestTaskBase", cx);
+    host.window(cx, |w, cx| {
+        for ch in [".", "c", "p", "p"] {
+            w.input(ch, cx);
+        }
+    });
+    host.until(cx, |d| d.suggestions.has_choices());
+    host.window(cx, |w, cx| {
+        w.press("tab", cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(
+            chat.input.read(cx).value().as_str(),
+            format!("查看 @{path} ")
+        );
     });
     host.close(cx);
 }

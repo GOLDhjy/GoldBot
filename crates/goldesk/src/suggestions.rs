@@ -25,7 +25,7 @@ pub struct Suggestions {
     scroll: ScrollHandle,
     selected: usize,
     rows: Vec<(String, String)>,
-    file_updates: Option<async_channel::Sender<files::Update>>,
+    file_updates: Option<async_channel::Sender<String>>,
     _scan: Option<Task<()>>,
     searching: bool,
 }
@@ -134,30 +134,16 @@ impl Goldesk {
             let Some(chat) = self.chat() else { return };
             let cwd = chat.handle.cwd().to_owned();
             let extra = chat.handle.snapshot().additional_directories;
-            let (send, changes) = async_channel::unbounded();
-            let worker = send.clone();
-            let walk = cx.background_spawn(async move { files::scan(&cwd, &extra, worker) });
+            let (send, changes) = files::start(cwd, extra);
             let scan = cx.spawn(async move |this, cx| {
-                let _walk = walk;
-                let mut index = files::Index::default();
-                while let Ok(first) = changes.recv().await {
-                    let mut updates = vec![first];
-                    while let Ok(update) = changes.try_recv() {
-                        updates.push(update);
-                    }
-                    index = cx
-                        .background_spawn(async move {
-                            index.update(updates);
-                            index
-                        })
-                        .await;
+                while let Ok(result) = changes.recv().await {
                     let _ = this.update(cx, |desk, cx| {
                         let choices = &mut desk.suggestions;
-                        if desk.menu != Some(Menu::Files) || choices.token != index.token {
+                        if desk.menu != Some(Menu::Files) || choices.token != result.token {
                             return;
                         }
-                        let rows = index.rows();
-                        let searching = !index.done;
+                        let rows = result.rows;
+                        let searching = !result.done;
                         if choices.rows == rows && choices.searching == searching {
                             return;
                         }
@@ -182,15 +168,18 @@ impl Goldesk {
             };
             self.menu = Some(Menu::Files);
         }
-        self.suggestions.token = word;
-        self.suggestions.range = range;
-        self.suggestions.scroll.scroll_to_item(0);
-        self.suggestions.selected = 0;
         let choices = &mut self.suggestions;
+        choices.range = range;
+        if choices.token == word {
+            return;
+        }
+        choices.token = word;
+        choices.scroll.scroll_to_item(0);
+        choices.selected = 0;
         choices.rows.clear();
         choices.searching = true;
         if let Some(send) = &choices.file_updates {
-            let _ = send.try_send(files::Update::Query(choices.token.clone()));
+            let _ = send.force_send(choices.token.clone());
         }
     }
 
@@ -287,7 +276,13 @@ impl Goldesk {
                 }));
         }
         if !matches!(self.menu, Some(Menu::Files | Menu::Commands)) {
-            return field;
+            return field
+                .capture_action(
+                    cx.listener(|this, _: &MoveUp, w, cx| this.recall_input(true, w, cx)),
+                )
+                .capture_action(
+                    cx.listener(|this, _: &MoveDown, w, cx| this.recall_input(false, w, cx)),
+                );
         }
         field
             .capture_action(cx.listener(|this, _: &MoveUp, w, cx| this.suggestion_key("up", w, cx)))

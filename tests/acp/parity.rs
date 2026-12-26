@@ -353,7 +353,11 @@ fn terminal_and_acp_expand_the_same_skill_and_replay_the_original_request() {
 
 #[test]
 fn terminal_and_acp_share_the_same_read_and_final_answer() {
-    let mut c = Client::configured(None, &[("DEEPSEEK_EFFORT", "low")]);
+    let model = "Gateway/Flash-Next";
+    let mut c = Client::configured(
+        None,
+        &[("DEEPSEEK_EFFORT", "low"), ("DEEPSEEK_MODEL", model)],
+    );
     let cwd = c.root.join("work");
     fs::create_dir(&cwd).unwrap();
     // 带行号的 "1: " 与正文前缀合计 11,999 字节，截断点落在汉字中间。
@@ -364,7 +368,12 @@ fn terminal_and_acp_share_the_same_read_and_final_answer() {
     let call = function_call("read", json!({"path":"item.txt"}));
     let response = json!({"role":"assistant","content":null,"tool_calls":[call]});
 
-    let terminal = c.terminal(&cwd).args(["-p", "inspect"]).spawn().unwrap();
+    let terminal = c
+        .terminal(&cwd)
+        .env("DEEPSEEK_MODEL", model)
+        .args(["-p", "inspect"])
+        .spawn()
+        .unwrap();
     let (stream, local) = c.accept();
     Client::reply_message(stream, response.clone());
     let local_messages = c.answer("done");
@@ -382,7 +391,7 @@ fn terminal_and_acp_share_the_same_read_and_final_answer() {
     c.finished(3, "done");
 
     for request in [&local, &client] {
-        assert_eq!(request["model"], "deepseek-flash");
+        assert_eq!(request["model"], model);
         assert_eq!(request["reasoning_effort"], "low");
         let messages = request["messages"].as_array().unwrap();
         assert_eq!(messages[0]["role"], "system");

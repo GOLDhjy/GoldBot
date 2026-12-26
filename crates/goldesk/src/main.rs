@@ -54,6 +54,7 @@ use style::*;
 struct Chat {
     handle: SessionHandle,
     input: Entity<TextareaState>,
+    recall: Option<composer::Recall>,
     scroll: ListState,
     history: timeline::Timeline,
     files: Vec<attachments::Attachment>,

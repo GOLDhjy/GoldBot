@@ -224,6 +224,7 @@ impl CoreEngine {
         if config.load_dot_env {
             crate::agent::credentials::load_dotenv(&config.data_dir.join(".env"));
         }
+        crate::agent::provider::load_model_cache(&config.data_dir)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("goldbot-core")
@@ -253,6 +254,7 @@ impl CoreEngine {
         if config.load_dot_env {
             crate::agent::credentials::load_dotenv(&config.data_dir.join(".env"));
         }
+        crate::agent::provider::load_model_cache(&config.data_dir)?;
         let http = match config.http_client {
             Some(client) => client,
             None => build_http_client()?,

@@ -1,17 +1,21 @@
 use crossterm::style::Stylize;
 
-use crate::ui::screen::Screen;
-use crate::ui::session;
-use crate::{App, AtFileChunk};
 use goldbot_core::agent::credentials::{
     normalize_api_key_value, persist_api_key, resolve_key, set_runtime_key,
 };
-use goldbot_core::agent::provider::{BACKEND_PRESETS, LlmBackend};
+use goldbot_core::agent::provider::{
+    BACKEND_PRESETS, LlmBackend, can_refresh_models, refresh_models,
+};
 use goldbot_core::tools::command::{
     BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
 };
 
 use super::submit::clear_input_buffer;
+use crate::ui::screen::Screen;
+use crate::ui::session;
+use crate::{App, AtFileChunk, ModelPickerItem, ModelPickerStage};
+
+const REFRESHING_MODELS: &str = "正在刷新模型列表…";
 
 pub(super) fn submit_api_key_input(app: &mut App, screen: &mut Screen, raw: String) {
     let Some(key_name) = app.pending_api_key_name.clone() else {
@@ -500,9 +504,20 @@ fn persist_api_key_to_env(key_name: &str, key_value: &str) {
 }
 
 pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Screen) {
-    app.model_picker.stage = crate::ModelPickerStage::Backend;
+    app.model_picker.stage = ModelPickerStage::Backend;
     app.model_picker.pending_backend = None;
     app.model_picker.sel = 0;
+    app.model_picker.values = BACKEND_PRESETS
+        .iter()
+        .map(|(label, _)| ModelPickerItem::Choice(label.to_string()))
+        .collect();
+    update_backend_labels(app, screen);
+    screen.model_picker_sel = 0;
+    clear_input_buffer(app, screen);
+    screen.refresh();
+}
+
+fn update_backend_labels(app: &mut App, screen: &mut Screen) {
     let models = LlmBackend::session_models();
     app.model_picker.labels = BACKEND_PRESETS
         .iter()
@@ -516,17 +531,23 @@ pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Scree
             )
         })
         .collect();
-    app.model_picker.values = BACKEND_PRESETS
-        .iter()
-        .map(|(label, _)| label.to_string())
-        .collect();
     screen.model_picker_labels = app.model_picker.labels.clone();
-    screen.model_picker_sel = 0;
-    clear_input_buffer(app, screen);
-    screen.refresh();
 }
 
 pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen, backend: &str) {
+    app.model_picker.stage = ModelPickerStage::Model;
+    app.model_picker.pending_backend = Some(backend.to_string());
+    app.model_picker.pending_model = None;
+    update_model_choices(app, screen, backend, None);
+    screen.refresh();
+}
+
+fn update_model_choices(
+    app: &mut App,
+    screen: &mut Screen,
+    backend: &str,
+    cursor: Option<ModelPickerItem>,
+) {
     let models = LlmBackend::session_models()
         .into_iter()
         .filter(|m| m.backend_label() == backend)
@@ -541,9 +562,6 @@ pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen,
     } else {
         String::new()
     };
-    app.model_picker.stage = crate::ModelPickerStage::Model;
-    app.model_picker.pending_backend = Some(backend.to_string());
-    app.model_picker.pending_model = None;
     app.model_picker.labels = models
         .iter()
         .map(|m| {
@@ -559,20 +577,73 @@ pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen,
             }
         })
         .collect();
-    app.model_picker.values = models;
-    app.model_picker.sel = app
-        .model_picker
-        .values
-        .iter()
-        .position(|m| *m == current_model)
-        .unwrap_or(0);
+    let picker = &mut app.model_picker;
+    picker.sel = models.iter().position(|m| *m == current_model).unwrap_or(0);
+    picker.values = models.into_iter().map(ModelPickerItem::Choice).collect();
+    if can_refresh_models(backend) {
+        let label = if app.model_refresh.is_empty() {
+            "刷新模型列表"
+        } else {
+            REFRESHING_MODELS
+        };
+        picker.labels.insert(0, label.into());
+        picker.values.insert(0, ModelPickerItem::Refresh);
+        picker.sel += 1;
+    }
+    // 刷新期间用户仍可移动光标，按模型 ID 保持高亮，避免新结果改变回车的目标。
+    if let Some(item) = cursor
+        && let Some(index) = picker.values.iter().position(|value| *value == item)
+    {
+        picker.sel = index;
+    }
+    screen.model_picker_labels = picker.labels.clone();
+    screen.model_picker_sel = picker.sel;
+}
+
+fn start_model_refresh(app: &mut App, screen: &mut Screen) {
+    if !app.model_refresh.is_empty() {
+        return;
+    }
+    let Some(backend) = app.model_picker.pending_backend.clone() else {
+        return;
+    };
+    let Some(client) = app.http_client.clone() else {
+        screen.emit(&["  HTTP 客户端未初始化，无法刷新模型列表。".into()]);
+        return;
+    };
+    let data_dir = app.session.manager.data_dir().to_owned();
+    app.model_refresh.spawn(async move {
+        let result = refresh_models(&backend, &client, &data_dir).await;
+        (backend, result)
+    });
+    app.model_picker.labels[app.model_picker.sel] = REFRESHING_MODELS.into();
     screen.model_picker_labels = app.model_picker.labels.clone();
-    screen.model_picker_sel = app.model_picker.sel;
     screen.refresh();
 }
 
+pub(super) fn poll_model_refresh(app: &mut App, screen: &mut Screen) {
+    let Some(result) = app.model_refresh.try_join_next() else {
+        return;
+    };
+    let note = match result {
+        Ok((backend, Ok(count))) => format!("  {backend} 模型列表已刷新，发现 {count} 个模型。"),
+        Ok((backend, Err(error))) => format!("  刷新 {backend} 模型列表失败，{error}"),
+        Err(_) => "  刷新模型列表的任务意外中止。".into(),
+    };
+    if app.model_picker.stage == ModelPickerStage::Backend && !app.model_picker.labels.is_empty() {
+        update_backend_labels(app, screen);
+    } else if app.model_picker.stage == ModelPickerStage::Model
+        && let Some(backend) = app.model_picker.pending_backend.clone()
+        && can_refresh_models(&backend)
+    {
+        let cursor = app.model_picker.values.get(app.model_picker.sel).cloned();
+        update_model_choices(app, screen, &backend, cursor);
+    }
+    screen.emit(&[note]);
+}
+
 pub(super) fn cancel_model_picker(app: &mut App, screen: &mut Screen) {
-    app.model_picker.stage = crate::ModelPickerStage::Backend;
+    app.model_picker.stage = ModelPickerStage::Backend;
     app.model_picker.labels.clear();
     app.model_picker.values.clear();
     app.model_picker.sel = 0;
@@ -587,18 +658,26 @@ fn enter_effort_stage(app: &mut App, screen: &mut Screen, selected: &LlmBackend)
     settings.select_model(selected.clone());
     let current = settings.backend.thought_level();
     let levels = selected.thought_levels();
-    app.model_picker.stage = crate::ModelPickerStage::Effort;
+    app.model_picker.stage = ModelPickerStage::Effort;
     app.model_picker.labels = levels
         .iter()
         .map(|&level| {
+            let label = match level {
+                "off" => "关闭思考",
+                "on" => "深度思考",
+                other => other,
+            };
             if Some(level) == current {
-                format!("{level}  ✓")
+                format!("{label}  ✓")
             } else {
-                level.to_owned()
+                label.to_owned()
             }
         })
         .collect();
-    app.model_picker.values = levels.iter().map(|l| l.to_string()).collect();
+    app.model_picker.values = levels
+        .iter()
+        .map(|l| ModelPickerItem::Choice(l.to_string()))
+        .collect();
     app.model_picker.sel = levels
         .iter()
         .position(|&level| Some(level) == current)
@@ -610,17 +689,21 @@ fn enter_effort_stage(app: &mut App, screen: &mut Screen, selected: &LlmBackend)
 
 pub(super) fn select_model_item(app: &mut App, screen: &mut Screen) {
     let sel = app.model_picker.sel;
-    let Some(value) = app.model_picker.values.get(sel).cloned() else {
+    let Some(item) = app.model_picker.values.get(sel).cloned() else {
         cancel_model_picker(app, screen);
         return;
     };
+    let ModelPickerItem::Choice(value) = item else {
+        start_model_refresh(app, screen);
+        return;
+    };
     match app.model_picker.stage {
-        crate::ModelPickerStage::Backend => {
+        ModelPickerStage::Backend => {
             enter_model_picker_model_stage(app, screen, &value);
         }
-        crate::ModelPickerStage::Model | crate::ModelPickerStage::Effort => {
+        ModelPickerStage::Model | ModelPickerStage::Effort => {
             let backend = app.model_picker.pending_backend.clone().unwrap_or_default();
-            let effort = if app.model_picker.stage == crate::ModelPickerStage::Model {
+            let effort = if app.model_picker.stage == ModelPickerStage::Model {
                 app.model_picker.pending_model = Some(value);
                 None
             } else {
@@ -703,11 +786,56 @@ fn apply_model_selection(
 
 #[cfg(test)]
 mod tests {
-    use super::dispatch_builtin_command;
-    use crate::App;
-    use crate::ui::screen::Screen;
     use goldbot_core::agent::provider::Message;
     use goldbot_core::tools::command::BuiltinCommand;
+
+    use super::{
+        REFRESHING_MODELS, cancel_model_picker, dispatch_builtin_command,
+        enter_model_picker_model_stage, poll_model_refresh, select_model_item,
+    };
+    use crate::ui::screen::Screen;
+    use crate::{App, ModelPickerItem};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_refresh_is_single_flight_and_does_not_reopen_a_closed_picker() {
+        let mut app = App::new();
+        let mut screen = Screen::new_headless().unwrap();
+        let original = app.session.settings().model_id();
+        enter_model_picker_model_stage(&mut app, &mut screen, "GLM");
+        assert!(!app.model_picker.values.contains(&ModelPickerItem::Refresh));
+        enter_model_picker_model_stage(&mut app, &mut screen, "Mimo");
+        assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
+        assert_ne!(screen.model_picker_sel, 0);
+
+        // 单线程运行时在首次让出执行权前就取消任务，不读取真实密钥或发起联网请求。
+        app.core.set_http_client(reqwest::Client::new());
+        app.model_picker.sel = 0;
+        select_model_item(&mut app, &mut screen);
+        select_model_item(&mut app, &mut screen);
+        assert_eq!(app.model_refresh.len(), 1);
+        assert_eq!(screen.model_picker_labels[0], REFRESHING_MODELS);
+        app.model_refresh.shutdown().await;
+
+        for closed in [false, true] {
+            let task = app.model_refresh.spawn(async { ("Mimo".into(), Ok(3)) });
+            if closed {
+                cancel_model_picker(&mut app, &mut screen);
+            } else {
+                app.model_picker.sel = 2;
+            }
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            poll_model_refresh(&mut app, &mut screen);
+            assert!(app.model_refresh.is_empty());
+            assert_eq!(screen.model_picker_labels.is_empty(), closed);
+            if !closed {
+                assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
+                assert_eq!(screen.model_picker_sel, 2);
+            }
+            assert_eq!(app.session.settings().model_id(), original);
+        }
+    }
 
     #[test]
     fn undo_previews_files_and_requires_explicit_confirmation() {

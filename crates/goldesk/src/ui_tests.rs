@@ -271,6 +271,37 @@ fn popup_menus_follow_their_buttons_without_moving_the_composer(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn model_id_allows_typing_and_preset_selection(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        w.click("settings", cx);
+        w.click(("setting", 1usize), cx);
+        let (select_all, copy) = if cfg!(target_os = "macos") {
+            ("cmd-a", "cmd-c")
+        } else {
+            ("ctrl-a", "ctrl-c")
+        };
+        let read_id = |w: &mut Window, cx: &mut App| {
+            w.click("model-id", cx);
+            w.press(select_all, cx);
+            w.press(copy, cx);
+            cx.read_from_clipboard().unwrap().text().unwrap()
+        };
+        let providers = host.view.read(cx).engine.provider_settings();
+        for (i, provider) in providers.iter().enumerate() {
+            w.click(("provider", i), cx);
+            w.click("model-id", cx);
+            w.press(select_all, cx);
+            w.input("Gateway/Test-Next", cx);
+            assert_eq!(read_id(w, cx), "Gateway/Test-Next", "{}", provider.name);
+            w.click(("preset", 0usize), cx);
+            assert_eq!(read_id(w, cx), provider.models[0], "{}", provider.name);
+        }
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
 fn popup_choices_update_the_active_session_without_sending(cx: &mut TestAppContext) {
     use goldbot_core::types::AssistMode;
     let host = Fixture::start(cx);
@@ -661,6 +692,49 @@ fn slash_command_only_fills_the_prompt_and_escape_keeps_it(cx: &mut TestAppConte
         assert_eq!(chat.input.read(cx).value().as_str(), "/commit ");
         assert!(!chat.busy() && chat.history.lines.is_empty());
         assert!(desk.menu.is_none());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn sent_user_message_copies_selection_or_original_text(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        let original = "保留 **原文**\n你知道 `PRTGI` 吗？";
+        let batch = vec![
+            CoreEvent::TurnStarted {
+                input: vec![HistoryItem::UserText {
+                    text: original.into(),
+                }],
+            },
+            CoreEvent::TurnFinished {
+                status: TurnStatus::Completed,
+            },
+        ];
+        host.view
+            .update(cx, |desk, cx| desk.receive(&id, batch, cx));
+        w.render_frame(cx);
+
+        let bounds = w.find(("user-text", 0usize)).bounds();
+        let y = bounds.bottom() - px(10.);
+        w.drag(
+            point(bounds.left() + px(1.), y),
+            point(bounds.right() - px(1.), y),
+            cx,
+        );
+        let copy = if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        };
+        w.press(copy, cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "你知道 `PRTGI` 吗？"
+        );
+        w.click(("copy-user", 0usize), cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), original);
     });
     host.close(cx);
 }

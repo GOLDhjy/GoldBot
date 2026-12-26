@@ -49,6 +49,8 @@ pub(crate) struct App {
     pub cmd_picker: CmdPickerState,
 
     pub model_picker: ModelPickerState,
+    /// 刷新目录属于本机操作，关闭选择器后仍须回收后台任务。
+    pub model_refresh: tokio::task::JoinSet<(String, anyhow::Result<usize>)>,
 
     /// Session IDs shown in the /Session picker (None = picker not active).
     pub pending_session_list: Option<Vec<String>>,
@@ -78,8 +80,14 @@ pub(crate) enum ModelPickerStage {
     Backend,
     /// 第二级：选择具体模型（已知选定的后端 label）
     Model,
-    /// 第三级：选择思考等级（仅 GLM 后端）
+    /// 第三级：选择思考等级（支持时）
     Effort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModelPickerItem {
+    Choice(String),
+    Refresh,
 }
 
 #[derive(Debug, Default)]
@@ -87,8 +95,8 @@ pub(crate) struct ModelPickerState {
     pub stage: ModelPickerStage,
     /// 当前页显示的标签列表（第一级=后端名，第二级=模型名，第三级=思考等级）
     pub labels: Vec<String>,
-    /// 与 labels 一一对应的原始值（用于逻辑判断）
-    pub values: Vec<String>,
+    /// 与 labels 一一对应，刷新操作不占用模型 ID。
+    pub values: Vec<ModelPickerItem>,
     /// 当前高亮索引
     pub sel: usize,
     /// 第一级选定的后端 label（进入第二级后使用）
@@ -197,6 +205,7 @@ impl App {
             at_file_index_rx: None,
             cmd_picker: CmdPickerState::default(),
             model_picker: ModelPickerState::default(),
+            model_refresh: tokio::task::JoinSet::new(),
             pending_session_list: None,
             pending_session_delete: false,
             pending_project_mcp: None,
@@ -210,6 +219,7 @@ fn configured_http_client() -> anyhow::Result<reqwest::Client> {
     // 在初始化模型及 HTTP 客户端之前读取用户配置。
     cli::ensure_dot_env();
     let _ = dotenvy::from_path(goldbot_core::paths::data_dir().join(".env"));
+    agent::provider::load_model_cache(&goldbot_core::paths::data_dir())?;
     build_http_client()
 }
 
@@ -364,6 +374,7 @@ async fn main() -> anyhow::Result<()> {
     .await;
 
     drop(raw_mode);
+    app.model_refresh.shutdown().await;
     // 早退（例如首条输入无效）也必须回收仍在发现工具的 MCP 子进程。
     app.core.shutdown_model_tools().await;
     // headless 模式：直接把最终答案打印到 stdout

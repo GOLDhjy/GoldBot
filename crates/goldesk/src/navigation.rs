@@ -526,6 +526,7 @@ impl Goldesk {
         let mut next = Chat {
             handle: opened.handle,
             input,
+            recall: None,
             answer,
             rename,
             undo_files: vec![],
