@@ -114,7 +114,7 @@ impl Goldesk {
         self.collapsed
             .remove(self.prefs.project_root(chat.handle.cwd()));
         chat.unread = false;
-        chat.input.update(cx, |s, cx| s.focus(window, cx));
+        chat.focus_composer(window, cx);
         if record
             && let Some(previous) = self.active.take()
             && previous != id
@@ -485,7 +485,6 @@ impl Goldesk {
             .detach();
             input
         };
-        let answer = cx.new(|cx| InputState::new(window, cx).placeholder("自定义回答"));
         let rename = cx.new(|cx| InputState::new(window, cx).placeholder("输入新的会话标题"));
         cx.subscribe_in(&rename, window, |desk, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. })
@@ -497,7 +496,7 @@ impl Goldesk {
         .detach();
         let event_key = key.clone();
         let mut events = opened.events;
-        let receiver = cx.spawn(async move |this, cx| {
+        let receiver = cx.spawn_in(window, async move |this, cx| {
             while let Some(first) = events.recv().await {
                 let mut batch = vec![first];
                 while batch.len() < 128 {
@@ -505,7 +504,10 @@ impl Goldesk {
                     batch.push(event);
                 }
                 if this
-                    .update(cx, |desk, cx| desk.receive(&event_key, batch, cx))
+                    .update_in(cx, |desk, w, cx| {
+                        desk.receive(&event_key, batch, cx);
+                        desk.sync_question(&event_key, w, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -527,7 +529,7 @@ impl Goldesk {
             handle: opened.handle,
             input,
             recall: None,
-            answer,
+            answer: None,
             rename,
             undo_files: vec![],
             stale: false,
@@ -584,7 +586,7 @@ impl Goldesk {
             && !self.automations.visible
             && !chat.show_review
         {
-            chat.input.update(cx, |s, cx| s.focus(w, cx));
+            chat.focus_composer(w, cx);
         } else {
             w.focus(&self.focus, cx);
         }

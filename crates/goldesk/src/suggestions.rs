@@ -275,6 +275,9 @@ impl Goldesk {
                     }
                 }));
         }
+        if let Some(id) = self.question_keys(cx) {
+            return self.question_field(id, field, cx);
+        }
         if !matches!(self.menu, Some(Menu::Files | Menu::Commands)) {
             return field
                 .capture_action(

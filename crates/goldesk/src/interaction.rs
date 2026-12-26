@@ -1,9 +1,10 @@
 //! 交互动作始终带原请求 ID，过期的按钮无法回答下一条请求。
-use goldbot_core::{
-    ApprovalDecision, ApprovalId, ApprovalKind, McpConsentId, QuestionId,
-    types::{Question, QuestionReply},
-};
-use gpui_kit::{component::input::Input, prelude::FluentBuilder, *};
+mod question;
+
+pub(crate) use question::AnswerForm;
+
+use goldbot_core::{ApprovalDecision, ApprovalId, ApprovalKind, McpConsentId};
+use gpui_kit::*;
 
 use crate::{Goldesk, conversation::outputs, style::*};
 
@@ -35,36 +36,6 @@ impl Goldesk {
         cx.notify();
     }
 
-    fn answer(
-        &mut self,
-        id: QuestionId,
-        reply: QuestionReply,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
-            return;
-        };
-        let Some(pending) = chat.history.question.as_ref().filter(|q| q.id == id) else {
-            return;
-        };
-        if let QuestionReply::Answer(text) = &reply
-            && (!Question::valid_answer(text)
-                || (!pending.question.allow_custom && !pending.question.options.contains(text)))
-        {
-            chat.history.notice = Some("请填写有效回答或选择提供的选项".into());
-            cx.notify();
-            return;
-        }
-        if let Err(e) = chat.handle.respond_question(id, reply) {
-            chat.history.notice = Some(e.to_string());
-        }
-        chat.history.question = None;
-        chat.answer
-            .update(cx, |state, cx| state.set_value("", w, cx));
-        cx.notify();
-    }
-
     fn consent(&mut self, id: McpConsentId, allow: bool, remember: bool, cx: &mut Context<Self>) {
         let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
             return;
@@ -83,7 +54,7 @@ impl Goldesk {
         });
     }
 
-    pub fn interaction(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+    pub fn interaction(&self, w: &Window, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let chat = self.chat()?;
         let history = &chat.history;
         let card = col()
@@ -160,50 +131,8 @@ impl Goldesk {
                 .child(actions),
             );
         }
-        if let Some(request) = &history.question {
-            let id = request.id;
-            let q = &request.question;
-            let mut choices = col()
-                .id("question-choices")
-                .overflow_y_scroll()
-                .max_h(px(150.));
-            for (i, option) in q.options.iter().enumerate() {
-                let value = option.clone();
-                choices = choices.child(
-                    control(("answer", i), p)
-                        .h_auto()
-                        .py_1()
-                        .child(icon("circle", 13.))
-                        .child(value.clone())
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.answer(id, QuestionReply::Answer(value.clone()), w, cx)
-                        }))
-                        .test_support(),
-                );
-            }
-            let buttons = row()
-                .gap_2()
-                .child(control("decline", p).child("跳过").on_click(cx.listener(
-                    move |this, _, w, cx| this.answer(id, QuestionReply::Declined, w, cx),
-                )))
-                .when(q.allow_custom, |actions| {
-                    actions
-                        .child(div().flex_1().child(Input::new(&chat.answer)))
-                        .child(
-                            primary("custom-answer", "提交回答", p).on_click(cx.listener(
-                                move |this, _, w, cx| {
-                                    let Some(chat) = this.chat() else { return };
-                                    let text = chat.answer.read(cx).value().to_string();
-                                    this.answer(id, QuestionReply::Answer(text), w, cx)
-                                },
-                            )),
-                        )
-                });
-            return Some(
-                card.child(div().font_weight(FontWeight::MEDIUM).child(q.text.clone()))
-                    .child(choices)
-                    .child(buttons),
-            );
+        if let (Some(request), Some(form)) = (&history.question, &chat.answer) {
+            return Some(self.question_card(request, form, card, w, p, cx));
         }
         if let Some(req) = &history.consent {
             let id = req.id;
@@ -242,7 +171,8 @@ impl Goldesk {
                 ),
             );
         }
-        if let Some((question, options)) = chat.handle.snapshot().pending_question {
+        if let Some((question, mut options)) = chat.handle.snapshot().pending_question {
+            options.retain(|option| option != "<user_input>");
             return Some(card.child(question).child(div().text_color(p.muted).child(
                 if options.is_empty() {
                     "请在下方输入回答".to_string()

@@ -604,7 +604,7 @@ impl Goldesk {
             .pt_2()
             .gap_2();
         lower = lower
-            .children(self.interaction(p, cx))
+            .children(self.interaction(w, p, cx))
             .child(self.composer(p, cx));
         let available_width = self.work_width(w);
         let body_width = if chat.show_review && available_width >= px(890.) {

@@ -59,7 +59,7 @@ struct Chat {
     history: timeline::Timeline,
     files: Vec<attachments::Attachment>,
     attaching: bool,
-    answer: Entity<InputState>,
+    answer: Option<interaction::AnswerForm>,
     rename: Entity<InputState>,
     undo_files: Vec<(PathBuf, bool)>,
     stale: bool,
