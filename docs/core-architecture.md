@@ -115,7 +115,7 @@ GoldBot/
 - 每个会话标签页在 `cx.spawn` 中消费 `events.recv().await` 并用 `try_recv()` 批量合并同帧高频 `HistoryAppended(HistoryItem::AssistantText { .. })` 后调用 `cx.notify()`。
 - 审批卡片、提问表单与项目 MCP 信任卡片均以非阻塞状态渲染，用户点击后调用 `handle.respond_*`。
 - 关闭或重新加载先等待 `handle.close().await`，用户输入、审查视图与人工终端在同一窗口重新加载时保留。若句柄或接收端意外丢失，核心会取消任务并释放写锁。
-- `CoreEngine::provider_settings` 和 `save_provider` 管理模型。`project_configuration` 负责项目 MCP、技能与记忆。用户主动发起的 Git 操作使用 `tools::git`，独立于模型工具清单。
+- `CoreEngine::provider_settings` 列出目录中的全部供应商（`editable` 区分内置与 `models.toml` 声明），`save_provider` 只保存内置供应商。`project_configuration` 负责项目 MCP、技能与记忆。用户主动发起的 Git 操作使用 `tools::git`，独立于模型工具清单。
 
 ### 4.6 模型接入层：`LlmBackend` 与目录叠加（`agent/LLMProvider/`）
 
@@ -132,7 +132,7 @@ GoldBot/
 - `Provider` 枚举到 spec 的映射只在 `Provider::spec()` 一处。`LlmBackend`、`request.rs`、`response.rs`、`vision.rs`、`catalog.rs` 均通过 spec 读取差异，不再按供应商 `match`。
 - 请求构建（`ApiRequest::new`）按 `reasoning_replay` 决定 `reasoning_content` 回放：`Originating` 只回放给原供应商、`AllAssistant` 要求所有助手消息带字段（DeepSeek）、`ToolCalls` 要求工具调用消息带字段（MiMo）。`chat_with` 按 `protocol` 选择端点与请求体，`read_response` 按 `protocol` 选择解析器；新增协议只需在 `WireProtocol` 增加变体并在两处分发点各加一个分支。
 - 通用 OpenAI 兼容供应商：`models.toml` 的 `[providers.<名称>]`（`base_url`、`api_key_env`、`models`、`context_window_tokens` 必填；`default_model`、`thinking` 可选，`deny_unknown_fields`）。`parse_models_toml` 先解析全部内容，`prepare_custom_providers` 校验并构造，`validate_profile_providers` 允许模型条目引用刚声明的名称，最后才 `install_custom_providers`；任一步失败都不改动进程内目录。名称驻留为 `&'static str`，因此 `backend_label()`、`ModelEntry.provider`、`ProviderSettings.name` 的签名不变，宿主无需改动。
-- 通用供应商的思考参数由协议层按声明的模式生成（`request.rs` 中 `is_custom()` 分支），自身 `GenerationParams` 只含模型 ID，避免把 toggle 档位误发为 `reasoning_effort`。它们不出现在 `BACKEND_PRESETS`（终端后端列表）与 `provider_settings()`（设置表单）中，但出现在 `session_models()` 与 `LLM_PROVIDER` 选择中。
+- 通用供应商的思考参数由协议层按声明的模式生成（`request.rs` 中 `is_custom()` 分支），自身 `GenerationParams` 只含模型 ID，避免把 toggle 档位误发为 `reasoning_effort`。`CoreEngine::provider_settings()` 以 `editable == false` 列出它们，终端的后端与模型选择器只经该接口和 `catalog()` 枚举，因此通用供应商可直接选中；Goldesk 设置页对不可编辑者只渲染只读卡片，`save_provider` 拒绝并指向 `models.toml`。`BACKEND_PRESETS` 常量只描述内置五家，宿主不再读取它。
 
 ### 4.8 结构化模型错误：`LlmError`（`agent/LLMProvider/error.rs`）
 

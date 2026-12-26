@@ -785,7 +785,56 @@ mod tests {
         submit_api_key_input,
     };
     use crate::App;
+    use crate::ENGINE_TEST_LOCK;
+    use crate::ModelPickerItem;
     use crate::ui::screen::Screen;
+
+    // 全程持锁：其他测试无法在此期间启动引擎并清空本测试声明的通用供应商。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_picker_lists_generic_providers_declared_in_models_toml() {
+        use super::enter_model_picker_backend_stage;
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("goldbot-ui-test-gateway-{}", uuid::Uuid::new_v4()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("models.toml"),
+            r#"
+[providers."my-gateway"]
+base_url = "https://gateway.invalid/v1"
+api_key_env = "MY_GATEWAY_KEY"
+models = ["model-a", "model-b"]
+context_window_tokens = 32000
+"#,
+        )
+        .unwrap();
+        let mut app = App::with_dir(dir).await;
+        let mut screen = Screen::new_headless().unwrap();
+        enter_model_picker_backend_stage(&mut app, &mut screen);
+        assert!(
+            app.model_picker
+                .labels
+                .iter()
+                .any(|l| l == "my-gateway  (2 个模型)"),
+            "{:?}",
+            app.model_picker.labels
+        );
+        assert!(
+            app.model_picker
+                .values
+                .contains(&ModelPickerItem::Choice("my-gateway".into()))
+        );
+        enter_model_picker_model_stage(&mut app, &mut screen, "my-gateway");
+        assert_eq!(screen.model_picker_labels, ["model-a", "model-b"]);
+        assert_eq!(screen.model_picker_sel, 0, "通用供应商没有刷新入口");
+        // 服务端思考模式下没有档位阶段，回车直接选中。
+        app.model_picker.sel = 1;
+        select_model_item(&mut app, &mut screen).await;
+        assert_eq!(app.snapshot.settings.model_id(), "my-gateway/model-b");
+        assert!(app.model_picker.values.is_empty(), "选中后关闭选择器");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn model_refresh_is_single_flight_and_does_not_reopen_a_closed_picker() {

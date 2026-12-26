@@ -73,32 +73,43 @@ impl Settings {
                     })),
             );
         }
-        let mut form = card(p)
+        let header = row()
+            .gap_2()
+            .child(provider.name)
+            .when(provider.is_default, |el| el.child(hint("默认", p)))
+            .child(div().flex_1())
+            .when(provider.can_refresh && provider.configured, |el| {
+                el.child(refresh_models_button(
+                    self.provider,
+                    provider.name,
+                    false,
+                    p,
+                    cx,
+                ))
+            })
             .child(
-                row()
-                    .gap_2()
-                    .child(provider.name)
-                    .when(provider.is_default, |el| el.child(hint("默认", p)))
-                    .child(div().flex_1())
-                    .when(provider.can_refresh && provider.configured, |el| {
-                        el.child(refresh_models_button(
-                            self.provider,
-                            provider.name,
-                            false,
-                            p,
-                            cx,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .text_color(if provider.configured { p.good } else { p.warn })
-                            .child(if provider.configured {
-                                "已配置"
-                            } else {
-                                "缺少密钥"
-                            }),
-                    ),
-            )
+                div()
+                    .text_color(if provider.configured { p.good } else { p.warn })
+                    .child(if provider.configured {
+                        "已配置"
+                    } else {
+                        "缺少密钥"
+                    }),
+            );
+        if !provider.editable {
+            // models.toml 声明的通用供应商没有环境变量表单，只展示声明内容。
+            let card = card(p)
+                .child(header)
+                .child("模型")
+                .child(models)
+                .child(hint(
+                    "此供应商由数据目录的 models.toml 声明，只读。修改该文件后重启生效；密钥仍从 .env 读取。",
+                    p,
+                ));
+            return col().gap_4().child(bar).child(card);
+        }
+        let mut form = card(p)
+            .child(header)
             .child("模型 ID")
             .child(
                 div()

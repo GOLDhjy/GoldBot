@@ -1,7 +1,7 @@
 //! 本地宿主使用的模型配置。只返回非敏感展示字段，密钥仅写入。
 use anyhow::{Context, Result, ensure};
 
-use super::{CoreEngine, events::NoticeKind};
+use super::{CoreEngine, ModelCatalog, events::NoticeKind};
 use crate::{
     agent::{
         credentials,
@@ -20,9 +20,11 @@ pub struct ProviderSettings {
     pub configured: bool,
     pub is_default: bool,
     pub environment_override: bool,
+    /// 内置供应商可在设置表单中修改；`models.toml` 声明的通用供应商只读，宿主据此跳过表单。
+    pub editable: bool,
 }
 
-/// 内置供应商的模型与地址环境变量名。通用供应商由 `models.toml` 声明，没有表单。
+/// 内置供应商的模型与地址环境变量名。通用供应商由 `models.toml` 声明，没有环境变量表单。
 fn variable_names(name: &str) -> Option<(&'static str, &'static str)> {
     let provider = Provider::from_label(name)?;
     let spec = provider.spec();
@@ -33,35 +35,40 @@ pub(crate) fn endpoint(value: &str) -> Result<String> {
     provider::validate_base_url(value)
 }
 
+/// 目录中出现的全部供应商，含 `models.toml` 声明的通用供应商；顺序与目录一致。
+fn provider_list(catalog: &ModelCatalog) -> Vec<ProviderSettings> {
+    let default = SessionSettings::defaults();
+    let mut list: Vec<ProviderSettings> = vec![];
+    for entry in &catalog.models {
+        if let Some(current) = list.iter_mut().find(|v| v.name == entry.provider) {
+            current.models.push(entry.model.clone());
+            continue;
+        }
+        let Some(backend) = LlmBackend::from_label(entry.provider, &entry.model) else {
+            continue;
+        };
+        let mut overrides = vec![entry.required_key_name, "LLM_PROVIDER"];
+        if let Some((model, url)) = variable_names(entry.provider) {
+            overrides.extend([model, url]);
+        }
+        list.push(ProviderSettings {
+            name: entry.provider,
+            model: entry.model.clone(),
+            models: vec![entry.model.clone()],
+            can_refresh: provider::can_refresh_models(entry.provider),
+            base_url: endpoint(&backend.display_info().1).unwrap_or_default(),
+            configured: entry.configured,
+            is_default: entry.provider == default.backend.backend_label(),
+            environment_override: overrides.iter().any(|key| std::env::var_os(key).is_some()),
+            editable: !backend.provider().is_custom(),
+        });
+    }
+    list
+}
+
 impl CoreEngine {
     pub fn provider_settings(&self) -> Vec<ProviderSettings> {
-        let default = SessionSettings::defaults();
-        let mut list: Vec<ProviderSettings> = vec![];
-        for entry in self.catalog().models {
-            if let Some(current) = list.iter_mut().find(|v| v.name == entry.provider) {
-                current.models.push(entry.model);
-                continue;
-            }
-            let Some((model, url)) = variable_names(entry.provider) else {
-                continue;
-            };
-            let Some(backend) = LlmBackend::from_label(entry.provider, &entry.model) else {
-                continue;
-            };
-            list.push(ProviderSettings {
-                name: entry.provider,
-                model: entry.model.clone(),
-                models: vec![entry.model],
-                can_refresh: provider::can_refresh_models(entry.provider),
-                base_url: endpoint(&backend.display_info().1).unwrap_or_default(),
-                configured: entry.configured,
-                is_default: entry.provider == default.backend.backend_label(),
-                environment_override: [model, url, entry.required_key_name, "LLM_PROVIDER"]
-                    .iter()
-                    .any(|key| std::env::var_os(key).is_some()),
-            });
-        }
-        list
+        provider_list(&self.catalog())
     }
 
     /// 非 Tokio 宿主也可等待刷新。宿主取消等待时随 JoinSet 一起取消网络请求。
@@ -90,12 +97,16 @@ impl CoreEngine {
         base_url: &str,
         key: Option<&str>,
     ) -> Result<String> {
-        let (model_var, url_var) = variable_names(name).context("未知模型供应商")?;
         let provider = self
             .provider_settings()
             .into_iter()
             .find(|v| v.name == name)
             .context("未知模型供应商")?;
+        ensure!(
+            provider.editable,
+            "此供应商由 models.toml 声明，请直接编辑该文件"
+        );
+        let (model_var, url_var) = variable_names(name).context("未知模型供应商")?;
         let model = model.trim();
         ensure!(valid_model_id(model), "请填写有效的模型 ID");
         let remote = endpoint(base_url)?;
@@ -160,6 +171,22 @@ mod tests {
             assert!(endpoint(bad).is_err());
         }
         assert!(variable_names("GOLDBOT_MEMORY_DIR").is_none());
+    }
+
+    #[test]
+    fn provider_list_marks_declared_providers_read_only() {
+        let _guard = crate::agent::provider::ENV_LOCK.lock().unwrap();
+        let list = provider_list(&ModelCatalog::current());
+        assert!(!list.is_empty());
+        for entry in &list {
+            let declared = Provider::from_label(entry.name).is_some_and(|p| p.is_custom());
+            assert_eq!(entry.editable, !declared, "{}", entry.name);
+            assert_eq!(entry.can_refresh, !declared, "通用供应商没有目录刷新来源");
+        }
+        let names: Vec<_> = list.iter().map(|p| p.name).collect();
+        for builtin in ["GLM", "Kimi", "Mimo", "DeepSeek", "MiniMax"] {
+            assert!(names.contains(&builtin), "{builtin}");
+        }
     }
 
     #[test]

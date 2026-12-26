@@ -320,9 +320,14 @@ mod tests {
     }
 
     impl Terminal {
+        // 锁在引擎构造期间跨越 await；测试运行在单线程运行时，等待期间不会死锁。
+        #[allow(clippy::await_holding_lock)]
         async fn new() -> Self {
             let base = std::env::temp_dir().join(format!("goldbot-terminal-{}", Uuid::new_v4()));
             fs::create_dir_all(&base).unwrap();
+            let _guard = crate::ENGINE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let cwd = workspace(&base).unwrap();
             let engine = CoreEngine::with_runtime(
                 CoreConfig::with_data_dir(base.clone()),

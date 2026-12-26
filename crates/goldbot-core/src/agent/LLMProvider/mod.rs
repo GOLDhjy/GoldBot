@@ -507,6 +507,10 @@ impl LlmBackend {
         self.provider.label()
     }
 
+    pub(crate) fn provider(&self) -> &Provider {
+        &self.provider
+    }
+
     pub fn model_name(&self) -> &str {
         &self.model
     }

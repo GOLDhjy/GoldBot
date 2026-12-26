@@ -158,11 +158,25 @@ fn terminal_workspace() -> anyhow::Result<PathBuf> {
     Ok(workspace(&root)?)
 }
 
+/// 模型目录（含 `models.toml` 声明的通用供应商）是进程级状态。测试在启动引擎时持锁，
+/// 需要跨 `await` 保留目录的测试则全程持锁，避免并行测试互相清空。
+#[cfg(test)]
+pub(crate) static ENGINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl App {
+    // 锁在引擎构造期间跨越 await；测试运行在单线程运行时，等待期间不会死锁。
     #[cfg(test)]
+    #[allow(clippy::await_holding_lock)]
     pub(crate) async fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("goldbot-ui-test-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Self::with_dir(dir).await
+    }
+
+    /// 调用方可预先在 `dir/data` 写入 `models.toml` 等本机配置；不持测试锁。
+    #[cfg(test)]
+    pub(crate) async fn with_dir(dir: std::path::PathBuf) -> Self {
         let cwd = workspace(&dir).unwrap();
         let engine = CoreEngine::with_runtime(
             CoreConfig::with_data_dir(dir.join("data")),
