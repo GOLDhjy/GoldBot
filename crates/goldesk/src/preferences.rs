@@ -84,6 +84,7 @@ pub struct Preferences {
     pub pinned: std::collections::HashSet<String>,
     pub dark: Option<bool>,
     pub hide_sidebar: bool,
+    pub disable_update_checks: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_width: Option<u32>,
     // 未设置时按仓库选择位置。自定义目录直接存放所有项目的新工作树。

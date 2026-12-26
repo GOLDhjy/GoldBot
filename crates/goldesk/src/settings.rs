@@ -97,6 +97,11 @@ fn entry(label: &'static str, description: impl Into<SharedString>, p: Palette) 
 }
 
 impl Settings {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn blocks_update(&self) -> bool {
+        self.busy || !matches!(self.page, Page::General | Page::Keys)
+    }
+
     pub fn busy(&self) -> bool {
         self.busy
     }
@@ -235,6 +240,10 @@ impl Goldesk {
         rail = rail
             .child(div().flex_1())
             .child(hint(concat!("Goldesk  ", env!("CARGO_PKG_VERSION")), p));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if s.page == Page::General {
+            rail = rail.children(self.update_button(p, cx));
+        }
         let mut area = self.preferences_content(s, heading, p, cx);
         if let Some(action) = &s.confirm {
             area = area.child(self.settings_confirmation(s, action, p, cx));
@@ -447,6 +456,47 @@ impl Goldesk {
                         .child("在同一个项目里继续上次的工作。"),
                 ),
         );
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let enabled = !self.prefs.disable_update_checks;
+            let mut check = control("check-update", p).bg(p.rail).child("检查更新");
+            if self.update.busy() {
+                check = check.opacity(0.5);
+            } else {
+                check = check.on_click(cx.listener(|this, _, _, cx| this.check_update(cx)));
+            }
+            panel = panel.child(
+                card(p)
+                    .child(
+                        entry("启动时自动检查更新", "从 GitHub 检查 Windows 正式版。", p).child(
+                            hit("auto-update")
+                                .role(Role::Switch)
+                                .aria_label("启动时自动检查更新")
+                                .aria_toggled(if enabled {
+                                    Toggled::True
+                                } else {
+                                    Toggled::False
+                                })
+                                .child(switch_track(enabled, p))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.prefs.disable_update_checks =
+                                        !this.prefs.disable_update_checks;
+                                    this.save_preferences();
+                                    cx.notify();
+                                }))
+                                .test_support(),
+                        ),
+                    )
+                    .child(
+                        entry(
+                            concat!("Goldesk ", env!("CARGO_PKG_VERSION")),
+                            self.update.description(),
+                            p,
+                        )
+                        .child(check.test_support()),
+                    ),
+            );
+        }
         panel = panel.child(self.worktree_location(p, cx));
         if let Some(chat) = self.chat() {
             use goldbot_core::types::AssistMode;

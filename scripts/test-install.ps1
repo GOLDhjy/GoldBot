@@ -1,18 +1,35 @@
-# Verify installation in a disposable directory with an isolated Start menu.
+﻿# 在临时目录隔离安装位置、开始菜单和桌面，兼容 Windows PowerShell 5.1。
 param([Parameter(Mandatory = $true)][string]$ArchivePath)
 $ErrorActionPreference = 'Stop'
+
+function Assert-GoldeskShortcut {
+    param([string]$Directory, [string]$Target)
+    $links = @(Get-ChildItem -LiteralPath $Directory -Filter '*.lnk' -File)
+    if ($links.Count -ne 1 -or $links[0].Name -cne 'Goldesk.lnk') {
+        throw "Expected exactly one Goldesk.lnk in $Directory."
+    }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($links[0].FullName)
+    if ($link.TargetPath -ine $Target) { throw "Shortcut target mismatch in $Directory." }
+}
+
 $zip = (Resolve-Path -LiteralPath $ArchivePath).ProviderPath
 $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $work = Join-Path $parent ("goldbot-test-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
-    $bin = Join-Path $work 'Example User\bin'
-    $menu = Join-Path $work 'Menu'
+    $bin = Join-Path $work 'Example 用户\bin'
+    $custom = Join-Path $work '自定义目录'
     $extract = Join-Path $work 'bundle'
     $installer = Join-Path $PSScriptRoot 'install.ps1'
-    $options = @{ InstallDir = $bin; NoPath = $true; ShortcutDir = $menu }
+    $options = @{ InstallDir = $bin; NoPath = $true; ShortcutDir = $custom }
     $originalPath = $env:PATH
     $digest = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    Expand-Archive -LiteralPath $zip -DestinationPath $extract
+    if (!(Test-Path -LiteralPath (Join-Path $extract 'docs\goldesk.md'))) { throw 'Missing offline guide.' }
+    $offline = Join-Path $extract 'install.ps1'
+    if ((Get-FileHash -LiteralPath $offline).Hash -ne (Get-FileHash -LiteralPath $installer).Hash) {
+        throw 'The ZIP does not contain the current install.ps1.'
+    }
     & $installer @options -ArchivePath $zip -Sha256 $digest
     $cli = Join-Path $bin 'goldbot.exe'
     $desk = Join-Path $bin 'goldesk.exe'
@@ -22,12 +39,51 @@ try {
     if ((& $desk --version | Out-String).Trim() -cne $expected) { throw 'Desktop version mismatch.' }
     if ((& $cli gui --version | Out-String).Trim() -cne $expected) { throw 'CLI did not launch the matching desktop.' }
     if ($env:PATH -cne $originalPath) { throw 'Unexpected PATH update.' }
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $menu 'Goldesk.lnk'))
-    if ($link.TargetPath -ine $desk) { throw 'Shortcut target mismatch.' }
+    Assert-GoldeskShortcut $custom $desk
 
-    Expand-Archive -LiteralPath $zip -DestinationPath $extract
-    if (!(Test-Path -LiteralPath (Join-Path $extract 'docs\goldesk.md'))) { throw 'Missing offline guide.' }
-    $offline = Join-Path $extract 'install.ps1'
+    & {
+        # 只替换系统目录查询。改 USERPROFILE 无法隔离 Windows 已知文件夹。
+        $menu = Join-Path $work '开始菜单\程序'
+        $desktop = Join-Path $work 'Redirected Folder\桌面'
+        $folders = @{ Programs = $menu; DesktopDirectory = $desktop }
+        $isolated = @{ InstallDir = $bin; NoPath = $true; SourceDir = $extract }
+        $skipped = Join-Path $work 'Skipped'
+        . $offline -InstallDir $bin -NoPath -NoShortcut -ShortcutDir $skipped
+        if (Test-Path -LiteralPath $skipped) { throw 'NoShortcut created a custom directory.' }
+        foreach ($name in 'Programs', 'DesktopDirectory') {
+            if ((Get-GoldBotKnownFolder $name) -ine [Environment]::GetFolderPath($name, 'DoNotVerify')) {
+                throw "Unexpected known folder mapping for $name."
+            }
+        }
+        function Get-GoldBotKnownFolder {
+            param([Environment+SpecialFolder]$Folder)
+            if (!$folders.ContainsKey("$Folder")) { throw "Unexpected known folder: $Folder" }
+            $folders["$Folder"]
+        }
+        Install-GoldBot @isolated -NoShortcut
+        Install-GoldBot @isolated -ShortcutDir $custom
+        Assert-GoldeskShortcut $custom $desk
+        if ((Test-Path -LiteralPath $menu) -or (Test-Path -LiteralPath $desktop)) {
+            throw 'NoShortcut or ShortcutDir wrote to a default directory.'
+        }
+
+        $isolated.InstallDir = Join-Path $work '全新安装\bin'
+        $freshDesk = Join-Path $isolated.InstallDir 'goldesk.exe'
+        Install-GoldBot @isolated
+        Assert-GoldeskShortcut $menu $freshDesk
+        Assert-GoldeskShortcut $desktop $freshDesk
+        Remove-Item -LiteralPath (Join-Path $desktop 'Goldesk.lnk')
+        Install-GoldBot @isolated
+        Assert-GoldeskShortcut $menu $freshDesk
+        Assert-GoldeskShortcut $desktop $freshDesk
+
+        $folders.DesktopDirectory = "$menu\"
+        Install-GoldeskShortcuts -InstallDir $isolated.InstallDir
+        Assert-GoldeskShortcut $menu $freshDesk
+        Install-GoldeskShortcuts -InstallDir $bin -ShortcutDir $menu
+        Assert-GoldeskShortcut $menu $freshDesk
+    }
+
     Set-Content -LiteralPath $cli -Value 'old CLI'
     Set-Content -LiteralPath $desk -Value 'old desktop'
     $original = (Get-FileHash -LiteralPath $cli).Hash
@@ -103,7 +159,8 @@ try {
             $env:GOLDBOT_INSTALL_DIR = $oldDir
         }
     }
-    Write-Host 'OK: pair, shortcut, rollback, concurrent installer, local and remote upgrade, incomplete package and checksums.'
+    if ($env:PATH -cne $originalPath) { throw 'Unexpected PATH update.' }
+    Write-Host 'OK: bundled script, pair, desktop and Start menu links, custom/skip/reinstall, rollback, concurrent installer, local and remote upgrade, incomplete package and checksums.'
 } finally {
     $full = [IO.Path]::GetFullPath($work)
     if (([IO.Path]::GetDirectoryName($full) -eq $parent.TrimEnd('\')) -and ([IO.Path]::GetFileName($full) -match '^goldbot-test-[0-9a-f]{32}$')) {

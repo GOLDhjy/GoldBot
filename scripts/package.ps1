@@ -2,7 +2,9 @@
 param(
     [string]$BinaryDir = (Join-Path $PSScriptRoot '..\target\release'),
     [string]$OutputDir = (Join-Path $PSScriptRoot '..\target\dist'),
-    [string]$Tag
+    [string]$Tag,
+    [string]$MakeNSIS,
+    [switch]$ZipOnly
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
@@ -30,8 +32,17 @@ try {
         Copy-Item -LiteralPath (Join-Path $root "docs\$file") -Destination $docs.FullName
     }
     $out = Join-Path $parent "$name.zip"
+    $artifacts = @($out)
+    if (!$ZipOnly) {
+        $setup = Join-Path $parent "$name-Setup.exe"
+        & (Join-Path $PSScriptRoot 'windows\build-setup.ps1') -Payload $stage -Output $setup -Version $version -MakeNSIS $MakeNSIS
+        $artifacts += $setup
+    }
     Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage).FullName -DestinationPath $out -Force
-    Get-FileHash -LiteralPath $out -Algorithm SHA256
+    $hashes = Get-FileHash -LiteralPath $artifacts -Algorithm SHA256
+    $hashes | ForEach-Object { '{0}  {1}' -f $_.Hash.ToLowerInvariant(), [IO.Path]::GetFileName($_.Path) } |
+        Set-Content -LiteralPath (Join-Path $parent 'SHA256SUMS.txt') -Encoding Ascii
+    $hashes
 } finally {
     $full = [IO.Path]::GetFullPath($stage)
     if (([IO.Path]::GetDirectoryName($full) -eq $parent) -and ([IO.Path]::GetFileName($full) -match '^\.package-[0-9a-f]{32}$')) {

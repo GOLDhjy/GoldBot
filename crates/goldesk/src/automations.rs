@@ -36,6 +36,11 @@ pub struct Automations {
 }
 
 impl Automations {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn has_draft(&self, cx: &App) -> bool {
+        !self.name.read(cx).value().is_empty() || !self.prompt.read(cx).value().is_empty()
+    }
+
     pub fn new(w: &mut Window, cx: &mut Context<Goldesk>) -> Self {
         Self {
             visible: false,
@@ -134,7 +139,8 @@ impl Goldesk {
                 if this
                     .update(cx, |desk, cx| {
                         let a = &desk.automations;
-                        if a.store.is_some()
+                        if !desk.restarting()
+                            && a.store.is_some()
                             && !a.busy
                             && a.running.is_none()
                             && !desk.settings.as_ref().is_some_and(|s| s.saving_provider())

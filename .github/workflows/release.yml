@@ -84,18 +84,32 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
+          Invoke-WebRequest 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip' -OutFile $nsis
+          if ((Get-FileHash -LiteralPath $nsis -Algorithm SHA1).Hash -ne 'EF7FF767E5CBD9EDD22ADD3A32C9B8F4500BB10D') {
+            throw 'NSIS archive does not match the pinned Tauri distribution.'
+          }
+          Expand-Archive -LiteralPath $nsis -DestinationPath $env:RUNNER_TEMP
+          $compiler = Join-Path $env:RUNNER_TEMP 'nsis-3.11/makensis.exe'
+          if ((Get-FileHash -LiteralPath $compiler).Hash -ne 'F497E92DEB9F179F7B8F7553FCB3BD04F511BB2949E5E4A2AEE80A10F7B20431') {
+            throw 'Unexpected NSIS compiler.'
+          }
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
-          ./scripts/package.ps1 -BinaryDir "target/${{ matrix.target }}/release" -OutputDir dist -Tag $tag
+          ./scripts/package.ps1 -BinaryDir "target/${{ matrix.target }}/release" -OutputDir dist -Tag $tag -MakeNSIS $compiler
           $archive = (Get-ChildItem -Path dist/*.zip -File).FullName
           ./scripts/test-install.ps1 -ArchivePath $archive
           powershell.exe -NoProfile -File ./scripts/test-install.ps1 -ArchivePath $archive
           if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell install verification failed" }
+          ./scripts/test-setup.ps1 -ArchivePath $archive -MakeNSIS $compiler
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: goldbot-${{ matrix.suffix }}
-          path: dist/*.${{ matrix.archive }}
+          path: |
+            dist/*.${{ matrix.archive }}
+            dist/*-Setup.exe
+          if-no-files-found: error
 
   release:
     name: publish-release
@@ -114,7 +128,10 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh dist
+          test -s "dist/goldbot-${GITHUB_REF_NAME}-windows-x86_64.zip"
+          test -s "dist/goldbot-${GITHUB_REF_NAME}-windows-x86_64-Setup.exe"
           sha256sum dist/* > dist/SHA256SUMS.txt
+          sha256sum --check dist/SHA256SUMS.txt
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2

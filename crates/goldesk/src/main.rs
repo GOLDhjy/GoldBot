@@ -25,6 +25,8 @@ mod thread;
 mod timeline;
 #[cfg(test)]
 mod ui_tests;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod update;
 mod workers;
 mod worktree;
 
@@ -120,6 +122,8 @@ struct Goldesk {
     suggestions: suggestions::Suggestions,
     settings: Option<settings::Settings>,
     automations: automations::Automations,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    update: update::Status,
 }
 
 impl Goldesk {
@@ -185,6 +189,8 @@ impl Goldesk {
             suggestions: Default::default(),
             settings: None,
             automations: automations::Automations::new(window, cx),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            update: update::Status::Idle,
         };
         desk.start_scheduler(cx);
         desk.refresh(cx);
@@ -195,6 +201,13 @@ impl Goldesk {
             desk.open(path, launch.session, window, cx);
         }
         desk
+    }
+
+    fn restarting(&self) -> bool {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        return matches!(self.update, update::Status::Restarting);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        false
     }
 
     fn chat(&self) -> Option<&Chat> {
@@ -227,6 +240,15 @@ impl Goldesk {
 impl Render for Goldesk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
+        if self.restarting() {
+            return col()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(p.bg)
+                .text_color(p.text)
+                .child("正在重启 Goldesk…");
+        }
         let show_rail = !self.prefs.hide_sidebar;
         let mut root = col()
             .track_focus(&self.focus)
@@ -269,7 +291,15 @@ impl Render for Goldesk {
             .bg(p.bg)
             .when(show_rail, |el| el.rounded_tl(px(11.)))
             .overflow_hidden();
-        if let Some(msg) = &self.notice {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let update_notice = matches!(
+            self.update,
+            update::Status::RolledBack | update::Status::Available(_, Some(_))
+        )
+        .then(|| self.update.description());
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let update_notice = None::<String>;
+        if let Some(msg) = update_notice.as_ref().or(self.notice.as_ref()) {
             main = main.child(
                 row()
                     .p_2()
@@ -280,7 +310,16 @@ impl Render for Goldesk {
                     .child(div().min_w_0().flex_1().child(msg.clone()))
                     .child(button("dismiss", "x", "关闭", p).on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.notice = None;
+                            #[cfg(all(windows, target_arch = "x86_64"))]
+                            match &mut this.update {
+                                update::Status::RolledBack => this.update = update::Status::Idle,
+                                update::Status::Available(_, err) if err.is_some() => *err = None,
+                                _ => this.notice = None,
+                            }
+                            #[cfg(not(all(windows, target_arch = "x86_64")))]
+                            {
+                                this.notice = None;
+                            }
                             cx.notify();
                         },
                     ))),
@@ -294,6 +333,10 @@ impl Render for Goldesk {
             main.child(self.work_area(window, p, cx))
                 .children(self.terminal_area(window, p, cx))
         };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if !show_rail && let Some(update) = self.update_button(p, cx) {
+            main = main.child(row().flex_shrink_0().pl_2().pb_1().child(update));
+        }
         root = root
             .relative()
             .child(content.child(main))
@@ -309,6 +352,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Goldesk {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let Some((args, restarted)) = update::startup(args)? else {
+        return Ok(());
+    };
     let launch = Launch::parse(args)?;
     let engine = CoreEngine::start(CoreConfig::default())?;
     application().with_assets(assets::AllAssets).run(move |cx| {
@@ -348,7 +395,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 false
             });
-            cx.new(|cx| Goldesk::new(engine, launch, McpPolicy::Local, window, cx))
+            cx.new(|cx| {
+                let desk = Goldesk::new(engine, launch, McpPolicy::Local, window, cx);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let desk = desk.start_updates(restarted, cx);
+                desk
+            })
         })
         .detach_and_log_err(cx);
         cx.activate(true);

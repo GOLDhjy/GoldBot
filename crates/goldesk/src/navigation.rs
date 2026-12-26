@@ -1063,6 +1063,11 @@ impl Goldesk {
                     .border_t_1()
                     .border_color(p.line)
                     .gap_1()
+                    .map(|row| {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        let row = row.children(self.update_button(p, cx));
+                        row
+                    })
                     .child(
                         control("settings", p)
                             .flex_1()

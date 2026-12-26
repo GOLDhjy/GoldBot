@@ -4,6 +4,8 @@ mod composer;
 mod project_editor;
 mod servers;
 mod splitter;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod update;
 mod workers;
 mod worktree;
 

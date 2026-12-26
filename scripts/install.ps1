@@ -5,7 +5,7 @@ param(
     [string]$Version = "latest",
     [string]$ArchivePath,
     [string]$Sha256,
-    [string]$ShortcutDir,
+    [ValidateNotNullOrEmpty()][string]$ShortcutDir,
     [switch]$NoPath,
     [switch]$NoShortcut,
     [switch]$MachinePath
@@ -257,6 +257,43 @@ function Install-GoldBotPair {
     }
 }
 
+function Get-GoldBotKnownFolder {
+    param([Environment+SpecialFolder]$Folder)
+    [Environment]::GetFolderPath($Folder, 'DoNotVerify')
+}
+
+function Install-GoldeskShortcuts {
+    param([string]$InstallDir, [string]$ShortcutDir)
+    $directories = if ($ShortcutDir) {
+        $ShortcutDir
+    } else {
+        $setup = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GoldBot' -ErrorAction SilentlyContinue
+        $mask = if ($setup.InstallLocation -ieq $InstallDir -and $null -ne $setup.ShortcutMask) { $setup.ShortcutMask } else { 3 }
+        if ($mask -band 1) { Get-GoldBotKnownFolder Programs }
+        if ($mask -band 2) { Get-GoldBotKnownFolder DesktopDirectory }
+    }
+    $paths = foreach ($dir in $directories) {
+        if (!$dir) { continue }
+        $folder = New-Item -ItemType Directory -Force -Path $dir
+        Join-Path $folder.FullName 'Goldesk.lnk'
+    }
+    if (!$paths) { return }
+    $target = Join-Path $InstallDir 'goldesk.exe'
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($path in ($paths | Sort-Object -Unique)) {
+        if (Test-Path -LiteralPath $path -PathType Container) { throw "A directory blocks the shortcut: $path" }
+        $link = $shell.CreateShortcut($path)
+        if ((Test-Path -LiteralPath $path) -and $link.TargetPath -ine $target) {
+            Write-Warning "Preserving an existing shortcut to another program: $path"
+            continue
+        }
+        $link.TargetPath = $target
+        $link.WorkingDirectory = $env:USERPROFILE
+        $link.Description = 'GoldBot Desktop'
+        $link.Save()
+    }
+}
+
 function Install-GoldBot {
     param(
         [string]$Version = "latest",
@@ -308,16 +345,7 @@ function Install-GoldBot {
             if ($MachinePath) { Ensure-SystemPathContains -InstallDir $InstallDir }
         }
         if (!$NoShortcut) {
-            if (!$ShortcutDir) { $ShortcutDir = [Environment]::GetFolderPath('Programs') }
-            if ($ShortcutDir) {
-                New-Item -ItemType Directory -Force -Path $ShortcutDir | Out-Null
-                $shell = New-Object -ComObject WScript.Shell
-                $link = $shell.CreateShortcut((Join-Path $ShortcutDir 'Goldesk.lnk'))
-                $link.TargetPath = Join-Path $InstallDir 'goldesk.exe'
-                $link.WorkingDirectory = $env:USERPROFILE
-                $link.Description = 'GoldBot Desktop'
-                $link.Save()
-            }
+            Install-GoldeskShortcuts -InstallDir $InstallDir -ShortcutDir $ShortcutDir
         }
         Write-Host "Installed goldbot.exe and goldesk.exe in $InstallDir" -ForegroundColor Green
         Write-Host "Run 'goldbot' in a terminal or 'goldbot gui' to open this directory in Goldesk."

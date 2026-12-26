@@ -34,7 +34,14 @@ Solid lines show existing integrations. [Goldesk](crates/goldesk/) links to [gol
 
 ## Quick start
 
-This source tree packages `goldbot` and `goldesk` together. To install offline, extract the bundle and run `./install.ps1` on Windows or `bash ./install.sh` on macOS and Linux from its directory. The online commands below target the latest public release. Older releases contain only the terminal client.
+The terminal app `goldbot` and desktop app `goldesk` install and update together. The online commands below target the latest public release. Older releases contain only the terminal client.
+
+**Windows x64 offline installation**  Choose one download.
+
+- **Setup wizard**  Double-click the file ending in `-Setup.exe`. Choose the installation folder and desktop and Start menu shortcuts. You can launch Goldesk on the last page. Setup installs for the current user. Uninstalling from Windows Settings keeps your configuration and sessions.
+- **ZIP**  Extract the archive and double-click `goldesk.exe` to run it directly. To install, open PowerShell in the extracted folder and run `.\install.ps1`. Add `-NoShortcut` to skip both desktop and Start menu shortcuts.
+
+Both installers default to `%USERPROFILE%\.goldbot\bin` and update your user PATH. Older releases may only offer a ZIP. For an offline installation on macOS or Linux, run `bash ./install.sh` in the extracted folder.
 
 **macOS / Linux**
 

@@ -12,13 +12,25 @@ GoldBot 是一个产品。每个平台的同一个发行包包含 `goldbot`（�
 
 ## 安装和启动
 
-Windows x64 压缩包包含终端、桌面端、安装脚本、许可及离线文档。解压到临时目录，在该目录打开 PowerShell 并执行 `.\install.ps1`。它默认安装到 `%USERPROFILE%\.goldbot\bin`，更新当前用户的 PATH，创建开始菜单里的 Goldesk 快捷方式。新开一个终端以使用新的 PATH。已有压缩包时也可以直接从仓库安装。
+Windows x64 提供两种下载，选一种即可。已有的旧版本可能只提供 ZIP。可用 `Get-FileHash -Algorithm SHA256 <文件路径>` 与同一发布页的 `SHA256SUMS.txt` 核对完整性。
+
+**安装向导**　双击 `goldbot-v<版本>-windows-x86_64-Setup.exe`，按向导选择安装目录、开始菜单和桌面快捷方式。确认安装后可查看进度，完成页可启动 Goldesk。向导内含两个程序，使用系统自带的 Windows PowerShell 离线安装，默认目录无需管理员权限。升级前退出运行中的程序。用向导升级脚本安装时，请选择原安装目录，未安装的便携副本请另存。向导会记住勾选项，重新运行可更改。卸载时在 Windows「设置 → 应用 → 已安装的应用」找到 GoldBot (Goldesk)，会话、配置和其他用户文件会保留。
+
+**ZIP**　`goldbot-v<版本>-windows-x86_64.zip` 包含终端、桌面端、安装脚本、许可及离线文档。解压后可直接双击 `goldesk.exe` 试用，不会改动 PATH 或创建快捷方式。要离线安装，在解压目录打开 PowerShell 并执行 `.\install.ps1`。仅使用脚本安装不会登记系统卸载入口。
+
+两种安装方式默认把程序放在 `%USERPROFILE%\.goldbot\bin`，更新当前用户 PATH，并在 Windows 指定的当前用户桌面和开始菜单各创建一个指向 `goldesk.exe` 的 `Goldesk.lnk`。新开一个终端以使用新的 PATH。脚本支持以下参数。
+
+- `-InstallDir` 指定安装目录，`-NoPath` 跳过 PATH 更新。
+- `-NoShortcut` 跳过两处快捷方式，不删除已有快捷方式。`-ShortcutDir <目录>` 将快捷方式仅写入指定目录。两者同时使用时以 `-NoShortcut` 为准。
+- 脚本参数只对本次安装生效。再次默认安装或通过 `goldbot update` 实际升级时，脚本会更新同名快捷方式并补建缺失项。对于向导登记的同一安装目录，脚本遵循向导中保存的勾选项。若已是最新版，`goldbot update` 会直接退出。
+
+已有压缩包时也可以在仓库根目录运行以下命令。
 
 ```powershell
 .\scripts\install.ps1 -ArchivePath .\target\dist\goldbot-v1.2.0-windows-x86_64.zip
 ```
 
-需要指定目录时用 `-InstallDir`。临时体验可以直接运行解压目录下的两个程序，或者给安装脚本加上 `-NoPath -NoShortcut`。Windows 安装器校验线上压缩包的 SHA-256，升级失败时尝试一起恢复两个旧文件。macOS 和 Linux 在解压后的顶层目录运行 `bash ./install.sh`，默认安装到 `~/.local/bin`，可用 `INSTALL_BIN_DIR` 指定目录。在线安装命令依赖已发布的对应平台双入口包。
+Windows 安装脚本校验线上压缩包的 SHA-256，替换程序失败时尝试一起恢复两个旧文件。macOS 和 Linux 在解压后的顶层目录运行 `bash ./install.sh`，默认安装到 `~/.local/bin`，可用 `INSTALL_BIN_DIR` 指定目录。在线安装命令依赖已发布的对应平台双入口包。
 
 | 目的 | 在项目目录运行 |
 | --- | --- |
@@ -193,12 +205,15 @@ cargo +1.100.0 clippy --locked --workspace --all-targets --all-features
 cargo +1.100.0 build --release --locked -p GoldBot -p goldesk
 ```
 
-Windows 在仓库根目录执行下列命令生成压缩包。自定义了 `CARGO_TARGET_DIR` 时，将 `-BinaryDir` 指向对应的 `release` 目录。
+Windows 在仓库根目录执行下列命令，生成 ZIP、离线 Setup 和 `SHA256SUMS.txt`。向导使用 NSIS 3.11，可通过 `-MakeNSIS` 给打包和向导测试脚本指定 `makensis.exe`，也会查找 PATH、Tauri 已有缓存和标准安装目录。只打 ZIP 时可加 `-ZipOnly`，无需 NSIS。自定义了 `CARGO_TARGET_DIR` 时，将 `-BinaryDir` 指向对应的 `release` 目录。下例使用当前工作区版本号。
 
 ```powershell
 .\scripts\package.ps1
 .\scripts\test-install.ps1 -ArchivePath .\target\dist\goldbot-v1.2.0-windows-x86_64.zip
+.\scripts\test-setup.ps1 -ArchivePath .\target\dist\goldbot-v1.2.0-windows-x86_64.zip
 ```
+
+向导测试校验两个发行文件，用相同的 NSIS 源文件和 ZIP 内容构建隔离版，临时替换桌面、菜单、PATH 和卸载登记位置，覆盖便携副本保护、安装、勾选、升级、卸载和数据保留。发布作业将两个 Windows 包与其他平台的包一起生成最终校验清单。
 
 Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/install.sh --source`。运行 `bash scripts/test-install.sh` 测试安装和回滚，也可以传入发布构建的 tar.gz 路径。发布工作流面向 Windows x64、Linux x64、macOS Intel 与 Apple Silicon，在对应系统构建并校验双入口。只有发布标签与工作区版本一致才可发布。
 
@@ -207,7 +222,7 @@ Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/insta
 - `crates/goldesk/src/ui_tests.rs` 使用 GPUI 测试窗口覆盖窄窗口、深色主题、中文输入、发送与审批、提问、撤销、重载和一万条消息的滚动。独立 PTY 测试检查真实 Shell 的输入输出、尺寸变化和结束回收。
 - `crates/goldesk/src/ui_tests/project_editor.rs` 检查多选与分批添加、主目录切换、附加目录读取与补全、重开和移除授权。`project_and_tools.rs` 检查项目移除与恢复、草稿保护、工具分组、逆序回执、长列表展开定位和计时结束。核心测试将工作区和会话存储放在独立临时目录中。
 - `tests/acp/parity.rs` 用本地模拟模型和临时数据目录检查不同入口的续聊、审批、取消、回放、并行路由与写入冲突。模型调用不依赖真实用户密钥。需要测试项目 MCP 时，用 `CoreEngine::without_user_mcp()` 排除主目录和环境变量中的服务配置。其他界面测试使用 `McpPolicy::Disabled`。
-- `crates/goldbot-core/src/tools/git.rs` 在临时仓库验证暂存区、分支变动、路径范围、撤销和独立工作树。安装脚本测试可在隔离目录检查缺少文件、校验错误、并发安装和升级回滚。
+- `crates/goldbot-core/src/tools/git.rs` 在临时仓库验证暂存区、分支变动、路径范围、撤销和独立工作树。Windows 安装测试核对 ZIP 中的安装脚本，并在临时目录验证桌面和开始菜单快捷方式、跳过和自定义目录、重复安装、缺少文件、校验错误、并发安装和升级回滚。
 - 发版前应在各原生系统分别检查启动、中文输入法、系统对话框、窗口缩放、真实模型接入和跨端续聊。示例、截图与测试不得包含真实用户数据。
 
 参见 [核心库](core-architecture.md)、[会话](session.md)、[GPUI Kit](https://gpui-kit.com/zh-CN/docs/)、[Codex 代码审查](https://developers.openai.com/codex/app/review/)。

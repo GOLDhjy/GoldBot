@@ -53,6 +53,16 @@ struct Repository {
     remote: Result<PushTarget, String>,
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+impl Summary {
+    pub fn has_draft(&self) -> bool {
+        matches!(
+            self.menu,
+            Some(Panel::Create(_) | Panel::Confirm(Write::Create(..)))
+        )
+    }
+}
+
 #[cfg(test)]
 impl Summary {
     pub(crate) fn ready(&self) -> bool {

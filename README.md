@@ -34,7 +34,14 @@ flowchart TD
 
 ## 快速开始
 
-当前源码把终端 `goldbot` 和桌面端 `goldesk` 打进一个发行包，同版本安装和更新。已下载发行包时，解压后在该目录运行 Windows 的 `./install.ps1` 或 macOS / Linux 的 `bash ./install.sh` 即可离线安装。下面的在线命令指向最新公开版，旧版仅含终端。
+终端 `goldbot` 和桌面端 `goldesk` 随同一个发行包安装和更新。下面的在线命令指向最新公开版，旧版仅含终端。
+
+**Windows x64 离线安装**　选择一种即可。
+
+- **安装向导**　双击文件名以 `-Setup.exe` 结尾的安装包，选择目录、桌面和开始菜单快捷方式，安装完成后即可启动 Goldesk。仅为当前用户安装，之后可从 Windows「已安装的应用」卸载，保留配置和会话。
+- **ZIP**　解压后直接双击 `goldesk.exe` 可便携运行。需要安装时，在解压目录打开 PowerShell，运行 `.\install.ps1`。默认创建桌面和开始菜单快捷方式，`-NoShortcut` 可跳过两处。
+
+这两种安装方式默认将程序放入 `%USERPROFILE%\.goldbot\bin` 并更新用户 PATH。旧版发布页可能只有 ZIP。macOS / Linux 在解压目录运行 `bash ./install.sh` 即可离线安装。
 
 **macOS / Linux**
 
