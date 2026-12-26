@@ -1,0 +1,225 @@
+use super::*;
+use crate::composer::Menu;
+
+impl Fixture {
+    // 输入更新回到事件循环后，下一次按键才会经过新菜单的捕获处理器。
+    pub(super) fn type_suggestion(&self, text: &str, cx: &mut TestAppContext) {
+        self.window(cx, |w, cx| w.input(text, cx));
+        self.until(cx, |desk| desk.suggestions.has_choices());
+    }
+}
+
+#[gpui_kit::test]
+fn slash_keyboard_click_and_submit_dispatch_locally(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.type_suggestion("/模型", cx);
+    host.window(cx, |w, cx| {
+        w.press("enter", cx);
+        let desk = host.view.read(cx);
+        assert_eq!(desk.menu, Some(Menu::Model));
+        assert!(desk.chat().unwrap().input.read(cx).value().is_empty());
+        assert!(w.find("popup").visible());
+        w.press("escape", cx);
+    });
+    host.type_suggestion("/cl", cx);
+    host.window(cx, |w, cx| {
+        w.press("tab", cx);
+        let desk = host.view.read(cx);
+        assert!(desk.menu.is_none());
+        assert_eq!(
+            desk.chat().unwrap().input.read(cx).value().as_str(),
+            "/clear "
+        );
+        w.click("send", cx);
+        assert_eq!(host.view.read(cx).menu, Some(Menu::Clear));
+        assert!(w.find("confirm-operation").visible());
+        w.press("escape", cx);
+    });
+    host.type_suggestion("/status", cx);
+    host.window(cx, |w, cx| {
+        w.click(("suggestion", 0usize), cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.history.notice.as_ref().unwrap().contains("测试工作区"));
+        assert!(chat.history.lines.is_empty() && !chat.busy());
+    });
+    host.type_suggestion("/new", cx);
+    host.window(cx, |w, cx| {
+        w.press("escape", cx);
+        w.press("enter", cx);
+    });
+    host.ready(cx);
+    cx.read(|cx| {
+        let desk = host.view.read(cx);
+        // 和侧栏「新建对话」一样，当前项目已有空白会话时直接复用。
+        assert_eq!(desk.chats.len(), 1);
+        for chat in desk.chats.values() {
+            assert!(chat.history.lines.is_empty() && chat.input.read(cx).value().is_empty());
+        }
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn new_command_keeps_the_committed_chat_and_starts_a_blank_one(cx: &mut TestAppContext) {
+    let model = TestModel::new(vec![json!({"role":"assistant","content":"已完成"})]);
+    let host = Fixture::open(cx, Some(&model));
+    let id = host.window(cx, |w, cx| {
+        w.input("保存历史", cx);
+        w.click("send", cx);
+        host.view.read(cx).active.clone().unwrap()
+    });
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == id)
+    });
+    host.type_suggestion("/new", cx);
+    host.window(cx, |w, cx| w.press("enter", cx));
+    host.ready(cx);
+    cx.read(|cx| {
+        let desk = host.view.read(cx);
+        assert_ne!(desk.active.as_ref(), Some(&id));
+        assert_eq!(desk.chats.len(), 2);
+        assert_eq!(
+            desk.chats[&id].handle.cwd(),
+            desk.chat().unwrap().handle.cwd()
+        );
+        assert!(!desk.chats[&id].history.lines.is_empty());
+        assert!(desk.chat().unwrap().history.lines.is_empty());
+    });
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn slash_and_dollar_have_separate_suggestions(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let project = host.root.join("单独技能");
+    let dir = project.join(".agents/skills/isolated-sample");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: isolated-sample\ndescription: 测试技能\n---\n技能正文",
+    )
+    .unwrap();
+    host.window(cx, |w, cx| {
+        host.view
+            .update(cx, |desk, cx| desk.open(project, None, w, cx))
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| w.input("/isolated-sample", cx));
+    cx.run_until_parked();
+    host.window(cx, |w, cx| {
+        assert!(host.view.read(cx).menu.is_none());
+        w.press("ctrl-a", cx);
+    });
+    host.type_suggestion("$isolated", cx);
+    host.window(cx, |w, cx| {
+        assert!(host.view.read(cx).suggestions.skills());
+        w.press("enter", cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "$isolated-sample ");
+        assert!(chat.history.lines.is_empty() && !chat.busy());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn at_menu_searches_paths_and_keeps_text_after_the_cursor(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let project = host.root.join("测试工作区");
+    fs::create_dir(project.join("文 档")).unwrap();
+    fs::write(project.join("文 档/CoreMinimal.h"), "本地正文").unwrap();
+    host.window(cx, |w, cx| {
+        w.input("查看 末尾", cx);
+        for _ in 0..3 {
+            w.press("left", cx);
+        }
+    });
+    host.type_suggestion("＠", cx);
+    host.window(cx, |w, cx| {
+        assert!(host.view.read(cx).suggestions.adding());
+        assert!(w.find(("suggestion", 3usize)).visible());
+        w.click(("suggestion", 0usize), cx);
+        assert!(!host.view.read(cx).suggestions.adding());
+        w.input("CrMnml.h", cx);
+    });
+    host.until(cx, |d| {
+        d.menu == Some(Menu::Files) && d.suggestions.has_choices()
+    });
+    host.window(cx, |w, cx| {
+        w.press("enter", cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(
+            chat.input.read(cx).value().as_str(),
+            "查看@\"文 档/CoreMinimal.h\" 末尾"
+        );
+        assert!(chat.files.is_empty() && chat.history.lines.is_empty());
+        w.press("ctrl-end", cx);
+        w.press("ctrl-u", cx);
+        assert_eq!(host.view.read(cx).menu, Some(Menu::Files));
+        assert!(!host.view.read(cx).suggestions.adding());
+        w.input("文档", cx);
+    });
+    host.until(cx, |d| d.suggestions.has_choices());
+    host.window(cx, |w, cx| {
+        w.press("tab", cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.input.read(cx).value().ends_with("末尾 @\"文 档/\" "));
+        assert!(chat.files.is_empty() && chat.history.lines.is_empty());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn at_attachment_and_plugin_actions_preserve_the_draft(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.type_suggestion("保留这段@", cx);
+    host.window(cx, |w, cx| {
+        w.press("down", cx);
+        w.press("enter", cx);
+    });
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && options.multiple);
+        None
+    });
+    for (index, search) in [(2usize, "mcp-search"), (3, "skill-search")] {
+        host.type_suggestion("@", cx);
+        host.window(cx, |w, cx| w.click(("suggestion", index), cx));
+        host.until(cx, |d| d.settings.as_ref().is_some_and(|s| !s.busy()));
+        host.window(cx, |w, cx| {
+            assert!(w.find(search).visible());
+            w.press("escape", cx);
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.input.read(cx).value().as_str(), "保留这段");
+            assert!(chat.files.is_empty() && chat.history.lines.is_empty());
+        });
+    }
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn file_results_scroll_past_five_entries_and_escape_preserves_draft(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    for i in 0..10 {
+        fs::write(host.root.join(format!("测试工作区/target{i}.rs")), "").unwrap();
+    }
+    host.type_suggestion("检查@target", cx);
+    host.window(cx, |w, cx| {
+        for _ in 0..7 {
+            w.press("down", cx);
+        }
+        assert!(w.find(("suggestion", 7usize)).visible());
+        w.press("tab", cx);
+    });
+    host.type_suggestion("@", cx);
+    host.window(cx, |w, cx| {
+        w.press("escape", cx);
+        let desk = host.view.read(cx);
+        assert!(desk.menu.is_none());
+        assert_eq!(
+            desk.chat().unwrap().input.read(cx).value().as_str(),
+            "检查@target7.rs @"
+        );
+    });
+    host.close(cx);
+}

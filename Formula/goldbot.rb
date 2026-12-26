@@ -20,9 +20,11 @@ class Goldbot < Formula
 
   def install
     bin.install "goldbot"
+    bin.install "goldesk" if File.file?("goldesk")
   end
 
   test do
     assert_match "GoldBot", shell_output("#{bin}/goldbot --help")
+    assert_match "Goldesk #{version}", shell_output("#{bin}/goldesk --version") if (bin/"goldesk").exist?
   end
 end

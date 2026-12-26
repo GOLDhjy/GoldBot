@@ -1,15 +1,19 @@
 //! 面向 GPUI / 桌面端 / 独立宿主的顶层引擎入口。
 //! `CoreEngine` 内部持有独立的 Tokio 运行时句柄，外部前端无需处于 Tokio 上下文中即可安全调用。
 
+mod configuration;
+pub use configuration::ProviderSettings;
 mod events;
 mod handle;
 mod history;
 mod policy;
+mod project;
+pub use project::{ManagedSkill, ProjectConfiguration, ServerSetting, ServerTransport};
 #[cfg(test)]
 mod tests;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -34,6 +38,7 @@ pub use reqwest::Client as HttpClient;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::agent::profile::ApprovalPolicy;
+pub use crate::tools::mcp::CodexServerInfo;
 use crate::{
     agent::{
         provider::{LlmBackend, build_http_client},
@@ -191,6 +196,12 @@ struct CoreInner {
     _owned: Option<OwnedRuntime>,
 }
 
+#[derive(Clone, Copy)]
+enum SessionRemoval {
+    Archive,
+    Delete,
+}
+
 pub(super) fn map_join_error(error: tokio::task::JoinError) -> SessionError {
     if error.is_panic() {
         SessionError::Invalid("核心后台任务异常中止")
@@ -203,6 +214,8 @@ pub(super) fn map_join_error(error: tokio::task::JoinError) -> SessionError {
 #[derive(Clone)]
 pub struct CoreEngine {
     inner: Arc<CoreInner>,
+    inherit_user_mcp: bool,
+    disabled_mcp_servers: Arc<BTreeSet<String>>,
 }
 
 impl CoreEngine {
@@ -221,6 +234,8 @@ impl CoreEngine {
             None => build_http_client()?,
         };
         Ok(Self {
+            inherit_user_mcp: true,
+            disabled_mcp_servers: Arc::default(),
             inner: Arc::new(CoreInner {
                 manager: SessionManager::new(config.data_dir),
                 http,
@@ -243,6 +258,8 @@ impl CoreEngine {
             None => build_http_client()?,
         };
         Ok(Self {
+            inherit_user_mcp: true,
+            disabled_mcp_servers: Arc::default(),
             inner: Arc::new(CoreInner {
                 manager: SessionManager::new(config.data_dir),
                 http,
@@ -255,6 +272,22 @@ impl CoreEngine {
 
     pub fn data_dir(&self) -> &Path {
         self.inner.manager.data_dir()
+    }
+
+    /// 仅为此引擎句柄新打开的本机会话跳过主目录与环境变量中的 MCP 配置。
+    /// 项目配置仍需确认。完全禁用 MCP 请使用 McpPolicy::Disabled。
+    #[must_use]
+    pub fn without_user_mcp(mut self) -> Self {
+        self.inherit_user_mcp = false;
+        self
+    }
+
+    /// 替换此句柄后续本机会话按名称停用的 MCP 服务。保留项目授权检查，
+    /// 不修改原配置、已打开的会话或由外部宿主显式提供的服务。
+    #[must_use]
+    pub fn with_disabled_mcp_servers(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.disabled_mcp_servers = Arc::new(names.into_iter().collect());
+        self
     }
 
     pub fn catalog(&self) -> ModelCatalog {
@@ -296,13 +329,17 @@ impl CoreEngine {
     /// 持久化并立即在进程内生效指定后端的 API Key（不使用 `unsafe set_var`），并通知活动会话刷新内建 MCP 凭据。
     pub fn update_api_key(&self, key_name: &str, key_value: &str) -> Result<()> {
         crate::agent::credentials::persist_api_key(self.data_dir(), key_name, key_value)?;
+        self.refresh_credentials();
+        Ok(())
+    }
+
+    fn refresh_credentials(&self) {
         let mut map = self
             .inner
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.retain(|_, actor| actor.notify_credentials_refreshed());
-        Ok(())
     }
 
     pub async fn list_sessions(
@@ -330,6 +367,43 @@ impl CoreEngine {
             })
             .await
             .map_err(map_join_error)
+    }
+
+    /// 跨工作区发现已有对话，不把仅有配置的空会话当成新项目。
+    pub async fn list_conversations(&self) -> session::Result<Vec<SessionInfo>> {
+        let manager = self.inner.manager.clone();
+        self.inner
+            .runtime
+            .spawn_blocking(move || manager.list_conversations())
+            .await
+            .map_err(map_join_error)
+    }
+
+    /// 跨工作区列出可恢复的归档会话，不包含已删除的记录。
+    pub async fn list_archived_sessions(&self) -> session::Result<Vec<SessionInfo>> {
+        let manager = self.inner.manager.clone();
+        self.inner
+            .runtime
+            .spawn_blocking(move || manager.list_archived())
+            .await
+            .map_err(map_join_error)
+    }
+
+    /// 用列表中的原始绝对路径和 ID 回放已保存的对话。无需工作区仍存在，也不会创建会话句柄。
+    pub async fn read_saved_history(
+        &self,
+        cwd: PathBuf,
+        id: String,
+    ) -> session::Result<Vec<TurnHistory>> {
+        let manager = self.inner.manager.clone();
+        self.inner
+            .runtime
+            .spawn_blocking(move || {
+                let turns = manager.read_saved_history(&cwd, &id)?;
+                Ok(turns.iter().map(TurnHistory::from).collect())
+            })
+            .await
+            .map_err(map_join_error)?
     }
 
     pub async fn inspect_session(
@@ -377,15 +451,37 @@ impl CoreEngine {
     }
 
     pub async fn delete_session(&self, id: String) -> session::Result<()> {
+        self.remove_session(id, SessionRemoval::Delete).await
+    }
+
+    /// 从共享列表归档会话。若本进程已打开它，成功后会关闭对应句柄。
+    pub async fn archive_session(&self, id: String) -> session::Result<()> {
+        self.remove_session(id, SessionRemoval::Archive).await
+    }
+
+    async fn remove_session(&self, id: String, action: SessionRemoval) -> session::Result<()> {
         if let Some(actor) = self.active_actor(&id)
-            && let Some(result) = actor.delete().await
+            && let Some(result) = actor.remove(action).await
         {
             return result;
         }
         let manager = self.inner.manager.clone();
         self.inner
             .runtime
-            .spawn_blocking(move || manager.delete(&id))
+            .spawn_blocking(move || match action {
+                SessionRemoval::Archive => manager.archive(&id),
+                SessionRemoval::Delete => manager.delete(&id),
+            })
+            .await
+            .map_err(map_join_error)?
+    }
+
+    /// 将归档会话放回共享列表。继续对话仍需按原有流程打开会话。
+    pub async fn restore_session(&self, id: String) -> session::Result<()> {
+        let manager = self.inner.manager.clone();
+        self.inner
+            .runtime
+            .spawn_blocking(move || manager.restore(&id))
             .await
             .map_err(map_join_error)?
     }
@@ -540,10 +636,16 @@ impl CoreEngine {
                 McpPolicy::Local => {
                     let cwd_for_mcp = cwd.clone();
                     let data_dir_for_mcp = data_dir.clone();
+                    let inherit_user_mcp = self.inherit_user_mcp;
                     let auto_trust = policy.explicit_yes;
                     let (registry, pending, warnings) = runtime
                         .spawn_blocking(move || {
-                            McpRegistry::for_workspace(&cwd_for_mcp, &data_dir_for_mcp, auto_trust)
+                            McpRegistry::for_workspace_with_user_config(
+                                &cwd_for_mcp,
+                                &data_dir_for_mcp,
+                                auto_trust,
+                                inherit_user_mcp,
+                            )
                         })
                         .await
                         .map_err(map_join_error)?;
@@ -572,12 +674,14 @@ impl CoreEngine {
         let eager_persist = policy.eager_persist || opening_existing;
         let http_for_state = http.clone();
         let settings_label = pending_settings.backend.backend_label().to_owned();
+        let disabled_mcp_servers = self.disabled_mcp_servers.clone();
 
         let state = runtime
             .spawn_blocking(move || -> session::Result<AgentState> {
                 let mut registry = mcp_registry;
                 if discover_local_mcp {
                     registry.inject_builtin_for_backend(&settings_label);
+                    registry.disable_servers(disabled_mcp_servers);
                 }
                 let mut state = AgentState::for_session(session, registry, profile)?;
                 state.set_http_client(http_for_state);

@@ -50,7 +50,7 @@ enum StdioWireFormat {
 impl StdioMcpSession {
     pub(super) fn spawn(spec: &LocalServerSpec) -> Result<Self> {
         let wire_format = detect_stdio_wire_format(spec);
-        let mut command = Command::new(&spec.command);
+        let mut command = local_command(spec);
         command
             .args(&spec.args)
             .stdin(Stdio::piped())
@@ -63,13 +63,8 @@ impl StdioMcpSession {
             command.env(k, v);
         }
 
-        let mut child =
-            crate::tools::shell::spawn_process_group(&mut command).with_context(|| {
-                format!(
-                    "failed to spawn MCP server command `{}`",
-                    command_line_for_log(&spec.command, &spec.args)
-                )
-            })?;
+        let mut child = crate::tools::shell::spawn_process_group(&mut command)
+            .context("failed to spawn MCP server command")?;
 
         let stdin = child.stdin.take().context("MCP server has no stdin")?;
         let stdout = child.stdout.take().context("MCP server has no stdout")?;
@@ -282,11 +277,62 @@ pub(super) fn extract_jsonrpc_error(value: &Value) -> Option<String> {
     })
 }
 
-fn command_line_for_log(command: &str, args: &[String]) -> String {
-    if args.is_empty() {
-        return command.to_string();
+fn local_command(spec: &LocalServerSpec) -> Command {
+    // Windows 的 Node 安装通常只有 npx.cmd。直接运行同目录的 Node 入口，
+    // 保持参数边界，不把用户参数拼成 cmd.exe 命令行。
+    #[cfg(windows)]
+    if spec.command.eq_ignore_ascii_case("npx") {
+        let path = spec
+            .env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| std::ffi::OsString::from(v))
+            .or_else(|| std::env::var_os("PATH"));
+        if let Some(path) = path
+            && let Some(command) = windows_npx(&path)
+        {
+            return command;
+        }
     }
-    format!("{command} {}", args.join(" "))
+    Command::new(&spec.command)
+}
+
+#[cfg(windows)]
+fn windows_npx(path: &std::ffi::OsStr) -> Option<Command> {
+    for dir in std::env::split_paths(path).filter(|p| p.is_absolute()) {
+        if dir.join("npx.exe").is_file() {
+            return None;
+        }
+        if !dir.join("npx.cmd").is_file() {
+            continue;
+        }
+        let node = dir.join("node.exe");
+        let cli = dir.join("node_modules/npm/bin/npx-cli.js");
+        if !node.is_file() || !cli.is_file() {
+            return None;
+        }
+        let mut command = Command::new(node);
+        command.arg(cli);
+        return Some(command);
+    }
+    None
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn npx_uses_installed_node_without_a_shell_and_respects_exe_precedence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("node install");
+    let cli = dir.join("node_modules/npm/bin/npx-cli.js");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    for file in [dir.join("npx.cmd"), dir.join("node.exe"), cli.clone()] {
+        std::fs::write(file, "").unwrap();
+    }
+    let command = windows_npx(dir.as_os_str()).unwrap();
+    assert_eq!(command.get_program(), dir.join("node.exe"));
+    assert_eq!(command.get_args().collect::<Vec<_>>(), [cli.as_os_str()]);
+    std::fs::write(dir.join("npx.exe"), "").unwrap();
+    assert!(windows_npx(dir.as_os_str()).is_none());
 }
 
 fn detect_stdio_wire_format(spec: &LocalServerSpec) -> StdioWireFormat {

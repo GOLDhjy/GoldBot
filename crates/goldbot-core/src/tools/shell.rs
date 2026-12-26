@@ -98,6 +98,12 @@ pub(super) fn spawn_process_group(cmd: &mut Command) -> std::io::Result<Child> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        // 非交互工具的标准流由宿主接管，桌面端不应为每次启动另外弹出控制台。
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.spawn()
 }
 
@@ -113,7 +119,9 @@ pub(super) fn terminate_child_process(child: &mut Child) {
             return;
         }
         let pid = child.id().to_string();
+        use std::os::windows::process::CommandExt;
         let _ = Command::new("taskkill")
+            .creation_flags(0x0800_0000)
             .args(["/PID", &pid, "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

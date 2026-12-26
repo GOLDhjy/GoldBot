@@ -247,6 +247,20 @@ async fn main() -> anyhow::Result<()> {
         return acp::run(configured_http_client()?).await;
     }
 
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "gui") {
+        return cli::launch_desktop();
+    }
+    if let Some(arg) = std::env::args_os().nth(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("GoldBot {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        if arg == "--help" || arg == "-h" {
+            cli::print_help();
+            return Ok(());
+        }
+    }
+
     // 在 Windows 老终端（CMD/PowerShell conhost）里强制 UTF-8 代码页，
     // 否则 ❯ 等 Unicode 字符会显示乱码。
     #[cfg(windows)]
@@ -350,6 +364,8 @@ async fn main() -> anyhow::Result<()> {
     .await;
 
     drop(raw_mode);
+    // 早退（例如首条输入无效）也必须回收仍在发现工具的 MCP 子进程。
+    app.core.shutdown_model_tools().await;
     // headless 模式：直接把最终答案打印到 stdout
     if app.profile.is_headless() {
         if let Some(error) = screen.task_error.take() {

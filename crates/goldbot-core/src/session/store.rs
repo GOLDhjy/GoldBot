@@ -203,6 +203,15 @@ impl SessionStore {
     }
 
     pub fn load(&self, cwd: Option<&Path>, id: &str) -> Result<(Record, Revision)> {
+        self.load_matching(cwd, id, false)
+    }
+
+    pub fn load_matching(
+        &self,
+        cwd: Option<&Path>,
+        id: &str,
+        archived: bool,
+    ) -> Result<(Record, Revision)> {
         let path = self.path(id)?;
         if path.with_extension("deleted").exists() {
             return Err(SessionError::NotFound);
@@ -216,6 +225,9 @@ impl SessionStore {
             }
             record.context.validate()?;
             (record, Revision::Saved(digest))
+        } else if archived {
+            // 旧会话在归档时已导入共享目录。恢复不能回退到旧副本。
+            return Err(SessionError::NotFound);
         } else {
             let old = self.legacy_directory().join(format!("{id}.json"));
             if old.exists() {
@@ -246,17 +258,23 @@ impl SessionStore {
                 )
             }
         };
-        if record.info.id != id || cwd.is_some_and(|root| record.info.cwd != root) {
+        if record.info.id != id
+            || record.info.archived != archived
+            || cwd.is_some_and(|root| record.info.cwd != root)
+        {
             return Err(SessionError::NotFound);
         }
         Ok((record, revision))
     }
 
-    pub fn list(&self, cwd: Option<&Path>) -> Vec<SessionInfo> {
+    pub fn list(&self, cwd: Option<&Path>, archived: bool) -> Vec<SessionInfo> {
         let mut sessions = Vec::new();
         let mut seen = HashSet::new();
         // 新格式优先，不能在新文件损坏、被删除或工作区不匹配时回退到旧副本。
         for (directory, legacy) in [(self.directory(), false), (self.legacy_directory(), true)] {
+            if archived && legacy {
+                continue;
+            }
             let Ok(files) = fs::read_dir(directory) else {
                 continue;
             };
@@ -282,6 +300,7 @@ impl SessionStore {
                             .then_some(meta)
                     });
                 if let Some(meta) = meta
+                    && meta.archived == archived
                     && cwd.is_none_or(|root| root == meta.cwd)
                 {
                     sessions.push(meta);
@@ -289,7 +308,7 @@ impl SessionStore {
             }
         }
         // 旧终端文件不包含工作区绝对路径，只在明确指定项目时做匹配。
-        if let Some(cwd) = cwd {
+        if !archived && let Some(cwd) = cwd {
             for (info, _) in legacy::markdown_files(&self.base, cwd) {
                 if seen.insert(info.id.clone()) && !self.deleted(&info.id) {
                     if let Ok(mut roots) = self.markdown_roots.lock() {
@@ -310,7 +329,7 @@ impl SessionStore {
         self.directory().join(format!("{id}.deleted")).exists()
     }
 
-    /// 软删除保留归档，避免再次列出原始 Markdown 和旧 JSON。
+    /// 软删除保留原件，避免再次列出原始 Markdown 和旧 JSON。
     pub fn delete(&self, id: &str, expected: Option<&Revision>) -> Result<()> {
         let path = self.path(id)?;
         if self.deleted(id) {
@@ -329,11 +348,18 @@ impl SessionStore {
             Some(revision) => self.checkout(id, revision)?,
             None => self.lock(&path)?,
         };
-        let archived = path.with_extension("deleted");
+        let deleted = path.with_extension("deleted");
         if plain_file(&path) {
-            fs::rename(path, archived).map_err(|_| SessionError::Storage)?;
-        } else if legacy && !archived.exists() {
-            atomic_file::create_private(&archived, "").map_err(|_| SessionError::Storage)?;
+            // 仅凭 ID 删除时也要在锁内核对原件，避免旧列表误删已归档的会话。
+            if expected.is_none()
+                && serde_json::from_slice::<SessionInfo>(&read_bytes(&path)?)
+                    .is_ok_and(|info| info.archived)
+            {
+                return Ok(());
+            }
+            fs::rename(path, deleted).map_err(|_| SessionError::Storage)?;
+        } else if legacy && !deleted.exists() {
+            atomic_file::create_private(&deleted, "").map_err(|_| SessionError::Storage)?;
         }
         let _ = fs::remove_file(self.meta_path(id));
         Ok(())

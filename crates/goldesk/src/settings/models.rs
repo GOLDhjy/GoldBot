@@ -1,0 +1,202 @@
+use gpui_kit::{
+    component::input::{Input, InputState},
+    prelude::FluentBuilder,
+    *,
+};
+
+use super::{Confirmation, Goldesk, Settings, card, hint};
+use crate::style::*;
+
+impl Settings {
+    pub(super) fn pick_provider(&mut self, i: usize, w: &mut Window, cx: &mut Context<Goldesk>) {
+        if self.busy {
+            return;
+        }
+        self.provider = i;
+        self.confirm = None;
+        self.notice = None;
+        let provider = &self.providers[i];
+        self.name
+            .update(cx, |s, cx| s.set_value(provider.model.clone(), w, cx));
+        self.value
+            .update(cx, |s, cx| s.set_value(provider.base_url.clone(), w, cx));
+        // 新建一个输入实体，避免撤销历史把其他后端的凭据带回来。
+        self.secret = cx.new(|cx| {
+            InputState::new(w, cx)
+                .masked(true)
+                .placeholder(if provider.configured {
+                    "已配置，留空保留原密钥"
+                } else {
+                    "输入 API Key"
+                })
+        });
+        cx.notify();
+    }
+
+    pub(super) fn models(&self, p: Palette, cx: &mut Context<Goldesk>) -> Div {
+        let provider = &self.providers[self.provider];
+        let mut bar = row().gap_1().flex_wrap();
+        for (i, v) in self.providers.iter().enumerate() {
+            bar = bar.child(
+                control(("provider", i), p)
+                    .child(div().size(px(6.)).rounded_full().bg(if v.configured {
+                        p.good
+                    } else {
+                        p.muted
+                    }))
+                    .child(v.name)
+                    .when(self.provider == i, |el| el.bg(p.selected))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if let Some(s) = &mut this.settings {
+                            s.pick_provider(i, w, cx)
+                        }
+                    })),
+            );
+        }
+        let mut models = row().gap_2().flex_wrap();
+        for (i, m) in provider.models.iter().enumerate() {
+            let name = m.clone();
+            models = models.child(
+                control(("preset", i), p)
+                    .text_size(px(12.))
+                    .bg(p.rail)
+                    .child(name.clone())
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if let Some(s) = &this.settings {
+                            s.name.update(cx, |s, cx| s.set_value(name.clone(), w, cx));
+                        }
+                    })),
+            );
+        }
+        let mut form = card(p)
+            .child(
+                row()
+                    .gap_2()
+                    .child(provider.name)
+                    .when(provider.is_default, |el| el.child(hint("默认", p)))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_color(if provider.configured { p.good } else { p.warn })
+                            .child(if provider.configured {
+                                "已配置"
+                            } else {
+                                "缺少密钥"
+                            }),
+                    ),
+            )
+            .child("模型 ID")
+            .child(Input::new(&self.name).disabled(!provider.custom_model))
+            .child(models)
+            .child("服务基础地址")
+            .child(Input::new(&self.value))
+            .child(hint("使用可信地址。程序自动附加 /chat/completions。", p))
+            .child("API Key")
+            .child(Input::new(&self.secret))
+            .child(hint(
+                "密钥保存在本机共享数据目录的 .env 中。终端和桌面共同使用。",
+                p,
+            ));
+        if provider.environment_override {
+            form = form.child(hint(
+                "检测到进程环境变量。重启后，环境变量优先于文件里的值。",
+                p,
+            ));
+        }
+        form = form.child(
+            row().justify_end().child(
+                primary("save-provider", "保存并设为默认", p)
+                    .on_click(cx.listener(|this, _, w, cx| this.save_provider(None, w, cx))),
+            ),
+        );
+        col().gap_4().child(bar).child(form).child(hint(
+            "保存后同步切换当前会话的模型。其他会话保留模型选择，共用各供应商的服务地址与凭据。",
+            p,
+        ))
+    }
+}
+
+impl Goldesk {
+    pub fn setup_model(&mut self, name: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_settings(super::Page::Models, w, cx);
+        if let Some(s) = &mut self.settings
+            && let Some(i) = s.providers.iter().position(|v| v.name == name)
+        {
+            s.pick_provider(i, w, cx);
+        }
+    }
+
+    pub(super) fn save_provider(
+        &mut self,
+        confirmed: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let updating_automation = self.updating_automation();
+        let Some(s) = &mut self.settings else { return };
+        if s.busy {
+            return;
+        }
+        if updating_automation
+            || self
+                .chats
+                .values()
+                .any(|c| c.handle.snapshot().running || c.history.submitting)
+        {
+            s.notice = Some("请等正在运行的任务结束，再修改共享凭据。".into());
+            cx.notify();
+            return;
+        }
+        let provider = &s.providers[s.provider];
+        let name = provider.name;
+        let model = s.name.read(cx).value().trim().to_owned();
+        let base = s.value.read(cx).value().trim().to_owned();
+        let key = s.secret.read(cx).value().trim().to_owned();
+        if base != provider.base_url && confirmed.as_ref() != Some(&base) {
+            s.confirm = Some(Confirmation::Endpoint(base));
+            cx.notify();
+            return;
+        }
+        s.busy = true;
+        s.notice = None;
+        let engine = self.engine.clone();
+        let task = cx.background_spawn(async move {
+            engine
+                .save_provider(
+                    name,
+                    &model,
+                    &base,
+                    (!key.is_empty()).then_some(key.as_str()),
+                )
+                .map_err(|e| e.to_string())
+        });
+        let handle = self.chat().map(|c| c.handle.clone());
+        cx.spawn_in(w, async move |this, cx| {
+            let result = match task.await {
+                Ok(model) => {
+                    let mut message = "已保存默认模型和本机配置".to_owned();
+                    if let Some(h) = &handle
+                        && let Err(e) = h.set_model(model).await
+                    {
+                        message = format!("配置已保存。当前会话切换模型失败，{e}");
+                    }
+                    Ok(message)
+                }
+                Err(e) => Err(e),
+            };
+            let _ = this.update_in(cx, |desk, w, cx| {
+                if let Some(s) = &mut desk.settings {
+                    s.busy = false;
+                    if result.is_ok() {
+                        s.providers = desk.engine.provider_settings();
+                        s.pick_provider(s.provider, w, cx);
+                    }
+                    s.notice = Some(result.unwrap_or_else(|e| e));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}

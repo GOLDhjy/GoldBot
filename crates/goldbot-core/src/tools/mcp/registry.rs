@@ -2,17 +2,17 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
 use serde_json::Value;
 
 use super::{
-    ENV_MCP_SERVERS, ENV_MCP_SERVERS_FILE, GLOBAL_MCP_CONFIG_FILES, GLOBAL_TOML_CONFIG_FILES,
-    LOCAL_MCP_CONFIG_FILES, MAX_MCP_TOOLS,
+    DEFAULT_MCP_SERVERS_FILENAME, ENV_MCP_SERVERS, ENV_MCP_SERVERS_FILE, GLOBAL_MCP_CONFIG_FILES,
+    GLOBAL_TOML_CONFIG_FILES, LOCAL_MCP_CONFIG_FILES, MAX_MCP_TOOLS,
     config::{
         RawServerEntry, extract_local_command_and_args, mcp_discovery_timeout,
         parse_server_entries, parse_toml_mcp_servers, walk_to_git_root_mcp,
@@ -69,17 +69,19 @@ impl McpRegistry {
         let mut workers = tokio::task::JoinSet::new();
         for (name, mut spec) in servers {
             workers.spawn(async move {
+                let started = Instant::now();
                 let result = spec
                     .client_request("tools/list", serde_json::json!({}), mcp_discovery_timeout())
                     .await
                     .and_then(|value| parse_discovered_tools_response(&value));
-                (name, spec, result)
+                (name, spec, result, started.elapsed().as_millis() as u64)
             });
         }
         let mut found = BTreeMap::new();
         let mut failed = 0;
         while let Some(result) = workers.join_next().await {
-            if let Ok((name, spec, Ok(tools))) = result {
+            if let Ok((name, spec, Ok(tools), elapsed)) = result {
+                registry.startup_ms.insert(name.clone(), elapsed);
                 registry.servers.insert(name.clone(), spec);
                 found.insert(name, tools);
             } else {
@@ -131,10 +133,20 @@ impl McpRegistry {
         data_dir: &Path,
         auto_trust_project: bool,
     ) -> (Self, Option<ProjectMcpBundle>, Vec<String>) {
+        Self::for_workspace_with_user_config(workspace, data_dir, auto_trust_project, true)
+    }
+
+    pub(crate) fn for_workspace_with_user_config(
+        workspace: &Path,
+        data_dir: &Path,
+        auto_trust_project: bool,
+        inherit_user_mcp: bool,
+    ) -> (Self, Option<ProjectMcpBundle>, Vec<String>) {
         let mut warnings = Vec::new();
 
         // Explicit env override: inline JSON string.
-        if let Some(v) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS)
+        if inherit_user_mcp
+            && let Some(v) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS)
             && !v.trim().is_empty()
         {
             let mut registry = Self::default();
@@ -153,7 +165,9 @@ impl McpRegistry {
         }
 
         // Explicit env override: single file path.
-        if let Some(path) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS_FILE) {
+        if inherit_user_mcp
+            && let Some(path) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS_FILE)
+        {
             let p = PathBuf::from(path);
             if !p.as_os_str().is_empty() {
                 match fs::read_to_string(&p) {
@@ -185,6 +199,7 @@ impl McpRegistry {
         // 1. 项目内配置：严格按会话工作区向上查找到 Git 根目录，单独收集以便确认后再启动。
         let mut project_entries: BTreeMap<String, RawServerEntry> = BTreeMap::new();
         let mut project_paths: Vec<PathBuf> = Vec::new();
+        let mut managed = BTreeSet::new();
         let mut fingerprint_buf = Vec::new();
         for dir in walk_to_git_root_mcp(workspace) {
             for &sub in LOCAL_MCP_CONFIG_FILES {
@@ -195,8 +210,16 @@ impl McpRegistry {
                     match parse_server_entries(&text) {
                         Ok(entries) => {
                             let added = !entries.is_empty();
-                            for (k, v) in entries {
-                                project_entries.entry(k).or_insert(v);
+                            for (name, entry) in entries {
+                                // 仅标记真正获选的根目录配置，避免同名服务被映射到错误的编辑入口。
+                                if let std::collections::btree_map::Entry::Vacant(slot) =
+                                    project_entries.entry(name)
+                                {
+                                    if dir == workspace && sub == DEFAULT_MCP_SERVERS_FILENAME {
+                                        managed.insert(slot.key().clone());
+                                    }
+                                    slot.insert(entry);
+                                }
                             }
                             if added {
                                 project_paths.push(path.clone());
@@ -228,7 +251,7 @@ impl McpRegistry {
 
         // 2. 全局配置（用户主目录下）。
         let mut global_entries: BTreeMap<String, RawServerEntry> = BTreeMap::new();
-        if let Some(home) = crate::paths::home_dir() {
+        if inherit_user_mcp && let Some(home) = crate::paths::home_dir() {
             for &sub in GLOBAL_MCP_CONFIG_FILES {
                 let path = home.join(sub);
                 if let Ok(text) = fs::read_to_string(&path)
@@ -280,30 +303,70 @@ impl McpRegistry {
         let pending_project = if project_registry.servers.is_empty() {
             None
         } else {
-            let fingerprint = crate::paths::sha256_hex(&fingerprint_buf);
-            if auto_trust_project || is_project_mcp_trusted(data_dir, workspace, &fingerprint) {
-                for (name, spec) in project_registry.servers {
-                    registry.servers.insert(name, spec);
-                }
+            managed.retain(|name| project_registry.servers.contains_key(name));
+            let bundle = ProjectMcpBundle {
+                workspace: workspace.to_path_buf(),
+                fingerprint: crate::paths::sha256_hex(&fingerprint_buf),
+                servers: project_registry.servers,
+                config_paths: project_paths,
+                managed,
+            };
+            if auto_trust_project
+                || is_project_mcp_trusted(data_dir, workspace, &bundle.fingerprint)
+            {
+                registry.merge_project(bundle);
                 None
             } else {
-                Some(ProjectMcpBundle {
-                    workspace: workspace.to_path_buf(),
-                    fingerprint,
-                    servers: project_registry.servers,
-                    config_paths: project_paths,
-                })
+                Some(bundle)
             }
         };
 
         (registry, pending_project, warnings)
     }
 
-    /// 合并经用户确认的项目级 MCP 服务（不覆盖内建项以外的既有同名服务，项目项优先）。
+    /// 只在项目配置通过信任检查后合入服务与来源信息。
+    pub(crate) fn merge_project(&mut self, bundle: ProjectMcpBundle) {
+        self.merge_servers(bundle.servers);
+        self.project.extend(bundle.managed);
+    }
+
+    /// 合入同名服务时，新的配置优先。
     pub fn merge_servers(&mut self, servers: BTreeMap<String, ServerSpec>) {
+        self.status.take();
         for (name, spec) in servers {
+            self.project.remove(&name);
+            self.builtin.remove(&name);
+            self.startup_ms.remove(&name);
             self.servers.insert(name, spec);
         }
+        self.exclude_disabled();
+    }
+
+    /// 仅在本机会话初始化时设置，后续项目授权和内置服务切换沿用同一名单。
+    pub(crate) fn disable_servers(&mut self, names: Arc<BTreeSet<String>>) {
+        self.disabled_names = names;
+        self.exclude_disabled();
+    }
+
+    fn exclude_disabled(&mut self) {
+        if self.disabled_names.is_empty() {
+            return;
+        }
+        self.status.take();
+        self.servers.retain(|name, spec| {
+            if !self.disabled_names.contains(name) {
+                return true;
+            }
+            self.disabled
+                .insert(name.clone(), matches!(spec, ServerSpec::Remote(_)));
+            false
+        });
+        self.tools
+            .retain(|_, tool| !self.disabled_names.contains(&tool.server_name));
+        self.failed
+            .retain(|name| !self.disabled_names.contains(name));
+        self.startup_ms
+            .retain(|name, _| !self.disabled_names.contains(name));
     }
 
     fn populate_from_entries(
@@ -355,6 +418,13 @@ impl McpRegistry {
                     for (k, v) in &cfg.headers {
                         env.entry(k.clone()).or_insert_with(|| v.clone());
                     }
+                    // STDIO 子进程自动继承启动时的进程环境。仅校验传递名称，避免提前读取或缓存凭据。
+                    if !cfg.env_vars.is_empty()
+                        && let Err(e) = super::validate_env_names(env.keys().chain(&cfg.env_vars))
+                    {
+                        warnings.push(format!("MCP 服务 `{server_name}` 的环境变量配置无效，已跳过。{e}"));
+                        continue;
+                    }
 
                     let cwd = match cfg.cwd.map(PathBuf::from) {
                         Some(path) if path.is_absolute() => Some(path),
@@ -384,98 +454,110 @@ impl McpRegistry {
         !self.servers.is_empty()
     }
 
-    /// Inject backend-specific built-in MCP servers before discovery.
+    /// 切换模型时只清理实际注入的服务，保留用户手动配置的同前缀服务。
     pub fn inject_builtin_for_backend(&mut self, backend_label: &str) {
-        self.servers.retain(|k, _| !k.starts_with("builtin_"));
-        self.tools
-            .retain(|_, v| !v.server_name.starts_with("builtin_"));
-        self.failed.retain(|k| !k.starts_with("builtin_"));
-
-        match backend_label {
-            "MiniMax" => {
-                let mut env = HashMap::new();
-                if let Some(key) = crate::agent::credentials::resolve_key("MINIMAX_API_KEY") {
-                    env.insert("MINIMAX_API_KEY".to_string(), key);
-                }
-                env.insert(
-                    "MINIMAX_API_HOST".to_string(),
-                    "https://api.minimaxi.com".to_string(),
-                );
-                self.servers.insert(
-                    "builtin_minimax".to_string(),
-                    ServerSpec::Local(LocalServerSpec {
-                        command: "uvx".to_string(),
-                        args: vec!["minimax-coding-plan-mcp".to_string(), "-y".to_string()],
-                        env,
-                        cwd: None,
-                        transport: None,
-                    }),
-                );
-            }
-            "GLM" => {
-                let mut env = HashMap::new();
-                let glm_key = crate::agent::credentials::resolve_key("BIGMODEL_API_KEY");
-                if let Some(key) = &glm_key {
-                    env.insert("Z_AI_API_KEY".to_string(), key.clone());
-                }
-                env.insert("Z_AI_MODE".to_string(), "ZHIPU".to_string());
-                self.servers.insert(
-                    "builtin_zai_mcp_server".to_string(),
-                    ServerSpec::Local(LocalServerSpec {
-                        command: "npx".to_string(),
-                        args: vec!["-y".to_string(), "@z_ai/mcp-server".to_string()],
-                        env,
-                        cwd: None,
-                        transport: None,
-                    }),
-                );
-
-                let mut headers = HashMap::new();
-                if let Some(key) = &glm_key {
-                    headers.insert("Authorization".to_string(), format!("Bearer {key}"));
-                }
-                self.servers.insert(
-                    "builtin_web_search_prime".to_string(),
-                    ServerSpec::Remote(RemoteServerSpec::new(
-                        "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp".to_string(),
-                        headers.clone(),
-                    )),
-                );
-                self.servers.insert(
-                    "builtin_zread".to_string(),
-                    ServerSpec::Remote(RemoteServerSpec::new(
-                        "https://open.bigmodel.cn/api/mcp/zread/mcp".to_string(),
-                        headers,
-                    )),
-                );
-            }
-            _ => {}
+        self.status.take();
+        for name in std::mem::take(&mut self.builtin) {
+            self.servers.remove(&name);
+            self.tools.retain(|_, tool| tool.server_name != name);
+            self.failed.retain(|failed| failed != &name);
+            self.startup_ms.remove(&name);
+            self.disabled.remove(&name);
         }
+
+        const MINIMAX: &str = "builtin_minimax";
+        if backend_label == "MiniMax"
+            && !self.disabled.contains_key(MINIMAX)
+            && let std::collections::btree_map::Entry::Vacant(slot) =
+                self.servers.entry(MINIMAX.into())
+        {
+            let mut env = HashMap::new();
+            if let Some(key) = crate::agent::credentials::resolve_key("MINIMAX_API_KEY") {
+                env.insert("MINIMAX_API_KEY".to_string(), key);
+            }
+            env.insert(
+                "MINIMAX_API_HOST".to_string(),
+                "https://api.minimaxi.com".to_string(),
+            );
+            self.builtin.insert(MINIMAX.into());
+            slot.insert(ServerSpec::Local(LocalServerSpec {
+                command: "uvx".to_string(),
+                args: vec!["minimax-coding-plan-mcp".to_string(), "-y".to_string()],
+                env,
+                cwd: None,
+                transport: None,
+            }));
+        }
+        self.exclude_disabled();
     }
 
     /// Run tool discovery synchronously. Intended to be called from a background thread.
-    pub fn run_discovery(mut self) -> (Self, Vec<String>) {
+    pub fn run_discovery(self) -> (Self, Vec<String>) {
+        self.discover_with_cancel(&crate::session::TurnCancel::default())
+    }
+
+    pub(super) fn discover_with_cancel(
+        mut self,
+        cancel: &crate::session::TurnCancel,
+    ) -> (Self, Vec<String>) {
         if self.servers.is_empty() {
             return (self, Vec::new());
         }
-        let warnings = self.discover_tools(mcp_discovery_timeout());
+        let warnings = self.discover_tools(mcp_discovery_timeout(), cancel);
         (self, warnings)
     }
 
     pub fn startup_status(&self) -> McpStartupStatus {
-        let mut tool_counts: HashMap<&str, usize> = HashMap::new();
-        for tool in self.tools.values() {
-            *tool_counts.entry(tool.server_name.as_str()).or_insert(0) += 1;
+        self.status.get_or_init(|| self.build_status()).clone()
+    }
+
+    fn build_status(&self) -> McpStartupStatus {
+        let mut by_server = BTreeMap::new();
+        let mut remote = BTreeSet::new();
+        for (name, &is_remote) in &self.disabled {
+            if is_remote {
+                remote.insert(name.clone());
+            }
         }
-        let ok = self
-            .servers
-            .keys()
-            .filter(|name| !self.failed.contains(*name))
-            .map(|name| (name.clone(), *tool_counts.get(name.as_str()).unwrap_or(&0)))
-            .collect();
+        for (name, spec) in &self.servers {
+            if matches!(spec, ServerSpec::Remote(_)) {
+                remote.insert(name.clone());
+            }
+            if !self.failed.contains(name) {
+                by_server.insert(name.clone(), Vec::new());
+            }
+        }
+        for tool in self.tools.values() {
+            if let Some(specs) = by_server.get_mut(&tool.server_name) {
+                specs.push(tool);
+            }
+        }
+        let mut tools = BTreeMap::new();
+        let mut tool_tokens = BTreeMap::new();
+        for (server, specs) in by_server {
+            if let Some(tokens) = McpToolSpec::estimate_tokens(&specs) {
+                tool_tokens.insert(server.clone(), tokens);
+            }
+            let mut names = specs
+                .into_iter()
+                .map(|tool| tool.tool_name.clone())
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            tools.insert(server, names);
+        }
         McpStartupStatus {
-            ok,
+            ok: tools
+                .iter()
+                .map(|(name, v)| (name.clone(), v.len()))
+                .collect(),
             failed: self.failed.clone(),
+            tools: tools.into(),
+            remote: remote.into(),
+            disabled: Arc::new(self.disabled.keys().cloned().collect()),
+            project: self.project.clone().into(),
+            builtin: self.builtin.clone().into(),
+            startup_ms: self.startup_ms.clone().into(),
+            tool_tokens: tool_tokens.into(),
         }
     }
 
@@ -599,9 +681,15 @@ impl McpRegistry {
         ));
     }
 
-    fn discover_tools(&mut self, timeout: Duration) -> Vec<String> {
+    fn discover_tools(
+        &mut self,
+        timeout: Duration,
+        cancel: &crate::session::TurnCancel,
+    ) -> Vec<String> {
+        self.status.take();
         self.tools.clear();
         self.failed.clear();
+        self.startup_ms.clear();
         let server_entries: Vec<(String, ServerSpec)> = self
             .servers
             .iter()
@@ -612,26 +700,37 @@ impl McpRegistry {
             return Vec::new();
         }
 
-        // Launch all server discoveries in parallel so N remote servers each
-        // costing `timeout` ms don't block each other serially.
-        let (tx, rx) = mpsc::channel::<(String, anyhow::Result<Vec<DiscoveredTool>>)>();
-        for (server_name, server) in server_entries {
-            let tx = tx.clone();
-            thread::spawn(move || {
-                let result = list_tools_for_server(&server, timeout);
-                let _ = tx.send((server_name, result));
-            });
-        }
-        drop(tx); // close channel once all senders are spawned
-
-        // Collect and sort for deterministic system-prompt ordering.
-        let mut all_results: Vec<(String, anyhow::Result<Vec<DiscoveredTool>>)> =
-            rx.iter().collect();
+        // 并行发现并回收所有工作线程后再交回结果。按名称排序保持工具顺序稳定。
+        let mut all_results = thread::scope(|scope| {
+            let workers = server_entries
+                .into_iter()
+                .map(|(name, server)| {
+                    let worker = scope.spawn(move || {
+                        // 在工作线程内计时，避免把等待其他服务结束的时间算进来。
+                        let started = Instant::now();
+                        let result = list_tools_for_server(&server, timeout, cancel);
+                        (result, started.elapsed().as_millis() as u64)
+                    });
+                    (name, worker)
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|(name, worker)| (name, worker.join()))
+                .collect::<Vec<_>>()
+        });
         all_results.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut warnings = Vec::new();
         let mut used_names = BTreeSet::new();
-        for (server_name, result) in all_results {
+        for (server_name, outcome) in all_results {
+            let result = match outcome {
+                Ok((result, elapsed)) => {
+                    self.startup_ms.insert(server_name.clone(), elapsed);
+                    result
+                }
+                Err(_) => Err(anyhow::anyhow!("MCP 工具发现异常终止")),
+            };
             match result {
                 Ok(tools) => self.register_discovered_tools(&server_name, tools, &mut used_names),
                 Err(e) => self.record_discovery_failure(&server_name, e, &mut warnings),

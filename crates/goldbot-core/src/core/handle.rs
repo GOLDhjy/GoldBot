@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use super::{
+    SessionRemoval,
     events::{
         ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreEvent,
         McpConsentId, McpConsentRequest, McpStatusSummary, NoticeLevel, QuestionId,
@@ -32,7 +33,7 @@ use crate::{
     session::{self, HistoryEvent, Session, SessionError, Turn, TurnInput, TurnStatus},
     tools::{
         file_edits::FileHost,
-        mcp::{ProjectMcpBundle, ServerSpec, trust_project_mcp},
+        mcp::{ProjectMcpBundle, trust_project_mcp},
         terminal::Terminal,
     },
     types::{AgentEvent, AssistMode, Question, QuestionReply, SessionSettings},
@@ -73,9 +74,7 @@ pub(super) enum SessionCommand {
     SetUseMemory {
         enabled: bool,
     },
-    MergeProjectMcp {
-        servers: std::collections::BTreeMap<String, ServerSpec>,
-    },
+    MergeProjectMcp(ProjectMcpBundle),
     Compact {
         cancel_rx: watch::Receiver<()>,
         reply: oneshot::Sender<session::Result<Option<(String, usize)>>>,
@@ -150,6 +149,45 @@ impl TurnControl {
         }
     }
 
+    fn begin_shutdown(
+        &self,
+        tx: &mpsc::UnboundedSender<SessionCommand>,
+    ) -> Option<oneshot::Receiver<session::Result<()>>> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.cancel_active();
+        let (reply, rx) = oneshot::channel();
+        tx.send(SessionCommand::Close { reply }).ok()?;
+        Some(rx)
+    }
+
+    /// 归档和删除都要通过活动会话校验版本。写入失败时保留句柄，供用户继续操作。
+    async fn remove(
+        &self,
+        action: SessionRemoval,
+        tx: &mpsc::UnboundedSender<SessionCommand>,
+    ) -> session::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SessionError::NotFound);
+        }
+        if self.is_running() {
+            return Err(SessionError::Busy);
+        }
+        let session = self.session.clone();
+        self.runtime
+            .spawn_blocking(move || match action {
+                SessionRemoval::Archive => session.archive(),
+                SessionRemoval::Delete => session.delete(),
+            })
+            .await
+            .map_err(super::map_join_error)??;
+        if let Some(rx) = self.begin_shutdown(tx) {
+            let _ = rx.await;
+        }
+        Ok(())
+    }
+
     fn drain_followups(&self) {
         let unsent: Vec<String> = {
             let mut state = self
@@ -200,15 +238,9 @@ impl ActorRef {
     }
 
     pub(super) fn begin_shutdown(&self) -> Option<oneshot::Receiver<session::Result<()>>> {
-        let control = self.control.upgrade()?;
-        if control.closed.swap(true, Ordering::AcqRel) {
-            return None;
-        }
-        control.cancel_active();
-        let tx = self.cmd_tx.upgrade()?;
-        let (reply, rx) = oneshot::channel();
-        tx.send(SessionCommand::Close { reply }).ok()?;
-        Some(rx)
+        self.control
+            .upgrade()?
+            .begin_shutdown(&self.cmd_tx.upgrade()?)
     }
 
     /// 若会话仍在同进程打开，则经活动 `Session` 改名以同步修订号与快照，避免标签页 `Stale`。
@@ -235,38 +267,13 @@ impl ActorRef {
         Some(Ok(saved))
     }
 
-    /// 若会话仍在同进程打开，则校验空闲后经活动 `Session` 删除并关闭对应 Actor。
-    pub(super) async fn delete(&self) -> Option<session::Result<()>> {
+    pub(super) async fn remove(&self, action: SessionRemoval) -> Option<session::Result<()>> {
         let control = self.control.upgrade()?;
-        if control.closed.load(Ordering::Acquire) {
-            return None;
-        }
         let tx = self.cmd_tx.upgrade()?;
-        if tx.is_closed() {
+        if control.closed.load(Ordering::Acquire) || tx.is_closed() {
             return None;
         }
-        if control.is_running() {
-            return Some(Err(SessionError::Busy));
-        }
-        let session = control.session.clone();
-        match control
-            .runtime
-            .spawn_blocking(move || session.delete())
-            .await
-            .map_err(super::map_join_error)
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Some(Err(err)),
-            Err(err) => return Some(Err(err)),
-        }
-        if !control.closed.swap(true, Ordering::AcqRel) {
-            control.cancel_active();
-            let (reply, rx) = oneshot::channel();
-            if tx.send(SessionCommand::Close { reply }).is_ok() {
-                let _ = rx.await;
-            }
-        }
-        Some(Ok(()))
+        Some(control.remove(action, &tx).await)
     }
 }
 
@@ -470,9 +477,7 @@ impl SessionHandle {
                 .map_err(|_| SessionError::Storage)?;
         }
         self.cmd_tx
-            .send(SessionCommand::MergeProjectMcp {
-                servers: bundle.servers,
-            })
+            .send(SessionCommand::MergeProjectMcp(bundle))
             .map_err(|_| SessionError::NotFound)
     }
 
@@ -512,20 +517,16 @@ impl SessionHandle {
 
     /// 校验会话空闲后删除会话记录并关闭当前句柄。
     pub async fn delete(&self) -> session::Result<()> {
-        if self.control.closed.load(Ordering::Acquire) {
-            return Err(SessionError::NotFound);
-        }
-        if self.control.is_running() {
-            return Err(SessionError::Busy);
-        }
-        let session = self.control.session.clone();
         self.control
-            .runtime
-            .spawn_blocking(move || session.delete())
+            .remove(SessionRemoval::Delete, &self.cmd_tx)
             .await
-            .map_err(super::map_join_error)??;
-        let _ = self.close().await;
-        Ok(())
+    }
+
+    /// 校验会话空闲后归档并关闭当前句柄。
+    pub async fn archive(&self) -> session::Result<()> {
+        self.control
+            .remove(SessionRemoval::Archive, &self.cmd_tx)
+            .await
     }
 
     async fn change_settings(
@@ -650,19 +651,10 @@ impl SessionHandle {
 
     /// 优雅关闭会话：取消进行中轮次、等待回收子任务与工具，再提交并释放会话文件锁。
     pub async fn close(&self) -> session::Result<()> {
-        if self.control.closed.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        match self.control.begin_shutdown(&self.cmd_tx) {
+            Some(rx) => rx.await.unwrap_or(Ok(())),
+            None => Ok(()),
         }
-        self.control.cancel_active();
-        let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(SessionCommand::Close { reply: tx })
-            .is_err()
-        {
-            return Ok(());
-        }
-        rx.await.unwrap_or(Ok(()))
     }
 }
 
@@ -766,19 +758,11 @@ pub(super) fn spawn_session_actor(
         control.emit(CoreEvent::McpConsentRequested(request));
     }
 
-    if discover_local_mcp && state.mcp_registry.has_servers() {
-        let registry = state.mcp_registry.clone();
-        let tx = mcp_tx.clone();
-        runtime.spawn_blocking(move || {
-            let _ = tx.send(registry.run_discovery());
-        });
-    }
-
     let actor_ref = ActorRef {
         cmd_tx: cmd_tx.downgrade(),
         control: Arc::downgrade(&control),
     };
-    let actor = SessionActor {
+    let mut actor = SessionActor {
         state,
         http,
         bridges,
@@ -789,6 +773,9 @@ pub(super) fn spawn_session_actor(
         registry,
         self_ref: actor_ref.clone(),
     };
+    if discover_local_mcp {
+        actor.spawn_mcp_discovery();
+    }
     runtime.spawn(actor.run());
 
     let lifetime = Arc::new(HandleLifetime {
@@ -806,14 +793,19 @@ pub(super) fn spawn_session_actor(
     )
 }
 
+type McpUpdate = (
+    session::TurnCancel,
+    (crate::tools::mcp::McpRegistry, Vec<String>),
+);
+
 struct SessionActor {
     state: AgentState,
     http: reqwest::Client,
     bridges: HostBridges,
     control: Arc<TurnControl>,
     cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
-    mcp_tx: mpsc::UnboundedSender<(crate::tools::mcp::McpRegistry, Vec<String>)>,
-    mcp_rx: mpsc::UnboundedReceiver<(crate::tools::mcp::McpRegistry, Vec<String>)>,
+    mcp_tx: mpsc::UnboundedSender<McpUpdate>,
+    mcp_rx: mpsc::UnboundedReceiver<McpUpdate>,
     registry: Arc<Mutex<HashMap<String, ActorRef>>>,
     self_ref: ActorRef,
 }
@@ -836,8 +828,8 @@ impl SessionActor {
         loop {
             tokio::select! {
                 biased;
-                Some((registry, warnings)) = self.mcp_rx.recv() => {
-                    self.apply_mcp(registry, warnings);
+                Some(update) = self.mcp_rx.recv() => {
+                    self.apply_mcp(update);
                 }
                 cmd = self.cmd_rx.recv() => {
                     let Some(cmd) = cmd else {
@@ -851,6 +843,7 @@ impl SessionActor {
             }
         }
         self.control.drain_followups();
+        self.state.shutdown_model_tools().await;
         let _ = crate::agent::executor::run_blocking_compat(|| self.state.session.close());
         self.unregister();
     }
@@ -889,9 +882,14 @@ impl SessionActor {
                 self.state.set_use_memory(enabled);
                 self.control.update_snapshot(|s| s.use_memory = enabled);
             }
-            SessionCommand::MergeProjectMcp { servers } => {
-                self.state.mcp_registry.merge_servers(servers);
-                self.spawn_mcp_discovery();
+            SessionCommand::MergeProjectMcp(bundle) => {
+                self.state.mcp_registry.merge_project(bundle);
+                if self.state.mcp_registry.has_servers() {
+                    self.spawn_mcp_discovery();
+                } else {
+                    // 全部停用时不会收到发现回执，仍需让界面看到本次获准的配置。
+                    self.publish_mcp_status();
+                }
             }
             SessionCommand::Compact {
                 mut cancel_rx,
@@ -956,6 +954,7 @@ impl SessionActor {
             }
             SessionCommand::Close { reply } => {
                 self.control.drain_followups();
+                self.state.shutdown_model_tools().await;
                 let res =
                     crate::agent::executor::run_blocking_compat(|| self.state.session.close());
                 self.unregister();
@@ -966,13 +965,21 @@ impl SessionActor {
         true
     }
 
-    fn apply_mcp(&mut self, registry: crate::tools::mcp::McpRegistry, warnings: Vec<String>) {
-        self.state.mcp_registry = registry;
-        self.state.rebuild_system_message();
+    fn publish_mcp_status(&self) {
         let status: McpStatusSummary = self.state.mcp_registry.startup_status().into();
         self.control
             .update_snapshot(|s| s.mcp_status = status.clone());
         self.control.emit(CoreEvent::McpStatusChanged(status));
+    }
+
+    fn apply_mcp(&mut self, (token, (registry, warnings)): McpUpdate) {
+        // 事件可能在切换模型前已入队，在新配置生效后才被处理。
+        if token.is_cancelled() {
+            return;
+        }
+        self.state.mcp_registry = registry;
+        self.state.rebuild_system_message();
+        self.publish_mcp_status();
         for message in warnings {
             self.control.emit(CoreEvent::Notice {
                 level: NoticeLevel::Warning,
@@ -982,19 +989,19 @@ impl SessionActor {
     }
 
     fn drain_ready_mcp(&mut self) {
-        while let Ok((registry, warnings)) = self.mcp_rx.try_recv() {
-            self.apply_mcp(registry, warnings);
+        while let Ok(update) = self.mcp_rx.try_recv() {
+            self.apply_mcp(update);
         }
     }
 
-    fn spawn_mcp_discovery(&self) {
+    fn spawn_mcp_discovery(&mut self) {
         if !self.state.profile.policy().uses_local_mcp() || !self.state.mcp_registry.has_servers() {
             return;
         }
         let registry = self.state.mcp_registry.clone();
         let tx = self.mcp_tx.clone();
-        self.control.runtime.spawn_blocking(move || {
-            let _ = tx.send(registry.run_discovery());
+        self.state.discovery.start(registry, move |token, result| {
+            let _ = tx.send((token, result));
         });
     }
 
@@ -1003,9 +1010,10 @@ impl SessionActor {
             return;
         };
         let tx = self.mcp_tx.clone();
+        let token = self.state.discovery.token();
         self.control.runtime.spawn_blocking(move || {
             if let Ok(result) = rx.recv() {
-                let _ = tx.send(result);
+                let _ = tx.send((token, result));
             }
         });
     }

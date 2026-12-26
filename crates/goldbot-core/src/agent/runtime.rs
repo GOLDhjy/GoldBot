@@ -1148,7 +1148,7 @@ mod tests {
     #[test]
     fn cancellation_discards_an_already_queued_tool_call() {
         let mut runtime = AgentRuntime::new();
-        let mut app = crate::agent::state::test_state();
+        let (_dir, mut app) = crate::agent::state::test_state();
         let mut events = VecDeque::new();
         let mut message = Message::assistant("");
         message
@@ -1168,7 +1168,7 @@ mod tests {
     #[test]
     fn terminal_preview_and_public_summary_remain_separate() {
         let mut runtime = AgentRuntime::new();
-        let mut app = crate::agent::state::test_state();
+        let (_dir, mut app) = crate::agent::state::test_state();
         let mut events = VecDeque::new();
         app.llm_calling = true;
         app.show_thinking = true;
@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn hidden_thinking_never_enters_the_text_preview() {
         let mut runtime = AgentRuntime::new();
-        let mut app = crate::agent::state::test_state();
+        let (_dir, mut app) = crate::agent::state::test_state();
         let mut events = VecDeque::new();
         app.llm_calling = true;
         app.show_thinking = false;

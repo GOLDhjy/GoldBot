@@ -1,6 +1,7 @@
 pub(crate) mod atomic_file;
 pub mod command;
 pub mod file_edits;
+pub mod git;
 pub mod glob;
 pub mod mcp;
 pub mod safety;

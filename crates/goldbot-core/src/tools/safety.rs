@@ -1,3 +1,7 @@
+use std::path::{Component, Path, PathBuf};
+
+use crate::paths::display_path;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RiskLevel {
     Safe,
@@ -8,10 +12,18 @@ pub enum RiskLevel {
 const MAX_NESTING_DEPTH: usize = 8;
 
 pub fn assess_command(command: &str) -> (RiskLevel, String) {
-    assess_command_depth(command, 0)
+    assess_command_depth(command, 0, None)
 }
 
-fn assess_command_depth(command: &str, depth: usize) -> (RiskLevel, String) {
+pub(crate) fn assess_command_in(workspace: &Path, command: &str) -> (RiskLevel, String) {
+    assess_command_depth(command, 0, Some(workspace))
+}
+
+fn assess_command_depth(
+    command: &str,
+    depth: usize,
+    workspace: Option<&Path>,
+) -> (RiskLevel, String) {
     let lower = command.to_lowercase();
 
     // Always block obvious shell bomb patterns.
@@ -30,7 +42,7 @@ fn assess_command_depth(command: &str, depth: usize) -> (RiskLevel, String) {
 
     if depth < MAX_NESTING_DEPTH {
         for inner in extract_command_substitutions(&stripped) {
-            let (risk, reason) = assess_command_depth(&inner, depth + 1);
+            let (risk, reason) = assess_command_depth(&inner, depth + 1, workspace);
             match risk {
                 RiskLevel::Block => return (RiskLevel::Block, reason),
                 RiskLevel::Confirm => {
@@ -48,7 +60,7 @@ fn assess_command_depth(command: &str, depth: usize) -> (RiskLevel, String) {
         if let Some(unwrapped) = unwrap_grouped_segment(&segment)
             && depth < MAX_NESTING_DEPTH
         {
-            let (risk, reason) = assess_command_depth(unwrapped, depth + 1);
+            let (risk, reason) = assess_command_depth(unwrapped, depth + 1, workspace);
             match risk {
                 RiskLevel::Block => return (RiskLevel::Block, reason),
                 RiskLevel::Confirm => {
@@ -71,13 +83,24 @@ fn assess_command_depth(command: &str, depth: usize) -> (RiskLevel, String) {
             return (RiskLevel::Block, "已拦截：系统关键命令".into());
         }
 
+        if cmd == "git"
+            && let Some(cwd) = workspace
+            && removes_current_worktree(cwd, &tokens, cmd_index)
+        {
+            return (
+                RiskLevel::Block,
+                "不能删除当前会话所在的工作树。请先切换到主项目，再从主项目的会话中删除该工作树。"
+                    .into(),
+            );
+        }
+
         if depth < MAX_NESTING_DEPTH {
             let wrapped = extract_wrapped_commands(&cmd, &tokens, cmd_index);
             if !wrapped.is_empty() {
                 for nested in wrapped {
                     match nested {
                         WrappedCommand::Inline(sub) => {
-                            let (risk, reason) = assess_command_depth(&sub, depth + 1);
+                            let (risk, reason) = assess_command_depth(&sub, depth + 1, workspace);
                             match risk {
                                 RiskLevel::Block => return (RiskLevel::Block, reason),
                                 RiskLevel::Confirm => {
@@ -488,6 +511,59 @@ fn git_subcommand(tokens: &[String], cmd_index: usize) -> Option<(usize, String)
         return Some((i, normalize_command_token(tok)));
     }
     None
+}
+
+// 审批时只比较路径分量，不在事件循环查询磁盘。Windows 会话路径通常带有扩展前缀。
+fn shell_path(path: &Path) -> PathBuf {
+    let path = display_path(path);
+    #[cfg(windows)]
+    let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::CurDir => {}
+            _ => clean.push(part),
+        }
+    }
+    clean
+}
+
+fn removes_current_worktree(cwd: &Path, tokens: &[String], git: usize) -> bool {
+    let Some((sub, name)) = git_subcommand(tokens, git) else {
+        return false;
+    };
+    let Some((verb, args)) = tokens[sub + 1..].split_first() else {
+        return false;
+    };
+    if name != "worktree" || !verb.eq_ignore_ascii_case("remove") {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    let target = loop {
+        match args.next() {
+            Some("-f" | "-ff" | "--force" | "--no-force") => continue,
+            Some("--") => break args.next(),
+            arg => break arg,
+        }
+    };
+    let Some(target) = target else { return false };
+    let workspace = shell_path(cwd);
+    let mut base = workspace.clone();
+    // 多个 -C 依次切换目录，-c 则只是设置 Git 配置项。
+    for pair in tokens[git + 1..sub].windows(2) {
+        if pair[0] == "-C" {
+            base.push(&pair[1]);
+        }
+    }
+    let target = Path::new(target);
+    let absolute = shell_path(&base.join(target));
+    // 会话也可打开工作树内的子目录。Git 还接受唯一工作树名作为简写。
+    workspace.starts_with(absolute)
+        || (target.file_name() == Some(target.as_os_str())
+            && workspace.ends_with(shell_path(target)))
 }
 
 fn sed_in_place_edit(tokens: &[String], cmd_index: usize) -> bool {
@@ -982,7 +1058,58 @@ fn is_safe_redirection_target(target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{RiskLevel, assess_command};
+    use super::{Path, RiskLevel, assess_command, assess_command_in};
+
+    #[test]
+    fn git_worktree_remove_guards_the_session_even_from_another_directory() {
+        let main = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let tree = main.join(".goldbot/worktrees/测试 分支");
+        for command in [
+            "git worktree remove .".to_owned(),
+            "git worktree remove -ff '../测试 分支'".to_owned(),
+            "git worktree remove '测试 分支'".to_owned(),
+            "git -C .. -C ../.. worktree remove -f -- '.goldbot/worktrees/测试 分支'".to_owned(),
+            format!(
+                "git -C '{}' worktree remove --force '{}'",
+                main.display(),
+                tree.display()
+            ),
+            "git status && git -c color.ui=false worktree remove --force ./".to_owned(),
+        ] {
+            let (risk, reason) = assess_command_in(&tree, &command);
+            assert_eq!(risk, RiskLevel::Block, "{command}");
+            assert!(reason.contains("主项目"));
+        }
+        assert_eq!(
+            assess_command_in(&tree.join("src"), "git worktree remove -f ..").0,
+            RiskLevel::Block
+        );
+        for command in [
+            "git worktree remove -f '../测试 分支2'",
+            "git -C .. worktree remove --force '另一个分支'",
+            "git worktree remove ../other",
+            "git worktree list",
+            "git worktree add ../other",
+            "echo 'git worktree remove .'",
+            "git worktree remove --help",
+        ] {
+            assert_eq!(assess_command_in(&tree, command), assess_command(command));
+        }
+        let command = format!("git worktree remove --force '{}'", tree.display());
+        assert_eq!(assess_command_in(main, &command), assess_command(&command));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_worktree_removal_matches_verbatim_paths_case_and_slashes() {
+        let cwd = Path::new(r"\\?\E:\GoldBot\.goldbot\worktrees\Goldesk-ABCD");
+        for command in [
+            r"git.exe -C E:\GoldBot worktree remove -f e:/goldbot/.goldbot/worktrees/goldesk-abcd",
+            r"& 'C:\Program Files\Git\bin\git.exe' -C .. worktree remove --force '.\goldesk-abcd'",
+        ] {
+            assert_eq!(assess_command_in(cwd, command).0, RiskLevel::Block);
+        }
+    }
 
     #[test]
     fn rm_requires_confirmation() {

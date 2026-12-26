@@ -4,10 +4,10 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{OnceLock, RwLock},
+    sync::{Mutex, OnceLock, RwLock},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 fn runtime_keys() -> &'static RwLock<HashMap<String, String>> {
     static KEYS: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
@@ -156,6 +156,11 @@ fn parse_dotenv_value(raw: &str) -> String {
     raw.to_owned()
 }
 
+/// 终端首次启动只创建缺失的模板，避免覆盖另一个入口刚保存的凭据。
+pub fn create_template(data_dir: &Path, template: &str) -> Result<()> {
+    crate::tools::atomic_file::create_private(&data_dir.join(".env"), template)
+}
+
 /// 将密钥写入 `<data_dir>/.env`（原子私有写）并立即生效于进程内凭据表。
 pub fn persist_api_key(data_dir: &Path, key_name: &str, raw_value: &str) -> Result<()> {
     let key_name = key_name.trim();
@@ -169,27 +174,74 @@ pub fn persist_api_key(data_dir: &Path, key_name: &str, raw_value: &str) -> Resu
     let Some(key_value) = normalize_api_key_value(key_name, raw_value) else {
         bail!("请输入有效的 {key_name}");
     };
-    let env_path = data_dir.join(".env");
-    let raw = std::fs::read_to_string(&env_path).unwrap_or_default();
-    let mut lines: Vec<String> = raw.lines().map(ToOwned::to_owned).collect();
-    let mut found = false;
-    for line in &mut lines {
+    persist_fields(data_dir, &[(key_name, key_value.as_str())])
+}
+
+/// 同步修改同一后端的地址、模型和凭据。不能把不可读文件当作空文件覆盖。
+pub(crate) fn persist_fields(data_dir: &Path, fields: &[(&str, &str)]) -> Result<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(data_dir).context("无法创建配置目录")?;
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join(".model-settings.lock"))
+        .context("无法打开模型配置锁")?;
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("另一进程正在修改模型配置，请稍后重试"))?;
+    let path = data_dir.join(".env");
+    ensure!(!path.is_symlink(), "请直接编辑链接指向的配置文件");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("无法读取已有模型配置"),
+    };
+    let updated = merge_fields(raw.as_deref().unwrap_or_default(), fields)?;
+    crate::tools::atomic_file::replace_private(&path, raw.as_deref(), &updated)
+        .context("配置已变化或无法保存，请检查后重试")?;
+    let mut keys = runtime_keys().write().unwrap_or_else(|e| e.into_inner());
+    for &(key, value) in fields {
+        keys.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(())
+}
+
+fn merge_fields(raw: &str, fields: &[(&str, &str)]) -> Result<String> {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with(&format!("{key_name}="))
-            || trimmed.starts_with(&format!("{key_name} ="))
+        let assignment = trimmed
+            .strip_prefix("export")
+            .filter(|s| s.starts_with(char::is_whitespace))
+            .unwrap_or(trimmed);
+        if let Some((key, _)) = assignment.split_once('=')
+            && fields.iter().any(|(k, _)| key.trim() == *k)
         {
-            *line = format!("{key_name}={key_value}");
-            found = true;
+            continue;
+        }
+        lines.push(line.to_owned());
+    }
+    for &(key, value) in fields {
+        ensure!(
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "无效的配置项"
+        );
+        ensure!(
+            !value.is_empty()
+                && !value.chars().any(char::is_control)
+                && !value.contains(['\'', '\\']),
+            "配置值包含不支持的字符"
+        );
+        // 单引号避免 dotenvy 在终端入口展开值中的美元符号。
+        if value.contains(['$', '#', '"', ' ']) {
+            lines.push(format!("{key}='{value}'"));
+        } else {
+            lines.push(format!("{key}={value}"));
         }
     }
-    if !found {
-        lines.push(format!("{key_name}={key_value}"));
-    }
-    let content = lines.join("\n") + "\n";
-    crate::tools::atomic_file::write_overwrite(&env_path, &content, true)
-        .with_context(|| format!("写入 {} 失败", env_path.display()))?;
-    set_runtime_key(key_name, &key_value);
-    Ok(())
+    Ok(lines.join("\n") + "\n")
 }
 
 pub fn normalize_api_key_value(key_name: &str, raw: &str) -> Option<String> {
@@ -223,6 +275,42 @@ fn is_placeholder_api_key(key_name: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_launch_and_concurrent_updates_cannot_clobber_credentials() {
+        let dir = std::env::temp_dir().join(format!("goldbot-provider-{}", uuid::Uuid::new_v4()));
+        create_template(&dir, "EXISTING=yes\n").unwrap();
+        let path = dir.join(".env");
+        assert!(create_template(&dir, "BAD=yes\n").is_err());
+        let lock = std::fs::File::create(dir.join(".model-settings.lock")).unwrap();
+        lock.try_lock().unwrap();
+        assert!(persist_fields(&dir, &[("TEST_FIELD", "value")]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "EXISTING=yes\n");
+        drop(lock);
+        assert!(crate::tools::atomic_file::replace_private(&path, Some("old"), "wrong").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "EXISTING=yes\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn updating_fields_preserves_siblings_and_prevents_injected_keys() {
+        let next = merge_fields(
+            "# header\nA=keep\nexport B = old\nB=duplicate\n",
+            &[("B", "key$with#suffix"), ("C", "custom")],
+        )
+        .unwrap();
+        assert_eq!(next, "# header\nA=keep\nB='key$with#suffix'\nC=custom\n");
+        assert_eq!(parse_dotenv(&next)["B"], "key$with#suffix");
+        assert!(merge_fields("", &[("B", "ok\nOTHER=value")]).is_err());
+    }
 
     #[test]
     fn parse_dotenv_supports_export_quotes_and_comments() {

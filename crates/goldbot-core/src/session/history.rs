@@ -493,6 +493,8 @@ pub struct SessionInfo {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 impl SessionInfo {
@@ -524,6 +526,7 @@ impl Record {
             thought_level: None,
             updated_at: String::new(),
             title: None,
+            archived: false,
         };
         info.update(settings);
         Self {

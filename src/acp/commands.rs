@@ -10,7 +10,12 @@ use goldbot_core::tools::command::{Command, CommandAction};
 pub(super) fn available(user_commands: &[Command]) -> SessionUpdate {
     let commands = user_commands
         .iter()
-        .filter(|cmd| matches!(cmd.action, CommandAction::Template(_)))
+        .filter(|cmd| {
+            matches!(
+                cmd.action,
+                CommandAction::Template(_) | CommandAction::Skill(_)
+            )
+        })
         .map(|cmd| {
             let hint = cmd.argument_hint.as_deref().unwrap_or("补充要求（可选）");
             AvailableCommand::new(&cmd.name, &cmd.description).input(

@@ -43,7 +43,7 @@ impl Client {
         command
     }
 
-    fn close(&mut self, id: &str) {
+    pub(super) fn close(&mut self, id: &str) {
         self.request(60, "session/close", json!({"sessionId": id}));
         self.result(60);
     }

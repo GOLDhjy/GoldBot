@@ -1,11 +1,14 @@
 [workspace]
-members = [".", "crates/goldbot-core"]
+members = [".", "crates/goldbot-core", "crates/goldesk"]
 default-members = [".", "crates/goldbot-core"]
 resolver = "3"
 
+[workspace.package]
+version = "1.0.0"
+
 [package]
 name = "GoldBot"
-version = "1.0.0"
+version.workspace = true
 edition = "2024"
 
 [dependencies]

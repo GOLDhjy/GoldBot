@@ -1,7 +1,8 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::PathBuf,
+    sync::{Arc, OnceLock},
 };
 
 use serde_json::Value;
@@ -13,11 +14,27 @@ pub struct McpRegistry {
     pub(super) servers: BTreeMap<String, ServerSpec>,
     pub(super) tools: BTreeMap<String, McpToolSpec>,
     pub(super) failed: Vec<String>,
+    pub(super) startup_ms: BTreeMap<String, u64>,
+    pub(super) disabled_names: Arc<BTreeSet<String>>,
+    /// 已排除的条目仅保留名称和是否远程，不能用于请求或发现。
+    pub(super) disabled: BTreeMap<String, bool>,
+    pub(super) project: BTreeSet<String>,
+    pub(super) builtin: BTreeSet<String>,
+    /// 仅在服务配置或发现结果变化时失效，避免每次轮询都复制工具清单。
+    pub(super) status: OnceLock<McpStartupStatus>,
 }
 
+#[derive(Debug, Clone)]
 pub struct McpStartupStatus {
     pub ok: Vec<(String, usize)>,
     pub failed: Vec<String>,
+    pub(crate) tools: Arc<BTreeMap<String, Vec<String>>>,
+    pub(crate) remote: Arc<BTreeSet<String>>,
+    pub(crate) disabled: Arc<BTreeSet<String>>,
+    pub(crate) project: Arc<BTreeSet<String>>,
+    pub(crate) builtin: Arc<BTreeSet<String>>,
+    pub startup_ms: Arc<BTreeMap<String, u64>>,
+    pub tool_tokens: Arc<BTreeMap<String, usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +100,7 @@ pub struct ProjectMcpBundle {
     pub fingerprint: String,
     pub servers: BTreeMap<String, ServerSpec>,
     pub config_paths: Vec<PathBuf>,
+    pub(super) managed: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]

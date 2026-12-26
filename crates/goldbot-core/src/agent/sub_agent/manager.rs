@@ -592,7 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_confirmation_routes_only_to_the_waiting_worker() {
-        let mut app = test_state();
+        let (_dir, mut app) = test_state();
         let mut events = VecDeque::new();
         let id = app.subagents.manager.reserve("运行检查".into(), true);
         app.subagents
@@ -658,7 +658,7 @@ mod tests {
 
     #[tokio::test]
     async fn queue_limits_parallelism_and_never_runs_a_cancelled_job() {
-        let app = test_state();
+        let (_dir, app) = test_state();
         let mut config = WorkerConfig::new(
             reqwest::Client::new(),
             &app.session,

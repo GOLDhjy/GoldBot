@@ -17,11 +17,19 @@ pub struct Command {
     pub action: CommandAction,
 }
 
+impl Command {
+    pub fn is_skill(&self) -> bool {
+        matches!(self.action, CommandAction::Skill(_))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CommandAction {
     Builtin(BuiltinCommand),
     /// 选择器过滤时只复制引用，提交时才将模板正文展开为用户输入。
     Template(Arc<str>),
+    /// 技能与模板共享参数展开规则，但只有技能接受 `$` 前缀。
+    Skill(Arc<str>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +52,7 @@ pub enum BuiltinCommand {
 
 // ── 内置命令列表（单一数据源）────────────────────────────────────────────────
 
-/// 终端本地操作只在终端菜单显示，模板和技能不得占用这些名字。
+/// 内置操作由宿主分派，模板和技能不得占用这些名字。
 const BUILTIN_COMMANDS: &[(BuiltinCommand, &str, &str)] = &[
     (
         BuiltinCommand::Clear,
@@ -127,6 +135,10 @@ pub fn discover_commands(skills: &[Skill]) -> Vec<Command> {
             commands.push(command);
         }
     }
+    merge_skills(commands, skills)
+}
+
+fn merge_skills(mut commands: Vec<Command>, skills: &[Skill]) -> Vec<Command> {
     for skill in skills {
         if skill.content.trim().is_empty() {
             continue;
@@ -139,7 +151,7 @@ pub fn discover_commands(skills: &[Skill]) -> Vec<Command> {
             name: skill.name.clone(),
             description: skill.description.clone(),
             argument_hint: None,
-            action: CommandAction::Template(body.into()),
+            action: CommandAction::Skill(body.into()),
         });
     }
     let mut seen = HashSet::new();
@@ -157,13 +169,15 @@ pub fn discover_commands(skills: &[Skill]) -> Vec<Command> {
 
 /// 只匹配开头的完整命令名。参数按原文传递，不执行命令替换，也不递归解析展开后的文本。
 pub(crate) fn expand(commands: &[Command], text: &str) -> Option<String> {
-    let raw = text.strip_prefix('/')?;
+    let raw = text.strip_prefix(['/', '$'])?;
     let (name, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
     let command = commands
         .iter()
         .find(|cmd| cmd.name.eq_ignore_ascii_case(name))?;
-    let CommandAction::Template(body) = &command.action else {
-        return None;
+    let body = match &command.action {
+        CommandAction::Skill(body) => body,
+        CommandAction::Template(body) if text.starts_with('/') => body,
+        _ => return None,
     };
     let args = rest.trim();
     let expanded = if body.contains("$ARGUMENTS") {
@@ -321,6 +335,29 @@ mod tests {
         }
         assert_eq!(expand(&commands, "/hello").unwrap(), "/help");
         assert_eq!(expand(&commands, "/hello @a").unwrap(), "/help\n\n@a");
+    }
+
+    #[test]
+    fn dollar_only_expands_visible_skills_and_keeps_slash_precedence() {
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            description: String::new(),
+            content: "检查 $ARGUMENTS".into(),
+        };
+        let commands = merge_skills(
+            vec![parse_template("commit", "提交").unwrap()],
+            &[skill("COMMIT"), skill("clear"), skill("audit")],
+        );
+        assert_eq!(commands.len(), 2);
+        assert!(commands[0].is_skill());
+        assert!(!commands[1].is_skill());
+        assert_eq!(expand(&commands, "/commit").unwrap(), "提交");
+        for text in ["$commit", "$clear", "$aud", "$audit/x", "查看 $audit"] {
+            assert_eq!(expand(&commands, text), None, "{text}");
+        }
+        let expanded = expand(&commands, "$AUDIT  @a $ARGUMENTS").unwrap();
+        assert!(expanded.ends_with("检查 @a $ARGUMENTS"));
+        assert_eq!(expand(&commands, "/audit @a $ARGUMENTS").unwrap(), expanded);
     }
 
     #[test]

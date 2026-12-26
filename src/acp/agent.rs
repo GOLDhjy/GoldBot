@@ -234,13 +234,13 @@ impl Sessions {
         req: NewSessionRequest,
         client: Client,
     ) -> Result<(NewSessionResponse, Ready)> {
-        let (open_req, unsupported) = build_open_request(req, client)?;
+        let (open_req, open_context) = build_open_request(req, client)?;
         let opened = self
             .engine
             .create_session(open_req)
             .await
             .map_err(map_session_error)?;
-        let (conversation, settings, ready) = Conversation::from_opened(opened, unsupported);
+        let (conversation, settings, ready) = Conversation::from_opened(opened, open_context);
         let handle = conversation.handle().clone();
         let inserted = self.lock_routes().insert(conversation);
         let (id, previous) = match inserted {
@@ -308,7 +308,7 @@ impl Sessions {
         mut cancel: watch::Receiver<()>,
         mut guard: LoadingGuard,
     ) -> Result<(Settings, Ready)> {
-        let (open_req, unsupported) = build_open_request(setup, client.clone())?;
+        let (open_req, open_context) = build_open_request(setup, client.clone())?;
         let prepared = tokio::select! {
             biased;
             _ = cancel.changed() => return Err(missing_session(id)),
@@ -335,7 +335,7 @@ impl Sessions {
             .activate_prepared(prepared)
             .await
             .map_err(|error| session_error(id, error))?;
-        let (conversation, settings, ready) = Conversation::from_opened(opened, unsupported);
+        let (conversation, settings, ready) = Conversation::from_opened(opened, open_context);
         let handle = conversation.handle().clone();
 
         if do_replay {

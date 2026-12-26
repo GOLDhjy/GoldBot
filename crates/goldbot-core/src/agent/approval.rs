@@ -17,7 +17,7 @@ use crate::{
     session::{HistoryEvent, SessionError},
     tools::{
         file_edits::{Change, FileEdits},
-        safety::{RiskLevel, assess_command},
+        safety::{RiskLevel, assess_command_in},
     },
     types::{AgentAction, AgentEvent, AssistMode, LlmAction, ToolCategory},
 };
@@ -127,7 +127,7 @@ impl AgentState {
                 })
             }
             LlmAction::Shell { command } => {
-                let (risk, reason) = assess_command(command);
+                let (risk, reason) = assess_command_in(&self.workspace, command);
                 ensure!(risk != RiskLevel::Block, reason);
                 Some(if worker.is_none() && self.verification.is_running() {
                     if self.verification.requires_confirmation(risk) {

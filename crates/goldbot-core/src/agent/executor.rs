@@ -550,7 +550,7 @@ fn request_shell(app: &mut AgentState, out: &mut dyn EventSink, command: &str, r
             };
             app.task_event(out, call_ev);
 
-            let msg = "Command blocked by safety policy";
+            let (_, msg) = crate::tools::safety::assess_command_in(&app.workspace, command);
             record_tool_result(app, out, "Tool result:", -1, msg);
             app.needs_agent_executor = true;
         }
@@ -1654,7 +1654,7 @@ mod tests {
 
     #[test]
     fn agent_mode_waits_for_confirmation_before_starting_shell() {
-        let mut app = test_state();
+        let (_dir, mut app) = test_state();
         let mut events = std::collections::VecDeque::new();
         app.change_mode(&mut events, AssistMode::Off);
         events.clear();
@@ -1670,7 +1670,7 @@ mod tests {
 
     #[tokio::test]
     async fn batch_spawn_returns_every_id_even_when_some_workers_must_queue() {
-        let mut app = test_state();
+        let (_dir, mut app) = test_state();
         app.subagents.manager = crate::agent::sub_agent::Manager::with_parallel_limit(None);
         let mut events = std::collections::VecDeque::new();
         app.http_client = Some(reqwest::Client::new());
@@ -1714,7 +1714,7 @@ mod tests {
 
     #[test]
     fn pending_manual_compact_waits_until_agent_is_idle() {
-        let mut app = test_state();
+        let (_dir, mut app) = test_state();
         assert!(can_update_context(&app));
 
         app.llm_calling = true;
@@ -1753,7 +1753,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("goldbot-batch-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         for interrupt in [false, true] {
-            let mut app = test_state();
+            let (_dir, mut app) = test_state();
             app.workspace = root.clone();
             app.running = true;
             let mut events = std::collections::VecDeque::new();
@@ -1796,7 +1796,7 @@ mod tests {
     async fn truncated_edits_do_not_reach_disk_and_retries_stop() {
         use std::fs;
 
-        let mut app = test_state();
+        let (_dir, mut app) = test_state();
         let mut events = std::collections::VecDeque::new();
         let root = std::env::temp_dir().join(format!("goldbot-truncated-{}", std::process::id()));
         fs::create_dir(&root).unwrap();

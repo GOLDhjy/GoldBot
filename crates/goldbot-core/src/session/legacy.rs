@@ -83,6 +83,7 @@ pub(super) fn markdown_files(base: &Path, cwd: &Path) -> Vec<(SessionInfo, PathB
                 thought_level: None,
                 updated_at: DateTime::<Utc>::from(modified).to_rfc3339(),
                 title: Some(stem),
+                archived: false,
             };
             output.push((info, file.path()));
         }

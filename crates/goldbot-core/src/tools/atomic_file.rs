@@ -70,6 +70,11 @@ pub(crate) fn create_private(path: &Path, content: &str) -> Result<()> {
     write_atomic(path, None, content, true)
 }
 
+/// 本机配置可以包含密钥。写入时复核读到的版本，并强制使用私有文件权限。
+pub(crate) fn replace_private(path: &Path, expected: Option<&str>, content: &str) -> Result<()> {
+    write_atomic(path, expected, content, true)
+}
+
 fn write_atomic(path: &Path, expected: Option<&str>, content: &str, private: bool) -> Result<()> {
     let parent = path.parent().context("无法确定目标文件的父目录")?;
     let permissions = expected.map(|_| writable_permissions(path)).transpose()?;
@@ -80,7 +85,7 @@ fn write_atomic(path: &Path, expected: Option<&str>, content: &str, private: boo
     let (mut temp, mut file) = create_temp(path, private || permissions.is_some())?;
     file.write_all(content.as_bytes())
         .context("写入临时文件失败")?;
-    if let Some(original) = &permissions {
+    if !private && let Some(original) = &permissions {
         file.set_permissions(original.clone())
             .context("无法保留原文件权限")?;
     }

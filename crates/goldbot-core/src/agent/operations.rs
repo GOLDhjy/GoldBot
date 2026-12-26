@@ -73,7 +73,7 @@ impl AgentState {
             &bundle.workspace,
             &bundle.fingerprint,
         )?;
-        self.mcp_registry.merge_servers(bundle.servers);
+        self.mcp_registry.merge_project(bundle);
         self.discover_model_tools();
         Ok(())
     }

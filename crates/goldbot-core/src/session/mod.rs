@@ -109,6 +109,15 @@ impl SessionManager {
         Ok(Session::new(self.clone(), record, revision, settings))
     }
 
+    /// 仅按保存时的工作区和会话 ID 读取已提交的历史。原目录可能已移除，不重新解析或激活它。
+    pub(crate) fn read_saved_history(&self, cwd: &Path, id: &str) -> Result<Vec<Turn>> {
+        if !cwd.is_absolute() {
+            return Err(SessionError::Invalid("回放历史需要原工作区的绝对路径"));
+        }
+        let (record, _) = self.store.load(Some(cwd), id)?;
+        Ok(record.history)
+    }
+
     /// 从列表直接改名时不激活会话，也不依赖原模型或工作区仍然可用。
     pub fn set_title(&self, id: &str, title: &str) -> Result<String> {
         let (record, revision) = self.store.load(None, id)?;
@@ -124,10 +133,42 @@ impl SessionManager {
     pub fn list(&self, cwd: Option<&Path>) -> Vec<SessionInfo> {
         match cwd {
             Some(path) => workspace(path)
-                .map(|root| self.store.list(Some(&root)))
+                .map(|root| self.store.list(Some(&root), false))
                 .unwrap_or_default(),
-            None => self.store.list(None),
+            None => self.store.list(None, false),
         }
+    }
+
+    /// 归档跨工作区列出，不包含已删除的会话。
+    pub fn list_archived(&self) -> Vec<SessionInfo> {
+        self.store.list(None, true)
+    }
+
+    pub fn archive(&self, id: &str) -> Result<()> {
+        let (record, revision) = self.store.load(None, id)?;
+        State::new(record, revision).set_archived(&self.store, true)
+    }
+
+    pub fn restore(&self, id: &str) -> Result<()> {
+        let (record, revision) = self.store.load_matching(None, id, true)?;
+        State::new(record, revision).set_archived(&self.store, false)
+    }
+
+    /// 只在发现对话时跳过仅保存了设置的空记录。完整列表和按 ID 打开均不受影响。
+    pub(crate) fn list_conversations(&self) -> Vec<SessionInfo> {
+        let mut sessions = self.list(None);
+        sessions.retain(|info| {
+            // 有标题时只读元数据。旧的无标题会话也可能有历史、待答问题或上下文。
+            info.title.is_some()
+                || !self.store.load(None, &info.id).is_ok_and(|(record, _)| {
+                    record.info.title.is_none()
+                        && record.history.is_empty()
+                        && record.context.messages.is_empty()
+                        && record.context.question.is_none()
+                        && record.context.task.is_empty()
+                })
+        });
+        sessions
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
@@ -170,6 +211,20 @@ impl State {
         info.updated_at = chrono::Utc::now().to_rfc3339();
         self.write_info(store, Some(info))?;
         Ok(title)
+    }
+
+    fn set_archived(&mut self, store: &SessionStore, archived: bool) -> Result<()> {
+        self.runtime.ensure_idle()?;
+        if matches!(self.revision, Revision::New) {
+            return Err(SessionError::NotFound);
+        }
+        let mut info = self.record.info.clone();
+        info.archived = archived;
+        if !archived {
+            // 恢复后排在最近会话中，同时让归档前的旧句柄继续保持过期。
+            info.updated_at = chrono::Utc::now().to_rfc3339();
+        }
+        self.write_info(store, Some(info))
     }
 
     /// 配置和标题可在轮次中修改，复用同一把文件锁。仅激活时也必须校验版本。
@@ -604,6 +659,14 @@ impl Session {
         if matches!(state.runtime, SessionRuntime::Running(_)) {
             return Err(SessionError::Busy);
         }
+        state.runtime = SessionRuntime::Closed;
+        Ok(())
+    }
+
+    /// 归档提交成功后才关闭本组句柄。恢复后须按原 ID 重新打开。
+    pub fn archive(&self) -> Result<()> {
+        let mut state = self.state()?;
+        state.set_archived(&self.manager.store, true)?;
         state.runtime = SessionRuntime::Closed;
         Ok(())
     }

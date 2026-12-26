@@ -22,6 +22,7 @@ pub(super) fn host(
     id: &SessionId,
     tool: &str,
     worker: Option<uuid::Uuid>,
+    before_io: super::session::BeforeIo,
 ) -> Option<terminal::Terminal> {
     if !client.capabilities.terminal {
         return None;
@@ -35,7 +36,13 @@ pub(super) fn host(
         // 与本地 shell 共用阻塞工作线程，等待期间不阻塞 ACP 的收发或其他会话。
         Handle::try_current()
             .context("编辑器终端运行时不可用")?
-            .block_on(execute(client, id, tool, command))
+            .block_on(async move {
+                tokio::select! {
+                    _=command.cancel.cancelled()=>return Ok((ShellExit::Canceled,String::new())),
+                    ready=before_io.wait()=>ready?,
+                }
+                execute(client, id, tool, command).await
+            })
     }))
 }
 

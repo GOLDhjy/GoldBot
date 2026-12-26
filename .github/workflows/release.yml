@@ -26,22 +26,18 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             suffix: linux-x86_64
-            bin_ext: ""
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
             suffix: macos-x86_64
-            bin_ext: ""
           - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             suffix: macos-aarch64
-            bin_ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
             suffix: windows-x86_64
-            bin_ext: .exe
 
     steps:
       - name: Checkout
@@ -50,32 +46,50 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.0
           targets: ${{ matrix.target }}
 
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config clang libfontconfig-dev libwayland-dev \
+            libwebkit2gtk-4.1-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libssl-dev \
+            libzstd-dev libasound2-dev libvulkan1
 
-      - name: Package (unix)
+      - name: Verify desktop, terminal and core
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build both entry points
+        run: cargo build --release --locked --target ${{ matrix.target }} -p GoldBot -p goldesk
+
+      - name: Package and verify (unix)
         if: runner.os != 'Windows'
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          BIN="target/${{ matrix.target }}/release"
+          VERSION="$("$BIN/$BIN_BUILD_NAME" --version | awk '{print $2}')"
+          test "$("$BIN/goldesk" --version)" = "Goldesk $VERSION"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "v$VERSION"; fi
           PKG="${BIN_NAME}-v${VERSION}-${{ matrix.suffix }}"
-          mkdir -p "dist/${PKG}"
-          cp "target/${{ matrix.target }}/release/${BIN_BUILD_NAME}${{ matrix.bin_ext }}" "dist/${PKG}/${BIN_NAME}${{ matrix.bin_ext }}"
-          cp README.md "dist/${PKG}/"
-          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          mkdir -p "dist/$PKG/docs"
+          cp "$BIN/$BIN_BUILD_NAME" "dist/$PKG/goldbot"
+          cp "$BIN/goldesk" "dist/$PKG/goldesk"
+          cp README.md README_EN.md LICENSE scripts/install.sh crates/goldesk/LICENSE-LUCIDE "dist/$PKG/"
+          cp docs/goldesk.md docs/core-architecture.md docs/session.md "dist/$PKG/docs/"
+          tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
+          bash scripts/test-install.sh "dist/$PKG.tar.gz"
 
-      - name: Package (windows)
+      - name: Package and verify (windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $Version = $env:GITHUB_REF_NAME.TrimStart("v")
-          $Pkg = "$env:BIN_NAME-v$Version-${{ matrix.suffix }}"
-          New-Item -ItemType Directory -Force -Path "dist/$Pkg" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/$env:BIN_BUILD_NAME${{ matrix.bin_ext }}" "dist/$Pkg/$env:BIN_NAME${{ matrix.bin_ext }}"
-          Copy-Item "README.md" "dist/$Pkg/"
-          Compress-Archive -Path "dist/$Pkg/*" -DestinationPath "dist/$Pkg.zip" -Force
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
+          ./scripts/package.ps1 -BinaryDir "target/${{ matrix.target }}/release" -OutputDir dist -Tag $tag
+          $archive = (Get-ChildItem -Path dist/*.zip -File).FullName
+          ./scripts/test-install.ps1 -ArchivePath $archive
+          powershell.exe -NoProfile -File ./scripts/test-install.ps1 -ArchivePath $archive
+          if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell install verification failed" }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4

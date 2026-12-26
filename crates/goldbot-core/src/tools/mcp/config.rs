@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::PathBuf,
     time::Duration,
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::Value;
 
 use super::{
@@ -30,6 +30,8 @@ pub(super) struct RawServerConfig {
     #[serde(default)]
     pub(super) env: HashMap<String, String>,
     #[serde(default)]
+    pub(super) env_vars: Vec<String>,
+    #[serde(default)]
     pub(super) headers: HashMap<String, String>,
     pub(super) cwd: Option<String>,
     #[serde(default = "default_enabled")]
@@ -53,6 +55,66 @@ fn default_server_type() -> String {
 
 fn default_enabled() -> bool {
     true
+}
+
+pub(crate) fn validate_env_names<'a>(
+    names: impl Iterator<Item = &'a String>,
+) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    for name in names {
+        let mut bytes = name.bytes();
+        anyhow::ensure!(
+            bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "环境变量名仅支持英文字母、数字和下划线，且不能以数字开头"
+        );
+        let key = if cfg!(windows) {
+            name.to_ascii_uppercase()
+        } else {
+            name.clone()
+        };
+        anyhow::ensure!(seen.insert(key), "环境变量名不能重复或同时设为传递");
+    }
+    Ok(())
+}
+
+/// 只描述 Codex 源配置，不表示该服务已接入或已获运行许可。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexServerInfo {
+    pub name: String,
+    pub remote: bool,
+    pub enabled: bool,
+}
+
+pub(crate) fn codex_server_info(text: &str) -> Vec<CodexServerInfo> {
+    // 只关心命令、地址字段是否存在。忽略所有连接参数，不解析凭据引用或回传解析错误。
+    #[derive(Deserialize)]
+    struct Source {
+        mcp_servers: BTreeMap<String, Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        command: Option<IgnoredAny>,
+        url: Option<IgnoredAny>,
+        #[serde(default = "default_enabled")]
+        enabled: bool,
+    }
+
+    let Ok(source) = toml::from_str::<Source>(text) else {
+        return vec![];
+    };
+    source
+        .mcp_servers
+        .into_iter()
+        .filter(|(_, e)| e.command.is_some() || e.url.is_some())
+        .map(|(name, e)| CodexServerInfo {
+            name,
+            remote: e.command.is_none(),
+            enabled: e.enabled,
+        })
+        .collect()
 }
 
 /// Parse MCP server entries from a Codex-style TOML config.
@@ -106,6 +168,13 @@ pub(super) fn parse_toml_mcp_servers(
                     .collect()
             })
             .unwrap_or_default();
+        let env_vars = table
+            .get("env_vars")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
         let cwd: Option<String> = table
             .get("cwd")
             .and_then(|v| v.as_str())
@@ -122,6 +191,7 @@ pub(super) fn parse_toml_mcp_servers(
                 command,
                 args,
                 env,
+                env_vars,
                 headers: HashMap::new(),
                 cwd,
                 enabled,
@@ -309,4 +379,45 @@ pub(super) fn mcp_discovery_timeout() -> Duration {
         .filter(|v| *v > 0)
         .unwrap_or(DEFAULT_MCP_DISCOVERY_TIMEOUT_MS);
     Duration::from_millis(ms)
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn codex_metadata_includes_remote_and_disabled_without_connection_details() {
+        let input = r#"
+            [other]
+            ignored = "private"
+            [mcp_servers.local]
+            command = "private-command"
+            args = ["private-argument"]
+            env = { TOKEN = "private-value" }
+            [mcp_servers."remote-name"]
+            url = "https://example.invalid/private"
+            enabled = false
+            [mcp_servers."remote-name".http_headers]
+            Authorization = "private-header"
+            [mcp_servers.incomplete]
+            enabled = true
+        "#;
+        assert_eq!(
+            codex_server_info(input),
+            vec![
+                CodexServerInfo {
+                    name: "local".into(),
+                    remote: false,
+                    enabled: true
+                },
+                CodexServerInfo {
+                    name: "remote-name".into(),
+                    remote: true,
+                    enabled: false
+                },
+            ]
+        );
+        assert!(codex_server_info("[mcp_servers.bad").is_empty());
+        assert!(codex_server_info("[other]").is_empty());
+    }
 }

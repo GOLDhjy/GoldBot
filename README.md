@@ -1,8 +1,8 @@
 # GoldBot
 
-[English](README_EN.md) · [快速开始](#快速开始) · [下载发行版](https://github.com/GOLDhjy/GoldBot/releases) · [会话与 GUI 接入](docs/session.md) · [开发指南](AGENTS.md)
+[English](README_EN.md) · [快速开始](#快速开始) · [下载发行版](https://github.com/GOLDhjy/GoldBot/releases) · [桌面使用与开发](docs/goldesk.md) · [跨端会话](docs/session.md) · [开发指南](AGENTS.md)
 
-GoldBot 是用 Rust 编写的跨平台编程助手。你可以在终端交互、从脚本执行单次任务，或通过 ACP 在编辑器中继续同一段对话。它能阅读项目、修改文件、执行命令、运行验证，并将独立任务分给子代理。
+GoldBot 是用 Rust 编写的跨平台编程助手。你可以在 Goldesk 桌面端或终端交互、从脚本执行单次任务，或通过 ACP 在编辑器中继续同一段对话。它能阅读项目、修改文件、执行命令、运行验证，并将独立任务分给子代理。
 
 ## 共享架构
 
@@ -11,7 +11,7 @@ GoldBot 是用 Rust 编写的跨平台编程助手。你可以在终端交互、
 ```mermaid
 flowchart TD
     T["终端 TUI / 单次任务 -p"] --> R
-    D["goldesk · GPUI 桌面端（规划）"] -.-> C
+    D["Goldesk · GPUI Kit 桌面端"] --> C
     W["Web（规划）"] -.-> G["本地 Web 服务（规划）"]
     G -.->|"Rust 直连"| C
     I["第三方编辑器"] --> A["goldbot acp · ACP v1 适配"]
@@ -25,14 +25,16 @@ flowchart TD
     S --> F[("共享数据目录 · 会话快照、元数据索引、锁与项目记忆")]
 ```
 
-实线表示已有接入，虚线表示规划。Web 服务和独立桌面客户端尚未实现。将来 GPUI 桌面客户端 `goldesk` 与 Rust 本地 Web 服务通过 [CoreEngine](crates/goldbot-core/src/core/) 直接链接 [goldbot-core](crates/goldbot-core/)，第三方编辑器走 ACP，沿用相同的会话和执行规则。
+实线表示已有接入。桌面端 [Goldesk](crates/goldesk/) 在进程内直接使用 [goldbot-core](crates/goldbot-core/)，第三方编辑器走 ACP。虚线表示规划中的本地 Web 服务。
 
 - **续聊**需要相同的工作区和数据目录（默认 `~/.goldbot`，可用 `GOLDBOT_MEMORY_DIR` 指定）。[Session](crates/goldbot-core/src/session/) 分开保存界面回放历史和下一轮模型上下文。回放不会重跑工具。会话正在写入时需等待，旧版本已被其他进程更新时需重新打开。
-- **执行**由 [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs) 推进。[终端](src/ui/) 用 `poll` 和 `advance`，[ACP](src/acp/) 已通过 [CoreEngine](crates/goldbot-core/src/core/) 接入同一核心，规划中的桌面端 `goldesk` 亦复用同一门面。每次打开都按 [SessionPolicy](crates/goldbot-core/src/core/policy.rs) / [HostProfile](crates/goldbot-core/src/agent/profile.rs) 重建宿主能力和权限边界。审批选择、附加目录授权和后台任务不会随对话转移。
+- **执行**由 [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs) 推进。[终端](src/ui/) 用 `poll` 和 `advance`，[ACP](src/acp/) 与 [Goldesk](crates/goldesk/) 共用 [CoreEngine](crates/goldbot-core/src/core/)。每次打开都按 [SessionPolicy](crates/goldbot-core/src/core/policy.rs) / [HostProfile](crates/goldbot-core/src/agent/profile.rs) 重建宿主能力和权限边界。审批选择、附加目录授权和后台任务不会随对话转移。
 - **完成与保存**由[轮次逻辑](crates/goldbot-core/src/agent/turn.rs)统一处理。流式文字可以先显示，提交成功后才报告完成。保存失败时，终端会标明未保存的答复，下一轮从上次成功提交的上下文继续。已经写入工作区的文件仍需单独核对。
 - **开发**时把执行规则和[共享会话操作](crates/goldbot-core/src/agent/operations.rs)放在核心，界面负责交互和展示，ACP 负责协议转换。新入口复用现有会话接口，禁止自行读写会话文件或根据屏幕文字重建模型请求。详见[开发约束](AGENTS.md#架构约束)、[接入说明](docs/session.md)与[核心库分层设计](docs/core-architecture.md)。
 
 ## 快速开始
+
+当前源码把终端 `goldbot` 和桌面端 `goldesk` 打进一个发行包，同版本安装和更新。已下载发行包时，解压后在该目录运行 Windows 的 `./install.ps1` 或 macOS / Linux 的 `bash ./install.sh` 即可离线安装。下面的在线命令指向最新公开版，旧版仅含终端。
 
 **macOS / Linux**
 
@@ -46,13 +48,24 @@ curl -fsSL https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/inst
 irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1" | iex
 ```
 
-也可以在仓库根目录执行 `cargo build --release --locked`。源码构建产物为 `target/release/GoldBot`，Windows 下为 `GoldBot.exe`。安装脚本提供的命令为 `goldbot`，可用 `goldbot update` 更新。
+**从源码构建**　完整构建使用 Rust 1.100.0 或更新版本。仅开发终端时仍可用 `cargo run`。
+
+```bash
+cargo build --locked --release -p GoldBot -p goldesk
+cargo run --locked -p goldesk -- --project .
+```
+
+在 `target/release` 中可找到 `GoldBot` 和 `goldesk`，Windows 下均带 `.exe` 后缀。运行 `goldbot update` 可检查更新。[桌面指南](docs/goldesk.md)列出了平台依赖、安装包制作和验证步骤。
+
+**从桌面开始**　在可信项目目录执行 `goldbot gui`，也可以直接启动 Goldesk 后选择项目。打开左下角「设置 → 模型与凭据」，选择供应商，填写 API Key 并保存。桌面端与终端共用配置，首条消息完成后可在会话菜单复制续聊命令。
+
+**从终端开始**
 
 1. 在可信项目目录运行 `goldbot`。首次启动会在 `~/.goldbot/` 创建 `.env` 模板。
 2. 编辑该文件，填写至少一个模型密钥，保存后重启。例如使用 DeepSeek 时，取消 `DEEPSEEK_API_KEY` 所在行的注释并填入密钥。GLM、Kimi、MiMo 和 MiniMax 的配置见[配置模板](.env.example)。
 3. 按 `Shift+Tab` 切到 `plan`，输入“阅读 README，说明项目入口和测试方法”。需要修改文件时再切换到 `agent`。
 
-> **新会话默认使用 Yolo。** 终端、单次任务和 ACP 客户端未指定模式时，GoldBot 会自动批准文件读写、Shell 命令、MCP 调用、联网搜索和记忆写入。仅在可信项目中使用。命令拦截和文件版本检查始终生效。
+> **新会话默认使用 Yolo。** 终端、桌面交互、单次任务和 ACP 客户端未指定模式时，GoldBot 会自动批准文件读写、Shell 命令、MCP 调用、联网搜索和记忆写入。仅在可信项目中使用。命令拦截和文件版本检查始终生效。
 
 ## 终端与跨端续聊
 
@@ -66,7 +79,8 @@ irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps
 | 选择文件、命令或技能 | 在空输入框键入 `@` 或 `/` |
 | 中断任务、退出程序 | `Esc`、`Ctrl+C` |
 | 展开已完成任务的详情、查看子代理 | `Ctrl+D`、`Ctrl+G` |
-| 新建、恢复、归档会话 | `/new`、`/Session`、`/delete-session` |
+| 新建、重新打开、删除会话 | `/new`、`/Session`、`/delete-session` |
+| 置顶、归档或恢复会话 | 在 Goldesk 侧栏悬停于会话上，点击图钉或归档图标。从侧栏底部「已归档」恢复 |
 | 压缩或清空模型上下文，保留回放历史 | `/compact`、`/clear` |
 | 查看项目记忆、切换记忆注入 | `/memory`、`/nomemory`，启动时用 `-M` 启用注入 |
 
@@ -74,10 +88,11 @@ irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps
 
 **发送截图**　用 `/status` 查看当前模型是否支持图片。截图后在空闲的对话输入框按 `F4`，看到 `[图片]` 后，可以补充问题或直接按回车发送。光标在标记后时按退格键可删除该图。剪贴板图片会转成 PNG，大小限制见[附件与模型](#附件与模型)。`@` 只引用文件路径。排队、插话和 `-p` 的新输入仅接收文字。
 
-终端和编辑器指向**同一工作区和数据目录**即可续聊。先列出会话，再将 `SESSION_ID` 换成实际 ID。
+终端、桌面端和编辑器指向**同一工作区和数据目录**即可续聊。先列出会话，再将 `SESSION_ID` 换成实际 ID。
 
 ```bash
 goldbot --list-sessions
+goldbot gui --session SESSION_ID
 goldbot --session SESSION_ID
 goldbot --session SESSION_ID -p "继续上次的分析"
 ```
@@ -139,5 +154,5 @@ goldbot --session SESSION_ID -p "继续上次的分析"
 | --- | --- |
 | 命令模板 | 在数据目录的 `commands/review.md` 写入 `检查 $ARGUMENTS 的错误处理`，用 `/review src/agent` 调用。 |
 | Skills | 在数据目录的 `skills/<名称>/SKILL.md` 定义技能，用 `/skills` 查看。 |
-| MCP | 终端可在 `~/.goldbot/mcp_servers.json` 配置本地或远程服务，用 `/mcp` 查看。ACP 仅连接客户端传入的 stdio 和 Streamable HTTP 服务。 |
+| MCP | 桌面「设置 → MCP 服务器」可管理项目内的 `mcp_servers.json`，也可搜索当前会话的服务器和工具。终端可在 `~/.goldbot/mcp_servers.json` 配置本地或远程服务，用 `/mcp` 查看。ACP 仅连接客户端传入的 stdio 和 Streamable HTTP 服务。 |
 | 子代理 | 独立任务用 `spawn_agent` 并行委派，有依赖的任务用 `sub_agent` 按 DAG 调度。`GOLDBOT_MAX_PARALLEL_AGENTS` 默认值为 8，范围为 1–32。 |

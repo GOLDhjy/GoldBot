@@ -199,7 +199,7 @@ fn parse_skill(file: &Path, dir: &Path) -> Option<Skill> {
     })
 }
 
-pub(super) fn parse_frontmatter(content: &str) -> Option<(HashMap<String, String>, String)> {
+pub(crate) fn parse_frontmatter(content: &str) -> Option<(HashMap<String, String>, String)> {
     let mut lines = content.lines();
     let first = lines.next()?;
     let first = first.strip_prefix('\u{feff}').unwrap_or(first);

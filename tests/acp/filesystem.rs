@@ -91,6 +91,19 @@ fn start_update(c: &Client) -> Value {
 }
 
 #[test]
+fn editor_receives_tool_state_before_every_fast_buffer_request() {
+    let (mut c, id) = editor();
+    c.prompt(3, &id, "连续读取");
+    for _ in 0..12 {
+        let (call, req) = read(&c, &id);
+        reply(&mut c, &req, "a\nb\nc");
+        c.status(&call, "completed");
+    }
+    c.answer("done");
+    c.finished(3, "done");
+}
+
+#[test]
 fn unsaved_buffer_is_readable_but_does_not_grant_a_disk_edit() {
     let (mut c, id) = editor();
     let file = c.root.join("work/a.txt");

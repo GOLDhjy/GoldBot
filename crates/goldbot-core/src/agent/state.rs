@@ -79,6 +79,7 @@ pub struct AgentState {
     pub(super) message_queue: VecDeque<String>,
     pub pending_manual_compact: bool,
     pub mcp_registry: crate::tools::mcp::McpRegistry,
+    pub(crate) discovery: tools::mcp::Discovery,
     pub(super) mcp_discovery_rx:
         Option<std::sync::mpsc::Receiver<(crate::tools::mcp::McpRegistry, Vec<String>)>>,
     pub skills: Vec<Skill>,
@@ -166,6 +167,7 @@ impl AgentState {
             message_queue: VecDeque::new(),
             pending_manual_compact: false,
             mcp_registry,
+            discovery: Default::default(),
             mcp_discovery_rx: None,
             skills,
             base_prompt,
@@ -214,6 +216,7 @@ impl AgentState {
         } else {
             self.session.close()?;
         }
+        next.discovery = std::mem::take(&mut self.discovery);
         if !reuse_mcp || self.backend.backend_label() != next.backend.backend_label() {
             next.refresh_model_tools();
         } else {
@@ -236,6 +239,7 @@ impl AgentState {
                 .inject_builtin_for_backend(self.backend.backend_label());
         }
         self.rebuild_system_message();
+        self.discovery.token().cancel();
         self.mcp_discovery_rx = None;
         self.profile.policy().uses_local_mcp() && self.mcp_registry.has_servers()
     }
@@ -251,11 +255,17 @@ impl AgentState {
         if self.profile.policy().uses_local_mcp() && self.mcp_registry.has_servers() {
             let registry = self.mcp_registry.clone();
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(registry.run_discovery());
+            self.discovery.start(registry, move |_, result| {
+                let _ = tx.send(result);
             });
             self.mcp_discovery_rx = Some(rx);
         }
+    }
+
+    /// 会话退出前取消正在等待的 MCP 初始化，确认本机进程已经回收。
+    pub async fn shutdown_model_tools(&mut self) {
+        self.mcp_discovery_rx = None;
+        self.discovery.shutdown().await;
     }
 
     pub fn current_mode(&self) -> AssistMode {
@@ -307,17 +317,18 @@ impl AgentState {
 
     /// 同步模型可用的工具和工作区上下文。
     pub fn rebuild_system_message(&mut self) {
-        let tools = agent::react::model_tools(self.profile.policy(), &self.mcp_registry);
+        let mode = self.current_mode();
+        let tools = agent::react::model_tools(
+            self.profile.policy(),
+            &self.mcp_registry,
+            mode == AssistMode::Plan,
+        );
         self.engine.set_tools(&tools);
         self.llm_tools = tools.into();
         let system = &self.base_prompt;
         let images = self.profile.image_hint(self.backend.supports_images());
-        let mut context = build_workspace_context(
-            &self.workspace,
-            self.current_mode(),
-            &self.project,
-            self.profile.policy(),
-        );
+        let mut context =
+            build_workspace_context(&self.workspace, mode, &self.project, self.profile.policy());
         context.push_str(&agent::react::session_context(
             &self.additional_directories,
             &self.system_prompt_append,
@@ -329,10 +340,30 @@ impl AgentState {
 }
 
 #[cfg(test)]
-pub(crate) fn test_state() -> AgentState {
-    let workspace = std::env::current_dir().unwrap();
-    let session = session::SessionManager::default()
+pub(crate) fn test_state() -> (tempfile::TempDir, AgentState) {
+    // 修改模式也会提交会话。临时目录必须覆盖整个测试的生命周期，且不能指向用户目录。
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let session = session::SessionManager::new(dir.path().join("data"))
         .draft(workspace, SessionSettings::defaults())
         .unwrap();
-    AgentState::for_session(session, Default::default(), HostProfile::default()).unwrap()
+    let state =
+        AgentState::for_session(session, Default::default(), HostProfile::default()).unwrap();
+    (dir, state)
+}
+
+#[test]
+fn test_mode_changes_are_isolated_and_cleaned_up() {
+    let path = {
+        let (dir, mut state) = test_state();
+        let data = dir.path().join("data");
+        assert_eq!(state.session.manager.data_dir(), data);
+        state.change_mode(&mut VecDeque::new(), AssistMode::Plan);
+        let sessions = session::SessionManager::new(data).list(None);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].cwd, state.workspace);
+        dir.path().to_owned()
+    };
+    assert!(!path.exists());
 }

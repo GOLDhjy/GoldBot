@@ -174,8 +174,8 @@ pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
     tools
 }
 
-pub(crate) fn tools(policy: ExecutionPolicy) -> Vec<Value> {
-    let mut tools = worker_tools(false);
+pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
+    let mut tools = worker_tools(read_only);
     let positive = json!({"type":"integer","minimum":1});
     let item = object(
         json!({
@@ -183,13 +183,15 @@ pub(crate) fn tools(policy: ExecutionPolicy) -> Vec<Value> {
         }),
         &["label", "status"],
     );
-    tools.extend([
-        tool(
+    if !read_only {
+        tools.push(tool(
             "memory",
             "Save one concise durable preference, rule or fact for future tasks.",
             json!({"note":string()}),
             &["note"],
-        ),
+        ));
+    }
+    tools.extend([
         tool(
             "plan",
             "Present the full plan with numbered steps in Markdown.",
@@ -253,7 +255,7 @@ pub(crate) fn tools(policy: ExecutionPolicy) -> Vec<Value> {
             &["agent_id"],
         ),
     ]);
-    if policy.allow_model_mode_change {
+    if !read_only && policy.allow_model_mode_change {
         tools.push(tool(
             "set_mode",
             "Enter plan mode or reduce local permissions. Only the user can leave plan mode or enable Yolo.",
@@ -261,7 +263,7 @@ pub(crate) fn tools(policy: ExecutionPolicy) -> Vec<Value> {
             &["mode"],
         ));
     }
-    if policy.allows_mcp_setup() {
+    if !read_only && policy.allows_mcp_setup() {
         tools.push(tool(
             "create_mcp",
             "Configure a local MCP server only when requested. Restart GoldBot to activate.",
@@ -295,7 +297,8 @@ impl ArgumentError {
         kind: ArgumentIssue,
         field: Option<&str>,
     ) -> Self {
-        static BUILTINS: LazyLock<Vec<Value>> = LazyLock::new(|| tools(ExecutionPolicy::LOCAL));
+        static BUILTINS: LazyLock<Vec<Value>> =
+            LazyLock::new(|| tools(ExecutionPolicy::LOCAL, false));
         let schema = BUILTINS.iter().find(|t| t["function"]["name"] == name);
         let properties = schema.map(|tool| &tool["function"]["parameters"]["properties"]);
         let field = field.filter(|key| properties.and_then(|p| p.get(*key)).is_some());
@@ -767,7 +770,7 @@ mod tests {
             "set_mode":{"mode":"agent"},
             "create_mcp":{"name":"fixture","command":["server"]}
         });
-        let declarations = tools(ExecutionPolicy::LOCAL);
+        let declarations = tools(ExecutionPolicy::LOCAL, false);
         let mut names = HashSet::new();
         for schema in &declarations {
             assert_eq!(schema["type"], "function");
@@ -811,7 +814,7 @@ mod tests {
         };
         assert!(mixed.uses_local_mcp() && !mixed.allows_mcp_setup());
         for policy in [hosted, local, mixed] {
-            let main = tools(policy);
+            let main = tools(policy, false);
             let names = main
                 .iter()
                 .map(|t| t["function"]["name"].as_str().unwrap())

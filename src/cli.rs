@@ -1,3 +1,57 @@
+use std::process::{Command, Stdio};
+
+use anyhow::Context;
+
+pub(crate) fn print_help() {
+    println!(
+        "GoldBot {}\n\n  goldbot [--session ID] [-M] [-y]  启动终端\n  goldbot -p \"任务\"                   单次任务\n  goldbot gui [--session ID]         在当前项目打开 Goldesk\n  goldbot gui --version             检查桌面端版本\n  goldbot --list-sessions            列出会话\n  goldbot acp                        启动编辑器协议进程\n  goldbot update                     更新终端与桌面端",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// 只启动同一安装目录内的桌面端，避免误用 PATH 上其他版本。
+pub(crate) fn launch_desktop() -> anyhow::Result<()> {
+    let exe =
+        std::env::current_exe()?.with_file_name(format!("goldesk{}", std::env::consts::EXE_SUFFIX));
+    let mut cmd = Command::new(exe);
+    let args: Vec<_> = std::env::args_os().skip(2).collect();
+    let session = match args.as_slice() {
+        [] => None,
+        [flag] if flag == "--version" || flag == "-V" => {
+            let output = cmd
+                .arg("--version")
+                .output()
+                .context("同一安装目录下没有可用的 Goldesk")?;
+            let version = String::from_utf8_lossy(&output.stdout);
+            anyhow::ensure!(
+                output.status.success()
+                    && version.trim() == concat!("Goldesk ", env!("CARGO_PKG_VERSION")),
+                "GoldBot 与 Goldesk 版本不一致，请从同一发行包重新安装"
+            );
+            println!("{}", version.trim());
+            return Ok(());
+        }
+        [flag, id] if flag == "--session" && !id.to_string_lossy().trim().is_empty() => Some(id),
+        _ => anyhow::bail!("用法：goldbot gui [--session ID] 或 goldbot gui --version"),
+    };
+    cmd.arg("--project")
+        .arg(crate::terminal_workspace()?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(id) = session {
+        cmd.arg("--session").arg(id);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+        .context("无法启动 Goldesk，请安装完整发行包或在同一构建目录编译 goldesk")?;
+    Ok(())
+}
+
 /// ACP 入口独占标准输入输出，不消费单次任务参数。
 pub(crate) fn is_acp_subcommand() -> bool {
     std::env::args().nth(1).is_some_and(|arg| arg == "acp")
@@ -50,6 +104,6 @@ pub(crate) fn ensure_dot_env() {
     if env_path.exists() {
         return;
     }
-    let _ = std::fs::create_dir_all(&home);
-    let _ = std::fs::write(&env_path, include_str!("../.env.example"));
+    let _ =
+        goldbot_core::agent::credentials::create_template(&home, include_str!("../.env.example"));
 }

@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{
     config::{RawServerEntry, extract_local_command_and_args, parse_server_entries},
-    types::{McpRegistry, McpToolSpec, RemoteServerSpec, ServerSpec},
+    types::{LocalServerSpec, McpRegistry, McpToolSpec, RemoteServerSpec, ServerSpec},
     util::{
         normalize_action_name_for_lookup, normalize_arguments_for_tool, sanitize_token,
         unique_action_name,
@@ -22,6 +23,26 @@ fn sanitize_token_collapses_symbols() {
     assert_eq!(sanitize_token("Context7 MCP"), "context7_mcp");
     assert_eq!(sanitize_token("@@"), "tool");
     assert_eq!(sanitize_token("A__B"), "a_b");
+}
+
+#[tokio::test]
+async fn superseded_discovery_invalidates_even_queued_results() {
+    let mut discovery = super::Discovery::default();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    discovery.start(McpRegistry::default(), move |token, _| {
+        let _ = tx.send(token);
+    });
+    let first = rx.await.unwrap();
+    assert!(!first.is_cancelled());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    discovery.start(McpRegistry::default(), move |token, _| {
+        let _ = tx.send(token);
+    });
+    let latest = rx.await.unwrap();
+    assert!(first.is_cancelled());
+    assert!(!latest.is_cancelled());
+    discovery.shutdown().await;
+    assert!(latest.is_cancelled());
 }
 
 #[test]
@@ -63,11 +84,152 @@ fn model_tools_preserve_nested_schemas() {
             input_schema: schema.clone(),
         },
     );
-    let tools =
-        crate::agent::react::model_tools(crate::agent::profile::ExecutionPolicy::LOCAL, &registry);
+    let tools = crate::agent::react::model_tools(
+        crate::agent::profile::ExecutionPolicy::LOCAL,
+        &registry,
+        false,
+    );
     let function = &tools.last().unwrap()["function"];
     assert_eq!(function["name"], "mcp_server_lookup");
     assert_eq!(function["parameters"], schema);
+}
+
+#[test]
+fn session_summary_shares_sorted_names_transport_and_estimates() {
+    let mut registry = McpRegistry::default();
+    let remote = ServerSpec::Remote(RemoteServerSpec::new(
+        "https://example.invalid/private-url".into(),
+        HashMap::from([("Authorization".into(), "private-token".into())]),
+    ));
+    let local = ServerSpec::Local(LocalServerSpec {
+        command: "private-command".into(),
+        args: vec!["private-arg".into()],
+        env: HashMap::from([("TOKEN".into(), "private-env".into())]),
+        cwd: None,
+        transport: None,
+    });
+    registry.servers.insert("local".into(), local.clone());
+    registry.servers.insert("offline".into(), remote.clone());
+    registry.servers.insert("online".into(), remote);
+    registry.failed.push("offline".into());
+    registry.startup_ms.insert("online".into(), 42);
+    for (action, name) in [("a", "write-file"), ("b", "read_file")] {
+        registry.tools.insert(
+            action.into(),
+            McpToolSpec {
+                action_name: action.into(),
+                server_name: "online".into(),
+                tool_name: name.into(),
+                description: "private-description".into(),
+                read_only_hint: false,
+                destructive_hint: None,
+                input_schema: json!({"private-schema": true}),
+            },
+        );
+    }
+
+    let status = crate::McpStatusSummary::from(registry.startup_status());
+    assert_eq!(
+        status.ok,
+        [("local".to_owned(), 0), ("online".to_owned(), 2)]
+    );
+    assert_eq!(status.failed, ["offline"]);
+    assert_eq!(status.tools["online"], ["read_file", "write-file"]);
+    assert!(status.tools["local"].is_empty());
+    assert!(!status.tools.contains_key("offline"));
+    assert_eq!(
+        *status.remote,
+        BTreeSet::from(["offline".into(), "online".into()])
+    );
+    assert_eq!(status.startup_ms["online"], 42);
+    assert_eq!(status.tool_tokens.len(), 1);
+    assert!(status.tool_tokens["online"] > 0);
+    assert!(!format!("{status:?}").contains("private-"));
+
+    let again = registry.startup_status();
+    assert!(Arc::ptr_eq(&status.tools, &again.tools));
+    assert!(Arc::ptr_eq(&status.remote, &again.remote));
+    assert!(Arc::ptr_eq(&status.startup_ms, &again.startup_ms));
+    assert!(Arc::ptr_eq(&status.tool_tokens, &again.tool_tokens));
+    registry.merge_servers([("online".into(), local)].into());
+    assert!(!registry.startup_status().remote.contains("online"));
+    assert!(!registry.startup_status().startup_ms.contains_key("online"));
+    assert!(status.remote.contains("online"));
+}
+
+#[test]
+fn disabled_mcp_names_follow_discovery_and_backend_changes() {
+    let mut registry = McpRegistry::default();
+    let custom = ServerSpec::Remote(RemoteServerSpec::new("private-url".into(), HashMap::new()));
+    registry.merge_servers([("custom".into(), custom.clone())].into());
+    registry.inject_builtin_for_backend("MiniMax");
+    assert_eq!(registry.startup_status().ok.len(), 2);
+    registry.disable_servers(Arc::new(BTreeSet::from([
+        "custom".into(),
+        "builtin_minimax".into(),
+        "builtin_zread".into(),
+        "missing".into(),
+    ])));
+    assert!(!registry.has_servers());
+    let (mut registry, warnings) = registry.run_discovery();
+    assert!(warnings.is_empty());
+    let status = crate::McpStatusSummary::from(registry.startup_status());
+    assert_eq!(
+        *status.disabled,
+        BTreeSet::from(["custom".into(), "builtin_minimax".into()])
+    );
+    assert_eq!(*status.builtin, BTreeSet::from(["builtin_minimax".into()]));
+    assert_eq!(*status.remote, BTreeSet::from(["custom".into()]));
+    assert!(status.ok.is_empty() && status.failed.is_empty() && status.startup_ms.is_empty());
+
+    registry.inject_builtin_for_backend("GLM");
+    let status = registry.startup_status();
+    assert!(status.builtin.is_empty() && !registry.has_servers());
+    assert_eq!(*status.disabled, BTreeSet::from(["custom".into()]));
+    assert_eq!(*status.remote, BTreeSet::from(["custom".into()]));
+    registry.merge_servers([("builtin_zread".into(), custom)].into());
+    registry.inject_builtin_for_backend("GLM");
+    assert!(registry.startup_status().disabled.contains("builtin_zread"));
+    assert!(!registry.servers.contains_key("builtin_zread"));
+}
+
+#[test]
+fn glm_only_loads_explicitly_configured_mcp_servers() {
+    let mut registry = McpRegistry::default();
+    registry.inject_builtin_for_backend("GLM");
+    assert!(!registry.has_servers());
+    assert!(registry.startup_status().builtin.is_empty());
+
+    let manual = ServerSpec::Remote(RemoteServerSpec::new("private-url".into(), HashMap::new()));
+    registry.merge_servers([("builtin_zread".into(), manual)].into());
+    registry.inject_builtin_for_backend("MiniMax");
+    assert_eq!(registry.startup_status().ok.len(), 2);
+    registry.inject_builtin_for_backend("GLM");
+    let status = registry.startup_status();
+    assert_eq!(status.ok, [("builtin_zread".into(), 0)]);
+    assert!(status.builtin.is_empty());
+    assert!(status.remote.contains("builtin_zread"));
+}
+
+#[test]
+fn failed_discovery_has_elapsed_time_but_no_token_estimate() {
+    let mut registry = McpRegistry::default();
+    // 无效地址在本机解析时即失败，不发送网络请求。
+    registry.servers.insert(
+        "broken".into(),
+        ServerSpec::Remote(RemoteServerSpec::new(
+            "private-invalid-url".into(),
+            HashMap::new(),
+        )),
+    );
+    assert!(registry.startup_status().startup_ms.is_empty());
+    let (registry, warnings) = registry.run_discovery();
+    assert_eq!(warnings.len(), 1);
+    let status = crate::McpStatusSummary::from(registry.startup_status());
+    assert_eq!(status.failed, ["broken"]);
+    assert!(status.startup_ms.contains_key("broken"));
+    assert!(status.tool_tokens.is_empty());
+    assert!(!format!("{status:?}").contains("private-"));
 }
 
 #[test]
@@ -195,12 +357,20 @@ async fn terminal_http_discovers_and_calls_tools_from_a_blocking_context() {
     registry
         .servers
         .insert("test".into(), ServerSpec::Remote(spec));
+    let initial = registry.startup_status();
+    assert!(initial.tools["test"].is_empty());
+    assert!(initial.startup_ms.is_empty());
+    assert!(initial.tool_tokens.is_empty());
 
     // 与终端相同，发现走后台线程，执行走现有多线程运行时的阻塞区。
     let (registry, warnings) = tokio::task::spawn_blocking(move || registry.run_discovery())
         .await
         .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
+    let status = registry.startup_status();
+    assert_eq!(status.tools["test"], ["echo"]);
+    assert!(status.startup_ms.contains_key("test"));
+    assert!(status.tool_tokens["test"] > 0);
     let result = tokio::task::block_in_place(|| {
         registry.execute_tool("mcp_test_echo", &json!({"q":"你好"}))
     })

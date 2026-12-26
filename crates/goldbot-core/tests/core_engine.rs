@@ -189,6 +189,12 @@ impl EnvFixture {
         }
     }
 
+    fn engine(&self) -> CoreEngine {
+        CoreEngine::start(CoreConfig::with_data_dir(&self.data_dir))
+            .unwrap()
+            .without_user_mcp()
+    }
+
     fn desktop_request(&self, mode: AssistMode) -> OpenSessionRequest {
         let mut policy = SessionPolicy::desktop_local();
         policy.mcp = McpPolicy::Disabled;
@@ -223,7 +229,7 @@ async fn next_event(events: &mut EventReceiver) -> CoreEvent {
 fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     let server = thread::spawn(move || {
         let (stream, req) = model.accept();
@@ -320,10 +326,78 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
 }
 
 #[test]
+fn archive_and_restore_keep_history_and_close_only_the_successful_target() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let other = env.engine();
+
+    block_on_non_tokio(async {
+        let req = || env.desktop_request(AssistMode::Yolo);
+        let opened = engine.create_session(req()).await.unwrap();
+        let id = opened.handle.id().to_owned();
+        opened.handle.set_title("会话归档").await.unwrap();
+        opened.handle.clear_context().await.unwrap();
+
+        // 从侧栏归档时，必须复核本窗口持有的版本，不能覆盖另一入口提交的新标题。
+        other
+            .rename_session(id.clone(), "新标题".into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine.archive_session(id.clone()).await,
+            Err(SessionError::Stale)
+        ));
+        assert!(matches!(
+            opened.handle.archive().await,
+            Err(SessionError::Stale)
+        ));
+        assert!(engine.list_archived_sessions().await.unwrap().is_empty());
+        opened.handle.close().await.unwrap();
+
+        let live = engine.open_session(id.clone(), req()).await.unwrap();
+        engine.archive_session(id.clone()).await.unwrap();
+        assert!(matches!(
+            live.handle.set_title("已关闭").await,
+            Err(SessionError::NotFound)
+        ));
+        assert!(other.list_conversations().await.unwrap().is_empty());
+        assert!(matches!(
+            other.open_session(id.clone(), req()).await,
+            Err(SessionError::NotFound)
+        ));
+        let archived = other.list_archived_sessions().await.unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, id);
+        assert_eq!(archived[0].title.as_deref(), Some("新标题"));
+
+        other.restore_session(id.clone()).await.unwrap();
+        let restored = engine.open_session(id.clone(), req()).await.unwrap();
+        assert_eq!(restored.snapshot.settings.mode, AssistMode::Off);
+        let history = restored.handle.history().await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, TurnStatus::ContextCleared);
+
+        // 句柄和未打开的会话都可以归档。删除后的记录不可再通过归档列表找回。
+        restored.handle.archive().await.unwrap();
+        engine.restore_session(id.clone()).await.unwrap();
+        engine.archive_session(id.clone()).await.unwrap();
+        engine.restore_session(id.clone()).await.unwrap();
+        assert_eq!(engine.list_conversations().await.unwrap()[0].id, id);
+        engine.delete_session(id.clone()).await.unwrap();
+        assert!(engine.list_archived_sessions().await.unwrap().is_empty());
+        assert!(matches!(
+            engine.restore_session(id).await,
+            Err(SessionError::NotFound)
+        ));
+    });
+}
+
+#[test]
 fn non_blocking_approval_undo_and_mid_wait_cancellation() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
     let target = env.cwd.join("created.txt");
 
     let server = thread::spawn(move || {
@@ -435,7 +509,7 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
 fn question_elicitation_and_followup_queue_run_cleanly() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     let server = thread::spawn(move || {
         // 第 1 轮：发起提问 -> 收到回答 -> 完成
@@ -530,7 +604,7 @@ fn question_elicitation_and_followup_queue_run_cleanly() {
 fn dropping_event_receiver_during_approval_cancels_turn_and_releases_lock() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     let server = thread::spawn(move || {
         let (s1, _) = model.accept();
@@ -592,7 +666,7 @@ fn dropping_event_receiver_during_approval_cancels_turn_and_releases_lock() {
 fn turn_finished_snapshot_is_idle_and_host_bridges_and_compact_work() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     // 写入虚拟磁盘上不存在的文件内容，验证自定义 FileHost 与 TerminalFactory 生效。
     let fs_bridge = FileHost::new(Some(TextFileReader::new(|_path, _worker| async {
@@ -652,11 +726,89 @@ fn turn_finished_snapshot_is_idle_and_host_bridges_and_compact_work() {
     server.join().unwrap();
 }
 
+// 启动后持有独占锁，模拟卡在 initialize 的 MCP 子进程。父进程必须在 close 返回前回收它。
+#[test]
+#[ignore = "由桌面 MCP 生命周期测试以独立子进程调用"]
+fn delayed_mcp_fixture() {
+    if std::env::var("GOLDBOT_TEST_SLOW_MCP").as_deref() != Ok("yes") {
+        return;
+    }
+    let guard = fs::File::create("running.lock").unwrap();
+    guard.try_lock().unwrap();
+    fs::write("started", "ready").unwrap();
+    thread::sleep(Duration::from_secs(15));
+    drop(guard);
+}
+
+#[test]
+fn closing_desktop_reaps_discovery_process_and_closes_remote_request() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fs::create_dir(env.cwd.join(".git")).unwrap();
+    let config = json!({
+        "local": {"type":"local","command":std::env::current_exe().unwrap(),
+            "args":["--ignored","--exact","delayed_mcp_fixture","--nocapture"],
+            "env":{"GOLDBOT_TEST_SLOW_MCP":"yes"}},
+        "remote":{"type":"remote","url":format!("http://{}/mcp",listener.local_addr().unwrap())}
+    });
+    fs::write(env.cwd.join("mcp.json"), config.to_string()).unwrap();
+    block_on_non_tokio(async {
+        let mut req = env.desktop_request(AssistMode::Off);
+        req.policy.mcp = McpPolicy::Local;
+        req.policy.explicit_yes = true;
+        let session = engine.create_session(req).await.unwrap();
+        let start = std::time::Instant::now();
+        let mut connection = None;
+        while !env.cwd.join("started").exists() || connection.is_none() {
+            if connection.is_none()
+                && let Ok((stream, _)) = listener.accept()
+            {
+                connection = Some(stream);
+            }
+            assert!(start.elapsed() < Duration::from_secs(6), "MCP 服务未启动");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let guard = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(env.cwd.join("running.lock"))
+            .unwrap();
+        assert!(guard.try_lock().is_err(), "测试子进程应持有锁");
+        let closing = std::time::Instant::now();
+        session.handle.close().await.unwrap();
+        assert!(
+            closing.elapsed() < Duration::from_millis(2500),
+            "关闭会话不应等待 MCP 自然超时"
+        );
+        guard.try_lock().expect("会话关闭后子进程仍持有文件");
+        drop(guard);
+        let mut stream = connection.unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut data = Vec::new();
+        if let Err(err) = stream.read_to_end(&mut data) {
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ),
+                "{err}"
+            );
+        }
+        fs::rename(&env.cwd, env.root.join("closed")).unwrap();
+        engine.shutdown().await;
+    });
+}
+
 #[test]
 fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     // 在会话工作区（而非进程 CWD）放置项目 mcp.json。
     fs::create_dir_all(env.cwd.join(".git")).unwrap();
@@ -737,7 +889,7 @@ fn project_mcp_requires_explicit_consent_and_follows_session_workspace() {
 fn local_shell_confirm_policy_auto_approves_edits_and_safe_shell_in_agent_mode() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
     let target = env.cwd.join("auto_written.txt");
 
     let server = thread::spawn(move || {
@@ -918,7 +1070,7 @@ fn desktop_local_mcp_uses_local_executor_for_stateless_remote_and_preserves_erro
     )
     .unwrap();
 
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     let server = thread::spawn(move || {
         let (s1, _) = model.accept();
@@ -980,7 +1132,7 @@ fn desktop_local_mcp_uses_local_executor_for_stateless_remote_and_preserves_erro
 fn compact_blocks_followup_and_emits_cancelled_on_cancel_turn() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     let (compact_started_tx, compact_started_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1082,7 +1234,7 @@ fn compact_blocks_followup_and_emits_cancelled_on_cancel_turn() {
 fn rich_turn_input_image_and_embedded_text_roundtrip() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
 
     // 构造合法的 1x1 PNG 原始字节。
     let mut png_bytes = Vec::new();
@@ -1161,7 +1313,7 @@ fn rich_turn_input_image_and_embedded_text_roundtrip() {
 fn engine_shutdown_and_same_process_session_tracking_and_undo_error_type() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
-    let engine = CoreEngine::start(CoreConfig::with_data_dir(&env.data_dir)).unwrap();
+    let engine = env.engine();
     let target = env.cwd.join("conflict.txt");
 
     let server = thread::spawn(move || {
@@ -1246,6 +1398,14 @@ fn engine_shutdown_and_same_process_session_tracking_and_undo_error_type() {
         }
         assert!(matches!(
             engine.delete_session(id.clone()).await,
+            Err(SessionError::Busy)
+        ));
+        assert!(matches!(
+            engine.archive_session(id.clone()).await,
+            Err(SessionError::Busy)
+        ));
+        assert!(matches!(
+            opened.handle.archive().await,
             Err(SessionError::Busy)
         ));
 

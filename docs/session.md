@@ -1,8 +1,8 @@
 # GoldBot 会话核心
 
-一个会话由一个 UUID 和一个固定工作区标识。TUI、`goldbot -p` 和 ACP 都用同一个会话打开对话、修改配置、启动轮次和保存结果。新界面只需接入这些操作，界面可以自行决定历史如何显示、如何询问用户授权。
+一个会话由一个 UUID 和一个固定工作区标识。TUI、Goldesk、`goldbot -p` 和 ACP 都用同一个会话打开对话、修改配置、启动轮次和保存结果。新界面只需接入这些操作，界面可以自行决定历史如何显示、如何询问用户授权。
 
-跨端续聊以**已提交的轮次**为界。例如，终端完成任务并退出后，编辑器用同一工作区和数据目录，通过 `session/list` 找到原 ID，再用 `session/load` 回放并发送下一条消息。两个进程无需同时运行。规划中的 GPUI 桌面客户端 `goldesk` 将直接链接 `crates/goldbot-core`（参见 [核心库分层设计](core-architecture.md)），第三方编辑器继续复用 ACP。
+跨端续聊以**已提交的轮次**为界。例如，终端完成任务并退出后，编辑器用同一工作区和数据目录，通过 `session/list` 找到原 ID，再用 `session/load` 回放并发送下一条消息。两个进程无需同时运行。[Goldesk 桌面端](goldesk.md)直接链接 `crates/goldbot-core`（参见 [核心库分层设计](core-architecture.md)），第三方编辑器继续复用 ACP。
 
 ## 各层职责
 
@@ -32,7 +32,7 @@
 ```mermaid
 flowchart TD
     T["终端与单次任务"] --> A["Agent 运行时"]
-    D1["goldesk · GPUI 桌面端（规划）"] -.-> C["CoreEngine / SessionHandle"]
+    D1["Goldesk · GPUI Kit 桌面端"] --> C["CoreEngine / SessionHandle"]
     W["Web（规划）"] -.-> G1["本地 Web 服务（规划）"]
     G1 -.->|"Rust 直连"| C
     E["第三方编辑器"] --> P["ACP 适配器"]
@@ -84,7 +84,8 @@ flowchart TD
 | 清空上下文 | 保留 | 追加清空标记 | 清除旧消息和待答问题 |
 | 压缩 | 保留 | 保留 | 摘要及近期消息，工具调用和结果成组保留 |
 | 关闭 | 保留 | 保留 | 再次打开后从最后一次提交恢复 |
-| 删除 | 不再可用 | 从列表移除，保留归档 | 无法直接续聊 |
+| 归档 | 保留 | 从各端普通列表隐藏，保留历史 | 从 Goldesk「已归档」恢复后继续 |
+| 删除 | 不再可用 | 从列表移除，保留软删除记录 | 无法直接续聊 |
 
 ## 文件与并发
 
@@ -94,18 +95,25 @@ flowchart TD
 - `sessions/<uuid>.lock` 是跨进程锁的固定载体。文件存在不代表正在使用。持锁的进程退出后，系统会释放锁。
 - `tool_retries.jsonl` 按行记录主代理和子代理因工具参数校验失败而发起的重试。按 `session_id`、`turn` 和 `step` 定位会话、轮次和模型请求。`worker_id` 为空表示主代理。`error.call` 是本批中的调用序号，从 1 开始。`error.kind` 区分 JSON 语法错误、非对象参数、重复字段和其他参数校验失败。`retry_stream` 表示重试请求是否使用流式响应。
   日志只记录内置工具名和已声明的顶层重复字段名，不保存参数值、动态名称或模型原文。日志独立于会话，可直接删除。写入失败不阻止重试。
-- `sessions/<uuid>.deleted` 归档已删除的记录。未导入的旧记录用标记文件隐藏。保留旧文件时单独移除标记可能使它重新出现。
+- 归档会话在原 JSON 和列表元数据中标记为 `archived: true`。归档和恢复都检查写锁和版本。归档期间无法按 ID 打开，恢复后按最近更新排序，旧句柄需要重新打开。
+- `sessions/<uuid>.deleted` 保存软删除记录，包括使用相同机制的旧版桌面归档。这些记录不进入可恢复的归档列表。未导入的旧记录用标记文件隐藏。保留旧文件时单独移除标记可能使它重新出现。
 - 旧版 `acp/sessions/<uuid>.json` 保留原 ID。旧版 `memory/<项目键>/sessions/*.md` 根据项目键和文件名生成稳定 ID。预览不写入，首次打开再导入。旧进程持有写锁时请等它完成，导入后使用新版继续对话。原文件保留，后续不会双向同步。旧记录没有可靠轮次状态，导入时只使用能从原文恢复的信息。
 - 两个入口可以查看同一会话。已被另一进程更新的旧句柄必须重新打开。发生写入冲突会恢复内存中的上一个快照，已经发生的工作区文件修改仍需单独核对。进程异常终止时，未提交的轮次可能丢失。
 
+## 桌面端续聊
+
+在原工作区运行 `goldbot gui --session ID`，或从桌面侧栏选中会话。左侧列表由 `CoreEngine::list_conversations` 提供。选中会话后，桌面端使用 `OpenSessionRequest::desktop` 打开工作区，从 `SessionHandle::history()` 获取历史，并持续消费本会话的 `CoreEvent`。切换会话保留后台的事件接收任务和草稿。
+
+当终端或编辑器已经提交了新版本，请在会话菜单选择「重新加载」。窗口会保留未发送的文字和附件，重新建立句柄和授权。旧的撤销栈不会转移。用菜单中的「复制续聊命令」可将已提交会话交回终端。
+
 ## 新入口与后续系统
 
-独立 GUI 可以启动 `goldbot acp`，通过标准输入输出收发 JSON-RPC。同进程入口直接使用共享核心。两种方式都无需扫描历史目录、拼接提示词或根据画面反推工具是否已经执行。
+第三方 GUI 可以启动 `goldbot acp`，通过标准输入输出收发 JSON-RPC。同进程入口直接使用共享核心。两种方式都无需扫描历史目录、拼接提示词或根据画面反推工具是否已经执行。
 
 ### 同进程接入
 
 1. 为每个活动会话创建独立的 `AgentState`。异步宿主用 `HostProfile::hosted` 提供附件提示，调用 `AgentState::for_session`，由核心按 `profile.policy().project_scope` 发现技能。设置本次打开的目录授权和追加指令后调用 `rebuild_system_message`。按 `Session::history` 构造初始视图。
-2. 用 `TurnInput::new` 校验按顺序排列的输入块。含图片时，请在阻塞线程解码。调用 `AgentRuntime::run_turn`，传入执行状态、已校验的输入、宿主、HTTP 客户端和取消信号。运行时负责提交输入、挂接文件接口和回收任务。事件接收示例见 `src/agent/runtime.rs` 的 `RecordingHost` 测试。
+2. 用 `TurnInput::new` 校验按顺序排列的输入块。含图片时，请在阻塞线程解码。调用 `AgentRuntime::run_turn`，传入执行状态、已校验的输入、宿主、HTTP 客户端和取消信号。运行时负责提交输入、挂接文件接口和回收任务。事件接收示例见 `crates/goldbot-core/src/agent/runtime.rs` 的 `RecordingHost` 测试。
 3. 实现 `Reviewer` 和 `Host`，接收事件、展示权限、处理提问，按需提供终端。工具 ID、预览、审批记忆、回执配对和中断收尾由核心负责。客户端收到的 `AgentEvent::History` 与 `Session::history` 采用同一数据结构，连续正文在保存时合并。
 4. 已有事件循环的 TUI 通过 `AgentRuntime::poll` 和 `advance` 驱动同一执行器，通过 `EventSink` 处理控件和状态栏。渲染缓存和按键不会进入会话记录。
 

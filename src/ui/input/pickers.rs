@@ -295,7 +295,7 @@ pub(super) fn select_command(app: &mut App, screen: &mut Screen) {
         CommandAction::Builtin(builtin) => {
             dispatch_builtin_command(app, screen, builtin);
         }
-        CommandAction::Template(_) => {
+        CommandAction::Template(_) | CommandAction::Skill(_) => {
             // 只填入命令名，用户可编辑参数；提交时统一展开并按原输入保留历史。
             screen.input = format!("/{} ", cmd.name);
             screen.input_cursor = screen.input.len();

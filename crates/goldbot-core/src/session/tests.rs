@@ -86,6 +86,33 @@ fn answer(session: &Session, prompt: &str) {
 }
 
 #[test]
+fn conversation_discovery_skips_only_untitled_empty_records() {
+    let s = Sandbox::new();
+    let empty = s.create();
+    let titled = s.create();
+    titled.set_title("手动命名").unwrap();
+    let untitled = s.create();
+    untitled
+        .begin_edit(vec![HistoryEvent::tool("读取".into())])
+        .unwrap();
+    untitled
+        .finish(TurnStatus::Cancelled, SessionContext::default())
+        .unwrap();
+    let normal = s.create();
+    answer(&normal, "有内容");
+    let listed = s.manager.list_conversations();
+    assert_eq!(listed.len(), 3);
+    assert!(
+        listed
+            .iter()
+            .any(|i| i.id == untitled.id() && i.title.is_none())
+    );
+    assert!(listed.iter().all(|i| i.id != empty.id()));
+    assert_eq!(s.manager.list(None).len(), 4);
+    assert!(s.open(empty.id()).history().unwrap().is_empty());
+}
+
+#[test]
 fn drafts_are_lazy_names_are_unique_and_workspace_is_required() {
     let s = Sandbox::new();
     let draft = s.manager.draft(s.cwd.clone(), settings()).unwrap();
@@ -210,6 +237,85 @@ fn close_invalidates_clones_and_delete_hides_even_idle_copies() {
         Err(SessionError::NotFound)
     ));
     s.manager.delete(first.id()).unwrap();
+    assert!(s.manager.list_archived().is_empty());
+    assert!(matches!(
+        s.manager.restore(first.id()),
+        Err(SessionError::NotFound)
+    ));
+}
+
+#[test]
+fn archive_hides_until_restored_and_preserves_the_pending_question() {
+    let s = Sandbox::new();
+    let session = s.create();
+    let id = session.id();
+    session
+        .begin_edit(vec![HistoryEvent::user("配色")])
+        .unwrap();
+    let context = SessionContext::capture(
+        &[Message::user("配色")],
+        Some(("选哪个".into(), vec!["深色".into(), "浅色".into()])),
+        "配色",
+    );
+    session
+        .finish(TurnStatus::WaitingForAnswer, context)
+        .unwrap();
+    let other = s.open(id);
+    session.archive().unwrap();
+    assert!(matches!(session.check_idle(), Err(SessionError::NotFound)));
+    assert!(matches!(other.clear_context(), Err(SessionError::Stale)));
+    let manager = SessionManager::new(s.base.clone());
+    assert!(manager.list(None).is_empty());
+    assert!(manager.list(Some(&s.cwd)).is_empty());
+    assert!(manager.list_conversations().is_empty());
+    assert!(matches!(
+        manager.open(&s.cwd, id),
+        Err(SessionError::NotFound)
+    ));
+    assert!(matches!(
+        manager.set_title(id, "误改"),
+        Err(SessionError::NotFound)
+    ));
+    manager.delete(id).unwrap();
+    let list = manager.list_archived();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].archived);
+    assert_eq!(list[0].id, id);
+    assert_eq!(list[0].title.as_deref(), Some("配色"));
+    fs::remove_file(s.file(id).with_extension("meta.json")).unwrap();
+    assert!(manager.list(None).is_empty());
+    assert_eq!(manager.list_archived().len(), 1);
+    let lock = fs::File::open(s.file(id).with_extension("lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(matches!(manager.restore(id), Err(SessionError::Busy)));
+    drop(lock);
+    manager.restore(id).unwrap();
+    assert!(manager.list_archived().is_empty());
+    assert_eq!(manager.list_conversations()[0].id, id);
+    assert!(matches!(manager.restore(id), Err(SessionError::NotFound)));
+    assert!(matches!(other.check_idle(), Err(SessionError::Stale)));
+    let restored = s.open(id);
+    assert_eq!(
+        restored.history().unwrap()[0].status,
+        TurnStatus::WaitingForAnswer
+    );
+    let context = restored.context().unwrap();
+    assert_eq!(context.messages[0].content, "配色");
+    assert_eq!(context.question.unwrap().0, "选哪个");
+    assert_eq!(restored.settings(), session.settings());
+}
+
+#[test]
+fn archive_by_id_imports_legacy_once_without_exposing_the_original() {
+    let s = Sandbox::new();
+    let (id, file) = s.markdown("原始记录");
+    s.manager.archive(&id).unwrap();
+    assert!(s.manager.list(Some(&s.cwd)).is_empty());
+    assert_eq!(s.manager.list_archived()[0].id, id);
+    s.manager.restore(&id).unwrap();
+    assert_eq!(s.manager.list(Some(&s.cwd)).len(), 1);
+    assert_eq!(s.open(&id).history().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(file).unwrap(), "原始记录");
 }
 
 #[test]
@@ -223,6 +329,11 @@ fn one_writer_per_id_rejects_stale_updates_and_releases_on_finish() {
         .unwrap();
     assert!(!token.is_cancelled());
     assert!(matches!(first.close(), Err(SessionError::Busy)));
+    assert!(matches!(first.archive(), Err(SessionError::Busy)));
+    assert!(matches!(
+        s.manager.archive(first.id()),
+        Err(SessionError::Busy)
+    ));
     assert!(matches!(first.delete(), Err(SessionError::Busy)));
     assert!(matches!(
         first.clone().begin_edit(vec![]),
@@ -252,6 +363,7 @@ fn one_writer_per_id_rejects_stale_updates_and_releases_on_finish() {
         Err(SessionError::Stale)
     ));
     assert_eq!(second.settings(), settings());
+    assert!(matches!(second.archive(), Err(SessionError::Stale)));
     assert!(matches!(second.delete(), Err(SessionError::Stale)));
     let latest = s.open(first.id());
     assert_eq!(latest.settings().backend.thought_level(), Some("off"));

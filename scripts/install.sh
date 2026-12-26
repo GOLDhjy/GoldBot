@@ -5,6 +5,7 @@ GITHUB_REPO="${GOLDBOT_GITHUB_REPO:-GOLDhjy/GoldBot}"
 REPO_URL="${GOLDBOT_REPO_URL:-https://github.com/GOLDhjy/GoldBot.git}"
 VERSION="${GOLDBOT_VERSION:-latest}"
 MODE="binary"
+BUNDLE_DIR=""
 BIN_NAME="goldbot"
 BIN_DIR="${INSTALL_BIN_DIR:-$HOME/.local/bin}"
 TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/goldbot-target}"
@@ -28,6 +29,10 @@ trap cleanup_tmp_dirs EXIT
 
 if [[ "$SCRIPT_SOURCE" != "bash" && "$SCRIPT_SOURCE" != "-" ]]; then
   ROOT_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")/.." && pwd 2>/dev/null || true)"
+  if [[ -f "$SCRIPT_SOURCE" ]]; then
+    BUNDLE_DIR="$(cd "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+    if [[ -f "$BUNDLE_DIR/goldbot" || -f "$BUNDLE_DIR/goldesk" ]]; then MODE="bundle"; fi
+  fi
 fi
 
 usage() {
@@ -36,7 +41,8 @@ Usage: bash scripts/install.sh [options]
 
 Options:
   --version <tag>   Install a specific release tag (e.g. v0.2.0). Default: latest
-  --source          Build from source instead of downloading prebuilt binary
+  --source          Build both executables from source
+  --bundle <dir>    Install an extracted release offline
   --repo <git-url>  Source repository URL used with --source
 USAGE
 }
@@ -100,69 +106,133 @@ download_file() {
   curl -fL --retry 3 --retry-delay 1 -o "$out" "$url"
 }
 
-# 把新二进制复制到目标路径。
-# Linux 上直接覆盖正在运行的二进制会报 "Text file busy"，改用先备份再替换；
-# 备份文件随后删除，若旧进程仍在运行导致删除失败，留待下次 goldbot 启动时清理。
-install_binary() {
-  local src="$1"
-  local dest="$BIN_DIR/$BIN_NAME"
-  mkdir -p "$BIN_DIR"
-  if [[ -e "$dest" ]]; then
-    rm -f "$dest.old"
-    mv -f "$dest" "$dest.old"
+# 两个入口先在目标分区内完成复制和校验，再一起替换。失败时恢复原有版本。
+install_pair() (
+  local cli="$1" desk="$2" name stage replacing=0 committed=0
+  if [[ ! -f "$cli" || ! -s "$cli" || ! -f "$desk" || ! -s "$desk" ]]; then
+    echo "This installation requires both goldbot and goldesk." >&2
+    return 1
   fi
-  cp "$src" "$dest"
-  chmod +x "$dest"
-  rm -f "$dest.old"
+  mkdir -p "$BIN_DIR"
+  BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
+  for name in goldbot goldesk; do
+    [[ ! -d "$BIN_DIR/$name" ]] || { echo "Cannot replace directory $BIN_DIR/$name" >&2; return 1; }
+  done
+  # 在目标文件系统中独占一个目录，兼容未安装 flock 的 macOS。
+  stage="$BIN_DIR/.goldbot-install.lock"
+  if ! (umask 077 && mkdir "$stage"); then
+    echo "Another install or an interrupted upgrade needs attention in $stage" >&2
+    return 1
+  fi
+  finish_pair() {
+    local name
+    if [[ "$replacing" == 1 && "$committed" == 0 ]]; then
+      for name in goldbot goldesk; do
+        if [[ -e "$stage/$name.old" || -L "$stage/$name.old" ]]; then
+          mv -f "$stage/$name.old" "$BIN_DIR/$name" || {
+            echo "Restore the previous version manually from $stage/$name.old" >&2
+            return 1
+          }
+        elif [[ ! -f "$stage/$name" ]]; then
+          rm -f "$BIN_DIR/$name"
+        fi
+      done
+      echo "Upgrade interrupted. Previous versions restored." >&2
+    fi
+    rm -f "$stage/goldbot" "$stage/goldesk" "$stage/goldbot.old" "$stage/goldesk.old"
+    rmdir "$stage"
+  }
+  trap finish_pair EXIT
+  trap 'exit 130' HUP INT TERM
+  install -m 755 "$cli" "$stage/goldbot"
+  install -m 755 "$desk" "$stage/goldesk"
+  cmp -s "$cli" "$stage/goldbot"
+  cmp -s "$desk" "$stage/goldesk"
+  replacing=1
+  for name in goldbot goldesk; do
+    if [[ -e "$BIN_DIR/$name" || -L "$BIN_DIR/$name" ]]; then
+      mv "$BIN_DIR/$name" "$stage/$name.old"
+    fi
+  done
+  for name in goldbot goldesk; do
+    mv "$stage/$name" "$BIN_DIR/$name"
+  done
+  committed=1
+)
+
+install_launcher() {
+  if [[ "${GOLDBOT_NO_SHORTCUT:-0}" == 1 ]]; then return 0; fi
+  local path apps app
+  case "$(uname -s)" in
+    Linux)
+      apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+      mkdir -p "$apps"
+      path="$(printf '%s' "$BIN_DIR/goldesk" | sed 's/[\\$`"]/\\&/g; s/%/%%/g; s/\\/\\\\/g')"
+      cat > "$apps/goldesk.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Goldesk
+Comment=GoldBot Desktop
+Exec="$path"
+Icon=applications-development
+Terminal=false
+Categories=Development;
+EOF
+      ;;
+    Darwin)
+      app="$HOME/Applications/Goldesk.app/Contents"
+      mkdir -p "$app/MacOS"
+      ln -sfn "$BIN_DIR/goldesk" "$app/MacOS/Goldesk"
+      cat > "$app/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.goldbot.goldesk</string>
+<key>CFBundleExecutable</key><string>Goldesk</string>
+<key>CFBundleName</key><string>Goldesk</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+EOF
+      ;;
+  esac
 }
 
 print_success() {
-  echo
-  echo "Installed to: $BIN_DIR/$BIN_NAME"
-  echo
+  echo "Installed $BIN_DIR/goldbot and $BIN_DIR/goldesk"
   echo "If needed, add this to your shell rc:"
   echo "  export PATH=\"$BIN_DIR:\$PATH\""
-  echo
-  echo "Done! Run '$BIN_NAME' to start."
+  echo "Run 'goldbot' for the terminal or 'goldbot gui' to open this project in Goldesk."
 }
 
 install_from_binary() {
   require_cmd curl
   require_cmd tar
-
-  local suffix tag asset base_url tmp_dir asset_file found_bin
-  suffix="$(detect_suffix)" || {
-    echo "Unsupported platform for prebuilt binary."
-    echo "Supported: macOS (x86_64/aarch64), Linux (x86_64), Windows (x86_64)."
-    return 1
-  }
-
+  local suffix tag asset base_url tmp_dir asset_file expected actual
+  suffix="$(detect_suffix)" || { echo "Unsupported platform for prebuilt binaries." >&2; return 1; }
   if [[ "$suffix" == windows-* ]]; then
-    echo "Detected Windows shell. Please use PowerShell installer instead:"
-    echo "  irm \"https://raw.githubusercontent.com/$GITHUB_REPO/master/scripts/install.ps1\" | iex"
+    echo "On Windows use the PowerShell installer." >&2
     return 1
   fi
-
-  tag="$(resolve_tag)" || return 1
+  tag="$(resolve_tag)"
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.-]+)?$ ]] || { echo "Invalid release tag." >&2; return 1; }
   asset="${BIN_NAME}-${tag}-${suffix}.tar.gz"
   base_url="https://github.com/$GITHUB_REPO/releases/download/$tag"
-
   tmp_dir="$(mktemp -d)"
   register_tmp_dir "$tmp_dir"
   asset_file="$tmp_dir/$asset"
-
-  echo "Downloading release ${tag} (${suffix})..."
+  echo "Downloading release $tag ($suffix)..."
   download_file "$base_url/$asset" "$asset_file"
-
-  tar -xzf "$asset_file" -C "$tmp_dir"
-  found_bin="$(find "$tmp_dir" -type f -name "$BIN_NAME" | head -n1 || true)"
-  if [[ -z "$found_bin" ]]; then
-    echo "Binary '$BIN_NAME' not found in archive: $asset"
-    return 1
+  download_file "$base_url/SHA256SUMS.txt" "$tmp_dir/SHA256SUMS.txt"
+  expected="$(awk -v name="$asset" '$2 == name || $2 == "dist/" name { print $1 }' "$tmp_dir/SHA256SUMS.txt")"
+  if command -v sha256sum >/dev/null; then
+    actual="$(sha256sum "$asset_file" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "$asset_file" | awk '{print $1}')"
   fi
-
-  install_binary "$found_bin"
-  print_success
+  [[ "$expected" == "$actual" && -n "$actual" ]] || { echo "Archive checksum mismatch." >&2; return 1; }
+  local pkg="${asset%.tar.gz}"
+  tar -xzf "$asset_file" -C "$tmp_dir" "$pkg/goldbot" "$pkg/goldesk"
+  install_pair "$tmp_dir/$pkg/goldbot" "$tmp_dir/$pkg/goldesk"
 }
 
 install_from_source() {
@@ -183,25 +253,27 @@ install_from_source() {
 
   echo "Building $BIN_NAME from source..."
   CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$TARGET_DIR" \
-    cargo build --release --manifest-path "$source_root/Cargo.toml"
+    cargo build --locked --release -p GoldBot -p goldesk --manifest-path "$source_root/Cargo.toml"
 
-  if [[ -f "$TARGET_DIR/release/$BIN_NAME" ]]; then
-    built_bin="$TARGET_DIR/release/$BIN_NAME"
-  elif [[ -f "$TARGET_DIR/release/GoldBot" ]]; then
+  if [[ -f "$TARGET_DIR/release/GoldBot" ]]; then
     built_bin="$TARGET_DIR/release/GoldBot"
   else
     echo "Build succeeded but binary not found in $TARGET_DIR/release"
     return 1
   fi
 
-  install_binary "$built_bin"
-  print_success
+  install_pair "$built_bin" "$TARGET_DIR/release/goldesk"
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
       VERSION="${2:-}"
+      shift 2
+      ;;
+    --bundle)
+      MODE="bundle"
+      BUNDLE_DIR="${2:?Missing bundle directory}"
       shift 2
       ;;
     --source)
@@ -224,13 +296,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$MODE" == "source" ]]; then
-  install_from_source
-else
-  install_from_binary || {
-    echo
-    echo "Binary install failed. You can retry source build mode:"
-    echo "  bash scripts/install.sh --source"
-    exit 1
-  }
-fi
+case "$MODE" in
+  source) install_from_source ;;
+  bundle) install_pair "$BUNDLE_DIR/goldbot" "$BUNDLE_DIR/goldesk" ;;
+  binary) install_from_binary ;;
+esac
+BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
+install_launcher
+print_success

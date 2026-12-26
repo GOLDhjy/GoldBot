@@ -47,8 +47,8 @@ jobs:
             echo "tag is empty"
             exit 1
           fi
-          if [[ "$TAG" != v* ]]; then
-            echo "tag must start with v, got: $TAG"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag must be a stable version such as v1.0.0, got: $TAG"
             exit 1
           fi
           VERSION="${TAG#v}"
@@ -94,7 +94,7 @@ jobs:
           LINUX_SHA="$(awk '/goldbot-v.*-linux-x86_64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
           MAC_ARM_SHA="$(awk '/goldbot-v.*-macos-aarch64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
           MAC_X86_SHA="$(awk '/goldbot-v.*-macos-x86_64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
-          if [ -z "$LINUX_SHA" ] || [ -z "$MAC_ARM_SHA" ] || [ -z "$MAC_X86_SHA" ]; then
+          if [[ ! "$LINUX_SHA" =~ ^[a-f0-9]{64}$ || ! "$MAC_ARM_SHA" =~ ^[a-f0-9]{64}$ || ! "$MAC_X86_SHA" =~ ^[a-f0-9]{64}$ ]]; then
             echo "missing one or more required checksums"
             cat SHA256SUMS.txt
             exit 1
@@ -102,7 +102,7 @@ jobs:
 
           cat > Formula/goldbot.rb <<EOF
           class Goldbot < Formula
-            desc "GoldBot TUI Automation Agent"
+            desc "GoldBot terminal agent and Goldesk desktop client"
             homepage "https://github.com/${REPO}"
             version "${VERSION}"
 
@@ -122,11 +122,13 @@ jobs:
             end
 
             def install
-              bin.install "goldbot"
+              bin.install "goldbot", "goldesk"
             end
 
             test do
               assert_match "GoldBot", shell_output("#{bin}/goldbot --help")
+              assert_match "Goldesk #{version}", shell_output("#{bin}/goldesk --version")
+              assert_match "Goldesk #{version}", shell_output("#{bin}/goldbot gui --version")
             end
           end
           EOF

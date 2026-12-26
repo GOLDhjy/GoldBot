@@ -5,7 +5,7 @@
 ```mermaid
 flowchart TD
     T["TUI / 单次任务"] --> R
-    D["goldesk · GPUI 桌面端（规划）"] -.-> C
+    D["Goldesk · GPUI Kit 桌面端"] --> C
     W["Web（规划）"] -.-> G["本地 Web 服务（规划）"]
     G -.->|"Rust 直连"| C
     I["第三方编辑器"] --> A["goldbot acp"]
@@ -27,6 +27,7 @@ flowchart TD
 | --- | --- |
 | 终端启动、按键、渲染 | `src/main.rs` 的 `App` 和 `src/ui/` 的 `Screen` |
 | 协议、能力协商、宿主请求 | `src/acp/`，标准输出只传 JSON-RPC |
+| 桌面窗口、会话切换、消息、输入与审查 | `crates/goldesk/src/`，参见 [桌面架构](docs/goldesk.md) |
 | GPUI / 非 Tokio 异步门面 | `crates/goldbot-core/src/core/` 的 `CoreEngine`、`SessionHandle`、`CoreEvent`、`HistoryItem`、`SessionPolicy` |
 | 宿主能力与执行策略 | `crates/goldbot-core/src/agent/profile.rs` 的 `HostProfile` |
 | 清空上下文、压缩、撤销、排队与思考等级 | `crates/goldbot-core/src/agent/operations.rs` 中的 `AgentState` 方法 |
@@ -37,11 +38,11 @@ flowchart TD
 
 ## 架构约束
 
-- 执行规则改在核心，界面负责输入、展示与授权交互，ACP 只做协议适配。未来 GPUI 桌面客户端 `goldesk` 与 Rust 本地 Web 服务经 `CoreEngine / SessionHandle` 直接链接 `goldbot-core`，第三方编辑器走 `goldbot acp`。不要为新入口复制执行循环、拼接模型上下文或直接操作会话文件。
+- 执行规则改在核心，界面负责输入、展示与授权交互，ACP 只做协议适配。GPUI Kit 桌面客户端 `goldesk` 与规划中的 Rust 本地 Web 服务经 `CoreEngine / SessionHandle` 直接链接 `goldbot-core`，第三方编辑器走 `goldbot acp`。不要为新入口复制执行循环、拼接模型上下文或直接操作会话文件。
 - 换端时使用相同工作区、数据目录和会话 ID。由 `SessionManager` 打开已提交的版本，再创建新的 `AgentState`。写入忙时等待或返回占用，版本过期时重新打开，禁止覆盖新版本。
 - 入口通过 `SessionPolicy`（ACP / 桌面端 / 独立异步宿主）或 `HostProfile::local` / `headless`（终端）选择预设。`ExecutionPolicy` 显式声明项目范围、文件边界（`restrict_files`）、`ApprovalPolicy`、模型选择和 MCP 配置。`ClientRun` 只存异步宿主的轮内数据，禁止根据它是否存在授予权限。
 - UI 可直接读取展示字段。思考等级通过 `toggle_thinking` 或 `change_settings` 修改，切换会话用 `replace_session`。清空当前上下文保留本次授权，重新打开时重建权限。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不得跨端恢复。
-- 核心库位于 `crates/goldbot-core`，编译期不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK。`App` 禁止实现 `DerefMut<Target = AgentState>`，UI 写操作经 `AgentState` 方法进入核心。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`（压缩与本地 MCP 走后台可取消任务），ACP 与未来 GPUI 桌面客户端 `goldesk` 通过 `CoreEngine` / `SessionHandle` 接入（参见 [docs/core-architecture.md](docs/core-architecture.md)）。
+- 核心库位于 `crates/goldbot-core`，编译期不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK。`App` 禁止实现 `DerefMut<Target = AgentState>`，UI 写操作经 `AgentState` 方法进入核心。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`（压缩与本地 MCP 走后台可取消任务），ACP 与 GPUI Kit 桌面客户端 `goldesk` 通过 `CoreEngine` / `SessionHandle` 接入（参见 [docs/core-architecture.md](docs/core-architecture.md)）。
 - 用 `TurnInput::new` 校验输入。新任务、跨轮补答和终端追问共用 `begin_turn`，在 `advance` 检查每轮 128 步上限。活动轮次内的回答或插话不重置预算。排队仅用于终端，异步宿主继续用 `run_turn`，会话占用时返回忙碌。
 - 先回收工具和子任务，再由 `finish_turn` 提交并释放写锁。只有成功提交 `completed` 才报告完成或启动下一条追问。待答、取消、失败或超限时退回未发送的消息。撤销和独立压缩通过 `commit_context` 提交，保留待答状态。
 - 统一使用 `AgentEvent`。工具回执通过 `task_event` 交给 `Session::tool_result` 配对并限制回放文本长度。可回放的 `HistoryEvent` 与模型上下文分开保存。回放不得重跑工具。临时预览、原始推理、审批选择和密钥不进入可见历史。
@@ -62,6 +63,6 @@ cargo test --locked
 cargo clippy --locked --all-targets --all-features
 ```
 
-`cargo run` 启动 TUI，`cargo run -- acp` 启动协议进程。用 `cargo test --locked --test acp` 或 `cargo test --locked session::` 做定向回归。
+桌面端使用 Rust 1.100.0 及以上，`cargo run -p goldesk -- --project .` 启动。桌面和发布相关修改另跑 `cargo test --locked --workspace`。`cargo run` 启动 TUI，`cargo run -- acp` 启动协议进程。用 `cargo test --locked --test acp` 或 `cargo test --locked session::` 做定向回归。
 
 提交前运行 `cargo fmt`，遵循 Conventional Commits。PR 说明动机、验证结果和配置影响，TUI 渲染改动附截图或 GIF。不要提交 `target/`、密钥或运行时数据。

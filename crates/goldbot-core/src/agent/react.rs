@@ -6,7 +6,7 @@ use super::{
     protocol,
     provider::{Message, Role, ToolCall},
 };
-use crate::tools::mcp::McpRegistry;
+use crate::tools::mcp::{McpRegistry, McpToolSpec};
 use crate::types::LlmAction;
 
 mod prompt;
@@ -18,21 +18,34 @@ pub(crate) use prompt::{
 };
 
 /// 内置工具与 MCP 工具走同一个原生接口。保留 MCP 的嵌套参数和必填项。
-pub(crate) fn model_tools(policy: ExecutionPolicy, registry: &McpRegistry) -> Vec<Value> {
-    let mut tools = protocol::tools(policy);
-    for tool in registry.model_tools() {
-        let access = if tool.destructive_hint == Some(true) {
+pub(crate) fn model_tools(
+    policy: ExecutionPolicy,
+    registry: &McpRegistry,
+    read_only: bool,
+) -> Vec<Value> {
+    let mut tools = protocol::tools(policy, read_only);
+    // 计划模式只声明可用工具。对旧响应和未声明调用仍在分派时逐项复核。
+    if read_only {
+        return tools;
+    }
+    tools.extend(registry.model_tools().map(McpToolSpec::declaration));
+    tools
+}
+
+impl McpToolSpec {
+    fn declaration(&self) -> Value {
+        let access = if self.destructive_hint == Some(true) {
             "potentially destructive"
-        } else if tool.read_only_hint {
+        } else if self.read_only_hint {
             "read-only"
         } else {
             "read/write"
         };
         let description = format!(
             "MCP ({access}) {} / {}. {}",
-            tool.server_name, tool.tool_name, tool.description
+            self.server_name, self.tool_name, self.description
         );
-        let mut schema = tool.input_schema.clone();
+        let mut schema = self.input_schema.clone();
         if !schema.is_object() {
             schema = json!({});
         }
@@ -40,9 +53,22 @@ pub(crate) fn model_tools(policy: ExecutionPolicy, registry: &McpRegistry) -> Ve
         if !schema["properties"].is_object() {
             schema["properties"] = json!({});
         }
-        tools.push(protocol::function(&tool.action_name, &description, schema));
+        protocol::function(&self.action_name, &description, schema)
     }
-    tools
+
+    /// 和上下文预算使用相同的函数声明和估算器，按服务单独统计。
+    pub(crate) fn estimate_tokens(tools: &[&Self]) -> Option<usize> {
+        if tools.is_empty() {
+            return None;
+        }
+        let declarations = tools
+            .iter()
+            .map(|tool| tool.declaration())
+            .collect::<Vec<_>>();
+        let mut meter = super::context::TokenMeter::default();
+        meter.set_tools(&declarations);
+        (meter.tool_tokens > 0).then_some(meter.tool_tokens as usize)
+    }
 }
 
 /// 把中途插话与初始任务区分开。

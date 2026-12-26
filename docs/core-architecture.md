@@ -12,12 +12,12 @@
 
 - **第三方编辑器（`goldbot acp`，已接入 `CoreEngine`）**：`src/acp/` 已通过 `CoreEngine::with_runtime` + `SessionPolicy::acp_hosted` + `HostBridges` 驱动核心，仅负责 ACP v1 JSON-RPC 翻译与能力桥接。
 - **终端（TUI / `-p`，当前直连 `AgentRuntime`）**：`src/main.rs` 与 `src/ui/` 仍通过 `AgentRuntime::poll` / `advance` 直接驱动 `AgentState`（压缩与本地 MCP 均已改为后台可取消），迁移至 `SessionHandle` 排在后续阶段。
-- **自研桌面端（`goldesk` · GPUI，规划）与本地 Web 服务（规划）**：将直接链接 `goldbot-core` 的 `CoreEngine` / `SessionHandle`，零子进程与 JSON-RPC 编解码损耗。
+- **[Goldesk 桌面端](goldesk.md)** 在 GPUI Kit 窗口中持有一个 `CoreEngine`。每个打开的会话各有一份 `SessionHandle`、事件接收任务和界面状态。后续本地 Web 服务也可复用同一接口。
 - **跨端无常驻续聊**：所有入口共用 `~/.goldbot`（或 `GOLDBOT_MEMORY_DIR`）下的会话存储，以已提交的轮次（Turn）为续聊边界。
 
 ```mermaid
 flowchart TD
-    G["goldesk · GPUI 桌面端（规划）"] -.-> C
+    G["Goldesk · GPUI Kit 桌面端"] --> C
     W["本地 Web 服务（规划）"] -.-> C
     A["goldbot acp（已接入 CoreEngine）"] --> C
     T["TUI / -p（待迁至 SessionHandle）"] --> R
@@ -44,7 +44,7 @@ GoldBot/
 ├── crates/
 │   ├── goldbot-core/           # [已落地] 纯核心库：不依赖 gpui / crossterm / agent-client-protocol / arboard
 │   ├── goldbot-acp/            # [规划] 独立拆出 ACP v1 协议适配器
-│   └── goldesk/                # [规划] GPUI 桌面客户端
+│   └── goldesk/                # GPUI Kit 桌面客户端，与 GoldBot 同版本发布
 └── src/                        # CLI / TUI / ACP 入口（依赖 goldbot-core）
 ```
 
@@ -74,6 +74,7 @@ GoldBot/
 
 - 进程级可 `Clone` 句柄，内部持有 Tokio Runtime Handle、HTTP 连接池、活动会话表与 `SessionManager`；支持 `CoreEngine::start`（自建后台 Tokio 运行时，默认自动从 `<data_dir>/.env` 线程安全加载配置与密钥，供 GPUI 等非 Tokio 执行器调用）和 `CoreEngine::with_runtime`（复用已有运行时，ACP 正在使用）。
 - 已提供方法：
+  - 桌面会话列表由 `list_conversations()` 提供。调用 `archive_session(id)` 归档空闲会话，成功后关闭对应句柄。通过 `list_archived_sessions()` 查看归档，调用 `restore_session(id)` 恢复到共享列表。
   - 目录与查询：`data_dir()`、`catalog()`（含每个模型的 `required_key_name`）、`list_sessions(filter, page)`、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`delete_session(id)`（已打开的同进程会话会自动路由，避免活动标签页变 `Stale`）
   - 凭据管理：`update_api_key(key_name, key_value)`（原子写入 `.env` 并写入进程内凭据表，自动通知活动会话刷新内置 MCP 凭据）
   - 会话生命周期：`create_session(OpenSessionRequest)`、`open_session(id, OpenSessionRequest)`（同进程重复打开同一会话 ID 返回 `SessionError::Busy`）、两阶段接口 `prepare_open_session` + `activate_prepared`，以及应用退出前的 `shutdown().await`（并行取消并等待全部活动标签页落盘释放 `.lock`）。
@@ -91,7 +92,7 @@ GoldBot/
 - 只读与历史：`id()`、`cwd()`、`snapshot()`、`subscribe_snapshot()`、`history()`、`raw_history()`
 - 轮次控制：`submit_turn(TurnInput)`、`submit_text(text)`、`enqueue_followup(text)`、`cancel_turn()`
 - 交互回包：`respond_approval(ApprovalId, ApprovalDecision)`、`respond_question(QuestionId, QuestionReply)`、`respond_mcp_consent(McpConsentId, approved, remember)`
-- 会话配置与维护：`set_mode`、`set_model`、`set_thought_level`、`set_option`、`set_title`、`set_use_memory`、`compact()`、`clear_context()`、`undo_preview()`、`undo()`、`delete()`、`close()`
+- 会话配置与维护：`set_mode`、`set_model`、`set_thought_level`、`set_option`、`set_title`、`set_use_memory`、`compact()`、`clear_context()`、`undo_preview()`、`undo()`、`archive()`、`delete()`、`close()`
 - 生命周期保障：最后一个 `SessionHandle` 释放或 `EventReceiver` 关闭时，Actor 自动取消活动轮次、提交中断状态并释放 `.lock`。
 
 ### 4.4 强类型事件流：`CoreEvent` 与 `HistoryItem`（`core/events.rs`, `core/history.rs`）
@@ -106,7 +107,8 @@ GoldBot/
 
 ### 4.5 GPUI (`goldesk`) 接入约定
 
-- 全局初始化一次 `CoreEngine::start(CoreConfig::default())` 并注册为 `gpui::Global`；应用退出前调用 `engine.shutdown().await`。
+- 进程启动一次 `CoreEngine::start(CoreConfig::default())`，由 `Goldesk` 根视图持有。窗口关闭前等待 `engine.shutdown().await` 完成。
 - 每个会话标签页在 `cx.spawn` 中消费 `events.recv().await` 并用 `try_recv()` 批量合并同帧高频 `HistoryAppended(HistoryItem::AssistantText { .. })` 后调用 `cx.notify()`。
 - 审批卡片、提问表单与项目 MCP 信任卡片均以非阻塞状态渲染，用户点击后调用 `handle.respond_*`。
-- 标签页关闭前建议调用 `handle.close().await`；即便意外丢弃句柄或接收端，核心仍会兜底取消并释放 `.lock`。
+- 关闭或重新加载先等待 `handle.close().await`，用户输入、审查视图与人工终端在同一窗口重新加载时保留。若句柄或接收端意外丢失，核心会取消任务并释放写锁。
+- `CoreEngine::provider_settings` 和 `save_provider` 管理模型。`project_configuration` 负责项目 MCP、技能与记忆。用户主动发起的 Git 操作使用 `tools::git`，独立于模型工具清单。

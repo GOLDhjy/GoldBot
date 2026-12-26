@@ -145,7 +145,7 @@ fn retry_budget_stops_after_initial_check_plus_repairs() {
 
 #[test]
 fn custom_checks_require_confirmation_and_restart_at_first_command_after_repair() {
-    let mut app = test_state();
+    let (_dir, mut app) = test_state();
     let mut events = std::collections::VecDeque::new();
     app.running = true;
     app.change_mode(&mut events, AssistMode::Yolo);
@@ -190,7 +190,7 @@ fn custom_checks_require_confirmation_and_restart_at_first_command_after_repair(
 
 #[test]
 fn interrupted_command_does_not_launch_checks_or_repair_after_resume() {
-    let mut app = test_state();
+    let (_dir, mut app) = test_state();
     let mut events = std::collections::VecDeque::new();
     app.verification = configured(false, 2);
     app.verification.run = Some(draft("stale"));
@@ -205,7 +205,7 @@ fn interrupted_command_does_not_launch_checks_or_repair_after_resume() {
 
 #[test]
 fn switching_session_to_plan_mid_turn_skips_next_verification_command() {
-    let mut app = test_state();
+    let (_dir, mut app) = test_state();
     let mut events = std::collections::VecDeque::new();
     app.running = true;
     app.verification = configured(false, 1);

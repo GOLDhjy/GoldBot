@@ -8,13 +8,13 @@ use agent_client_protocol::{
 };
 use anyhow::{Context, bail};
 
-use super::{capabilities::Client, protocol_path};
+use super::{capabilities::Client, protocol_path, session::BeforeIo};
 use goldbot_core::tools::file_edits::{BufferRead, FileHost, TextFileReader};
 
 const FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) fn host(client: &Client, id: &SessionId) -> FileHost {
-    let host = FileHost::new(reader(client, id));
+pub(super) fn host(client: &Client, id: &SessionId, before_io: BeforeIo) -> FileHost {
+    let host = FileHost::new(reader(client, id, before_io.clone()));
     if !client.capabilities.fs.write_text_file {
         return host;
     }
@@ -24,7 +24,9 @@ pub(super) fn host(client: &Client, id: &SessionId) -> FileHost {
         let session = client.tool_session(&id, worker);
         let request = WriteTextFileRequest::new(session, protocol_path(&path), text);
         let cx = client.cx.clone();
+        let order = before_io.clone();
         async move {
+            order.wait().await?;
             // 取消时直接丢弃请求，由 SDK 发送取消通知。不能重试或在本机补写。
             let response =
                 tokio::time::timeout(FILE_REQUEST_TIMEOUT, cx.send_request(request).block_task())
@@ -44,7 +46,7 @@ pub(super) fn host(client: &Client, id: &SessionId) -> FileHost {
     })
 }
 
-fn reader(client: &Client, id: &SessionId) -> Option<TextFileReader> {
+fn reader(client: &Client, id: &SessionId, before_io: BeforeIo) -> Option<TextFileReader> {
     if !client.capabilities.fs.read_text_file {
         return None;
     }
@@ -55,7 +57,9 @@ fn reader(client: &Client, id: &SessionId) -> Option<TextFileReader> {
         let session = client.tool_session(&id, worker);
         let request = ReadTextFileRequest::new(session, protocol_path(&path));
         let cx = client.cx.clone();
+        let order = before_io.clone();
         async move {
+            order.wait().await?;
             let response =
                 tokio::time::timeout(FILE_REQUEST_TIMEOUT, cx.send_request(request).block_task())
                     .await

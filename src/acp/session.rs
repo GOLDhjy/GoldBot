@@ -7,7 +7,10 @@ use agent_client_protocol::{
         SystemPromptMode,
     },
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
 
 use goldbot_core::{
     ApprovalId, CoreEvent, EventReceiver, HostBridges, NoticeLevel, OpenSessionRequest,
@@ -38,6 +41,23 @@ fn append_prompt(prompt: Option<SystemPrompt>) -> Result<String> {
     Ok(parts.join("\n"))
 }
 
+/// 核心通知与宿主请求来自不同任务。发送文件或终端请求前，先让本会话转发早已入队的工具状态。
+#[derive(Clone)]
+pub(super) struct BeforeIo(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+impl BeforeIo {
+    pub async fn wait(&self) -> anyhow::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(tx).map_err(|_| anyhow::anyhow!("会话已关闭"))?;
+        rx.await.map_err(|_| anyhow::anyhow!("工具调用已取消"))
+    }
+}
+
+pub(super) struct OpenContext {
+    unsupported_mcp: usize,
+    before_io: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+}
+
 pub(super) struct Ready {
     commands: SessionUpdate,
     warning: Option<String>,
@@ -54,22 +74,29 @@ impl Ready {
 pub(super) fn build_open_request(
     req: NewSessionRequest,
     client: Client,
-) -> Result<(OpenSessionRequest, usize)> {
+) -> Result<(OpenSessionRequest, OpenContext)> {
     let cwd = workspace(&req.cwd).map_err(map_session_error)?;
     let system_prompt_append = append_prompt(req.system_prompt)?;
     // 预先校验初始配置项无重复键，避免无效参数仍启动 MCP。
     Settings::defaults().apply_initial(&req.config_options)?;
     let (servers, unsupported) = mcp::parse_servers(&cwd, req.mcp_servers)?;
 
+    let (tx, before_io) = mpsc::unbounded_channel();
+    let files = BeforeIo(tx);
+    let terminals = files.clone();
     let client_for_fs = client.clone();
     let client_for_term = client;
     let bridges = HostBridges::default()
         .with_session_fs(Arc::new(move |sid: &str| {
-            filesystem::host(&client_for_fs, &SessionId::new(sid.to_owned()))
+            filesystem::host(
+                &client_for_fs,
+                &SessionId::new(sid.to_owned()),
+                files.clone(),
+            )
         }))
         .with_session_terminal(Arc::new(
             move |sid: &str, tool_id: &str, worker: Option<uuid::Uuid>| {
-                terminal_host(&client_for_term, sid, tool_id, worker)
+                terminal_host(&client_for_term, sid, tool_id, worker, terminals.clone())
             },
         ));
 
@@ -84,7 +111,13 @@ pub(super) fn build_open_request(
     if !system_prompt_append.is_empty() {
         open_req = open_req.with_system_prompt_append(system_prompt_append);
     }
-    Ok((open_req, unsupported))
+    Ok((
+        open_req,
+        OpenContext {
+            unsupported_mcp: unsupported,
+            before_io,
+        },
+    ))
 }
 
 fn terminal_host(
@@ -92,24 +125,36 @@ fn terminal_host(
     sid: &str,
     tool_id: &str,
     worker: Option<uuid::Uuid>,
+    before_io: BeforeIo,
 ) -> Option<goldbot_core::tools::terminal::Terminal> {
-    super::terminal::host(client, &SessionId::new(sid.to_owned()), tool_id, worker)
+    super::terminal::host(
+        client,
+        &SessionId::new(sid.to_owned()),
+        tool_id,
+        worker,
+        before_io,
+    )
 }
 
 pub(super) struct Conversation {
     handle: SessionHandle,
     events: EventReceiver,
+    before_io: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     additional_directories: Vec<PathBuf>,
 }
 
 impl Conversation {
-    pub fn from_opened(opened: OpenedSession, unsupported_mcp: usize) -> (Self, Settings, Ready) {
+    pub fn from_opened(opened: OpenedSession, context: OpenContext) -> (Self, Settings, Ready) {
         let OpenedSession {
             handle,
             snapshot,
             mut events,
         } = opened;
 
+        let OpenContext {
+            unsupported_mcp,
+            before_io,
+        } = context;
         let mut warnings = Vec::new();
         if unsupported_mcp > 0 {
             warnings.push(format!(
@@ -135,6 +180,7 @@ impl Conversation {
             handle,
             events,
             additional_directories: snapshot.additional_directories,
+            before_io,
         };
         (conversation, settings, ready)
     }
@@ -178,9 +224,24 @@ impl Conversation {
         let mut failure_reason: Option<String> = None;
         let mut send_error: Option<Error> = None;
 
+        let mut waiting: Option<oneshot::Sender<()>> = None;
         let status = loop {
-            let Some(event) = self.events.recv().await else {
-                break TurnStatus::Cancelled;
+            let event = if let Some(ack) = waiting.take() {
+                // 收到信号之后再检查事件队列，消除两个通道同时就绪时的竞态。
+                if let Ok(event) = self.events.try_recv() {
+                    waiting = Some(ack);
+                    event
+                } else {
+                    if send_error.is_none() {
+                        let _ = ack.send(());
+                    }
+                    continue;
+                }
+            } else {
+                tokio::select! {
+                    Some(ack)=self.before_io.recv()=>{waiting=Some(ack);continue}
+                    event=self.events.recv()=>match event{Some(event)=>event,None=>break TurnStatus::Cancelled}
+                }
             };
             match event {
                 CoreEvent::ApprovalRequested(req) => {

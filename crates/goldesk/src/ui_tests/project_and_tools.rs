@@ -1,0 +1,388 @@
+use super::*;
+use crate::{preferences::Preferences, timeline::Line};
+use goldbot_core::{
+    ToolCallRecord, ToolOutputPart, ToolStatus, ToolUpdateRecord, types::ToolCategory,
+};
+use gpui_kit::{MouseButton, VisualTestContext};
+
+fn start_removal(w: &mut Window, cx: &mut App, index: usize) {
+    w.click(("project-options", index), cx);
+    w.click("remove-project", cx);
+    assert!(w.try_find("remove-project-dialog").is_some());
+}
+
+#[gpui_kit::test]
+fn remove_project_from_either_menu_retains_files_history_and_can_restore(cx: &mut TestAppContext) {
+    let model = TestModel::new(vec![json!({"role":"assistant","content":"保留的答复"})]);
+    let host = Fixture::open(cx, Some(&model));
+    let handle = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.clone());
+    let path = handle.cwd().to_owned();
+    let file = path.join("保留.txt");
+    fs::write(&file, "原始内容").unwrap();
+    host.window(cx, |w, cx| {
+        w.input("请保留我", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && d.sessions.iter().any(|s| s.id == handle.id())
+    });
+    host.window(cx, |w, cx| {
+        w.right_click(("project", 0usize), cx);
+        assert!(w.try_find("project-actions").is_some());
+        w.press("escape", cx);
+        assert!(w.try_find("project-actions").is_none());
+        start_removal(w, cx, 0);
+        w.click("cancel-remove", cx);
+        assert!(host.view.read(cx).chat().is_some());
+        start_removal(w, cx, 0);
+        w.click("confirm-remove", cx);
+    });
+    host.until(cx, |d| !d.loading && !d.refreshing && d.active.is_none());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "原始内容");
+    host.window(cx, |w, cx| {
+        let desk = host.view.read(cx);
+        assert!(desk.visible_projects().is_empty());
+        assert!(desk.prefs.projects.is_empty());
+        assert!(desk.prefs.removed_projects.contains(&path));
+        assert!(desk.sessions.iter().any(|s| s.id == handle.id()));
+        assert!(desk.chats.is_empty() && desk.back.is_empty() && desk.forward.is_empty());
+        assert!(w.try_find(("project", 0usize)).is_none());
+        w.click("refresh", cx);
+    });
+    host.until(cx, |d| !d.refreshing);
+    host.window(cx, |w, cx| {
+        assert!(host.view.read(cx).visible_projects().is_empty());
+        w.click("removed-projects", cx);
+        assert!(
+            w.find("project-actions").bounds().top()
+                >= w.find("removed-projects").bounds().bottom()
+        );
+        w.click(("restore-project", 0usize), cx);
+        assert!(host.view.read(cx).prefs.removed_projects.is_empty());
+        assert!(w.try_find(("project", 0usize)).is_some());
+        host.view.update(cx, |desk, cx| {
+            desk.open(path.clone(), Some(handle.id().to_owned()), w, cx)
+        });
+    });
+    host.ready(cx);
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.handle.id(), handle.id());
+        assert!(
+            matches!(chat.history.lines.last(), Some(Line::Assistant(text)) if text == "保留的答复")
+        );
+    });
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn project_removal_checks_all_drafts_and_disambiguates_workspaces(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let first = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.cwd().to_owned());
+    let other = host.root.join("其他").join("测试工作区");
+    fs::create_dir_all(&other).unwrap();
+    let other = other.canonicalize().unwrap();
+    host.window(cx, |w, cx| {
+        w.input("不要丢弃的草稿", cx);
+        host.view
+            .update(cx, |desk, cx| desk.open(other.clone(), None, w, cx));
+    });
+    host.ready(cx);
+    cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        assert_eq!(host.view.read(cx).visible_projects().len(), 2);
+        start_removal(w, cx, 1);
+        assert!(w.try_find("confirm-remove").is_none());
+        w.press("escape", cx);
+        assert!(host.view.read(cx).project_popup.is_none());
+        start_removal(w, cx, 0);
+        w.click("confirm-remove", cx);
+    });
+    host.until(cx, |d| !d.loading && !d.refreshing);
+    host.window(cx, |w, cx| {
+        let desk = host.view.read(cx);
+        assert_eq!(desk.visible_projects(), vec![first.as_path()]);
+        assert_eq!(desk.chat().unwrap().handle.cwd(), first);
+        assert_eq!(
+            desk.chat().unwrap().input.read(cx).value().as_str(),
+            "不要丢弃的草稿"
+        );
+        assert!(desk.prefs.removed_projects.contains(&other));
+        host.view
+            .update(cx, |desk, cx| desk.open(other.clone(), None, w, cx));
+    });
+    host.ready(cx);
+    cx.read(|cx| {
+        let desk = host.view.read(cx);
+        assert!(desk.prefs.removed_projects.is_empty());
+        assert_eq!(desk.visible_projects().len(), 2);
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn project_order_survives_new_threads_and_header_drags(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let first = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.cwd().to_owned());
+    let mut open = |name: &str| {
+        let path = host.root.join(name);
+        fs::create_dir(&path).unwrap();
+        let path = path.canonicalize().unwrap();
+        host.window(cx, |w, cx| {
+            host.view
+                .update(cx, |desk, cx| desk.open(path.clone(), None, w, cx));
+        });
+        host.ready(cx);
+        path
+    };
+    let second = open("第二个项目");
+    let third = open("第三个项目");
+    let (a, b, c) = (first.as_path(), second.as_path(), third.as_path());
+    host.window(cx, |w, cx| {
+        assert_eq!(host.view.read(cx).visible_projects(), [c, b, a]);
+        w.click(("new-thread", 2usize), cx);
+        // 保留草稿，确保下一次新建会真正创建会话。
+        w.input("未发送的草稿", cx);
+        w.click("new", cx);
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        let desk = host.view.read(cx);
+        assert_eq!(desk.chat().unwrap().handle.cwd(), a);
+        assert_eq!(desk.visible_projects(), [c, b, a]);
+        let active = desk.active.clone();
+        w.click(("project", 1usize), cx);
+        assert!(host.view.read(cx).collapsed.contains(b));
+        let header = |w: &Window, i: usize| w.find(("project", i)).bounds().center();
+        w.drag(header(w, 0), header(w, 2), cx);
+        assert_eq!(host.view.read(cx).visible_projects(), [b, a, c]);
+        w.drag(header(w, 1), header(w, 0), cx);
+        assert_eq!(host.view.read(cx).visible_projects(), [a, b, c]);
+        w.drag(header(w, 0), point(px(600.), px(500.)), cx);
+        let desk = host.view.read(cx);
+        assert_eq!(desk.visible_projects(), [a, b, c]);
+        assert_eq!(desk.active, active);
+        assert_eq!(desk.collapsed.len(), 1);
+        assert!(desk.collapsed.contains(b));
+        w.click(("project", 1usize), cx);
+        assert!(host.view.read(cx).collapsed.is_empty());
+        w.click(("new-thread", 2usize), cx);
+        w.input("第三个项目的草稿", cx);
+        w.click("new", cx);
+    });
+    host.ready(cx);
+    host.until(cx, |desk| {
+        Preferences::load(desk.engine.data_dir()).project_order == [a, b, c]
+    });
+    let mut window = VisualTestContext::from_window(host.handle.into(), cx);
+    let [from, to] =
+        window.update(|w, _| [0usize, 1].map(|i| w.find(("project", i)).bounds().center()));
+    window.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    window.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    assert!(cx.read(|cx| cx.has_active_drag()));
+    window.simulate_keystrokes("escape");
+    assert!(!cx.read(|cx| cx.has_active_drag()));
+    window.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    cx.read(|cx| {
+        let desk = host.view.read(cx);
+        assert_eq!(desk.chat().unwrap().handle.cwd(), c);
+        assert_eq!(desk.visible_projects(), [a, b, c]);
+    });
+    host.close(cx);
+}
+
+fn tool_started(i: usize) -> CoreEvent {
+    CoreEvent::HistoryAppended(HistoryItem::ToolCall(ToolCallRecord {
+        id: i.to_string(),
+        name: Some("shell".into()),
+        title: format!("查看文件 {i}"),
+        category: Some(ToolCategory::Execute),
+        status: ToolStatus::InProgress,
+        input: None,
+        locations: vec![],
+        outputs: vec![],
+    }))
+}
+
+fn result(i: usize, failed: bool) -> CoreEvent {
+    CoreEvent::HistoryAppended(HistoryItem::ToolUpdate(ToolUpdateRecord {
+        id: i.to_string(),
+        status: Some(if failed {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Completed
+        }),
+        outputs: vec![ToolOutputPart::Text(format!("输出 {i}"))],
+        exit_code: Some(i32::from(failed)),
+        timing: None,
+        raw_output: None,
+    }))
+}
+
+#[gpui_kit::test]
+fn consecutive_tools_fold_into_one_row_and_expand_independently(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        let mut batch = vec![CoreEvent::TurnStarted {
+            input: vec![HistoryItem::UserText {
+                text: "这是什么项目".into(),
+            }],
+        }];
+        batch.extend((0..9).map(tool_started));
+        batch.push(CoreEvent::ShellOutput {
+            id: "0".into(),
+            text: "临时预览".into(),
+        });
+        host.view.update(cx, |d, cx| d.receive(&id, batch, cx));
+        w.render_frame(cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.scroll.item_count(), 3);
+        assert!(chat.progress_tick.is_some());
+        let Line::Tools(steps) = &chat.history.lines[1] else {
+            panic!("工具调用应合并为一组");
+        };
+        assert_eq!(steps.len(), 9);
+        assert_eq!(steps[0].preview, "临时预览");
+        assert!(w.try_find("tool-step-1-0").is_none());
+        w.click(("tool-group", 1usize), cx);
+        assert!(w.try_find("tool-step-1-8").is_some());
+        assert!(w.try_find("tool-output-1-0").is_none());
+        w.click("tool-step-1-0", cx);
+        assert!(w.try_find("tool-output-1-0").is_some());
+        assert!(w.try_find("tool-output-1-1").is_none());
+        let mut updates: Vec<_> = (0..9).rev().map(|i| result(i, i == 5)).collect();
+        updates.push(CoreEvent::HistoryAppended(HistoryItem::AssistantText {
+            text: "项目说明".into(),
+        }));
+        updates.push(CoreEvent::TurnFinished {
+            status: TurnStatus::Completed,
+        });
+        host.view.update(cx, |d, cx| d.receive(&id, updates, cx));
+        w.render_frame(cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        let Line::Tools(steps) = &chat.history.lines[1] else {
+            panic!("收到回执后仍应保留原组");
+        };
+        assert_eq!(steps[5].call.status, ToolStatus::Failed);
+        assert_eq!(
+            steps[0].call.outputs,
+            vec![ToolOutputPart::Text("输出 0".into())]
+        );
+        assert!(steps[0].preview.is_empty() && steps[0].expanded);
+        assert!(chat.progress_tick.is_none() && chat.history.started.is_none());
+        assert_eq!(chat.scroll.item_count(), 4);
+        w.click(("tool-group", 1usize), cx);
+        assert!(w.try_find("tool-output-1-0").is_none());
+        assert!(w.try_find("tool-step-1-0").is_none());
+        assert!(w.try_find("turn-progress").is_none());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn opening_long_tool_history_keeps_the_clicked_row_in_place(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    cx.simulate_window_resize(host.handle.into(), size(px(780.), px(520.)));
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        let mut batch = vec![CoreEvent::TurnStarted {
+            input: vec![HistoryItem::UserText {
+                text: "查找入口".into(),
+            }],
+        }];
+        for i in 0..25 {
+            batch.push(tool_started(i));
+            batch.push(result(i, false));
+        }
+        batch.push(CoreEvent::TurnFinished {
+            status: TurnStatus::Completed,
+        });
+        host.view
+            .update(cx, |desk, cx| desk.receive(&id, batch, cx));
+        w.render_frame(cx);
+        let group = ("tool-group", 1usize);
+        let top = w.find(group).bounds().top();
+        w.click(group, cx);
+        assert_eq!(w.find(group).bounds().top(), top);
+        assert!(
+            !host
+                .view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .scroll
+                .is_following_tail()
+        );
+        let first = w.find("tool-step-1-0").bounds().top();
+        w.click("tool-step-1-0", cx);
+        assert_eq!(w.find("tool-step-1-0").bounds().top(), first);
+        assert!(w.find("tool-output-1-0").visible());
+        w.click(group, cx);
+        w.render_frame(cx);
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .scroll
+                .is_following_tail()
+        );
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn cancelling_a_folded_approval_stops_activity_and_unblocks_project_removal(
+    cx: &mut TestAppContext,
+) {
+    use goldbot_core::types::AssistMode;
+
+    let model = TestModel::new(vec![tool(
+        "write",
+        json!({"path":"pending.txt","content":"not approved"}),
+    )]);
+    let host = Fixture::open(cx, Some(&model));
+    let handle = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.clone());
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(handle.set_mode(AssistMode::Off))
+        .unwrap();
+    host.window(cx, |w, cx| {
+        w.input("测试待审批写入", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().history.approvals.is_empty());
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.progress_tick.is_some());
+        assert!(w.find(("tool-group", 1usize)).visible());
+        assert!(w.try_find("tool-step-1-0").is_none());
+        assert!(w.try_find("turn-progress").is_none());
+        assert!(w.find(("decision", 3usize)).visible());
+        start_removal(w, cx, 0);
+        assert!(w.try_find("confirm-remove").is_none());
+        w.press("escape", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| {
+        let chat = d.chat().unwrap();
+        !chat.busy() && chat.progress_tick.is_none() && !chat.history.needs_attention()
+    });
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.history.started.is_none());
+        assert!(matches!(&chat.history.lines[1], Line::Tools(steps) if !steps[0].running()));
+        assert!(w.try_find("turn-progress").is_none());
+        assert!(w.try_find(("decision", 3usize)).is_none());
+        start_removal(w, cx, 0);
+        assert!(w.find("confirm-remove").visible());
+        w.click("cancel-remove", cx);
+    });
+    assert!(!handle.cwd().join("pending.txt").exists());
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}

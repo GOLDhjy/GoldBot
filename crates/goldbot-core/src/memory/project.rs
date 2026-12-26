@@ -66,7 +66,7 @@ impl ProjectStore {
         }
         let canonical = canonicalize(&note);
 
-        let existing = fs::read_to_string(&path).unwrap_or_default();
+        let existing = fs::read_to_string(&path)?;
         if notes_from_file(&existing)
             .iter()
             .any(|n| canonicalize(n) == canonical)
@@ -75,8 +75,42 @@ impl ProjectStore {
         }
 
         let updated = insert_note_into_section(&existing, &note);
-        crate::tools::atomic_file::write_overwrite(&path, &updated, false)?;
+        crate::tools::atomic_file::replace(&path, Some(&existing), &updated)?;
         Ok(true)
+    }
+
+    /// 桌面端只展示参与项目记忆的条目，不读取会话内容。
+    pub fn notes(&self) -> Result<Vec<String>> {
+        match fs::read_to_string(self.memory_path()) {
+            Ok(text) => Ok(notes_from_file(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn remove_note(&self, note: &str) -> Result<()> {
+        let path = self.memory_path();
+        let raw = fs::read_to_string(&path)?;
+        let mut in_section = false;
+        let mut removed = false;
+        let mut updated = String::new();
+        let has_section = raw.lines().any(|line| line.trim() == MEMORY_SECTION);
+        for line in raw.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if trimmed.starts_with("## ") {
+                in_section = trimmed == MEMORY_SECTION;
+            }
+            if !removed
+                && (in_section || !has_section)
+                && trimmed.strip_prefix("- ").is_some_and(|v| v.trim() == note)
+            {
+                removed = true;
+                continue;
+            }
+            updated.push_str(line);
+        }
+        anyhow::ensure!(removed, "记忆已变化，请刷新");
+        crate::tools::atomic_file::replace(&path, Some(&raw), &updated)
     }
 
     /// Build the memory block injected into the LLM context.

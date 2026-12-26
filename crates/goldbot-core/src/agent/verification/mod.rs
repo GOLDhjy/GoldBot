@@ -13,7 +13,7 @@ use crate::agent::executor::{
 };
 use crate::agent::provider::Message;
 use crate::agent::{events::EventSink, state::AgentState};
-use crate::tools::safety::{RiskLevel, assess_command};
+use crate::tools::safety::{RiskLevel, assess_command_in};
 use crate::tools::shell::{CommandResult, WorkspaceSnapshot};
 use crate::types::{AgentEvent, AssistMode};
 
@@ -237,7 +237,7 @@ fn schedule(app: &mut AgentState, out: &mut dyn EventSink) {
         return skip(app, out, "当前模式不执行检查");
     }
     let command = config.commands[run.index].clone();
-    let (risk, reason) = assess_command(&command);
+    let (risk, reason) = assess_command_in(&app.workspace, &command);
     if risk == RiskLevel::Block {
         return skip(
             app,

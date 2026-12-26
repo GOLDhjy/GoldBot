@@ -1,5 +1,8 @@
 mod config;
 mod discovery;
+pub(crate) fn valid_config(text: &str) -> bool {
+    config::parse_server_entries(text).is_ok()
+}
 mod executor;
 mod protocol;
 mod registry;
@@ -8,7 +11,9 @@ mod tests;
 mod types;
 mod util;
 
-pub use self::config::create_mcp_server;
+pub use self::config::{CodexServerInfo, create_mcp_server};
+pub(crate) use self::config::{codex_server_info, validate_env_names};
+pub(crate) use self::discovery::Discovery;
 pub use self::registry::trust_project_mcp;
 pub use self::types::{LocalServerSpec, ProjectMcpBundle, RemoteServerSpec, ServerSpec};
 #[allow(unused_imports)]
@@ -30,7 +35,8 @@ const GLOBAL_MCP_CONFIG_FILES: &[&str] = &[
 ];
 
 // Global TOML config files relative to $HOME (each parsed separately).
-const GLOBAL_TOML_CONFIG_FILES: &[&str] = &[".codex/config.toml"];
+pub(crate) const CODEX_CONFIG_FILE: &str = ".codex/config.toml";
+const GLOBAL_TOML_CONFIG_FILES: &[&str] = &[CODEX_CONFIG_FILE];
 
 // Project-local MCP config files (searched from cwd up to git root).
 const LOCAL_MCP_CONFIG_FILES: &[&str] =

@@ -1,11 +1,15 @@
-# GoldBot Windows Installer
-# Usage:
-#   irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1" | iex
-#   # For Windows PowerShell 5.1 TLS issues:
-#   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; iwr "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1" -UseBasicParsing | iex
-#   # To also persist machine PATH, run installer in an Administrator PowerShell.
-#   irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1" | iex; Install-GoldBot -Version v0.2.0
-
+# GoldBot and Goldesk Windows installer. Supports PowerShell 5.1 and PowerShell 7.
+# | iex downloads the latest release. The copy in an extracted bundle installs offline.
+param(
+    [string]$InstallDir = $(if ($env:GOLDBOT_INSTALL_DIR) { $env:GOLDBOT_INSTALL_DIR } else { "$env:USERPROFILE\.goldbot\bin" }),
+    [string]$Version = "latest",
+    [string]$ArchivePath,
+    [string]$Sha256,
+    [string]$ShortcutDir,
+    [switch]$NoPath,
+    [switch]$NoShortcut,
+    [switch]$MachinePath
+)
 $ErrorActionPreference = "Stop"
 
 function Enable-Tls12 {
@@ -46,15 +50,13 @@ function Invoke-WebRequestCompat {
     }
 }
 
-Enable-Tls12
-
 function Get-LatestTag {
     param(
         [string]$Repo = "GOLDhjy/GoldBot"
     )
     $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
     $headers = @{ "User-Agent" = "goldbot-installer" }
-    # 匿名请求限流 60 次/小时，设置 GITHUB_TOKEN 可提升限额并绕过 403。
+    # Use a GitHub token for the higher authenticated API rate limit.
     if ($env:GITHUB_TOKEN) {
         $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN"
     }
@@ -68,9 +70,7 @@ function Get-LatestTag {
         Write-Host "GitHub API failed ($($_.Exception.Message)), falling back to redirect resolution..." -ForegroundColor DarkYellow
     }
 
-    # 降级方案：/releases/latest 会 302 到 /releases/tag/<tag>，不受 API 匿名限流约束。
-    # 用 .NET HttpWebRequest 而不是 Invoke-WebRequest，因为 PS 5.1 的
-    # -MaximumRedirection 0 抛 InvalidOperationException 拿不到 Location 头。
+    # On PowerShell 5.1, read the release redirect directly if the API is unavailable.
     $releaseUrl = "https://github.com/$Repo/releases/latest"
     $location = $null
     try {
@@ -85,7 +85,6 @@ function Get-LatestTag {
             $resp.Close()
         }
     } catch [System.Net.WebException] {
-        # 3xx 不会抛错，这里只处理网络层异常；若带响应则尽力取 Location。
         if ($_.Exception.Response -and $_.Exception.Response.Headers) {
             $location = $_.Exception.Response.Headers["Location"]
         }
@@ -101,36 +100,18 @@ function Get-LatestTag {
     throw "Failed to resolve latest release tag from $apiUrl or $releaseUrl."
 }
 
-function Expand-ZipArchiveCompat {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ZipPath,
-        [Parameter(Mandatory = $true)]
-        [string]$Destination
-    )
-    # 旧版 .NET（< 4.7.1）上 Expand-Archive 会因缺少 3 参 ExtractToDirectory 报错，
-    # 这里手动遍历条目解压，仅依赖 .NET 4.5 就有的 ExtractToFile。
+function Expand-GoldBotExecutables {
+    param([string]$ZipPath, [string]$Destination)
     Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
-        $root = [System.IO.Path]::GetFullPath($Destination)
-        foreach ($entry in $zip.Entries) {
-            # 防御 zip-slip：跳过包含路径穿越或绝对路径的条目。
-            if ($entry.FullName -match "(^|/)\.\.(/|$)" -or $entry.FullName -match "^[a-zA-Z]:/" -or $entry.FullName.StartsWith("/")) {
-                continue
+        # Never extract archive-provided paths.
+        foreach ($name in 'goldbot.exe', 'goldesk.exe') {
+            $entries = @($zip.Entries | Where-Object { $_.FullName -ieq $name })
+            if ($entries.Count -ne 1 -or $entries[0].Length -le 0) {
+                throw "Expected exactly one $name at the root of this release. Use a complete desktop + terminal bundle."
             }
-            $destPath = Join-Path $Destination $entry.FullName
-            if (-not ([System.IO.Path]::GetFullPath($destPath)).StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
-                continue
-            }
-            $destDir = Split-Path $destPath -Parent
-            if (-not (Test-Path $destDir)) {
-                New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-            }
-            if ($entry.FullName.EndsWith("/")) {
-                continue
-            }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], (Join-Path $Destination $name), $false)
         }
     } finally {
         $zip.Dispose()
@@ -206,66 +187,152 @@ function Ensure-SystemPathContains {
     }
 }
 
+function Install-GoldBotPair {
+    param([string]$SourceDir, [string]$InstallDir)
+
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    $lockPath = Join-Path $InstallDir '.goldbot-install.lock'
+    $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+    $token = [Guid]::NewGuid().ToString('N')
+    $items = @()
+    try {
+        foreach ($name in 'goldbot.exe', 'goldesk.exe') {
+            $source = Join-Path $SourceDir $name
+            $target = Join-Path $InstallDir $name
+            if (!(Test-Path -LiteralPath $source -PathType Leaf) -or (Get-Item -LiteralPath $source).Length -eq 0) {
+                throw "Missing or empty $name in the bundle."
+            }
+            if (Test-Path -LiteralPath $target -PathType Container) {
+                throw "$target is a directory."
+            }
+            $entry = [pscustomobject]@{
+                Target = $target
+                Staged = "$target.$token.new"
+                Backup = "$target.old"
+                BackedUp = $false
+                Installed = $false
+            }
+            if (Test-Path -LiteralPath $entry.Backup) {
+                $entry.Backup = "$target.$token.old"
+            }
+            $items += $entry
+            Copy-Item -LiteralPath $source -Destination $entry.Staged -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $entry.Staged -Algorithm SHA256).Hash) {
+                throw "Staging check failed for $name."
+            }
+        }
+        # Back up both files before replacing either executable.
+        foreach ($entry in $items) {
+            if (Test-Path -LiteralPath $entry.Target -PathType Leaf) {
+                Move-Item -LiteralPath $entry.Target -Destination $entry.Backup -ErrorAction Stop
+                $entry.BackedUp = $true
+            }
+        }
+        foreach ($entry in $items) {
+            Move-Item -LiteralPath $entry.Staged -Destination $entry.Target -ErrorAction Stop
+            $entry.Installed = $true
+        }
+        foreach ($entry in $items) {
+            if ($entry.BackedUp) {
+                Remove-Item -LiteralPath $entry.Backup -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {
+        $failure = $_
+        foreach ($entry in $items) {
+            try {
+                if ($entry.Installed) { Remove-Item -LiteralPath $entry.Target -Force -ErrorAction Stop }
+                if ($entry.BackedUp) { Move-Item -LiteralPath $entry.Backup -Destination $entry.Target -ErrorAction Stop }
+            } catch {
+                Write-Warning "Manual recovery may be required. Previous file retained at $($entry.Backup)."
+            }
+        }
+        throw $failure
+    } finally {
+        foreach ($entry in $items) {
+            Remove-Item -LiteralPath $entry.Staged -Force -ErrorAction SilentlyContinue
+        }
+        $lock.Dispose()
+    }
+}
+
 function Install-GoldBot {
     param(
         [string]$Version = "latest",
         [string]$Repo = "GOLDhjy/GoldBot",
-        [string]$InstallDir = "$env:USERPROFILE\.goldbot\bin"
+        [string]$InstallDir = "$env:USERPROFILE\.goldbot\bin",
+        [string]$ArchivePath,
+        [string]$SourceDir,
+        [string]$Sha256,
+        [string]$ShortcutDir,
+        [switch]$NoPath,
+        [switch]$NoShortcut,
+        [switch]$MachinePath
     )
-
-    $tag = $Version
-    if ($tag -eq "latest") {
-        $tag = Get-LatestTag -Repo $Repo
-    }
-    if (-not $tag.StartsWith("v")) {
-        throw "Version must be a release tag like v0.2.0. Got: $tag"
-    }
-
-    $asset = "goldbot-$tag-windows-x86_64.zip"
-    $zipUrl = "https://github.com/$Repo/releases/download/$tag/$asset"
-
-    $tempRoot = Join-Path $env:TEMP ("goldbot-install-" + [System.Guid]::NewGuid().ToString("N"))
-    $zipPath = Join-Path $tempRoot $asset
-    New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir)
+    $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $tempRoot = Join-Path $tempParent ("goldbot-install-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempRoot | Out-Null
     try {
-        Write-Host "Downloading $asset ..." -ForegroundColor Cyan
-        Invoke-WebRequestCompat -Uri $zipUrl -OutFile $zipPath
-
-        Write-Host "Extracting archive..." -ForegroundColor Cyan
-        try {
-            Expand-Archive -Path $zipPath -DestinationPath $tempRoot -Force
-        } catch {
-            Expand-ZipArchiveCompat -ZipPath $zipPath -Destination $tempRoot
+        if (!$SourceDir) {
+            if (!$ArchivePath) {
+                Enable-Tls12
+                $tag = $Version
+                if ($tag -eq "latest") { $tag = Get-LatestTag -Repo $Repo }
+                if ($tag -notmatch '^v[0-9]+(\.[0-9]+){2}([-+][a-zA-Z0-9.-]+)?$') { throw "Invalid release tag." }
+                $asset = "goldbot-$tag-windows-x86_64.zip"
+                $base = "https://github.com/$Repo/releases/download/$tag"
+                $ArchivePath = Join-Path $tempRoot $asset
+                $checksums = Join-Path $tempRoot 'SHA256SUMS.txt'
+                Write-Host "Downloading $asset ..." -ForegroundColor Cyan
+                Invoke-WebRequestCompat -Uri "$base/$asset" -OutFile $ArchivePath
+                Invoke-WebRequestCompat -Uri "$base/SHA256SUMS.txt" -OutFile $checksums
+                $lines = @(Get-Content -LiteralPath $checksums | Where-Object { ($_ -split '\s+')[-1] -eq "dist/$asset" -or ($_ -split '\s+')[-1] -eq $asset })
+                if ($lines.Count -ne 1) { throw "Release checksum not found." }
+                $Sha256 = ($lines[0] -split '\s+')[0]
+            }
+            $archive = (Resolve-Path -LiteralPath $ArchivePath).ProviderPath
+            if ($Sha256 -and (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $Sha256) {
+                throw "Archive checksum mismatch. No changes were made."
+            }
+            Expand-GoldBotExecutables -ZipPath $archive -Destination $tempRoot
+            $SourceDir = $tempRoot
         }
-
-        $binary = Get-ChildItem -Path $tempRoot -Recurse -File -Filter "goldbot.exe" |
-            Select-Object -First 1
-        if (-not $binary) {
-            throw "goldbot.exe not found in archive."
+        Install-GoldBotPair -SourceDir $SourceDir -InstallDir $InstallDir
+        if (!$NoPath) {
+            if (!(Path-ContainsDir -PathValue $env:PATH -Dir $InstallDir)) {
+                $env:PATH = "$InstallDir;$env:PATH"
+            }
+            Ensure-UserPathContains -InstallDir $InstallDir
+            if ($MachinePath) { Ensure-SystemPathContains -InstallDir $InstallDir }
         }
-
-        $dest = Join-Path $InstallDir "goldbot.exe"
-        # 直接覆盖正在运行的 exe 会失败（文件被占用），而重命名运行中的 exe 是允许的，
-        # 因此先把旧文件改名为 .old 备份再复制新文件。
-        if (Test-Path $dest) {
-            Remove-Item -Path "$dest.old" -Force -ErrorAction SilentlyContinue
-            Move-Item -Path $dest -Destination "$dest.old" -Force
+        if (!$NoShortcut) {
+            if (!$ShortcutDir) { $ShortcutDir = [Environment]::GetFolderPath('Programs') }
+            if ($ShortcutDir) {
+                New-Item -ItemType Directory -Force -Path $ShortcutDir | Out-Null
+                $shell = New-Object -ComObject WScript.Shell
+                $link = $shell.CreateShortcut((Join-Path $ShortcutDir 'Goldesk.lnk'))
+                $link.TargetPath = Join-Path $InstallDir 'goldesk.exe'
+                $link.WorkingDirectory = $env:USERPROFILE
+                $link.Description = 'GoldBot Desktop'
+                $link.Save()
+            }
         }
-        Copy-Item -Path $binary.FullName -Destination $dest -Force
-        # 若旧 goldbot 进程仍在运行，删除备份会失败，留待下次 goldbot 启动时清理。
-        Remove-Item -Path "$dest.old" -Force -ErrorAction SilentlyContinue
-        $env:PATH = "$InstallDir;$env:PATH"
-        Ensure-UserPathContains -InstallDir $InstallDir
-        Ensure-SystemPathContains -InstallDir $InstallDir
-
-        Write-Host "`nGoldBot installed: $InstallDir\goldbot.exe" -ForegroundColor Green
-        Write-Host "Run 'goldbot' to start." -ForegroundColor Green
+        Write-Host "Installed goldbot.exe and goldesk.exe in $InstallDir" -ForegroundColor Green
+        Write-Host "Run 'goldbot' in a terminal or 'goldbot gui' to open this directory in Goldesk."
     } finally {
-        Remove-Item -Path $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        $full = [IO.Path]::GetFullPath($tempRoot)
+        if (([IO.Path]::GetDirectoryName($full) -eq $tempParent.TrimEnd('\')) -and ([IO.Path]::GetFileName($full) -match '^goldbot-install-[0-9a-f]{32}$')) {
+            Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
-# Execute with defaults when piped via iex.
-Install-GoldBot
+$bundle = $null
+if ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript' -and $PSScriptRoot -and !$ArchivePath -and $Version -eq 'latest') {
+    if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'goldbot.exe')) -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'goldesk.exe'))) {
+        $bundle = $PSScriptRoot
+    }
+}
+Install-GoldBot -InstallDir $InstallDir -Version $Version -ArchivePath $ArchivePath -SourceDir $bundle -Sha256 $Sha256 -ShortcutDir $ShortcutDir -NoPath:$NoPath -NoShortcut:$NoShortcut -MachinePath:$MachinePath

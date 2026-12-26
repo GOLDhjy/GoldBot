@@ -1,6 +1,10 @@
 //! 面向 GPUI、ACP 与其他异步宿主的强类型事件、快照与交互请求模型。
 
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -126,6 +130,20 @@ pub struct ContextUsage {
 pub struct McpStatusSummary {
     pub ok: Vec<(String, usize)>,
     pub failed: Vec<String>,
+    /// 按服务分组的已发现工具原名，仅用于展示，不包含工具描述、参数或配置。
+    pub tools: Arc<BTreeMap<String, Vec<String>>>,
+    /// 使用远程传输的服务名，包含发现失败和由宿主停用的服务。
+    pub remote: Arc<BTreeSet<String>>,
+    /// 本次打开时，宿主按名停用且在有效配置中实际存在的服务。
+    pub disabled: Arc<BTreeSet<String>>,
+    /// 由当前工作区根目录 mcp_servers.json 提供且已通过信任检查的服务。
+    pub project: Arc<BTreeSet<String>>,
+    /// 当前模型后端实际注入的内置服务，包含被宿主停用的条目。
+    pub builtin: Arc<BTreeSet<String>>,
+    /// 每个服务最近一次实际发现工具的耗时，单位为毫秒。未发现时不填。
+    pub startup_ms: Arc<BTreeMap<String, u64>>,
+    /// 全部已发现工具的声明估算，实际请求还受会话模式和工具数量上限影响。
+    pub tool_tokens: Arc<BTreeMap<String, usize>>,
 }
 
 impl From<McpStartupStatus> for McpStatusSummary {
@@ -133,6 +151,13 @@ impl From<McpStartupStatus> for McpStatusSummary {
         Self {
             ok: status.ok,
             failed: status.failed,
+            tools: status.tools,
+            remote: status.remote,
+            disabled: status.disabled,
+            project: status.project,
+            builtin: status.builtin,
+            startup_ms: status.startup_ms,
+            tool_tokens: status.tool_tokens,
         }
     }
 }

@@ -2,6 +2,10 @@
 
 use std::{fs, path::Path};
 
+use goldbot_core::{
+    ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, McpPolicy,
+    OpenSessionRequest, ServerTransport, SessionError, TurnStatus, types::AssistMode,
+};
 use serde_json::json;
 
 use super::{
@@ -16,6 +20,306 @@ fn only_session(c: &mut Client, cwd: &Path) -> String {
     let sessions = listed["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     sessions[0]["sessionId"].as_str().unwrap().to_owned()
+}
+
+async fn desktop_event(events: &mut EventReceiver) -> CoreEvent {
+    tokio::time::timeout(super::WAIT, events.recv())
+        .await
+        .expect("桌面事件超时")
+        .expect("桌面会话意外关闭")
+}
+
+async fn desktop_finished(events: &mut EventReceiver, expected: TurnStatus) {
+    loop {
+        match desktop_event(events).await {
+            CoreEvent::TurnFinished { status } => {
+                assert_eq!(status, expected);
+                return;
+            }
+            CoreEvent::ApprovalRequested(_) | CoreEvent::QuestionRequested(_) => {
+                panic!("不应继续请求交互")
+            }
+            _ => {}
+        }
+    }
+}
+
+// ACP 进程、终端子进程与桌面宿主分别持有自己的引擎，只共享本测试的临时数据目录。
+#[tokio::test]
+async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
+    let mut c = Client::new();
+    let cwd = c.root.join("desktop");
+    fs::create_dir(&cwd).unwrap();
+    let data = c.root.join("home");
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(&data))
+        .unwrap()
+        .without_user_mcp();
+    let url = format!("http://{}", c.model.local_addr().unwrap());
+    let secret = "local-desktop-provider-key";
+    fs::write(data.join(".env"), "EXISTING_FLAG=keep\n").unwrap();
+    engine
+        .save_provider("Mimo", "demo-model", &url, Some(secret))
+        .unwrap();
+    assert!(
+        engine
+            .provider_settings()
+            .iter()
+            .any(|v| v.name == "Mimo" && v.is_default && v.configured && v.model == "demo-model")
+    );
+    assert!(
+        engine
+            .save_provider("DeepSeek", "deepseek-flash", &url, Some("value\nBAD=1"))
+            .is_err()
+    );
+    engine
+        .save_provider("DeepSeek", "deepseek-flash", &url, Some(secret))
+        .unwrap();
+    assert!(!format!("{:?}", engine.provider_settings()).contains(secret));
+    assert!(
+        fs::read_to_string(data.join(".env"))
+            .unwrap()
+            .contains("EXISTING_FLAG=keep")
+    );
+    let terminal = c
+        .terminal(&cwd)
+        .env_remove("LLM_PROVIDER")
+        .env_remove("DEEPSEEK_MODEL")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("DEEPSEEK_BASE_URL")
+        .args(["-p", "from terminal"])
+        .spawn()
+        .unwrap();
+    c.answer("terminal answer");
+    terminal_done(terminal, "terminal answer");
+    let id = only_session(&mut c, &cwd);
+    let request = || {
+        let mut req = OpenSessionRequest::desktop(&cwd);
+        req.policy.mcp = McpPolicy::Disabled;
+        req
+    };
+    let mut opened = engine.open_session(id.clone(), request()).await.unwrap();
+    let h = &opened.handle;
+    assert_eq!(h.snapshot().settings.mode, AssistMode::Off);
+    assert_eq!(h.history().await.unwrap().len(), 1);
+    assert!(matches!(
+        engine.open_session(id.clone(), request()).await,
+        Err(SessionError::Busy)
+    ));
+    let file = cwd.join("note.txt");
+    for (decision, allowed) in [
+        (ApprovalDecision::RejectOnce, false),
+        (ApprovalDecision::AllowOnce, true),
+    ] {
+        h.submit_text("desktop edit").await.unwrap();
+        let messages = c.tool("write", json!({"path":"note.txt","content":"desktop"}));
+        assert_eq!(messages[2]["content"], "terminal answer");
+        let approval = loop {
+            if let CoreEvent::ApprovalRequested(req) = desktop_event(&mut opened.events).await {
+                break req;
+            }
+        };
+        assert!(matches!(
+            h.submit_text("busy").await,
+            Err(SessionError::Busy)
+        ));
+        assert!(!file.exists());
+        h.respond_approval(approval.id, decision).unwrap();
+        assert!(h.respond_approval(approval.id, decision).is_err());
+        let replies = c.answer("desktop answer");
+        assert_eq!(replies.as_array().unwrap().last().unwrap()["role"], "tool");
+        desktop_finished(&mut opened.events, TurnStatus::Completed).await;
+        assert_eq!(file.exists(), allowed);
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "desktop");
+    assert_eq!(h.undo_preview().await.unwrap().len(), 1);
+    h.set_title("跨端开发").await.unwrap();
+    h.submit_text("cancel me").await.unwrap();
+    let pending = c.accept().0;
+    let mut parallel = engine.create_session(request()).await.unwrap();
+    parallel.handle.submit_text("independent").await.unwrap();
+    let other = c.answer("independent answer");
+    assert_eq!(other.as_array().unwrap().len(), 2);
+    desktop_finished(&mut parallel.events, TurnStatus::Completed).await;
+    parallel.handle.close().await.unwrap();
+    h.cancel_turn();
+    desktop_finished(&mut opened.events, TurnStatus::Cancelled).await;
+    drop(pending);
+    let cli = c
+        .terminal(&cwd)
+        .args(["--session", &id, "-p", "back to terminal"])
+        .spawn()
+        .unwrap();
+    let history = c.answer("continued");
+    assert!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "desktop answer")
+    );
+    terminal_done(cli, "continued");
+    assert!(matches!(
+        h.submit_text("stale").await,
+        Err(SessionError::Stale)
+    ));
+    h.close().await.unwrap();
+    fs::write(&file, "manual change").unwrap();
+    let reloaded = engine.open_session(id.clone(), request()).await.unwrap();
+    assert!(reloaded.handle.undo_preview().await.unwrap().is_empty());
+    let saved = reloaded.handle.history().await.unwrap();
+    assert!(saved.iter().any(|t| t.status == TurnStatus::Cancelled));
+    assert!(
+        saved
+            .last()
+            .unwrap()
+            .items
+            .iter()
+            .any(|item| matches!(item,HistoryItem::AssistantText{text} if text=="continued"))
+    );
+    reloaded.handle.close().await.unwrap();
+    let (_, replay) = c.reload(&id, &cwd);
+    assert_eq!(replay.last().unwrap()["content"]["text"], "continued");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "manual change");
+
+    let project = engine.project_configuration(&cwd).unwrap();
+    project
+        .add_server(
+            "untrusted",
+            ServerTransport::Local {
+                command: "goldbot-test-untrusted".into(),
+                args: vec![],
+            },
+        )
+        .unwrap();
+    let mut draft = engine
+        .create_session(OpenSessionRequest::desktop(&cwd))
+        .await
+        .unwrap();
+    assert_eq!(draft.snapshot.settings.mode, AssistMode::Yolo);
+    let consent = loop {
+        if let CoreEvent::McpConsentRequested(req) = desktop_event(&mut draft.events).await {
+            break req;
+        }
+    };
+    draft
+        .handle
+        .respond_mcp_consent(consent.id, false, false)
+        .await
+        .unwrap();
+    assert!(
+        draft
+            .handle
+            .respond_mcp_consent(consent.id, true, false)
+            .await
+            .is_err()
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_archive_hides_then_restores_the_same_conversation_across_hosts() {
+    let mut c = Client::new();
+    let id = c.session_with_mode("archive", Some("yolo"));
+    let cwd = c.root.join("archive");
+    c.prompt(3, &id, "before archive");
+    c.answer("saved answer");
+    c.finished(3, "saved answer");
+    c.close(&id);
+
+    let engine = CoreEngine::start(CoreConfig::with_data_dir(c.root.join("home"))).unwrap();
+    engine.archive_session(id.clone()).await.unwrap();
+    c.request(4, "session/list", json!({"cwd":cwd}));
+    assert_eq!(c.result(4)["sessions"], json!([]));
+    c.request(
+        5,
+        "session/load",
+        json!({"cwd":cwd,"sessionId":id,"mcpServers":[]}),
+    );
+    assert_eq!(c.recv()["error"]["code"], -32002);
+    let mut list = c.terminal(&cwd);
+    list.arg("--list-sessions");
+    let hidden = list.output().unwrap();
+    assert!(hidden.status.success() && hidden.stdout.is_empty());
+
+    engine.restore_session(id.clone()).await.unwrap();
+    let restored = list.output().unwrap();
+    assert!(restored.status.success() && restored.stdout.starts_with(id.as_bytes()));
+    assert_eq!(only_session(&mut c, &cwd), id);
+    let (settings, replay) = c.reload(&id, &cwd);
+    assert_eq!(settings["modes"]["currentModeId"], "agent");
+    assert_eq!(replay[0]["content"]["text"], "before archive");
+    assert_eq!(replay[1]["content"]["text"], "saved answer");
+    engine.shutdown().await;
+}
+
+#[test]
+fn terminal_and_acp_plan_sessions_only_advertise_read_only_tools() {
+    let mut c = Client::new();
+    let id = c.session_with_mode("readonly", Some("plan"));
+    c.prompt(3, &id, "plan in editor");
+    let (stream, editor) = c.accept();
+    Client::reply(stream, "read only");
+    c.finished(3, "read only");
+    c.close(&id);
+    let cli = c
+        .terminal(&c.root.join("readonly"))
+        .args(["--session", &id, "-p", "plan in terminal"])
+        .spawn()
+        .unwrap();
+    let (stream, terminal) = c.accept();
+    Client::reply(stream, "still read only");
+    terminal_done(cli, "still read only");
+    for request in [&terminal, &editor] {
+        for allowed in ["read", "search", "glob", "plan"] {
+            assert!(tool_schema(request, allowed).is_some(), "{allowed}");
+        }
+        for blocked in [
+            "write",
+            "update",
+            "shell",
+            "web_search",
+            "memory",
+            "create_mcp",
+            "set_mode",
+        ] {
+            assert!(tool_schema(request, blocked).is_none(), "{blocked}");
+        }
+    }
+}
+
+#[test]
+fn terminal_and_acp_expand_the_same_skill_and_replay_the_original_request() {
+    let mut c = Client::new();
+    let cwd = c.root.join("work");
+    let skill = cwd.join(".agents/skills/audit");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: audit\ndescription: 检查\n---\n项目技能正文 $ARGUMENTS",
+    )
+    .unwrap();
+    let raw = "$audit @src/lib.rs";
+    let terminal = c.terminal(&cwd).args(["-p", raw]).spawn().unwrap();
+    let local = c.answer("done");
+    terminal_done(terminal, "done");
+    let local_id = only_session(&mut c, &cwd);
+
+    let id = c.session("work");
+    c.prompt(3, &id, raw);
+    let editor = c.answer("done");
+    c.finished(3, "done");
+    assert_eq!(local[1], editor[1]);
+    assert!(
+        local[1]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("项目技能正文 @src/lib.rs")
+    );
+    for session in [&local_id, &id] {
+        let (_, replay) = c.reload(session, &cwd);
+        assert_eq!(replay[0]["content"]["text"], raw);
+        assert!(!json!(replay).to_string().contains("项目技能正文"));
+    }
 }
 
 #[test]

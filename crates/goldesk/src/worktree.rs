@@ -1,0 +1,623 @@
+//! 新对话只记录分支选择。首轮校验通过后才创建工作树，并为新路径单独打开会话。
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use goldbot_core::{
+    HistoryEvent, OpenSessionRequest, SessionError, TurnInput,
+    paths::display_path,
+    tools::git::{self, Worktrees},
+};
+use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
+
+use crate::{
+    Chat, Goldesk, composer::Menu, projects::Popup, settings::Page, style::*, timeline::Timeline,
+};
+
+// 已注销或被替换的目录可能仍然能读到上级仓库。共享同一份归属检查。
+pub(crate) fn inspect(cwd: &Path, home: Option<&Path>) -> Result<Arc<Worktrees>, String> {
+    let trees = git::worktrees(cwd).map_err(|e| e.to_string())?;
+    if let Some(home) = home
+        && (trees.main_project() != home || !trees.paths.iter().any(|p| p == cwd) || cwd == home)
+    {
+        return Err("工作树已移除或所属项目发生变化，请返回主项目。".into());
+    }
+    Ok(Arc::new(trees))
+}
+
+/// 失效的工作区只读已提交的历史，不打开执行句柄，也不借用主项目的授权。
+pub(crate) struct WorktreeHistory {
+    pub id: String,
+    pub history: Timeline,
+    pub scroll: ListState,
+    home: PathBuf,
+}
+
+impl WorktreeHistory {
+    pub fn new(id: String, history: Timeline, home: PathBuf) -> Self {
+        let scroll = ListState::new(history.lines.len(), ListAlignment::Top, px(360.));
+        Self {
+            id,
+            history,
+            scroll,
+            home,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Plan {
+    source: Arc<Worktrees>,
+    branch: Option<String>,
+    // 打开会话失败或点击停止时，重试要使用已创建的工作树。
+    created: Option<PathBuf>,
+    pub cancelled: bool,
+}
+
+impl Plan {
+    pub fn name(&self) -> &str {
+        self.branch.as_deref().unwrap_or(&self.source.current)
+    }
+}
+
+impl Chat {
+    pub(crate) fn tree_choices(&self) -> impl Iterator<Item = &str> {
+        self.trees
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .flat_map(|trees| {
+                trees
+                    .has_commit()
+                    .then_some(trees.current.as_str())
+                    .into_iter()
+                    .chain(trees.branches().filter(|&s| s != trees.current))
+            })
+    }
+
+    fn can_plan(&self) -> bool {
+        self.history.lines.is_empty() && !self.stale && !self.busy()
+    }
+}
+
+impl Goldesk {
+    // 从工作树列表进入已有检出时也按主项目归组，包括未绑定分支的检出。
+    pub(crate) fn open_worktree(
+        &mut self,
+        path: &Path,
+        home: &Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if path != home
+            && !self.prefs.project_settings.contains_key(path)
+            && !self.prefs.worktree_projects.contains_key(path)
+        {
+            self.prefs
+                .worktree_projects
+                .insert(path.to_owned(), home.to_owned());
+            self.prefs.include_projects(std::iter::empty());
+        }
+        self.open(path.to_owned(), None, w, cx);
+    }
+
+    pub(crate) fn worktree_history(
+        &self,
+        view: &WorktreeHistory,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let home = view.home.clone();
+        let title = self
+            .sessions
+            .iter()
+            .find(|s| s.id == view.id)
+            .and_then(|s| s.title.clone())
+            .unwrap_or_else(|| "工作树对话".into());
+        let messages = list(
+            view.scroll.clone(),
+            cx.processor(move |desk, i, _, cx| {
+                let Some(Popup::WorktreeHistory(view)) = &desk.project_popup else {
+                    return div().into_any_element();
+                };
+                desk.playback_line(&view.id, &view.history, i, p, cx)
+                    .into_any_element()
+            }),
+        )
+        .size_full();
+        col()
+            .id("worktree-history")
+            .w(px(752.))
+            .max_w(relative(0.92))
+            .h(relative(0.8))
+            .p_4()
+            .gap_3()
+            .bg(p.field)
+            .border_1()
+            .border_color(p.line)
+            .rounded(px(17.))
+            .shadow_lg()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                row()
+                    .gap_2()
+                    .child(icon("git-branch", 17.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        button("dismiss-history", "x", "关闭", p).on_click(
+                            cx.listener(|desk, _, w, cx| desk.dismiss_project_popup(w, cx)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(13.))
+                    .child("原工作树不可用，仅显示已保存的对话记录。"),
+            )
+            .child(div().flex_1().min_h_0().w_full().child(messages))
+            .child(
+                row().justify_end().child(
+                    primary(
+                        "history-home",
+                        format!("返回主项目 · {}", self.prefs.project_name(&home)),
+                        p,
+                    )
+                    .on_click(cx.listener(move |desk, _, w, cx| {
+                        desk.dismiss_project_popup(w, cx);
+                        desk.open(home.clone(), None, w, cx);
+                    }))
+                    .test_support(),
+                ),
+            )
+    }
+
+    pub fn query_worktrees(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.get_mut(&id) else {
+            return;
+        };
+        if chat.checking_git {
+            return;
+        }
+        chat.checking_git = true;
+        let cwd = chat.handle.cwd().to_owned();
+        let home = self.prefs.worktree_projects.get(&cwd).cloned();
+        let task = cx.background_spawn(async move { inspect(&cwd, home.as_deref()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |desk, cx| {
+                let Some(chat) = desk.chats.get_mut(&id) else {
+                    return;
+                };
+                chat.trees = Some(result);
+                chat.checking_git = false;
+                let path = chat.handle.cwd();
+                if let Some(Ok(trees)) = &chat.trees
+                    && trees.current.starts_with("goldesk/")
+                    && trees.main_project() != desk.prefs.project_root(path)
+                    && trees.main_project() != path
+                {
+                    desk.prefs
+                        .worktree_projects
+                        .insert(path.to_owned(), trees.main_project());
+                    desk.prefs.include_projects(std::iter::empty());
+                    desk.save_preferences();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn workspace_menu(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.menu,
+            Some(Menu::TreeBranch | Menu::Environment | Menu::WorkspaceProjects)
+        ) {
+            self.menu = None;
+            cx.notify();
+            return;
+        }
+        self.toggle_menu(Menu::Workspace, cx);
+        if self.menu.is_some()
+            && let Some(id) = self.active.clone()
+        {
+            self.query_worktrees(id, cx);
+        }
+    }
+
+    pub(crate) fn local_environment(&self, chat: &Chat, p: Palette, cx: &mut Context<Self>) -> Div {
+        let cwd = chat.handle.cwd().to_owned();
+        let action = |id: &'static str, glyph: &'static str, label: &'static str| {
+            control(id, p)
+                .h(px(34.))
+                .w_full()
+                .child(icon(glyph, 16.))
+                .child(label)
+        };
+        col()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .p_2()
+                    .text_color(p.muted)
+                    .child(display_path(&cwd).display().to_string()),
+            )
+            .child(
+                action("env-folder", "folder-open", "打开项目文件夹").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.menu = None;
+                        this.close_git_menu(cx);
+                        cx.open_with_system(&cwd);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                action("env-terminal", "square-terminal", "切换项目终端").on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.menu = None;
+                        this.close_git_menu(cx);
+                        this.toggle_terminal(w, cx);
+                    },
+                )),
+            )
+            .child(
+                action("env-plugins", "blocks", "管理项目 MCP 服务").on_click(cx.listener(
+                    |this, _, w, cx| {
+                        this.menu = None;
+                        this.close_git_menu(cx);
+                        this.show_settings(Page::Servers, w, cx);
+                    },
+                )),
+            )
+    }
+
+    pub(crate) fn plan_branch(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+            return;
+        };
+        if self.loading || !chat.can_plan() {
+            return;
+        }
+        if let Some(index) = index {
+            let Some(Ok(trees)) = &chat.trees else { return };
+            let Some(name) = chat.tree_choices().nth(index) else {
+                return;
+            };
+            let branch = (name != trees.current).then(|| name.to_owned());
+            chat.planned_tree = Some(Plan {
+                source: trees.clone(),
+                branch,
+                created: None,
+                cancelled: false,
+            });
+        } else {
+            chat.planned_tree = None;
+        }
+        self.menu = Some(Menu::Workspace);
+        cx.notify();
+    }
+
+    pub fn worktree_menu(
+        &self,
+        mut items: Stateful<Div>,
+        chat: &Chat,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let trees = chat.trees.as_ref().and_then(|r| r.as_ref().ok());
+        let enabled = chat.planned_tree.is_some();
+        let hint = |text: String| {
+            div()
+                .px_2()
+                .py_1()
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .child(text)
+        };
+        // 即使 Git 无法读取当前目录，也能回到主项目或另选项目。原会话保持原工作区。
+        let home = self.prefs.worktree_projects.get(chat.handle.cwd());
+        if let Some(home) = home {
+            let home = home.clone();
+            let label = self.prefs.project_name(&home);
+            items = items.child(
+                control("worktree-home", p)
+                    .w_full()
+                    .h(px(35.))
+                    .child(icon("arrow-left", 16.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("返回主项目 · {label}")),
+                    )
+                    .on_click(cx.listener(move |desk, _, w, cx| {
+                        desk.menu = None;
+                        desk.open(home.clone(), None, w, cx);
+                    }))
+                    .test_support(),
+            );
+        }
+        items = items.child(
+            control("worktree-projects", p)
+                .w_full()
+                .h(px(35.))
+                .child(icon("folder-open", 16.))
+                .child(div().flex_1().child("切换项目"))
+                .child(icon("chevron-right", 14.).text_color(p.muted))
+                .on_click(
+                    cx.listener(|desk, _, _, cx| desk.toggle_menu(Menu::WorkspaceProjects, cx)),
+                )
+                .test_support(),
+        );
+        if home.is_some() && matches!(chat.trees, Some(Err(_))) {
+            return items.child(hint(
+                "工作树已移除或不可用。返回主项目会打开新对话，当前记录会保留。".into(),
+            ));
+        }
+        if chat.history.lines.is_empty() {
+            let available = (enabled || chat.tree_choices().next().is_some())
+                && chat.can_plan()
+                && !self.loading;
+            items = items.child(
+                control("new-tree", p)
+                    .w_full()
+                    .h(px(35.))
+                    .child(icon("git-branch-plus", 16.))
+                    .child(div().flex_1().child("新建工作树"))
+                    .child(switch_track(enabled, p))
+                    .when(!available, |el| el.opacity(0.45).cursor_default())
+                    .when(available, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.plan_branch((!enabled).then_some(0), cx)
+                        }))
+                    })
+                    .test_support(),
+            );
+            items = items.child(
+                control("tree-environment", p)
+                    .w_full()
+                    .h(px(35.))
+                    .child(icon("box", 16.))
+                    .child("环境")
+                    .child(div().flex_1())
+                    .child(div().text_color(p.muted).child("此计算机"))
+                    .child(icon("chevron-right", 14.).text_color(p.muted))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Environment, cx)))
+                    .test_support(),
+            );
+            if let Some(plan) = &chat.planned_tree {
+                if let Some(path) = &plan.created {
+                    items = items.child(hint(format!(
+                        "已创建，重新发送时使用 {}",
+                        display_path(path).display()
+                    )));
+                } else {
+                    let current = trees.is_some_and(|t| plan.name() == t.current);
+                    let directory = self
+                        .prefs
+                        .worktree_dir
+                        .clone()
+                        .unwrap_or_else(|| plan.source.default_dir());
+                    let directory = display_path(&directory).display().to_string();
+                    let label = if current && !plan.name().starts_with("HEAD @ ") {
+                        format!("{}（当前分支）", plan.name())
+                    } else {
+                        plan.name().to_owned()
+                    };
+                    items = items
+                        .child(
+                            control("tree-base", p)
+                                .w_full()
+                                .h(px(35.))
+                                .child(icon("git-branch", 16.))
+                                .child("分支")
+                                .child(div().flex_1())
+                                .child(div().min_w_0().truncate().text_color(p.muted).child(label))
+                                .child(icon("chevron-right", 14.).text_color(p.muted))
+                                .when(available && trees.is_some(), |el| {
+                                    el.on_click(cx.listener(|this, _, w, cx| {
+                                        if let Some(chat) = this.chat() {
+                                            chat.input.update(cx, |s, cx| s.focus(w, cx));
+                                        }
+                                        this.toggle_menu(Menu::TreeBranch, cx)
+                                    }))
+                                })
+                                .test_support(),
+                        )
+                        .child(
+                            row()
+                                .id("tree-location")
+                                .w_full()
+                                .px_2()
+                                .gap_2()
+                                .text_size(px(12.))
+                                .text_color(p.muted)
+                                .child(icon("folder", 14.))
+                                .child(div().min_w_0().truncate().child(directory.clone()))
+                                .tooltip(move |w, cx| Tooltip::new(directory.clone()).build(w, cx))
+                                .test_support(),
+                        )
+                        .child(hint("首条消息发送时创建，未提交的修改留在原目录。".into()));
+                }
+            }
+        }
+        let Some(trees) = trees else {
+            return items.child(hint(match &chat.trees {
+                Some(Err(e)) => e.clone(),
+                _ => "正在读取 Git 工作树…".to_owned(),
+            }));
+        };
+        if chat.tree_choices().next().is_none() {
+            items = items.child(hint("仓库还没有提交，请先创建首次提交。".into()));
+        }
+        if trees.paths.len() > 1 || !chat.history.lines.is_empty() {
+            items = items.child(hint("选择工作树".into()));
+            for (i, path) in trees.paths.iter().enumerate() {
+                if home == Some(path) {
+                    continue;
+                }
+                let selected = chat.handle.cwd() == path;
+                let cwd = path.clone();
+                let project = trees.main_project();
+                let full = display_path(path).display().to_string();
+                items = items.child(
+                    control(("worktree", i), p)
+                        .gap_2()
+                        .w_full()
+                        .child(icon("folder-git-2", 15.))
+                        .child(div().min_w_0().flex_1().truncate().child(full.clone()))
+                        .when(selected, |el| el.child(icon("check", 15.)))
+                        .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.menu = None;
+                            if !selected {
+                                this.open_worktree(&cwd, &project, w, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .test_support(),
+                );
+            }
+        }
+        items
+    }
+
+    pub(crate) fn stop_sending(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+            return;
+        };
+        if chat.history.submitting
+            && let Some(plan) = chat.planned_tree.as_mut()
+        {
+            // 已交给 Git 的检出让它正常结束，避免留下损坏的工作树。
+            plan.cancelled = true;
+            chat.history.notice = Some("已取消发送，正在等待 Git 完成。".into());
+            cx.notify();
+        } else if chat.handle.snapshot().running || chat.history.submitting {
+            chat.handle.cancel_turn();
+        }
+    }
+
+    pub(crate) fn prepare_worktree(
+        &mut self,
+        id: String,
+        plan: Plan,
+        text: String,
+        events: Vec<HistoryEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self
+            .engine
+            .clone()
+            .with_disabled_mcp_servers(self.prefs.disabled_mcp_servers.clone());
+        let directory = self.prefs.worktree_dir.clone();
+        let project = plan.source.main_project();
+        let snapshot = self.chats[&id].handle.snapshot();
+        let mcp = self.mcp.clone();
+        let task = cx.background_spawn(async move {
+            let input = TurnInput::new(events)?;
+            let path = match plan.created {
+                Some(path) => {
+                    plan.source
+                        .verify_managed(&path, plan.branch.as_deref())
+                        .map_err(|e| SessionError::Operation(e.to_string()))?;
+                    path
+                }
+                None => plan
+                    .source
+                    .create_managed(directory.as_deref(), plan.branch.as_deref())
+                    .map_err(|e| SessionError::Operation(e.to_string()))?,
+            };
+            Ok::<_, SessionError>((path, input))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let prepared = async {
+                let (path, input) = task.await?;
+                let proceed = this
+                    .update(cx, |desk, _| {
+                        let plan = desk.chats.get_mut(&id)?.planned_tree.as_mut()?;
+                        plan.created = Some(path.clone());
+                        let proceed = !plan.cancelled;
+                        // 在首次挂接会话之前记住归属。停止后重试和重启也沿用原项目。
+                        desk.prefs.worktree_projects.insert(path.clone(), project);
+                        desk.save_preferences();
+                        Some(proceed)
+                    })
+                    .ok()
+                    .flatten();
+                if proceed != Some(true) {
+                    return Ok(None);
+                }
+                // 继承本次选择的模型、模式、思考等级和记忆偏好；新路径不继承原项目授权。
+                let mut req =
+                    OpenSessionRequest::desktop(&path).with_initial_settings(snapshot.settings);
+                req.policy.mcp = mcp;
+                req.policy.use_memory_by_default = snapshot.use_memory;
+                let opened = engine.create_session(req).await?;
+                if opened.handle.cwd() != path {
+                    let _ = opened.handle.close().await;
+                    return Err(SessionError::Invalid("工作树路径已变化，请重新选择。"));
+                }
+                Ok(Some((opened, input)))
+            }
+            .await;
+            let unused = this.update_in(cx, |desk, w, cx| {
+                let source = desk.chats.get_mut(&id)?;
+                source.history.submitting = false;
+                cx.notify();
+                let cancelled = source
+                    .planned_tree
+                    .as_ref()
+                    .is_some_and(|plan| plan.cancelled);
+                let (opened, input) = match prepared {
+                    Err(e) => {
+                        source.history.notice = Some(format!("消息未发送，草稿已保留。{e}"));
+                        return None;
+                    }
+                    Ok(ready) if cancelled => {
+                        source.history.notice = Some("已取消发送，工作树和草稿已保留。".into());
+                        return ready.map(|(opened, _)| opened.handle);
+                    }
+                    Ok(ready) => ready?,
+                };
+                source.planned_tree = None;
+                let files = std::mem::take(&mut source.files);
+                if source.input.read(cx).value().as_ref() == text.as_str() {
+                    source.input.update(cx, |s, cx| s.set_value("", w, cx));
+                }
+                let key = desk.mount_chat(opened, Default::default(), None, w, cx);
+                let target = desk.chats.get_mut(&key)?;
+                target.history.submitting = true;
+                target.files = files;
+                target
+                    .input
+                    .update(cx, |s, cx| s.set_value(text.clone(), w, cx));
+                if desk.active.as_ref() == Some(&id)
+                    && !desk.loading
+                    && desk.settings.is_none()
+                    && !desk.automations.visible
+                {
+                    desk.select(key.clone(), true, w, cx);
+                }
+                desk.query_worktrees(id, cx);
+                desk.send_prepared(key, text, std::future::ready(Ok(input)), w, cx);
+                None
+            });
+            if let Ok(Some(handle)) = unused {
+                let _ = handle.close().await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+}

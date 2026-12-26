@@ -1,0 +1,374 @@
+use goldbot_core::{
+    HistoryEvent, SessionHandle, TurnInput, tools::command::match_builtin, types::AssistMode,
+};
+use gpui_kit::{component::input::Textarea, prelude::FluentBuilder, *};
+
+use crate::{Goldesk, style::*};
+
+pub(crate) mod commands;
+mod menus;
+mod picker;
+pub use menus::Menu;
+pub use picker::Picker;
+
+impl Goldesk {
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active.clone() else {
+            return;
+        };
+        if self
+            .chat()
+            .is_some_and(|chat| self.git_writing(chat.handle.cwd()))
+        {
+            self.notice = Some("此工作树正在执行 Git 操作，请稍后再发送。".into());
+            cx.notify();
+            return;
+        }
+        let Some(chat) = self.chats.get_mut(&id) else {
+            return;
+        };
+        let text = chat.input.read(cx).value().to_string();
+        if self.loading
+            || chat.stale
+            || chat.attaching
+            || (text.trim().is_empty() && chat.files.is_empty())
+            || chat.busy()
+        {
+            return;
+        }
+        // 发送按钮、快捷键和收起补全后手动输入的命令也走本地分派。
+        if let Some(action) = match_builtin(&text) {
+            self.run_builtin(action, window, cx);
+            return;
+        }
+        if chat.planned_tree.is_some() && !chat.history.lines.is_empty() {
+            chat.planned_tree = None;
+            chat.history.notice = Some(
+                "当前对话已有记录，已取消新建工作树。请在新对话中选择工作树或再次发送到原目录。"
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.menu = None;
+        self.suggestions = Default::default();
+        chat.history.submitting = true;
+        chat.history.notice = None;
+        chat.scroll.set_follow_mode(FollowMode::Tail);
+        let mut events: Vec<_> = chat.files.iter().map(|f| f.event.clone()).collect();
+        if !text.trim().is_empty() {
+            events.push(HistoryEvent::user(text.clone()));
+        }
+        if let Some(plan) = chat.planned_tree.as_mut() {
+            plan.cancelled = false;
+            let plan = plan.clone();
+            self.prepare_worktree(id, plan, text, events, window, cx);
+            return;
+        }
+        let checkout = self
+            .prefs
+            .worktree_projects
+            .get(chat.handle.cwd())
+            .map(|home| (chat.handle.cwd().to_owned(), home.clone()));
+        let validated = cx.background_spawn(async move {
+            let input = TurnInput::new(events)?;
+            if let Some((cwd, home)) = checkout
+                && crate::worktree::inspect(&cwd, Some(&home)).is_err()
+            {
+                return Err(goldbot_core::SessionError::Invalid(
+                    "工作树已移除或不可用，草稿已保留。请从左下角切换到主项目。",
+                ));
+            }
+            Ok(input)
+        });
+        self.send_prepared(id, text, validated, window, cx);
+    }
+
+    pub(crate) fn send_prepared(
+        &mut self,
+        id: String,
+        text: String,
+        validated: impl Future<Output = goldbot_core::session::Result<TurnInput>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = self.chats[&id].handle.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match validated.await {
+                Ok(input) => handle.submit_turn(input).await,
+                Err(err) => Err(err),
+            };
+            let _ = this.update_in(cx, |desk, w, cx| {
+                if let Some(chat) = desk.chats.get_mut(&id) {
+                    chat.history.submitting = false;
+                    match result {
+                        Ok(()) => {
+                            chat.files.clear();
+                            if chat.input.read(cx).value().as_ref() == text.as_str() {
+                                chat.input
+                                    .update(cx, |state, cx| state.set_value("", w, cx));
+                            }
+                        }
+                        Err(err) => chat.report(err),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn request<F, Fut>(&mut self, cx: &mut Context<Self>, work: F)
+    where
+        F: FnOnce(SessionHandle) -> Fut + 'static,
+        Fut: Future<Output = goldbot_core::session::Result<Option<String>>> + 'static,
+    {
+        self.menu = None;
+        let Some(chat) = self.active.as_ref().and_then(|id| self.chats.get_mut(id)) else {
+            return;
+        };
+        if self.loading || chat.changing || chat.stale || chat.history.submitting {
+            return;
+        }
+        chat.changing = true;
+        let handle = chat.handle.clone();
+        let id = handle.id().to_owned();
+        cx.spawn(async move |this, cx| {
+            let result = work(handle).await;
+            let _ = this.update(cx, |desk, cx| {
+                if let Some(chat) = desk.chats.get_mut(&id) {
+                    chat.changing = false;
+                    match result {
+                        Ok(note) => chat.history.notice = note,
+                        Err(err) => chat.report(err),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn composer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let chat = self.chat().unwrap();
+        let snapshot = chat.handle.snapshot();
+        let backend = &snapshot.settings.backend;
+        let busy = snapshot.running || chat.history.submitting;
+        let (mode_icon, mode_label, _) = picker::mode_info(snapshot.settings.mode);
+        let mode_color = if snapshot.settings.mode == AssistMode::Yolo {
+            p.warn
+        } else {
+            p.muted
+        };
+        let empty = chat.input.read(cx).value().trim().is_empty() && chat.files.is_empty();
+        let mut panel = col()
+            .gap(px(8.))
+            .w_full()
+            .max_w(px(748.))
+            .flex_shrink_0()
+            .text_size(px(13.));
+        let weak = cx.weak_entity();
+        let id = chat.handle.id().to_owned();
+        let input = Textarea::new(&chat.input)
+            .appearance(false)
+            .bordered(false)
+            .aria_label("发送消息")
+            .on_paste(move |clip, window, cx| {
+                let mut sources = vec![];
+                for entry in clip.entries() {
+                    match entry {
+                        ClipboardEntry::Image(image) => {
+                            sources.push(crate::attachments::Source::Clipboard(image.clone()))
+                        }
+                        ClipboardEntry::ExternalPaths(paths) => sources.extend(
+                            paths
+                                .paths()
+                                .iter()
+                                .cloned()
+                                .map(crate::attachments::Source::File),
+                        ),
+                        _ => {}
+                    }
+                }
+                if sources.is_empty() {
+                    return false;
+                }
+                let weak = weak.clone();
+                let id = id.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |desk, cx| desk.attach(id, sources, cx));
+                });
+                true
+            });
+        if let Some(msg) = &chat.history.notice {
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .gap_2()
+                    .bg(p.warn.opacity(0.08))
+                    .px_3()
+                    .py_1()
+                    .child(icon("circle-alert", 15.).text_color(p.warn))
+                    .rounded_lg()
+                    .child(
+                        div()
+                            .id("chat-notice")
+                            .min_w_0()
+                            .flex_1()
+                            .max_h(px(88.))
+                            .overflow_y_scroll()
+                            .child(msg.clone()),
+                    )
+                    .child(button("dismiss-chat", "x", "关闭", p).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if let Some(chat) =
+                                this.active.as_ref().and_then(|id| this.chats.get_mut(id))
+                            {
+                                chat.history.notice = None;
+                            }
+                            cx.notify()
+                        },
+                    ))),
+            );
+        }
+        if chat.stale {
+            panel = panel.child(
+                row()
+                    .gap_2()
+                    .px_2()
+                    .child(div().flex_1().child("会话版本已过期，草稿仍在本窗口。"))
+                    .child(primary("reload-stale", "重新加载", p).on_click(
+                        cx.listener(|this, _, _, cx| this.toggle_menu(Menu::Reload, cx)),
+                    )),
+            );
+        }
+        let mut toolbar = row()
+            .gap(px(2.))
+            .w_full()
+            .text_color(p.muted)
+            .child(self.menu_trigger(
+                Menu::More,
+                button("actions", "plus", "添加附件与会话操作", p),
+                p,
+                cx,
+            ))
+            .child(
+                self.menu_trigger(
+                    Menu::Mode,
+                    hit("mode")
+                        .hover(move |el| el.bg(p.hover))
+                        .gap(px(5.))
+                        .rounded_full()
+                        .text_color(mode_color)
+                        .child(icon(mode_icon, 15.))
+                        .child(mode_label)
+                        .child(icon("chevron-down", 12.)),
+                    p,
+                    cx,
+                ),
+            )
+            .child(div().flex_1())
+            .child(
+                self.menu_trigger(
+                    Menu::Model,
+                    control("model", p)
+                        .max_w(px(220.))
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .rounded_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(backend.model_name().to_owned()),
+                        )
+                        .child(icon("chevron-down", 12.)),
+                    p,
+                    cx,
+                ),
+            );
+        if !backend.thought_levels().is_empty() {
+            toolbar = toolbar.child(
+                self.menu_trigger(
+                    Menu::Thinking,
+                    control("think", p)
+                        .rounded_full()
+                        .gap_1()
+                        .child(
+                            backend
+                                .thought_level()
+                                .map(picker::effort_label)
+                                .unwrap_or("思考"),
+                        )
+                        .child(icon("chevron-down", 12.)),
+                    p,
+                    cx,
+                ),
+            );
+        }
+        toolbar = toolbar.child(
+            hit("send")
+                .size(px(32.))
+                .rounded_full()
+                .p_0()
+                .justify_center()
+                .bg(p.text)
+                .text_color(p.bg)
+                .when(
+                    !busy
+                        && (empty
+                            || chat.stale
+                            || self.loading
+                            || chat.changing
+                            || chat.summary.writing),
+                    |el| el.bg(p.text.opacity(0.31)).cursor_default(),
+                )
+                .when(
+                    busy || (!empty
+                        && !chat.stale
+                        && !self.loading
+                        && !chat.changing
+                        && !chat.summary.writing),
+                    |el| el.hover(move |el| el.bg(p.text.opacity(0.86)).text_color(p.bg)),
+                )
+                .child(icon(
+                    if busy { "square" } else { "arrow-up" },
+                    if busy { 14. } else { 20. },
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if busy {
+                        this.stop_sending(cx);
+                    } else {
+                        this.submit(window, cx)
+                    }
+                }))
+                .test_support(),
+        );
+        panel.child(
+            col()
+                .border_1()
+                .border_color(p.line)
+                .bg(p.field)
+                .rounded(px(21.))
+                .shadow_sm()
+                .py(px(11.))
+                .px(px(12.))
+                .gap(px(18.))
+                .when(!chat.files.is_empty() || chat.attaching, |el| {
+                    el.child(self.attachment_row(p, cx))
+                })
+                .relative()
+                .children(self.suggestions_popup(p, cx))
+                .child(
+                    self.composer_field(cx)
+                        .id("composer-input")
+                        .test_support()
+                        .child(input),
+                )
+                .child(toolbar),
+        )
+    }
+}

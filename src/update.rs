@@ -28,7 +28,28 @@ pub(crate) fn run() -> Result<()> {
 
     cleanup_stale_backup();
     let (program, args) = build_update_command(cfg!(windows));
-    let status = Command::new(&program)
+    let mut command = Command::new(&program);
+    // 由安装脚本管理的自定义目录也要原地更新，避免 PATH 上出现第二套入口。
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        if cfg!(windows) && dir.join(".goldbot-install.lock").is_file() {
+            command.env(
+                "GOLDBOT_INSTALL_DIR",
+                goldbot_core::paths::display_path(dir),
+            );
+        } else if cfg!(unix)
+            && exe.file_name().is_some_and(|s| s == "goldbot")
+            && dir.join("goldesk").is_file()
+        {
+            anyhow::ensure!(
+                !dir.iter().any(|part| part == "Cellar"),
+                "请通过 brew upgrade goldbot 更新 Homebrew 安装"
+            );
+            command.env("INSTALL_BIN_DIR", dir);
+        }
+    }
+    let status = command
         .args(&args)
         .status()
         .with_context(|| format!("无法启动更新命令 {program}"))?;
@@ -150,6 +171,12 @@ pub(crate) fn cleanup_stale_backup() {
         return;
     };
     let _ = std::fs::remove_file(exe.with_file_name(format!("{name}.old")));
+    if cfg!(windows)
+        && exe.with_file_name(".goldbot-install.lock").is_file()
+        && exe.with_file_name("goldesk.exe").is_file()
+    {
+        let _ = std::fs::remove_file(exe.with_file_name("goldesk.exe.old"));
+    }
 }
 
 #[cfg(test)]

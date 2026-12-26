@@ -1,8 +1,8 @@
 # GoldBot
 
-[简体中文](README.md) · [Quick start](#quick-start) · [Download a release](https://github.com/GOLDhjy/GoldBot/releases) · [Sessions and GUI integration](docs/session.md) · [Developer guide](AGENTS.md)
+[简体中文](README.md) · [Quick start](#quick-start) · [Download a release](https://github.com/GOLDhjy/GoldBot/releases) · [Goldesk](docs/goldesk.md) · [Sessions](docs/session.md) · [Developer guide](AGENTS.md)
 
-GoldBot is a cross-platform coding assistant written in Rust. Work in the terminal, run a single task from a script, or continue the same conversation in an editor through ACP. GoldBot can explore a project, edit files, run commands and checks, and delegate independent tasks to subagents.
+GoldBot is a cross-platform coding assistant written in Rust. Work in Goldesk or the terminal, run a single task from a script, or continue the same conversation in an editor through ACP. GoldBot can explore a project, edit files, run commands and checks, and delegate independent tasks to subagents.
 
 ## Shared architecture
 
@@ -11,7 +11,7 @@ GoldBot is a cross-platform coding assistant written in Rust. Work in the termin
 ```mermaid
 flowchart TD
     T["Terminal TUI / single task -p"] --> R
-    D["goldesk · GPUI desktop (planned)"] -.-> C
+    D["Goldesk · GPUI Kit desktop"] --> C
     W["Web (planned)"] -.-> G["Local web service (planned)"]
     G -.->|"Rust direct"| C
     I["Third-party editor"] --> A["goldbot acp · ACP v1 adapter"]
@@ -25,14 +25,16 @@ flowchart TD
     S --> F[("Shared data directory · snapshots, metadata index, locks and project memory")]
 ```
 
-Solid lines show existing integrations. Dashed lines show the planned GPUI desktop client `goldesk` and Rust local web service linking directly to [goldbot-core](crates/goldbot-core/) through [CoreEngine](crates/goldbot-core/src/core/), while third-party editors connect through ACP. All clients share the same execution rules and session store.
+Solid lines show existing integrations. [Goldesk](crates/goldesk/) links to [goldbot-core](crates/goldbot-core/) in process. Third-party editors use ACP. The dashed lines show the planned local web service.
 
 - **To resume**, use the same workspace and data directory (`~/.goldbot` by default, configurable with `GOLDBOT_MEMORY_DIR`). [Session](crates/goldbot-core/src/session/) keeps visible history separate from the next model request. Replay never runs tools. Wait for active writes to finish and reopen a session if another process has updated it.
-- **To run a turn**, the [terminal](src/ui/) uses `poll` and `advance`, and the [ACP adapter](src/acp/) connects through [CoreEngine](crates/goldbot-core/src/core/) (the same facade planned for `goldesk`), all backed by [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs). Each open receives a fresh [SessionPolicy](crates/goldbot-core/src/core/policy.rs) / [HostProfile](crates/goldbot-core/src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
+- **To run a turn**, the [terminal](src/ui/) uses `poll` and `advance`, and the [ACP adapter](src/acp/) and [Goldesk](crates/goldesk/) connect through [CoreEngine](crates/goldbot-core/src/core/), all backed by [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs). Each open receives a fresh [SessionPolicy](crates/goldbot-core/src/core/policy.rs) / [HostProfile](crates/goldbot-core/src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
 - **Completion** follows a successful [turn commit](crates/goldbot-core/src/agent/turn.rs). Text can stream earlier. If saving fails, the terminal marks the reply as unsaved and restores the last committed context. Check any files already changed in the workspace separately.
 - **To add a feature**, put execution rules and [shared session operations](crates/goldbot-core/src/agent/operations.rs) in the core. Keep interaction and rendering in the UI and protocol translation in ACP. Use session APIs instead of reading session files directly or rebuilding model requests from displayed text. See the [developer guide](AGENTS.md), [integration notes](docs/session.md), and [core architecture](docs/core-architecture.md).
 
 ## Quick start
+
+This source tree packages `goldbot` and `goldesk` together. To install offline, extract the bundle and run `./install.ps1` on Windows or `bash ./install.sh` on macOS and Linux from its directory. The online commands below target the latest public release. Older releases contain only the terminal client.
 
 **macOS / Linux**
 
@@ -46,13 +48,24 @@ curl -fsSL https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/inst
 irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1" | iex
 ```
 
-To build from source, run `cargo build --release --locked` at the repository root. The binary is `target/release/GoldBot` (`GoldBot.exe` on Windows). The install scripts provide the `goldbot` command. Run `goldbot update` to update it.
+**Build from source** with Rust 1.100.0 or later. Use `cargo run` for terminal development.
+
+```bash
+cargo build --locked --release -p GoldBot -p goldesk
+cargo run --locked -p goldesk -- --project .
+```
+
+The release binaries appear together in `target/release`. The Windows names end in `.exe`. Use `goldbot update` to check for updates.
+
+**Desktop**  Run `goldbot gui` from a trusted project, or launch Goldesk directly and select a directory. In the Chinese interface, choose 设置 → 模型与凭据 to configure a provider and API key. The terminal and desktop share these settings. The conversation menu lets you copy a terminal command for resuming a saved session.
+
+**Terminal**
 
 1. Run `goldbot` in a trusted project directory. On first launch, GoldBot creates an `.env` template in `~/.goldbot/`.
 2. Add at least one model provider’s API key, save the file and restart GoldBot. For DeepSeek, uncomment `DEEPSEEK_API_KEY` and enter your key. See the [configuration template](.env.example) for GLM, Kimi, MiMo and MiniMax.
 3. Press `Shift+Tab` to switch to `plan` and ask “Read the README, identify the entry point and explain how to run the tests.” Switch to `agent` when you’re ready to edit files.
 
-> **New sessions default to Yolo.** In the TUI, single-task runs and ACP clients, GoldBot automatically approves file reads and edits, shell commands, MCP calls, web searches and memory writes. Use Yolo only in trusted projects. GoldBot still blocks prohibited commands and checks file versions.
+> **New sessions default to Yolo.** In the TUI, interactive desktop sessions, single-task runs and ACP clients, GoldBot automatically approves file reads and edits, shell commands, MCP calls, web searches and memory writes. Use Yolo only in trusted projects. GoldBot still blocks prohibited commands and checks file versions.
 
 ## Terminal controls and cross-client sessions
 
@@ -66,7 +79,8 @@ To build from source, run `cargo build --release --locked` at the repository roo
 | Pick a file, command or skill | Type `@` or `/` in an empty input field |
 | Interrupt a task or quit | `Esc`, `Ctrl+C` |
 | Expand completed task details or inspect subagents | `Ctrl+D`, `Ctrl+G` |
-| Start, reopen or archive a session | `/new`, `/Session`, `/delete-session` |
+| Start, reopen or delete a session | `/new`, `/Session`, `/delete-session` |
+| Pin, archive or restore a session | Hover over a saved conversation in the Goldesk sidebar to pin or archive it. Open 已归档 at the bottom of the sidebar to restore it |
 | Compact or clear model context while keeping history | `/compact`, `/clear` |
 | View project memory or toggle its inclusion in prompts | `/memory`, `/nomemory`. Start with `-M` to include memory |
 
@@ -74,10 +88,11 @@ To build from source, run `cargo build --release --locked` at the repository roo
 
 **Send a screenshot**  Check image support with `/status`. Take a screenshot and press `F4` at an idle prompt. Once `[图片]` appears, add a question or press Enter to send the image on its own. Press Backspace immediately after the marker to remove the image. GoldBot encodes clipboard images as PNG. See [Attachments and models](#attachments-and-models) for size limits. `@` references file paths only. Queued messages, interjections and new input via `-p` accept text only.
 
-Point the terminal and editor at **the same workspace and data directory** to continue a conversation. List sessions first, then replace `SESSION_ID` with the ID you want.
+Point the terminal, desktop and editor at **the same workspace and data directory** to continue a conversation. List sessions first, then replace `SESSION_ID` with the ID you want.
 
 ```bash
 goldbot --list-sessions
+goldbot gui --session SESSION_ID
 goldbot --session SESSION_ID
 goldbot --session SESSION_ID -p "Continue the previous analysis"
 ```
@@ -139,5 +154,5 @@ The default vision models are `deepseek/deepseek-flash`, `glm/glm-5.4`, `kimi/ki
 | --- | --- |
 | Command templates | Put `Review error handling in $ARGUMENTS` in `commands/review.md` under the data directory. Run `/review src/agent`. |
 | Skills | Define a skill in `skills/<name>/SKILL.md` under the data directory. List skills with `/skills`. |
-| MCP | Configure local or remote servers in `~/.goldbot/mcp_servers.json` and list them with `/mcp` in the terminal. ACP connects only to client-supplied stdio and Streamable HTTP servers. |
+| MCP | In Goldesk, open Settings → MCP servers to manage the project's `mcp_servers.json` and search the current session's servers and tools. In the terminal, configure local or remote servers in `~/.goldbot/mcp_servers.json` and list them with `/mcp`. ACP connects only to client-supplied stdio and Streamable HTTP servers. |
 | Subagents | Run independent tasks in parallel with `spawn_agent`. Use `sub_agent` to schedule tasks with dependencies as a directed acyclic graph (DAG). `GOLDBOT_MAX_PARALLEL_AGENTS` defaults to 8 and accepts values from 1 to 32. |

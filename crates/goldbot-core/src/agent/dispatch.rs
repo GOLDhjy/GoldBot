@@ -10,7 +10,7 @@ use crate::session::TurnCancel;
 use crate::tools::{
     AdditionalDirectories,
     file_edits::{Change, Edit, FileEdits, FileRead, TextFileReader},
-    safety::{RiskLevel, assess_command},
+    safety::{RiskLevel, assess_command_in},
     shell::{CommandResult, render_unified_diff, run_for_session},
     skills::{Skill, skill_tool_result},
 };
@@ -126,7 +126,7 @@ pub(super) fn prepare<'a>(
         }),
         LlmAction::WebSearch { query } => Tool::Web(query),
         LlmAction::Shell { command } => {
-            let (risk, reason) = assess_command(command);
+            let (risk, reason) = assess_command_in(workspace, command);
             if matches!(scope, Scope::Worker(_)) {
                 ensure!(risk != RiskLevel::Block, reason);
             }
@@ -358,6 +358,33 @@ pub(super) async fn web(client: &reqwest::Client, query: &str) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_and_worker_cannot_remove_their_own_worktree_in_yolo() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dirs = AdditionalDirectories::default();
+        let settings = SessionSettings {
+            mode: AssistMode::Yolo,
+            ..SessionSettings::defaults()
+        };
+        let action = LlmAction::Shell {
+            command: "git worktree remove --force .".into(),
+        };
+        for scope in [Scope::Workspace, Scope::Main] {
+            assert!(matches!(
+                prepare(root, &dirs, &settings, scope, &action),
+                Ok(Tool::Shell {
+                    risk: RiskLevel::Block,
+                    ..
+                })
+            ));
+        }
+        let worker = Scope::Worker(ExecutionPolicy::HOSTED);
+        let error = prepare(root, &dirs, &settings, worker, &action)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("主项目"));
+    }
 
     #[test]
     fn workspace_limits_paths_without_taking_away_main_tools() {
