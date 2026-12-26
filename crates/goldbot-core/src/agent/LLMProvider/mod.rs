@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod catalog;
 mod deepseek;
+mod error;
 mod glm;
 mod kimi;
 mod mimo;
@@ -16,10 +17,10 @@ mod vision;
 
 use catalog::{ModelProfile, ThinkingMode};
 pub use catalog::{ModelRefreshError, can_refresh_models, load_model_cache, refresh_models};
+pub use error::LlmError;
 use models_dev::DiscoveredModel;
 use request::ApiRequest;
 pub(super) use request::ChatOptions;
-pub(crate) use response::incomplete_reason;
 pub(crate) use spec::{Provider, ProviderSpec, validate_base_url};
 use spec::{ReasoningReplay, RefreshSource, WireProtocol};
 pub use vision::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits};
@@ -559,8 +560,12 @@ impl LlmBackend {
         maybe_write_debug_log(messages);
         let spec = self.provider.spec();
         let key = spec.key_env;
-        let api_key = crate::agent::credentials::resolve_key(key)
-            .with_context(|| format!("{key} is not configured or is a placeholder"))?;
+        let api_key = crate::agent::credentials::resolve_key(key).ok_or_else(|| {
+            LlmError::MissingCredential {
+                provider: spec.id.to_owned(),
+                env_var: key.to_owned(),
+            }
+        })?;
         let base_url = (spec.resolve_base_url)(spec);
         // 协议分发点：端点、鉴权与额外头都来自同一份 spec，新增协议时在此增加分支。
         match spec.protocol {
@@ -572,11 +577,18 @@ impl LlmBackend {
                     request = request.header(name, value);
                 }
                 let body = ApiRequest::new(self, messages, tools, options);
-                let resp = request
-                    .json(&body)
-                    .send()
+                let resp = request.json(&body).send().await.map_err(error::transport)?;
+                if !resp.status().is_success() {
+                    return Err(response::read_error(
+                        spec.protocol,
+                        resp,
+                        spec,
+                        &self.model,
+                        &api_key,
+                    )
                     .await
-                    .context("HTTP request failed")?;
+                    .into());
+                }
                 let (mut message, usage) =
                     response::read_response(spec.protocol, resp, on_delta, on_thinking_delta)
                         .await?;
@@ -640,12 +652,20 @@ pub(super) fn effort_from_env(name: &str, allow_off: bool) -> Option<&'static st
     }
 }
 
+/// 仅返回解析器标注的固定原因，供纠错重试说明；不暴露底层网络错误或响应体。
+pub(crate) fn incomplete_reason(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<LlmError>()
+        .and_then(LlmError::incomplete_reason)
+}
+
 /// 全局环境变量测试锁，防止并行测试读写同一环境变量时互相干扰。
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    use super::LlmError;
     use super::glm::default_glm_model;
     use super::{BACKEND_PRESETS, LlmBackend, Provider, Utf8StreamDecoder};
 
@@ -899,6 +919,168 @@ mod tests {
                 "mimo-v2.6-pro-ultraspeed"
             ]
         );
+    }
+
+    /// 本地 HTTP 服务器：按顺序返回预设的状态行、头与响应体，并记录收到的 Authorization。
+    fn serve_errors(
+        responses: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut authorized = Vec::new();
+            for (status, headers, body) in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut auth = None;
+                for line in BufReader::new(&socket).lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("authorization")
+                    {
+                        auth = Some(value.trim().to_owned());
+                    }
+                }
+                authorized.push(auth);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            authorized
+        });
+        (url, handle)
+    }
+
+    // 测试运行在单线程 runtime；环境变量与运行期密钥在 await 期间必须保持不变。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn chat_with_reports_structured_errors_without_leaking_the_key() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        const KEY: &str = "sk-test-secret-1234567890";
+        let body = format!(
+            r#"{{"error":{{"message":"rate limited for key {KEY}","code":"rate_limit_exceeded"}}}}"#
+        );
+        let (url, server) = serve_errors(vec![
+            (
+                "429 Too Many Requests",
+                "Retry-After: 7\r\nx-request-id: req-abc\r\n",
+                body,
+            ),
+            (
+                "401 Unauthorized",
+                "",
+                r#"{"error":{"message":"Invalid API key"}}"#.to_owned(),
+            ),
+            (
+                "400 Bad Request",
+                "",
+                r#"{"error":{"code":"context_length_exceeded","message":"too many tokens"}}"#
+                    .to_owned(),
+            ),
+            (
+                "402 Payment Required",
+                "",
+                r#"{"error":{"message":"Insufficient balance"}}"#.to_owned(),
+            ),
+            (
+                "403 Forbidden",
+                "x-request-id: waf-1\r\n",
+                "<html>403 Forbidden</html>".to_owned(),
+            ),
+        ]);
+        let previous = std::env::var_os("BIGMODEL_CODING_BASE_URL");
+        unsafe { std::env::set_var("BIGMODEL_CODING_BASE_URL", &url) }
+        let backend = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        crate::agent::credentials::set_runtime_key("BIGMODEL_API_KEY", KEY);
+
+        let call = || backend.chat_with(&client, &[], &[], Default::default(), |_| {}, |_| {});
+        let limited = call().await.unwrap_err();
+        let limited = limited.downcast_ref::<LlmError>().unwrap();
+        assert!(
+            matches!(limited, LlmError::RateLimited { retry_after: Some(d), request_id: Some(id), .. } if *d == std::time::Duration::from_secs(7) && id == "req-abc")
+        );
+        assert!(limited.is_retryable());
+        assert!(!limited.to_string().contains(KEY), "{}", limited);
+        assert!(limited.to_string().contains("[redacted]"));
+
+        let rejected = call().await.unwrap_err();
+        assert!(matches!(
+            rejected.downcast_ref::<LlmError>(),
+            Some(LlmError::InvalidCredential { .. })
+        ));
+        assert!(!rejected.downcast_ref::<LlmError>().unwrap().is_retryable());
+
+        let too_long = call().await.unwrap_err();
+        assert!(matches!(
+            too_long.downcast_ref::<LlmError>(),
+            Some(LlmError::ContextWindowExceeded { .. })
+        ));
+        assert!(too_long.to_string().contains("上下文"));
+
+        let quota = call().await.unwrap_err();
+        assert!(matches!(
+            quota.downcast_ref::<LlmError>(),
+            Some(LlmError::QuotaExhausted { .. })
+        ));
+
+        let waf = call().await.unwrap_err();
+        let waf = waf.downcast_ref::<LlmError>().unwrap();
+        assert!(
+            matches!(waf, LlmError::Http { status: 403, request_id: Some(id), .. } if id == "waf-1")
+        );
+        assert!(waf.is_retryable(), "WAF 瞬时拦截保持可重试");
+
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("BIGMODEL_CODING_BASE_URL", value),
+                None => std::env::remove_var("BIGMODEL_CODING_BASE_URL"),
+            }
+        }
+        crate::agent::credentials::set_runtime_key("BIGMODEL_API_KEY", "");
+        drop(server);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn missing_key_is_a_structured_error() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var_os("GOLDBOT_TEST_MISSING_KEY");
+        unsafe { std::env::remove_var("GOLDBOT_TEST_MISSING_KEY") }
+        let provider = crate::agent::provider::spec::CustomProviderDecl {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key_env: "GOLDBOT_TEST_MISSING_KEY".into(),
+            models: vec!["m".into()],
+            context_window_tokens: 1000,
+            default_model: None,
+            thinking: None,
+        };
+        let custom = crate::agent::provider::spec::prepare_custom_providers(
+            [("missing".to_owned(), provider)].into_iter().collect(),
+        )
+        .unwrap();
+        let backend = LlmBackend::new(Provider::Custom(custom[0].clone()), "m".to_owned());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = backend
+            .chat_with(&client, &[], &[], Default::default(), |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<LlmError>(),
+            Some(LlmError::MissingCredential { env_var, provider }) if env_var == "GOLDBOT_TEST_MISSING_KEY" && provider == "missing"
+        ));
+        assert!(!error.downcast_ref::<LlmError>().unwrap().is_retryable());
+        unsafe {
+            if let Some(value) = previous {
+                std::env::set_var("GOLDBOT_TEST_MISSING_KEY", value);
+            }
+        }
     }
 
     #[test]

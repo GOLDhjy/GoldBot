@@ -1,32 +1,51 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    fmt,
-};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{
-    Message, Reasoning, ThinkingDelta, ToolCall, ToolType, Usage, Utf8StreamDecoder, WireProtocol,
-};
+use super::{Message, Reasoning, ThinkingDelta, ToolCall, ToolType, Usage, Utf8StreamDecoder};
 use crate::{agent::protocol::ArgumentError, types::ArgumentIssue};
 
-/// 回复不完整时不能把已显示的片段交给工具执行器。
-#[derive(Debug)]
-struct IncompleteResponse(&'static str);
+use super::error::LlmError;
+use super::{ProviderSpec, WireProtocol};
 
-impl fmt::Display for IncompleteResponse {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "模型回复不完整：{}", self.0)
+/// 读取错误响应时最多保留的字节数。分类只需要开头部分，整页 HTML 不会进入内存。
+const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+/// 非 2xx 响应：保留有界、脱敏的响应体摘录，并按状态与措辞分类。
+/// 不同协议的错误体各自在此分发；当前只有 Chat Completions 一种。
+pub(super) async fn read_error(
+    protocol: WireProtocol,
+    resp: reqwest::Response,
+    spec: &ProviderSpec,
+    model: &str,
+    secret: &str,
+) -> LlmError {
+    match protocol {
+        WireProtocol::OpenAiChatCompletions => {
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let mut body = Vec::new();
+            let mut reader = resp;
+            while body.len() < MAX_ERROR_BODY_BYTES {
+                match reader.chunk().await {
+                    Ok(Some(chunk)) => body.extend_from_slice(
+                        &chunk[..chunk.len().min(MAX_ERROR_BODY_BYTES - body.len())],
+                    ),
+                    _ => break,
+                }
+            }
+            super::error::classify(
+                status,
+                &headers,
+                &String::from_utf8_lossy(&body),
+                Some(secret),
+                spec.id,
+                model,
+            )
+        }
     }
-}
-
-impl std::error::Error for IncompleteResponse {}
-
-/// 仅返回解析器标注的固定原因，避免向模型或界面泄露底层网络错误。
-pub(crate) fn incomplete_reason(error: &anyhow::Error) -> Option<&'static str> {
-    error.downcast_ref::<IncompleteResponse>().map(|e| e.0)
 }
 
 #[derive(Deserialize)]
@@ -107,7 +126,7 @@ impl PendingCall {
     fn append(&mut self, delta: ToolDelta) -> Result<()> {
         if let Some(id) = delta.id {
             if id.trim().is_empty() || (!self.id.is_empty() && self.id != id) {
-                return Err(IncompleteResponse("工具调用标识为空或冲突").into());
+                return Err(LlmError::Incomplete("工具调用标识为空或冲突").into());
             }
             self.id = id;
         }
@@ -127,7 +146,7 @@ impl PendingCall {
 
     fn finish(self, call: usize) -> Result<ToolCall> {
         if self.id.is_empty() || self.kind.is_none() || self.name.trim().is_empty() {
-            return Err(IncompleteResponse("工具调用缺少标识、类型或名称").into());
+            return Err(LlmError::Incomplete("工具调用缺少标识、类型或名称").into());
         }
         // 在整批交给执行器前校验外层 JSON，保留原文供业务层严格反序列化。
         let kind = match serde_json::from_str::<Value>(&self.arguments) {
@@ -136,7 +155,7 @@ impl PendingCall {
             Err(_) => ArgumentIssue::InvalidJson,
         };
         Err(
-            anyhow!(IncompleteResponse("工具参数不是完整的 JSON 对象")).context(
+            anyhow!(LlmError::Incomplete("工具参数不是完整的 JSON 对象")).context(
                 ArgumentError::new(call, &self.name, &self.arguments, kind, None),
             ),
         )
@@ -147,7 +166,7 @@ impl Response {
     fn validate(&self) -> Result<()> {
         let status = self.base_resp.as_ref().and_then(|b| b.status_code);
         if self.error.is_some() || status.is_some_and(|code| code != 0) {
-            return Err(IncompleteResponse("接口返回错误事件").into());
+            return Err(LlmError::Incomplete("接口返回错误事件").into());
         }
         if self.choices.len() > 1
             || self
@@ -155,7 +174,7 @@ impl Response {
                 .first()
                 .is_some_and(|c| c.index.unwrap_or(0) != 0)
         {
-            return Err(IncompleteResponse("回复包含意外的候选项").into());
+            return Err(LlmError::Incomplete("回复包含意外的候选项").into());
         }
         let reason = self
             .choices
@@ -163,8 +182,8 @@ impl Response {
             .and_then(|c| c.finish_reason.as_deref());
         match reason {
             None | Some("stop" | "end_turn" | "tool_calls") => Ok(()),
-            Some("length" | "max_tokens") => Err(IncompleteResponse("输出达到长度上限").into()),
-            _ => Err(IncompleteResponse("生成异常结束").into()),
+            Some("length" | "max_tokens") => Err(LlmError::Incomplete("输出达到长度上限").into()),
+            _ => Err(LlmError::Incomplete("生成异常结束").into()),
         }
     }
 
@@ -177,14 +196,16 @@ impl Response {
             .choices
             .into_iter()
             .next()
-            .context(IncompleteResponse("缺少回复"))?;
+            .context(LlmError::EmptyResponse {
+                reason: "缺少回复"
+            })?;
         let mut stream = Stream {
             usage: self.usage.map(Usage::from).unwrap_or_default(),
             finished: true,
             expects_calls: choice.finish_reason.as_deref() == Some("tool_calls"),
             ..Default::default()
         };
-        let mut message = choice.message.context(IncompleteResponse("缺少消息"))?;
+        let mut message = choice.message.context(LlmError::Incomplete("缺少消息"))?;
         let summary = message.reasoning_summary.take();
         stream.append(message, false, &mut |_| {}, &mut |_| {})?;
         // 非流式回复须先完成整批校验，且不向终端新增私有思考事件。
@@ -252,19 +273,20 @@ impl Stream {
             .as_deref()
             .is_some_and(|role| role != "assistant")
         {
-            return Err(IncompleteResponse("回复角色不是助手").into());
+            return Err(LlmError::Incomplete("回复角色不是助手").into());
         }
         if delta.function_call.is_some() {
-            return Err(IncompleteResponse("不支持旧版 function_call").into());
+            return Err(LlmError::Incomplete("不支持旧版 function_call").into());
         }
         let calls = delta.tool_calls.unwrap_or_default();
         for (position, call) in calls.into_iter().enumerate() {
             // 流中按 index 合并并行调用。完整消息通常省略 index，顺序即编号。
             let index = if streaming {
-                call.index.context(IncompleteResponse("工具分片缺少序号"))?
+                call.index
+                    .context(LlmError::Incomplete("工具分片缺少序号"))?
             } else {
                 if call.index.is_some_and(|index| index != position) {
-                    return Err(IncompleteResponse("工具调用序号与顺序不符").into());
+                    return Err(LlmError::Incomplete("工具调用序号与顺序不符").into());
                 }
                 position
             };
@@ -326,13 +348,13 @@ impl Stream {
             }
             if let Some(event) = line.strip_prefix("event:") {
                 if event.trim() == "error" {
-                    return Err(IncompleteResponse("流中出现错误事件").into());
+                    return Err(LlmError::Incomplete("流中出现错误事件").into());
                 }
                 continue;
             }
             let data = line
                 .strip_prefix("data:")
-                .context(IncompleteResponse("无法识别流数据行"))?
+                .context(LlmError::Incomplete("无法识别流数据行"))?
                 .trim();
             if data == "[DONE]" {
                 self.finished = true;
@@ -342,10 +364,10 @@ impl Stream {
                 continue;
             }
             let event: Response =
-                serde_json::from_str(data).map_err(|_| IncompleteResponse("流数据帧损坏"))?;
+                serde_json::from_str(data).map_err(|_| LlmError::Incomplete("流数据帧损坏"))?;
             event.validate()?;
             if event.choices.is_empty() && event.usage.is_none() {
-                return Err(IncompleteResponse("流数据帧缺少回复和用量").into());
+                return Err(LlmError::Incomplete("流数据帧缺少回复和用量").into());
             }
             if let Some(usage) = event.usage {
                 self.usage = usage.into();
@@ -355,17 +377,17 @@ impl Stream {
                 continue;
             };
             if choice.message.is_some() {
-                return Err(IncompleteResponse("流数据帧不应混入非流式回复").into());
+                return Err(LlmError::Incomplete("流数据帧不应混入非流式回复").into());
             }
             if self.finished {
-                return Err(IncompleteResponse("结束标记后仍有回复").into());
+                return Err(LlmError::Incomplete("结束标记后仍有回复").into());
             }
             let stopped = choice.finish_reason.is_some();
             self.expects_calls = choice.finish_reason.as_deref() == Some("tool_calls");
             if let Some(delta) = choice.delta {
                 self.append(delta, true, on_delta, on_thinking)?;
             } else if !stopped {
-                return Err(IncompleteResponse("缺少流数据片段").into());
+                return Err(LlmError::Incomplete("缺少流数据片段").into());
             }
             self.finished |= stopped;
         }
@@ -374,17 +396,20 @@ impl Stream {
 
     fn finish(self) -> Result<(Message, Usage)> {
         if !self.finished {
-            return Err(IncompleteResponse("流在收到结束标记前中断").into());
+            return Err(LlmError::Incomplete("流在收到结束标记前中断").into());
         }
         if self.calls.is_empty() && (self.expects_calls || self.merged.trim().is_empty()) {
-            return Err(IncompleteResponse("缺少正文或工具调用").into());
+            return Err(LlmError::EmptyResponse {
+                reason: "缺少正文或工具调用",
+            }
+            .into());
         }
         let mut message = Message::assistant(self.merged);
         message.reasoning = self.reasoning;
         let mut ids = HashSet::new();
         for (index, call) in self.calls {
             if index != message.tool_calls.len() || !ids.insert(call.id.clone()) {
-                return Err(IncompleteResponse("工具调用序号不连续或标识重复").into());
+                return Err(LlmError::Incomplete("工具调用序号不连续或标识重复").into());
             }
             message.tool_calls.push(call.finish(index + 1)?);
         }
@@ -423,21 +448,17 @@ async fn read_chat_completions(
         return resp
             .json::<Response>()
             .await
-            .map_err(|_| IncompleteResponse("无法解析接口回复"))?
+            .map_err(|_| LlmError::Incomplete("无法解析接口回复"))?
             .into_message(&mut on_thinking);
     }
 
     let mut stream = Stream::default();
     let mut decoder = Utf8StreamDecoder::new();
     let mut pending = String::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .context(IncompleteResponse("读取流数据失败"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(super::error::stream_read)? {
         decoder.decode_chunk(&chunk, &mut pending);
         if decoder.invalid {
-            return Err(IncompleteResponse("流数据包含无效的 UTF-8 字符").into());
+            return Err(LlmError::Incomplete("流数据包含无效的 UTF-8 字符").into());
         }
         // 每次只消费完整数据行，保留跨网络分包的半行。
         if let Some(end) = pending.rfind('\n') {
@@ -447,7 +468,7 @@ async fn read_chat_completions(
     }
     decoder.finish(&mut pending);
     if decoder.invalid {
-        return Err(IncompleteResponse("流在 UTF-8 字符中途截断").into());
+        return Err(LlmError::Incomplete("流在 UTF-8 字符中途截断").into());
     }
     stream.consume(&pending, &mut on_delta, &mut on_thinking)?;
     stream.finish()
@@ -460,7 +481,7 @@ mod tests {
     use super::*;
 
     fn is_incomplete_response(error: &anyhow::Error) -> bool {
-        incomplete_reason(error).is_some()
+        crate::agent::provider::incomplete_reason(error).is_some()
     }
 
     const PARTIAL: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
@@ -473,7 +494,7 @@ mod tests {
 
     fn message_reply(input: &str) -> Result<(Message, Usage)> {
         serde_json::from_str::<Response>(input)
-            .map_err(|_| IncompleteResponse("无法解析接口回复"))?
+            .map_err(|_| LlmError::Incomplete("无法解析接口回复"))?
             .into_message(&mut |_| {})
     }
 

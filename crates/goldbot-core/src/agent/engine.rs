@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use super::context::TokenMeter;
 use super::protocol::ArgumentError;
-use super::provider::{ChatOptions, LlmBackend, Message, ThinkingDelta, Usage, incomplete_reason};
+use super::provider::{
+    ChatOptions, LlmBackend, LlmError, Message, ThinkingDelta, Usage, incomplete_reason,
+};
 use super::react::{parse_llm_response, reply_to_tool};
 use crate::tools::mcp::McpRegistry;
 use crate::types::{ArgumentIssue, LlmAction};
@@ -340,7 +342,12 @@ impl ModelRequest<'_> {
                         && should_retry_llm_error(&error, streamed.load(Ordering::Relaxed)) =>
                 {
                     retries += 1;
-                    tokio::time::sleep(retry_delay_for_attempt(retries)).await;
+                    // 限流时遵守服务端的 Retry-After，其余按本地指数退避。
+                    let retry_after = error
+                        .downcast_ref::<LlmError>()
+                        .and_then(LlmError::retry_after)
+                        .unwrap_or_default();
+                    tokio::time::sleep(retry_delay_for_attempt(retries).max(retry_after)).await;
                 }
                 result => return result,
             }
@@ -348,43 +355,13 @@ impl ModelRequest<'_> {
     }
 }
 
-fn parse_retryable_http_status(message: &str) -> Option<u16> {
-    let marker = "API error ";
-    let start = message.find(marker)? + marker.len();
-    let digits: String = message[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.len() != 3 {
-        return None;
-    }
-    digits.parse().ok()
-}
-
+/// 传输层重试只看结构化错误：限流、瞬时服务端故障、连接类错误与首块前的流读取失败
+/// 可在尚未流出内容时重试；其余不完整情形交给 ReactEngine 降级非流式。
 fn should_retry_llm_error(error: &anyhow::Error, streamed_any: bool) -> bool {
-    if streamed_any {
-        return false;
-    }
-    let message = error.to_string();
-    if let Some(status) = parse_retryable_http_status(&message) {
-        // 5xx 通常是服务端瞬时故障；403 常见于网关/鉴权服务短暂抖动（如限流误判）；
-        // 429 在多账号中转站场景下往往只是当前上游账号额度用完，重试会路由到其他账号
-        return (500..600).contains(&status) || status == 403 || status == 429;
-    }
-    // 仅对传输层/首块前的流读取失败直接重试；流提前结束（IncompleteResponse 其余情形）留给 ReactEngine 降级非流式。
-    [
-        "HTTP request failed",
-        "failed reading stream chunk",
-        "读取流数据失败",
-        "error sending request for url",
-        "connection error",
-        "connection reset",
-        "connection closed",
-        "timed out",
-        "dns error",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
+    !streamed_any
+        && error
+            .downcast_ref::<LlmError>()
+            .is_some_and(LlmError::is_retryable)
 }
 
 fn retry_delay_for_attempt(retry_attempt: usize) -> Duration {
@@ -565,81 +542,142 @@ mod tests {
         assert_eq!(messages.len(), 1);
     }
 
+    fn http(status: u16, detail: &str) -> anyhow::Error {
+        LlmError::Http {
+            status,
+            detail: detail.to_owned(),
+            request_id: None,
+        }
+        .into()
+    }
+
+    fn stream_read() -> anyhow::Error {
+        LlmError::StreamRead {
+            message: "connection reset".into(),
+        }
+        .into()
+    }
+
     #[test]
     fn retries_server_errors_before_streaming() {
-        assert!(should_retry_llm_error(
-            &anyhow::anyhow!("API error 500 Internal Server Error: boom"),
-            false,
-        ));
-        assert!(should_retry_llm_error(
-            &anyhow::anyhow!("API error 503 Service Unavailable: boom"),
-            false,
-        ));
-        assert!(should_retry_llm_error(
-            &anyhow::anyhow!("模型回复不完整：读取流数据失败"),
-            false,
-        ));
+        assert!(should_retry_llm_error(&http(500, "boom"), false));
+        assert!(should_retry_llm_error(&http(503, "boom"), false));
+        assert!(should_retry_llm_error(&http(408, "request timeout"), false));
+        assert!(should_retry_llm_error(&stream_read(), false));
     }
 
     #[test]
-    fn retries_forbidden_errors() {
+    fn retries_transient_forbidden_errors() {
+        // 国内厂商 WAF 的瞬时 403 沿用可重试语义；鉴权失败已在分类阶段归为 InvalidCredential。
         assert!(should_retry_llm_error(
-            &anyhow::anyhow!("API error 403 Forbidden: boom"),
-            false,
+            &http(403, "Request blocked by WAF"),
+            false
         ));
-        // 已经开始流式输出后不重试，403 也不例外
-        assert!(!should_retry_llm_error(
-            &anyhow::anyhow!("API error 403 Forbidden: boom"),
-            true,
-        ));
+        assert!(!should_retry_llm_error(&http(403, "boom"), true));
+        let rejected = LlmError::InvalidCredential {
+            provider: "GLM".into(),
+            detail: "Invalid API key".into(),
+        };
+        assert!(!should_retry_llm_error(&rejected.clone().into(), false));
+        assert_eq!(
+            incomplete_reason(&rejected.into()),
+            None,
+            "凭据问题不走纠错重试"
+        );
     }
 
     #[test]
-    fn retries_rate_limited_errors() {
+    fn retries_rate_limited_errors_but_not_quota() {
         // 多账号中转站场景：429 多为当前上游账号额度用完，重试会路由到其他账号
-        assert!(should_retry_llm_error(
-            &anyhow::anyhow!("API error 429 Too Many Requests: quota exceeded"),
-            false,
-        ));
-        assert!(!should_retry_llm_error(
-            &anyhow::anyhow!("API error 429 Too Many Requests: quota exceeded"),
-            true,
-        ));
+        let limited = LlmError::RateLimited {
+            retry_after: Some(Duration::from_secs(3)),
+            request_id: None,
+            detail: "quota exceeded".into(),
+        };
+        assert!(should_retry_llm_error(&limited.clone().into(), false));
+        assert_eq!(limited.retry_after(), Some(Duration::from_secs(3)));
+        assert!(!should_retry_llm_error(&limited.into(), true));
+        let quota = LlmError::QuotaExhausted {
+            detail: "insufficient_quota".into(),
+        };
+        assert!(!should_retry_llm_error(&quota.into(), false));
     }
 
     #[test]
-    fn does_not_retry_client_errors() {
+    fn does_not_retry_client_or_context_errors() {
+        assert!(!should_retry_llm_error(&http(400, "boom"), false));
+        assert!(!should_retry_llm_error(&http(401, "boom"), false));
+        assert!(!should_retry_llm_error(&http(413, "too large"), false));
         assert!(!should_retry_llm_error(
-            &anyhow::anyhow!("API error 400 Bad Request: boom"),
-            false,
+            &LlmError::ContextWindowExceeded {
+                detail: "context_length_exceeded".into()
+            }
+            .into(),
+            false
         ));
         assert!(!should_retry_llm_error(
-            &anyhow::anyhow!("API error 401 Unauthorized: boom"),
-            false,
+            &LlmError::UnknownModel {
+                provider: "GLM".into(),
+                model: "x".into(),
+                detail: String::new(),
+            }
+            .into(),
+            false
         ));
     }
 
     #[test]
     fn does_not_retry_after_streaming_started() {
-        assert!(!should_retry_llm_error(
-            &anyhow::anyhow!("failed reading stream chunk"),
-            true,
-        ));
-        assert!(!should_retry_llm_error(
-            &anyhow::anyhow!("模型回复不完整：读取流数据失败"),
-            true,
-        ));
+        assert!(!should_retry_llm_error(&stream_read(), true));
+        assert!(!should_retry_llm_error(&http(503, "boom"), true));
     }
 
     #[test]
-    fn parses_http_status_from_provider_errors() {
+    fn only_typed_provider_errors_drive_retries() {
+        // 非 LlmError（图片校验、参数错误等）与其他不完整情形不会被传输层重试。
+        assert!(!should_retry_llm_error(
+            &anyhow::anyhow!("API error 503"),
+            false
+        ));
+        assert!(!should_retry_llm_error(
+            &anyhow::anyhow!("HTTP request failed"),
+            false
+        ));
+        let incomplete = LlmError::Incomplete("流在收到结束标记前中断");
+        assert!(!should_retry_llm_error(&incomplete.clone().into(), false));
+        // 它们仍交给纠错重试，且只暴露解析器标注的固定原因。
         assert_eq!(
-            parse_retryable_http_status("API error 502 Bad Gateway: upstream down"),
-            Some(502)
+            incomplete_reason(&incomplete.into()),
+            Some("流在收到结束标记前中断")
+        );
+        assert_eq!(incomplete_reason(&stream_read()), Some("读取流数据失败"));
+        assert_eq!(
+            incomplete_reason(
+                &LlmError::EmptyResponse {
+                    reason: "缺少正文或工具调用"
+                }
+                .into()
+            ),
+            Some("缺少正文或工具调用")
+        );
+        assert_eq!(incomplete_reason(&http(500, "boom")), None);
+        // anyhow 按整条错误链查找；参数错误外层包着 Incomplete 时由 advance 先匹配 ArgumentError。
+        let wrapped = anyhow::Error::new(LlmError::Incomplete("工具参数不是完整的 JSON 对象"))
+            .context(crate::agent::protocol::ArgumentError::new(
+                1,
+                "glob",
+                "",
+                crate::types::ArgumentIssue::InvalidJson,
+                None,
+            ));
+        assert!(
+            wrapped
+                .downcast_ref::<crate::agent::protocol::ArgumentError>()
+                .is_some()
         );
         assert_eq!(
-            parse_retryable_http_status("HTTP request failed: timeout"),
-            None
+            incomplete_reason(&wrapped),
+            Some("工具参数不是完整的 JSON 对象")
         );
     }
 
