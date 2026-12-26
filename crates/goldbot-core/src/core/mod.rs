@@ -129,12 +129,18 @@ pub struct ModelEntry {
     pub thought_levels: &'static [&'static str],
     pub supports_images: bool,
     pub configured: bool,
+    pub deprecated: bool,
 }
 
 impl ModelEntry {
     /// 面向界面展示的模型名称（由核心统一映射）。
     pub fn display_name(&self) -> &str {
         crate::agent::provider::model_display_name(self.provider, &self.model)
+    }
+
+    /// 远端目录是否已将此模型标为废弃。选择器仍保留可选，仅向用户标注。
+    pub fn is_deprecated(&self) -> bool {
+        self.deprecated
     }
 }
 
@@ -155,6 +161,7 @@ impl ModelCatalog {
                 thought_levels: backend.thought_levels(),
                 supports_images: backend.supports_images(),
                 configured: configured(&backend),
+                deprecated: backend.is_deprecated(),
             })
             .collect();
         Self { models }

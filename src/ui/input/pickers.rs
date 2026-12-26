@@ -522,6 +522,17 @@ fn provider_can_refresh(app: &App, backend: &str) -> bool {
         .is_some_and(|p| p.can_refresh)
 }
 
+fn model_choice_label(entry: &ModelEntry, current_model: &str) -> String {
+    let mut label = entry.display_name().to_owned();
+    if entry.is_deprecated() {
+        label.push_str(" (已废弃)");
+    }
+    if entry.model == current_model {
+        label.push_str("  ✓");
+    }
+    label
+}
+
 fn update_model_choices(
     app: &mut App,
     screen: &mut Screen,
@@ -546,14 +557,7 @@ fn update_model_choices(
     };
     app.model_picker.labels = entries
         .iter()
-        .map(|m| {
-            let label = m.display_name();
-            if m.model == current_model {
-                format!("{label}  ✓")
-            } else {
-                label.to_string()
-            }
-        })
+        .map(|m| model_choice_label(m, &current_model))
         .collect();
     let can_refresh = provider_can_refresh(app, backend);
     let refreshing = app.model_refresh.is_some();
@@ -834,6 +838,66 @@ context_window_tokens = 32000
         select_model_item(&mut app, &mut screen).await;
         assert_eq!(app.snapshot.settings.model_id(), "my-gateway/model-b");
         assert!(app.model_picker.values.is_empty(), "选中后关闭选择器");
+    }
+
+    // 全程持锁：避免其他测试覆盖进程级 models-dev.json 缓存。
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_picker_marks_deprecated_models_without_hiding_them() {
+        let _guard = ENGINE_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "goldbot-ui-test-deprecated-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(
+            data.join("models-dev.json"),
+            r#"{
+  "providers": {
+    "minimax-cn": {
+      "api": "https://api.minimaxi.com/v1",
+      "models": {
+        "MiniMax-M2.5": { "tool_call": true, "deprecated": true },
+        "MiniMax-M2.7": { "tool_call": true, "deprecated": false }
+      }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let mut app = App::with_dir(dir).await;
+        let mut screen = Screen::new_headless().unwrap();
+        enter_model_picker_model_stage(&mut app, &mut screen, "MiniMax");
+
+        let deprecated_pos = app
+            .model_picker
+            .values
+            .iter()
+            .position(|v| *v == ModelPickerItem::Choice("MiniMax-M2.5".into()))
+            .expect("已废弃模型仍应保留在列表中可选");
+        assert!(
+            app.model_picker.labels[deprecated_pos].contains("(已废弃)"),
+            "{:?}",
+            app.model_picker.labels
+        );
+
+        let active_pos = app
+            .model_picker
+            .values
+            .iter()
+            .position(|v| *v == ModelPickerItem::Choice("MiniMax-M2.7".into()))
+            .expect("未废弃模型应正常列出");
+        assert!(
+            !app.model_picker.labels[active_pos].contains("(已废弃)"),
+            "{:?}",
+            app.model_picker.labels
+        );
+
+        // 已废弃模型仍可直接选中。
+        app.model_picker.sel = deprecated_pos;
+        select_model_item(&mut app, &mut screen).await;
+        assert_eq!(app.snapshot.settings.model_id(), "minimax/MiniMax-M2.5");
     }
 
     #[tokio::test(flavor = "current_thread")]

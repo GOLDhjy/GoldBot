@@ -77,7 +77,7 @@ GoldBot/
 - 进程级可 `Clone` 句柄，内部持有 Tokio Runtime Handle、HTTP 连接池、活动会话表与 `SessionManager`；支持 `CoreEngine::start`（自建后台 Tokio 运行时，默认自动从 `<data_dir>/.env` 线程安全加载配置与密钥，供 GPUI 等非 Tokio 执行器调用）和 `CoreEngine::with_runtime`（复用已有运行时，ACP 正在使用）。
 - 已提供方法：
   - 桌面会话列表由 `list_conversations()` 提供。调用 `archive_session(id)` 归档空闲会话，成功后关闭对应句柄。通过 `list_archived_sessions()` 查看归档，调用 `restore_session(id)` 恢复到共享列表。
-  - 目录与查询：`data_dir()`、`catalog()`（含每个模型的 `required_key_name`）、`list_sessions(filter, page)`、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`delete_session(id)`（已打开的同进程会话会自动路由，避免活动标签页变 `Stale`）
+  - 目录与查询：`data_dir()`、`catalog()`（含每个模型的 `required_key_name` 与 `deprecated` / `is_deprecated()`，TUI 与 Goldesk 选择器对已废弃模型只标注不隐藏）、`list_sessions(filter, page)`、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`delete_session(id)`（已打开的同进程会话会自动路由，避免活动标签页变 `Stale`）
   - 凭据管理：`update_api_key(key_name, key_value)`（原子写入 `.env` 并写入进程内凭据表，自动通知活动会话刷新内置 MCP 凭据）
   - 会话生命周期：`create_session(OpenSessionRequest)`、`open_session(id, OpenSessionRequest)`（同进程重复打开同一会话 ID 返回 `SessionError::Busy`）、两阶段接口 `prepare_open_session` + `activate_prepared`，以及应用退出前的 `shutdown().await`（并行取消并等待全部活动标签页落盘释放 `.lock`）。
 

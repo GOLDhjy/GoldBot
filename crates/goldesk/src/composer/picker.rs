@@ -206,6 +206,15 @@ fn pick_option(
     }
 }
 
+fn model_option_label(item: &ModelEntry) -> String {
+    let name = item.display_name();
+    if item.is_deprecated() {
+        format!("{name} (已废弃)")
+    } else {
+        name.to_owned()
+    }
+}
+
 pub(super) fn render_items(
     desk: &Goldesk,
     menu: Menu,
@@ -290,7 +299,7 @@ pub(super) fn render_items(
             for (i, item) in desk.ui.picker.models.iter().enumerate() {
                 items = items.child(
                     option(i)
-                        .child(label(item.display_name().to_owned()))
+                        .child(label(model_option_label(item)))
                         .child(
                             div()
                                 .text_color(p.muted)
@@ -314,25 +323,49 @@ pub(super) fn render_items(
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelEntry, Picker};
+    use super::{ModelEntry, Picker, model_option_label};
 
-    #[test]
-    fn refreshing_models_preserves_keyboard_target_by_id_or_clears_it() {
-        let model = |id: &str| ModelEntry {
+    fn entry(id: &str, model: &str, deprecated: bool) -> ModelEntry {
+        ModelEntry {
             id: id.into(),
             provider: "demo",
-            model: id.into(),
+            model: model.into(),
             required_key_name: "DEMO_API_KEY",
             thought_levels: &[],
             supports_images: false,
             configured: true,
-        };
+            deprecated,
+        }
+    }
+
+    #[test]
+    fn refreshing_models_preserves_keyboard_target_by_id_or_clears_it() {
         let mut picker = Picker::default();
-        picker.set_models(vec![model("demo/a"), model("demo/b")]);
+        picker.set_models(vec![
+            entry("demo/a", "demo/a", false),
+            entry("demo/b", "demo/b", false),
+        ]);
         picker.cursor = Some(1);
-        picker.set_models(vec![model("demo/b"), model("demo/c")]);
+        picker.set_models(vec![
+            entry("demo/b", "demo/b", false),
+            entry("demo/c", "demo/c", false),
+        ]);
         assert_eq!(picker.cursor, Some(0));
-        picker.set_models(vec![model("demo/c")]);
+        picker.set_models(vec![entry("demo/c", "demo/c", false)]);
         assert_eq!(picker.cursor, None);
+    }
+
+    #[test]
+    fn deprecated_models_stay_visible_and_carry_label_while_active_models_do_not() {
+        let legacy = entry("demo/old", "demo-old", true);
+        let active = entry("demo/new", "demo-new", false);
+        let mut picker = Picker::default();
+        picker.set_models(vec![legacy.clone(), active.clone()]);
+        assert_eq!(picker.models.len(), 2, "已废弃模型只标注不隐藏");
+        assert_eq!(picker.models[0].id, "demo/old");
+        assert!(picker.models[0].is_deprecated());
+        assert_eq!(model_option_label(&legacy), "demo-old (已废弃)");
+        assert_eq!(model_option_label(&active), "demo-new");
+        assert!(!model_option_label(&active).contains("已废弃"));
     }
 }
