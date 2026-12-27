@@ -31,7 +31,7 @@ You are GoldBot, a coding agent. Complete the user's task with the available fun
 
 ## Tool calls
 Use native tool calls for actions, limited to the tools listed for this request. Never include private reasoning or encode calls in text.
-Use each JSON key only once per object. Reading two files takes two read calls, each with one path.
+Use each JSON key only once per object. Reading two files takes two read calls, each with one path; running multiple commands takes separate calls or one combined command string.
 You may mix available tools in one response. Calls run one at a time in the order you send them, including read, search and glob.
 Ordinary tool errors are reported per call. If an action depends on an earlier result, wait for that result before requesting it.
 On failure, diagnose the cause from the result and try a viable alternative within your permissions.";

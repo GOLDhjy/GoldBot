@@ -1,6 +1,6 @@
 //! 共同的模型输入、工具回执和轮次终态必须一致。工作区授权取决于当前宿主。
 
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, io::Write, path::Path, sync::Arc};
 
 use goldbot_core::{
     ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, McpPolicy,
@@ -772,4 +772,77 @@ fn terminal_and_acp_persist_only_latest_todo_snapshot_and_share_it_on_reopen() {
     assert_eq!(plans[0]["entries"][0]["status"], "completed");
     assert_eq!(plans[0]["entries"][1]["content"], "补齐测试");
     assert_eq!(plans[0]["entries"][1]["status"], "completed");
+}
+
+#[test]
+fn terminal_and_acp_recover_equally_from_streamed_preface_before_duplicate_tool_field() {
+    let mut c = Client::new();
+    let cwd = c.root.join("stream-retry-parity");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("sample.txt"), "ok\n").unwrap();
+    let preface = "先核对文件，再刷新版本。";
+    let send_streamed_duplicate = |mut stream: std::net::TcpStream| {
+        let mut bad = function_call("shell", json!({}));
+        bad["index"] = json!(0);
+        bad["function"]["arguments"] = json!(r#"{"command":"echo a","#);
+        let text = json!({"choices":[{"delta":{"content":preface}}]});
+        let start = json!({"choices":[{"delta":{"tool_calls":[bad]}}]});
+        let end = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":r#""command":"echo b"}"#}}
+        ]},"finish_reason":"tool_calls"}]});
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+             data: {text}\n\ndata: {start}\n\ndata: {end}\n\ndata: [DONE]\n\n"
+        )
+        .unwrap();
+    };
+    let good_call = function_call("read", json!({"path":"sample.txt"}));
+    let good_reply = json!({"role":"assistant","content":"","tool_calls":[good_call]});
+
+    // 终端 `-p` 与 ACP 共用 CoreEngine，已流出前言后遇工具参数重复键时须一致恢复。
+    let terminal = c.terminal(&cwd).args(["-p", "inspect"]).spawn().unwrap();
+    let (stream, _) = c.accept();
+    send_streamed_duplicate(stream);
+    let (stream, local_retry) = c.accept();
+    assert_eq!(local_retry["stream"], false);
+    Client::reply_message(stream, good_reply.clone());
+    let local_after = c.answer("done");
+    terminal_done(terminal, "done");
+    let local_id = only_session(&mut c, &cwd);
+
+    let acp_id = c.session("stream-retry-parity");
+    c.prompt(3, &acp_id, "inspect");
+    let (stream, _) = c.accept();
+    send_streamed_duplicate(stream);
+    assert_eq!(c.update("agent_message_chunk")["content"]["text"], preface);
+    assert_eq!(c.update("agent_message_chunk")["content"]["text"], "\n\n");
+    let (stream, acp_retry) = c.accept();
+    assert_eq!(acp_retry["stream"], false);
+    Client::reply_message(stream, good_reply);
+    let call = c.update("tool_call");
+    c.status(&call, "in_progress");
+    c.status(&call, "completed");
+    let acp_after = c.answer("done");
+    c.finished(3, "done");
+
+    assert_eq!(
+        &local_retry["messages"].as_array().unwrap()[1..],
+        &acp_retry["messages"].as_array().unwrap()[1..]
+    );
+    assert_eq!(
+        &local_after.as_array().unwrap()[1..],
+        &acp_after.as_array().unwrap()[1..]
+    );
+    for session in [&local_id, &acp_id] {
+        let saved = c.history(session);
+        assert_eq!(saved["history"][0]["status"], "completed");
+        let (_, replay) = c.reload(session, &cwd);
+        let texts: Vec<_> = replay
+            .iter()
+            .filter(|e| e["sessionUpdate"] == "agent_message_chunk")
+            .map(|e| e["content"]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, vec![format!("{preface}\n\n"), "done".into()]);
+    }
 }

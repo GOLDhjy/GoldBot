@@ -31,17 +31,17 @@ Execution rules live in the core; frontends handle input, rendering, and authori
 | --- | --- |
 | Terminal startup, key handling, rendering | `crates/goldbot-cli/src/main.rs` (`App`) and `crates/goldbot-cli/src/ui/` (`Screen`, `events.rs`, `session.rs`, `input/`) |
 | ACP v1 protocol, capability negotiation, host requests | `crates/goldbot-acp/src/` (stdout is strictly JSON-RPC) |
-| GPUI / runtime-agnostic async facade (`goldesk` target) | `crates/goldbot-core/src/core/` (`CoreEngine`, `SessionHandle`, `CoreEvent`, `HistoryItem`, `SessionPolicy`) |
+| Unified runtime-agnostic async facade (TUI, ACP, `goldesk`) | `crates/goldbot-core/src/core/` (`CoreEngine`, `SessionHandle`, `EventReceiver`, `CoreEvent`, `HistoryItem`, `SessionPolicy`) |
 | Host capabilities & execution policy | `crates/goldbot-core/src/agent/profile.rs` (`HostProfile`, `ExecutionPolicy`) |
 | Shared session operations (clear, compact, undo, queue, thinking) | `crates/goldbot-core/src/agent/operations.rs` |
-| Execution state, turn lifecycle & dual-drive runtime | `crates/goldbot-core/src/agent/state.rs` (`AgentState`), `turn.rs`, `runtime.rs` (`AgentRuntime`) |
+| Execution state, turn lifecycle & internal runtime | `crates/goldbot-core/src/agent/state.rs` (`AgentState`), `turn.rs`, `runtime.rs` (`AgentRuntime`) |
 | ReAct loop, tool protocol, batching, dispatch & approval | `crates/goldbot-core/src/agent/` (`engine.rs`, `protocol.rs`, `react.rs`, `batch.rs`, `executor.rs`, `dispatch.rs`, `approval.rs`) |
 | LLM providers, vision, compaction, subagents, verification | `crates/goldbot-core/src/agent/` (`LLMProvider/`, `context.rs`, `sub_agent/`, `dag.rs`, `verification/`) |
 | Unified sessions, locking, project memory, tools | `crates/goldbot-core/src/session/`, `memory/project.rs`, `tools/` |
 
 ### Execution & Session Model
 
-- **Dual-drive core**: TUI drives `AgentRuntime` via `poll` and `advance`; async hosts (ACP and in-process hosts) implement `Host` and `Reviewer` and call `AgentRuntime::run_turn`; future GPUI desktop client `goldesk` connects directly via `CoreEngine` / `SessionHandle`. Core modules (`crates/goldbot-core`) must not depend on `App`, `Screen`, `crossterm`, `gpui`, or the ACP SDK.
+- **Unified async facade**: TUI (`App` holds `CoreEngine`, `SessionHandle`, and `EventReceiver`, with no direct `AgentState` access or `Deref`), ACP (`goldbot-acp` / `goldbot acp`), and the GPUI desktop client `goldesk` all connect through `CoreEngine` / `SessionHandle`, backed internally by `SessionActor` and `AgentRuntime`. Core internal modules (`agent`, `memory`, `session`, `tools`) are `pub(crate)` and must not depend on `App`, `Screen`, `crossterm`, `gpui`, or the ACP SDK.
 - **Turn lifecycle**: Validate user input with `TurnInput::new`, acquire the session write lock in `begin_turn`, enforce the 128-step main-agent budget in `advance`, drain running tools and subagents before `finish_turn`, and release the write lock only after committing.
 - **Native tool calling & sequential batches**: Models invoke tools via structured JSON function calling (`crates/goldbot-core/src/agent/protocol.rs`, `crates/goldbot-core/src/agent/react.rs`). A single response may mix multiple tools; the core validates the whole batch first (retrying malformed arguments and logging metadata to `tool_retries.jsonl`), then checks permissions and executes items strictly in order. If `write` or `update` fails or is denied, remaining `write`/`update` calls in that batch are skipped.
 - **Separate replay history and model context**: `HistoryEvent` (display replay) and `SessionContext` (next LLM request + pending question) are stored separately in `~/.goldbot/sessions/<uuid>.json` (protected by `.lock` and optimistic version checks). Replay never re-runs tools.

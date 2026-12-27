@@ -1,6 +1,6 @@
 # GoldBot 开发指南
 
-**一套 Agent 核心，多种交互入口，统一会话存储。** TUI、单次任务、ACP 以及未来的 GPUI 桌面客户端 `goldesk` 共用 `crates/goldbot-core`，执行规则改在核心，界面负责输入与展示，ACP 只做协议适配。参见 [README](README.md#共享架构)、[AGENTS.md](AGENTS.md)、[会话与 GUI 接入](docs/session.md) 和 [核心库分层设计](docs/core-architecture.md)。
+**一套 Agent 核心，多种交互入口，统一会话存储。** TUI、单次任务、ACP 以及 GPUI 桌面客户端 `goldesk` 共用 `crates/goldbot-core`，执行规则改在核心，界面负责输入与展示，ACP 只做协议适配。参见 [README](README.md#共享架构)、[AGENTS.md](AGENTS.md)、[会话与 GUI 接入](docs/session.md) 和 [核心库分层设计](docs/core-architecture.md)。
 
 ## 代码分工
 
@@ -8,7 +8,8 @@
 | --- | --- |
 | 终端启动、按键、渲染 | `crates/goldbot-cli/src/main.rs` 的 `App` 和 `crates/goldbot-cli/src/ui/` 的 `Screen` |
 | 协议、能力协商、宿主请求 | `crates/goldbot-acp/src/`，标准输出只传 JSON-RPC |
-| GPUI / 非 Tokio 异步门面 | `crates/goldbot-core/src/core/` 的 `CoreEngine`、`SessionHandle`、`CoreEvent`、`HistoryItem`、`SessionPolicy` |
+| 桌面窗口、会话切换、消息、输入与审查 | `crates/goldesk/src/`，参见 [桌面架构](docs/goldesk.md) |
+| 统一异步门面（TUI / ACP / Goldesk） | `crates/goldbot-core/src/core/` 的 `CoreEngine`、`SessionHandle`、`EventReceiver`、`CoreEvent`、`HistoryItem`、`SessionPolicy` |
 | 宿主能力与执行策略 | `crates/goldbot-core/src/agent/profile.rs` 的 `HostProfile` |
 | 清空上下文、压缩、撤销、排队与思考等级 | `crates/goldbot-core/src/agent/operations.rs` 中的 `AgentState` 方法 |
 | 执行状态、轮次与调度 | `crates/goldbot-core/src/agent/state.rs`、`turn.rs`、`runtime.rs` |
@@ -18,8 +19,8 @@
 
 ## 架构约束
 
-- 核心库位于 `crates/goldbot-core`，不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK。`App` 不实现 `DerefMut<Target = AgentState>`。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`；异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`；第三方编辑器通过 `goldbot-acp` 或兼容命令 `goldbot acp` 接入，未来 GPUI 桌面端 `goldesk` 直连 `goldbot-core`。不要为新入口复制执行循环、拼接上下文或直接操作会话文件。
-- 入口通过 `HostProfile::local`、`headless`、`hosted` 选择预设；`ExecutionPolicy` 限制项目范围、模型选择和 MCP 配置；`ClientRun` 仅存异步宿主轮内数据，禁止据此授予权限。
+- 核心库位于 `crates/goldbot-core`，不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK，内部模块（`agent` / `memory` / `session` / `tools`）收窄为 `pub(crate)`。TUI（`App` 持有 `CoreEngine` + `SessionHandle` + `EventReceiver`，不直接接触或 `Deref` 到 `AgentState`）、ACP（`goldbot-acp` / `goldbot acp`）与 GPUI 桌面端 `goldesk` 统一通过 `CoreEngine` / `SessionHandle` 接入，由核心内部的 `SessionActor` 驱动 `AgentRuntime`。不要为新入口复制执行循环、拼接上下文或直接操作会话文件。
+- 入口通过 `SessionPolicy`（`terminal_local` / `headless` / `interactive_local` / `unattended_readonly` / `acp_hosted`）与 `OpenSessionRequest` 选择预设，核心将其转换为内部 `HostProfile` 与 `ExecutionPolicy`；`ExecutionPolicy` 限制项目范围、文件边界、审批策略、模型选择和 MCP 配置；`ClientRun` 仅存异步宿主轮内数据，禁止据此授予权限。
 - 用 `TurnInput::new` 校验输入，新任务、跨轮补答与追问共用 `begin_turn`，在 `advance` 检查每轮 128 步上限。先回收工具和子任务，再由 `finish_turn` 提交并释放写锁；仅成功提交 `completed` 才报告完成或继续下一条排队追问。撤销与独立压缩经 `commit_context` 提交并保留待答状态。
 - 换端使用相同工作区、数据目录和会话 ID，经 `SessionManager` 打开已提交版本再重建 `AgentState`；写入忙时等待或返回占用，版本过期必须重开，禁止覆盖新版本。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不跨端恢复。
 - 统一使用 `AgentEvent`。可回放的 `HistoryEvent` 与模型上下文分开保存，回放不得重跑工具；临时预览、原始推理、审批选择和密钥不进入可见历史。

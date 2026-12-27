@@ -11,7 +11,7 @@
 **一套纯 Rust 的 Agent 核心库（`goldbot-core`），多种宿主入口，统一会话存储。**
 
 - **第三方编辑器（`goldbot-acp` 或 `goldbot acp`，已接入 `CoreEngine`）**：`crates/goldbot-acp/src/` 已通过 `CoreEngine::with_runtime` + `SessionPolicy::acp_hosted` + `HostBridges` 驱动核心，仅负责 ACP v1 JSON-RPC 翻译与能力桥接。
-- **终端（TUI / `-p`，当前直连 `AgentRuntime`）**：`crates/goldbot-cli/src/main.rs` 与 `crates/goldbot-cli/src/ui/` 仍通过 `AgentRuntime::poll` / `advance` 直接驱动 `AgentState`（压缩与本地 MCP 均已改为后台可取消），迁移至 `SessionHandle` 排在后续阶段。
+- **终端（TUI / `-p`，已接入 `CoreEngine`）**：`crates/goldbot-cli/src/main.rs` 的 `App` 持有 `CoreEngine`、`SessionHandle`、`EventReceiver` 与 `SessionSnapshot`，通过 `CoreEngine::with_runtime` + `OpenSessionRequest::terminal`（对应 `SessionPolicy::terminal_local` / `headless`）驱动核心，与 ACP、Goldesk 走同一异步事件驱动路径；`crates/goldbot-cli/src/ui/` 仅负责终端输入、菜单与事件渲染。
 - **[Goldesk 桌面端](goldesk.md)** 在 GPUI Kit 窗口中持有一个 `CoreEngine`。每个打开的会话各有一份 `SessionHandle`、事件接收任务和界面状态。后续本地 Web 服务也可复用同一接口。
 - **跨端无常驻续聊**：所有入口共用 `~/.goldbot`（或 `GOLDBOT_MEMORY_DIR`）下的会话存储，以已提交的轮次（Turn）为续聊边界。
 
@@ -20,7 +20,7 @@ flowchart TD
     G["Goldesk · GPUI Kit 桌面端"] --> C
     W["本地 Web 服务（规划）"] -.-> C
     A["goldbot-acp / goldbot acp"] --> C
-    T["TUI / -p（待迁至 SessionHandle）"] --> R
+    T["TUI / -p"] --> C
 
     subgraph Core["crates/goldbot-core（零 UI / 零 ACP SDK 依赖）"]
         C["core 门面 · CoreEngine / SessionHandle / CoreEvent / HistoryItem / SessionPolicy"] --> R
@@ -54,7 +54,7 @@ GoldBot/
 ### 硬性依赖约束（已通过编译期落地）
 - `goldbot-core` **禁止依赖** `gpui`、`crossterm`、`agent-client-protocol`、`arboard`、`clipboard-win` 等任何前端或协议 SDK。
 - 核心层**禁止反向引用**二进制入口（`crates/goldbot-cli/src/main.rs`、`crates/goldbot-cli/src/ui/`、`crates/goldbot-acp/src/`）。
-- `App` 仅实现 `Deref`，禁止实现 `DerefMut<Target = AgentState>`，前端不得绕过 `SessionManager` / `Session` 直接读写会话文件。
+- `goldbot-core` 内部实现模块（`agent` / `memory` / `session` / `tools`）均为 `pub(crate)`；`App` 与其他前端仅持有 `CoreEngine` / `SessionHandle`（不直接接触 `AgentState`，也不存在 `Deref` / `DerefMut` 透出），不得绕过核心门面与 `SessionManager` / `Session` 直接读写会话文件。
 
 ---
 
@@ -77,7 +77,7 @@ GoldBot/
 
 ### 4.1 引擎入口：`CoreEngine`（`crates/goldbot-core/src/core/mod.rs`）
 
-- 进程级可 `Clone` 句柄，内部持有 Tokio Runtime Handle、HTTP 连接池、活动会话表与 `SessionManager`；支持 `CoreEngine::start`（自建后台 Tokio 运行时，默认自动从 `<data_dir>/.env` 线程安全加载配置与密钥，供 GPUI 等非 Tokio 执行器调用）和 `CoreEngine::with_runtime`（复用已有运行时，ACP 正在使用）。
+- 进程级可 `Clone` 句柄，内部持有 Tokio Runtime Handle、HTTP 连接池、活动会话表与 `SessionManager`；支持 `CoreEngine::start`（自建后台 Tokio 运行时，默认自动从 `<data_dir>/.env` 线程安全加载配置与密钥，供 GPUI 等非 Tokio 执行器调用）和 `CoreEngine::with_runtime`（复用已有运行时，TUI 与 ACP 正在使用）。
 - 已提供方法：
   - 桌面会话列表由 `list_conversations()` 提供。调用 `archive_session(id)` 归档空闲会话，成功后关闭对应句柄。通过 `list_archived_sessions()` 查看归档，调用 `restore_session(id)` 恢复到共享列表。
   - 目录与查询：`data_dir()`、`catalog()`（含每个模型的 `required_key_name` 与 `deprecated` / `is_deprecated()`，TUI 与 Goldesk 选择器对已废弃模型只标注不隐藏）、`list_sessions(filter, page)`、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`delete_session(id)`（已打开的同进程会话会自动路由，避免活动标签页变 `Stale`）

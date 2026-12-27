@@ -376,7 +376,7 @@ impl AgentRuntime {
             let _ = accepted.send(Err(error));
             return Ok(false);
         }
-        if state.llm_calling {
+        let sent = if state.llm_calling {
             if let Some(worker) = &self.worker {
                 worker.abort();
             }
@@ -384,14 +384,21 @@ impl AgentRuntime {
             state.llm_calling = false;
             state.llm_call_started_at = None;
             state.engine.steps += 1;
-            // 已展示的前缀已由 deliver 记入历史，只需补进模型上下文。
-            if let Some(run) = &mut state.client_run
-                && !run.sent.is_empty()
-            {
-                state
-                    .messages
-                    .push(Message::assistant(std::mem::take(&mut run.sent)));
-            }
+            state
+                .client_run
+                .as_mut()
+                .map(|run| std::mem::take(&mut run.sent))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        // 已展示的前缀（含先前重试保留的前言）已由 deliver 记入历史，只需补进模型上下文。
+        let streamed = super::engine::join_paragraphs(
+            state.engine.take_retry_preface().as_deref().unwrap_or(""),
+            &sent,
+        );
+        if !streamed.is_empty() {
+            state.messages.push(Message::assistant(streamed));
         }
         let (items, message) = input.into_parts();
         state.resume_with_interjection(events, message);

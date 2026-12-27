@@ -1867,3 +1867,96 @@ fn invalid_tool_arguments_report_the_reason_without_leaking_the_rejected_call() 
     assert!(!saved.to_string().contains("private-value"));
     assert!(!saved["context"].to_string().contains(reason));
 }
+
+#[test]
+fn streamed_preface_before_duplicate_field_retries_without_duplicating_history() {
+    let mut c = Client::new();
+    let folder = "private/retry-streamed-preface";
+    let id = c.session(folder);
+    let preface = "先改根 Cargo.toml，再备份并刷新锁文件。";
+    let secret = "acp-streamed-secret";
+    let rejected_path = "should-not-exist.txt";
+    c.prompt(3, &id, "inspect");
+    let (mut stream, first) = c.accept();
+    let mut write_call = function_call("write", json!({"path":rejected_path,"content":"draft"}));
+    write_call["index"] = json!(0);
+    let mut shell_call = function_call("shell", json!({}));
+    shell_call["index"] = json!(1);
+    shell_call["function"]["arguments"] = json!(format!(r#"{{"command":"{secret}-a","#));
+    let text_frame = json!({"choices":[{"delta":{"content":preface}}]});
+    let start_calls = json!({"choices":[{"delta":{"tool_calls":[write_call,shell_call]}}]});
+    let end_calls = json!({"choices":[{"delta":{"tool_calls":[
+        {"index":1,"function":{"arguments":format!(r#""command":"{secret}-b"}}"#)}}
+    ]},"finish_reason":"tool_calls"}]});
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+         data: {text_frame}\n\ndata: {start_calls}\n\ndata: {end_calls}\n\ndata: [DONE]\n\n"
+    )
+    .unwrap();
+    drop(stream);
+
+    // 流式前言与段落分隔会先送达宿主，随后进入非流式纠错重试。
+    assert_eq!(c.update("agent_message_chunk")["content"]["text"], preface);
+    assert_eq!(c.update("agent_message_chunk")["content"]["text"], "\n\n");
+
+    let (stream, retry) = c.accept();
+    assert_eq!(retry["stream"], false);
+    let original = first["messages"].as_array().unwrap();
+    let retry_messages = retry["messages"].as_array().unwrap();
+    assert_eq!(retry_messages.len(), original.len() + 2);
+    assert_eq!(&retry_messages[..original.len()], original.as_slice());
+    assert_eq!(retry_messages[original.len()]["role"], "assistant");
+    assert_eq!(retry_messages[original.len()]["content"], preface);
+    let hint = retry_messages[original.len() + 1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(hint.contains("第 2 个调用") && hint.contains("shell 参数 command 重复"));
+    assert!(hint.contains("无需重复说明"));
+    assert!(!hint.contains(secret));
+    assert!(!c.root.join(folder).join(rejected_path).exists());
+
+    Client::reply_tool(stream, "glob", json!({"pattern":"*.txt"}));
+    let call = c.update("tool_call");
+    c.status(&call, "in_progress");
+    c.status(&call, "completed");
+
+    let (stream, next) = c.accept();
+    assert_eq!(next["stream"], true);
+    let messages = next["messages"].as_array().unwrap();
+    // 已发出的前言合并到成功重试后的那条 assistant 工具调用消息里，不出现连续两条 assistant。
+    assert_eq!(messages.len(), original.len() + 2);
+    assert_eq!(&messages[..original.len()], original.as_slice());
+    assert_eq!(messages[original.len()]["role"], "assistant");
+    assert_eq!(messages[original.len()]["content"], preface);
+    assert_eq!(
+        messages[original.len()]["tool_calls"][0]["function"]["name"],
+        "glob"
+    );
+    assert_eq!(messages[original.len() + 1]["role"], "tool");
+
+    Client::reply(stream, "done");
+    c.finished(3, "done");
+
+    let saved = c.history(&id);
+    assert_eq!(saved["history"][0]["status"], "completed");
+    let raw = saved.to_string();
+    assert!(!raw.contains(secret) && !raw.contains("shell 参数 command 重复"));
+    let (_, replay) = c.reload(&id, &c.root.join(folder));
+    let assistant_texts: Vec<_> = replay
+        .iter()
+        .filter(|e| e["sessionUpdate"] == "agent_message_chunk")
+        .map(|e| e["content"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        assistant_texts,
+        vec![format!("{preface}\n\n"), "done".into()]
+    );
+    let log = c.retry_log();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0]["retry_stream"], false);
+    assert_eq!(
+        log[0]["error"],
+        json!({"call":2,"tool":"shell","kind":"duplicate_field","field":"command"})
+    );
+}

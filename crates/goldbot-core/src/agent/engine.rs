@@ -34,11 +34,25 @@ const DUPLICATE_ARGUMENT_INSTRUCTION: &str = "\
 参数必须是一个完整的 JSON 对象，每个对象内同名字段只能出现一次。\
 多个文件或多处修改要拆成独立调用，不能在同一个对象里重复填写参数。";
 
+const STREAMED_PREFACE_NOTE: &str =
+    "以上说明正文已展示给用户，无需重复说明，请直接发起正确的工具调用。";
+
 #[derive(Default)]
 pub(crate) struct ReactEngine {
     pub steps: usize,
     pub(super) retry: Option<Retry>,
+    /// 纠错重试期间已向宿主展示、尚未合并进 `messages` 的流式前言正文。
+    retry_preface: String,
     pub(super) meter: TokenMeter,
+}
+
+pub(super) fn join_paragraphs(first: &str, second: &str) -> String {
+    match (first.trim().is_empty(), second.trim().is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => second.to_owned(),
+        (false, true) => first.to_owned(),
+        (false, false) => format!("{first}\n\n{second}"),
+    }
 }
 
 #[derive(Clone)]
@@ -55,9 +69,14 @@ pub(super) struct Retry {
     step: usize,
     kind: RetryKind,
     non_streaming: bool,
+    preface: String,
 }
 
 impl Retry {
+    fn preface_message(&self) -> Option<Message> {
+        (!self.preface.trim().is_empty()).then(|| Message::assistant(self.preface.clone()))
+    }
+
     fn instruction(&self) -> Message {
         let instruction = match &self.kind {
             RetryKind::Arguments(error)
@@ -67,10 +86,15 @@ impl Retry {
             }
             _ => RETRY_INSTRUCTION,
         };
-        Message::user(format!(
+        let mut content = format!(
             "第 {} 次回复校验失败，原因是{}。请只使用本次请求列出的工具。\n{instruction}",
             self.attempt, self.reason
-        ))
+        );
+        if !self.preface.trim().is_empty() {
+            content.push('\n');
+            content.push_str(STREAMED_PREFACE_NOTE);
+        }
+        Message::user(content)
     }
 
     pub fn status(&self) -> String {
@@ -142,17 +166,35 @@ pub(super) enum Policy<'a> {
 }
 
 pub(super) enum Step {
-    Actions(Vec<LlmAction>, Option<String>),
+    Actions {
+        actions: Vec<LlmAction>,
+        followup: Option<String>,
+        /// 仅包含本次模型回复自身的正文（不含先前重试已发出的前言），供宿主补齐尚未流出的尾部。
+        content: String,
+    },
     /// 仍有新的输入需要处理，这一批草稿不写入历史，也不执行任何调用。
     Defer,
-    Retry,
+    /// 本步将发起纠错重试；若本步在参数校验失败前已流出前言正文，给出需补发的尾部。
+    Retry {
+        preface_tail: Option<String>,
+    },
     Failed(String),
 }
 
 impl ReactEngine {
     pub(super) fn begin_turn(&mut self) {
         self.steps = 0;
+        self.clear_retry();
+    }
+
+    pub(super) fn clear_retry(&mut self) {
         self.retry = None;
+        self.retry_preface.clear();
+    }
+
+    pub(super) fn take_retry_preface(&mut self) -> Option<String> {
+        let preface = std::mem::take(&mut self.retry_preface);
+        (!preface.trim().is_empty()).then_some(preface)
     }
 
     pub(crate) fn set_tools(&mut self, tools: &[Value]) {
@@ -170,11 +212,11 @@ impl ReactEngine {
         let (mut response, usage) = match result {
             Ok(pair) => pair,
             Err(error) if error.downcast_ref::<ArgumentError>().is_some() => {
-                return Ok(self.retry_validation(policy, error));
+                return Ok(self.retry_validation(policy, error, None));
             }
             Err(error) => match incomplete_reason(&error) {
                 Some(reason) => {
-                    return Ok(self.retry(policy, reason.into(), RetryKind::Incomplete));
+                    return Ok(self.retry(policy, reason.into(), RetryKind::Incomplete, None));
                 }
                 None => return Err(error),
             },
@@ -204,15 +246,23 @@ impl ReactEngine {
                 followup = suggested;
             }
         }
+        // 流式正文只能补发后缀。在参数校验前先核对前缀，避免保留不一致的前言。
+        if let Policy::Main { sent, .. } = policy
+            && !response.content.starts_with(sent)
+        {
+            return Ok(self.retry(
+                policy,
+                "流式正文与最终回复不一致".into(),
+                RetryKind::Invalid,
+                None,
+            ));
+        }
         let actions = match parse_llm_response(&mut response, registry) {
             Ok(actions) => actions,
             // 只回传已校验的工具名、序号和预设原因，不能回传原始调用或底层错误链。
-            Err(error) => return Ok(self.retry_validation(policy, error)),
+            Err(error) => return Ok(self.retry_validation(policy, error, Some(&response.content))),
         };
-        if let Policy::Main {
-            sent, unclaimed, ..
-        } = policy
-        {
+        if let Policy::Main { unclaimed, .. } = policy {
             // 混合批次中可能有收取子代理结果的调用，交给执行器在提问时复核。
             if unclaimed
                 && actions.iter().all(|action| {
@@ -220,15 +270,10 @@ impl ReactEngine {
                 })
             {
                 self.retry = None;
+                if let Some(preface) = self.take_retry_preface() {
+                    messages.push(Message::assistant(preface));
+                }
                 return Ok(Step::Defer);
-            }
-            // 流式正文只能补发后缀。
-            if !response.content.starts_with(sent) {
-                return Ok(self.retry(
-                    policy,
-                    "流式正文与最终回复不一致".into(),
-                    RetryKind::Invalid,
-                ));
             }
         }
         self.retry = None;
@@ -238,24 +283,47 @@ impl ReactEngine {
         {
             return Ok(Step::Defer);
         }
+        let content = response.content.clone();
+        if let Some(preface) = self.take_retry_preface() {
+            response.content = join_paragraphs(&preface, &response.content);
+        }
         messages.push(response);
-        Ok(Step::Actions(actions, followup))
+        Ok(Step::Actions {
+            actions,
+            followup,
+            content,
+        })
     }
 
-    fn retry_validation(&mut self, policy: Policy<'_>, error: anyhow::Error) -> Step {
+    fn retry_validation(
+        &mut self,
+        policy: Policy<'_>,
+        error: anyhow::Error,
+        response_content: Option<&str>,
+    ) -> Step {
         let kind = error
             .downcast_ref::<ArgumentError>()
             .cloned()
             .map_or(RetryKind::Invalid, RetryKind::Arguments);
-        self.retry(policy, error.to_string(), kind)
+        self.retry(policy, error.to_string(), kind, response_content)
     }
 
-    fn retry(&mut self, policy: Policy<'_>, reason: String, kind: RetryKind) -> Step {
+    fn retry(
+        &mut self,
+        policy: Policy<'_>,
+        reason: String,
+        kind: RetryKind,
+        response_content: Option<&str>,
+    ) -> Step {
         let previous = self.retry.take();
         if matches!(policy, Policy::Summary) {
             return Step::Failed(format!("最后一步未收到有效的总结正文，{reason}"));
         }
-        if matches!(policy, Policy::Main { sent, .. } if !sent.is_empty()) {
+        let streamed_sent = match policy {
+            Policy::Main { sent, .. } if !sent.is_empty() => Some(sent),
+            _ => None,
+        };
+        if streamed_sent.is_some() && !matches!(kind, RetryKind::Arguments(_)) {
             return Step::Failed(format!(
                 "{reason}。已发送部分正文，停止本轮，未执行后续操作。"
             ));
@@ -276,6 +344,19 @@ impl ReactEngine {
                 "连续 {attempt} 次模型回复未通过校验，已停止重试。最后一次失败原因是{reason}。未执行这些回复中的操作。"
             ));
         }
+        // 已向宿主发送前言正文但工具参数校验失败时，保留已展示的前言并补发尾部，
+        // 在重试请求中以临时 assistant 消息回传给模型，避免直接中止本轮。
+        let preface_tail = if let Some(sent) = streamed_sent {
+            let full = response_content.unwrap_or(sent);
+            if !full.trim().is_empty() {
+                self.retry_preface = join_paragraphs(&self.retry_preface, full);
+                Some(full[sent.len()..].to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let non_streaming = match &kind {
             RetryKind::Arguments(error) => {
                 error.diagnostic.kind != ArgumentIssue::InvalidParameters
@@ -291,8 +372,9 @@ impl ReactEngine {
             step: self.steps,
             kind,
             non_streaming,
+            preface: self.retry_preface.clone(),
         });
-        Step::Retry
+        Step::Retry { preface_tail }
     }
 }
 
@@ -323,12 +405,13 @@ impl ModelRequest<'_> {
         let mut retries = 0;
         let streamed = AtomicBool::new(false);
         // 仅在允许调用工具时发送工具纠错提示，避免与最后一步的总结要求冲突。
-        let instruction = if let Some(retry) = self.retry.filter(|_| !self.tools.is_empty()) {
-            self.retry_log.record(retry, self.worker_id).await;
-            Some(retry.instruction())
-        } else {
-            None
-        };
+        let (preface, instruction) =
+            if let Some(retry) = self.retry.filter(|_| !self.tools.is_empty()) {
+                self.retry_log.record(retry, self.worker_id).await;
+                (retry.preface_message(), Some(retry.instruction()))
+            } else {
+                (None, None)
+            };
         loop {
             let result = self
                 .backend
@@ -338,6 +421,7 @@ impl ModelRequest<'_> {
                     self.tools,
                     ChatOptions {
                         show_thinking,
+                        retry_preface: preface.as_ref(),
                         retry_instruction: instruction.as_ref(),
                         step_instruction: self.step_instruction,
                         non_streaming: self.retry.is_some_and(|r| r.non_streaming),
@@ -440,7 +524,14 @@ mod tests {
                 assert!(matches!(step, Step::Defer));
                 assert_eq!(messages.len(), 1);
             } else {
-                assert!(matches!(step, Step::Actions(actions, None) if actions.len() == 2));
+                assert!(matches!(
+                    step,
+                    Step::Actions {
+                        actions,
+                        followup: None,
+                        ..
+                    } if actions.len() == 2
+                ));
                 assert_eq!(messages[1].tool_calls.len(), 2);
             }
         }
@@ -482,10 +573,17 @@ mod tests {
                 .advance(&mut messages, Ok((response, Usage::default())), policy)
                 .unwrap();
             if accepted {
-                assert!(matches!(step, Step::Actions(actions, None) if actions.len() == 2));
+                assert!(matches!(
+                    step,
+                    Step::Actions {
+                        actions,
+                        followup: None,
+                        ..
+                    } if actions.len() == 2
+                ));
                 assert_eq!(messages[1].tool_calls.len(), 2);
             } else {
-                assert!(matches!(step, Step::Retry));
+                assert!(matches!(step, Step::Retry { preface_tail: None }));
                 assert_eq!(messages.len(), 1);
                 let hint = engine.retry.unwrap().instruction().content;
                 assert!(hint.contains("第 2 个调用") && !hint.contains("private-file"));
@@ -520,7 +618,10 @@ mod tests {
                     .advance(&mut messages, Ok((reply, Usage::default())), policy)
                     .unwrap()
             };
-            assert!(matches!(step(Message::assistant(""), false), Step::Retry));
+            assert!(matches!(
+                step(Message::assistant(""), false),
+                Step::Retry { preface_tail: None }
+            ));
             assert!(matches!(
                 step(Message::assistant("过早完成"), false),
                 Step::Defer
@@ -528,7 +629,10 @@ mod tests {
             let mut call = Message::assistant("");
             call.tool_calls
                 .push(ToolCall::new("tool-1", "read", r#"{"path":"sample.txt"}"#));
-            assert!(matches!(step(call, false), Step::Actions(_, None)));
+            assert!(matches!(
+                step(call, false),
+                Step::Actions { followup: None, .. }
+            ));
             observe(&mut messages, "Tool result (exit=0):", "样本内容");
             assert_eq!(engine.steps, 3);
             assert!(engine.retry.is_none());
@@ -736,7 +840,10 @@ mod tests {
                 policy,
             )
             .unwrap();
-        let Step::Actions(actions, followup) = step else {
+        let Step::Actions {
+            actions, followup, ..
+        } = step
+        else {
             panic!("应返回最终动作");
         };
         assert_eq!(followup.as_deref(), Some("帮我运行测试并提交"));
@@ -764,10 +871,192 @@ mod tests {
                 },
             )
             .unwrap();
-        let Step::Actions(_, tool_followup) = step else {
+        let Step::Actions {
+            followup: tool_followup,
+            ..
+        } = step
+        else {
             panic!("应返回工具调用");
         };
         assert_eq!(tool_followup, None);
         assert_eq!(messages[2].content, "先查文件。");
+    }
+
+    #[test]
+    fn streamed_preface_retries_argument_error_and_merges_context_once() {
+        let mcp = McpRegistry::default();
+        let mut engine = ReactEngine::default();
+        let mut messages = vec![Message::user("升级版本")];
+        let mut bad = Message::assistant("先改配置，再刷新锁文件。");
+        bad.tool_calls.push(ToolCall::new(
+            "c1",
+            "shell",
+            r#"{"command":"cp Cargo.lock bak","command":"cargo update"}"#,
+        ));
+
+        let step = engine
+            .advance(
+                &mut messages,
+                Ok((bad, Usage::default())),
+                Policy::Main {
+                    sent: "先改配置，再刷新锁文件。",
+                    unclaimed: false,
+                    mcp: &mcp,
+                    suggest_followup: false,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            step,
+            Step::Retry {
+                preface_tail: Some(ref tail)
+            } if tail.is_empty()
+        ));
+        assert_eq!(messages.len(), 1);
+        let retry = engine.retry.as_ref().expect("应进入纠错重试");
+        assert!(retry.non_streaming);
+        assert_eq!(
+            retry.preface_message().map(|m| (m.role, m.content)),
+            Some((
+                crate::agent::provider::Role::Assistant,
+                "先改配置，再刷新锁文件。".into()
+            ))
+        );
+        let hint = retry.instruction().content;
+        assert!(hint.contains("shell 参数 command 重复"));
+        assert!(hint.contains(STREAMED_PREFACE_NOTE));
+
+        let mut recovered = Message::assistant("");
+        recovered.tool_calls.push(ToolCall::new(
+            "c2",
+            "shell",
+            r#"{"command":"cargo update"}"#,
+        ));
+        let step = engine
+            .advance(
+                &mut messages,
+                Ok((recovered, Usage::default())),
+                Policy::Main {
+                    sent: "",
+                    unclaimed: false,
+                    mcp: &mcp,
+                    suggest_followup: false,
+                },
+            )
+            .unwrap();
+        let Step::Actions {
+            actions, content, ..
+        } = step
+        else {
+            panic!("重试后应恢复执行");
+        };
+        assert_eq!(actions.len(), 1);
+        assert!(content.is_empty(), "已发出的前言不应再次补发给宿主");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].content, "先改配置，再刷新锁文件。");
+        assert_eq!(messages[1].tool_calls.len(), 1);
+        assert!(engine.retry.is_none());
+        assert!(engine.take_retry_preface().is_none());
+    }
+
+    #[test]
+    fn streamed_preface_handles_invalid_json_retry_final_merge_and_incomplete_stop() {
+        let mcp = McpRegistry::default();
+        let mut engine = ReactEngine::default();
+        let mut messages = vec![Message::user("检查")];
+        let invalid_json = anyhow::Error::new(LlmError::Incomplete("工具参数不是完整的 JSON 对象"))
+            .context(ArgumentError::new(
+                1,
+                "shell",
+                r#"{"command":"broken"#,
+                ArgumentIssue::InvalidJson,
+                None,
+            ));
+
+        let step = engine
+            .advance(
+                &mut messages,
+                Err(invalid_json),
+                Policy::Main {
+                    sent: "正在检查状态。",
+                    unclaimed: false,
+                    mcp: &mcp,
+                    suggest_followup: false,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            step,
+            Step::Retry {
+                preface_tail: Some(ref tail)
+            } if tail.is_empty()
+        ));
+        let step = engine
+            .advance(
+                &mut messages,
+                Ok((Message::assistant("无需改动。"), Usage::default())),
+                Policy::Main {
+                    sent: "",
+                    unclaimed: false,
+                    mcp: &mcp,
+                    suggest_followup: false,
+                },
+            )
+            .unwrap();
+        let Step::Actions {
+            actions, content, ..
+        } = step
+        else {
+            panic!("重试后直接答复应成功");
+        };
+        assert_eq!(content, "无需改动。");
+        assert!(matches!(
+            actions.as_slice(),
+            [LlmAction::Final { summary }] if summary == "无需改动。"
+        ));
+        assert_eq!(messages[1].content, "正在检查状态。\n\n无需改动。");
+
+        // 流中断时仍不可在已发送正文后静默重试。
+        let incomplete = anyhow::Error::new(LlmError::Incomplete("流在收到结束标记前中断"));
+        let step = engine
+            .advance(
+                &mut messages,
+                Err(incomplete),
+                Policy::Main {
+                    sent: "半句话",
+                    unclaimed: false,
+                    mcp: &mcp,
+                    suggest_followup: false,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            step,
+            Step::Failed(reason) if reason.contains("已发送部分正文，停止本轮")
+        ));
+
+        // 流式前缀与最终回复不一致时，即使工具参数也有错也不得保留前言重试。
+        let mut mismatched = Message::assistant("不同前缀");
+        mismatched.tool_calls.push(ToolCall::new(
+            "c3",
+            "shell",
+            r#"{"command":"a","command":"b"}"#,
+        ));
+        let step = engine
+            .advance(
+                &mut messages,
+                Ok((mismatched, Usage::default())),
+                Policy::Main {
+                    sent: "已流出的前缀",
+                    unclaimed: false,
+                    mcp: &mcp,
+                    suggest_followup: false,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            step,
+            Step::Failed(reason) if reason.contains("流式正文与最终回复不一致")
+        ));
     }
 }

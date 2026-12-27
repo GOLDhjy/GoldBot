@@ -115,6 +115,7 @@ pub(super) struct ApiRequest<'a> {
 #[derive(Default)]
 pub(crate) struct ChatOptions<'a> {
     pub show_thinking: bool,
+    pub retry_preface: Option<&'a Message>,
     pub retry_instruction: Option<&'a Message>,
     pub step_instruction: Option<&'a Message>,
     pub non_streaming: bool,
@@ -166,6 +167,7 @@ impl<'a> ApiRequest<'a> {
         };
         let messages = messages
             .iter()
+            .chain(options.retry_preface)
             .chain(options.retry_instruction)
             .chain(options.step_instruction)
             .map(|message| {
@@ -375,5 +377,36 @@ mod tests {
         assert!(message.tool_calls.is_empty());
         assert!(message.tool_call_id.is_none());
         assert_eq!(serde_json::to_value(message).unwrap(), legacy);
+    }
+
+    #[test]
+    fn retry_preface_precedes_retry_instruction_with_provider_reasoning_placeholder() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let deepseek = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
+        let messages = [Message::user("升级版本")];
+        let preface = Message::assistant("先改配置。");
+        let instruction = Message::user("第 1 次回复校验失败");
+        let body = serde_json::to_value(ApiRequest::new(
+            &deepseek,
+            &messages,
+            &tools(),
+            ChatOptions {
+                show_thinking: true,
+                retry_preface: Some(&preface),
+                retry_instruction: Some(&instruction),
+                step_instruction: None,
+                non_streaming: true,
+            },
+        ))
+        .unwrap();
+        let wire = body["messages"].as_array().unwrap();
+        assert_eq!(wire.len(), 3);
+        assert_eq!(wire[0]["role"], "user");
+        assert_eq!(wire[1]["role"], "assistant");
+        assert_eq!(wire[1]["content"], "先改配置。");
+        assert_eq!(wire[1]["reasoning_content"], "");
+        assert_eq!(wire[2]["role"], "user");
+        assert_eq!(wire[2]["content"], "第 1 次回复校验失败");
+        assert_eq!(body["stream"], false);
     }
 }

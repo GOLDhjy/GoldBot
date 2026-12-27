@@ -10,7 +10,7 @@ GoldBot is a cross-platform coding assistant written in Rust. Work in Goldesk or
 
 ```mermaid
 flowchart TD
-    T["Terminal TUI / single task -p"] --> R
+    T["Terminal TUI / single task -p"] --> C
     D["Goldesk · GPUI Kit desktop"] --> C
     W["Web (planned)"] -.-> G["Local web service (planned)"]
     G -.->|"Rust direct"| C
@@ -28,7 +28,7 @@ flowchart TD
 Solid lines show existing integrations. [Goldesk](crates/goldesk/) links to [goldbot-core](crates/goldbot-core/) in process. Third-party editors use ACP. The dashed lines show the planned local web service.
 
 - **To resume**, use the same workspace and data directory (`~/.goldbot` by default, configurable with `GOLDBOT_MEMORY_DIR`). [Session](crates/goldbot-core/src/session/) keeps visible history separate from the next model request. Replay never runs tools. Wait for active writes to finish and reopen a session if another process has updated it.
-- **To run a turn**, the [terminal](crates/goldbot-cli/src/ui/) uses `poll` and `advance`, and the [ACP adapter](crates/goldbot-acp/src/) and [Goldesk](crates/goldesk/) connect through [CoreEngine](crates/goldbot-core/src/core/), all backed by [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs). Each open receives a fresh [SessionPolicy](crates/goldbot-core/src/core/policy.rs) / [HostProfile](crates/goldbot-core/src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
+- **To run a turn**, the [terminal](crates/goldbot-cli/src/ui/), the [ACP adapter](crates/goldbot-acp/src/), and [Goldesk](crates/goldesk/) all connect through [CoreEngine](crates/goldbot-core/src/core/) / `SessionHandle`, backed internally by [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs). Each open receives a fresh [SessionPolicy](crates/goldbot-core/src/core/policy.rs) (mapped internally to [HostProfile](crates/goldbot-core/src/agent/profile.rs)). Approval choices, grants for additional directories and running jobs stay with the original process.
 - **Completion** follows a successful [turn commit](crates/goldbot-core/src/agent/turn.rs). Text can stream earlier. If saving fails, the terminal marks the reply as unsaved and restores the last committed context. Check any files already changed in the workspace separately.
 - **To add a feature**, put execution rules and [shared session operations](crates/goldbot-core/src/agent/operations.rs) in the core. Keep interaction and rendering in the UI and protocol translation in ACP. Use session APIs instead of reading session files directly or rebuilding model requests from displayed text. See the [developer guide](AGENTS.md), [integration notes](docs/session.md), and [core architecture](docs/core-architecture.md).
 

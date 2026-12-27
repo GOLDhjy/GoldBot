@@ -8,7 +8,7 @@
 
 | 位置 | 职责 |
 | --- | --- |
-| `crates/goldbot-core/src/core/` | 面向 GPUI（`goldesk`）等非 Tokio 宿主的 `CoreEngine`、`SessionHandle`、`CoreEvent`、`HistoryItem` 与 `SessionPolicy`。 |
+| `crates/goldbot-core/src/core/` | 面向 TUI、ACP 与 GPUI（`goldesk`）等宿主的统一异步门面：`CoreEngine`、`SessionHandle`、`EventReceiver`、`CoreEvent`、`HistoryItem` 与 `SessionPolicy`。 |
 | `crates/goldbot-core/src/session/mod.rs` | `SessionManager` 创建、预览、打开、列出、改名和删除会话。`Session` 管理版本校验、配置与标题变更、轮次互斥、关闭和清空上下文。 |
 | `crates/goldbot-core/src/session/history.rs` | `Turn` 保存可见事件和结束状态。`SessionContext` 保存下一轮需要的消息、待答问题和对应任务。 |
 | `crates/goldbot-core/src/session/settings.rs` | 各入口共用模型目录、模型和思考等级校验、配置恢复、本机可用性与操作权限检查。 |
@@ -24,22 +24,21 @@
 | `crates/goldbot-core/src/tools/workspace.rs` 与 `command.rs` | 解析本次打开授予的文件根目录，发现模板和技能，统一展开斜杠命令。 |
 | `crates/goldbot-core/src/tools/shell.rs` 与 `terminal.rs` | 本机和宿主终端共用命令检查、超时、取消和输出限制，使用同一份 `ToolResult` 记录退出码和耗时。 |
 | `crates/goldbot-core/src/tools/file_edits.rs` 与 `mcp/` | 读取缓冲区与磁盘版本，复核后在本机原子替换文件或请求编辑器写入。MCP 注册表负责工具发现、传输和执行。 |
-| `crates/goldbot-cli/src/ui/events.rs` 与 `crates/goldbot-cli/src/ui/session.rs` | 将核心事件渲染为状态栏、工具输出和菜单，维护本地预览，恢复已保存的历史。 |
+| `crates/goldbot-cli/src/ui/events.rs` 与 `crates/goldbot-cli/src/ui/session.rs` | 通过 `CoreEngine / SessionHandle` 管理终端会话，将 `CoreEvent` 渲染为状态栏、工具输出和菜单，维护本地预览并恢复历史。 |
 | `crates/goldbot-acp/src/` | 协商客户端能力，转换输入和事件，适配权限、文件、终端及表单请求。 |
 
 同一工作区可以有多个会话。下图中，项目记忆按工作区共享，配置、对话和取消信号按会话隔离。
 
 ```mermaid
 flowchart TD
-    T["终端与单次任务"] --> A["Agent 运行时"]
-    D1["Goldesk · GPUI Kit 桌面端"] --> C["CoreEngine / SessionHandle"]
+    T["终端与单次任务"] --> C["CoreEngine / SessionHandle"]
+    D1["Goldesk · GPUI Kit 桌面端"] --> C
     W["Web（规划）"] -.-> G1["本地 Web 服务（规划）"]
     G1 -.->|"Rust 直连"| C
     E["第三方编辑器"] --> P["ACP 适配器"]
     P --> C
-    C --> A
+    C --> A["Agent 运行时"]
     C --> M["SessionManager"]
-    T --> M
     M --> S["Session"]
     A -->|"开始、记录、提交轮次"| S
     S --> D["SessionStore（快照 + 元数据索引 + 锁）"]
@@ -51,11 +50,11 @@ flowchart TD
 
 1. 入口将工作区解析为已存在的绝对路径。终端初始使用 `draft`，避免只打开界面就产生空文件。显式新建用 `create`，恢复用 `open`。只读查询用 `inspect`。
 2. 异步初始化按 ID 预留连接内的加载任务。加载前检查占用，启动 MCP 后再核对预留和磁盘版本。关闭会取消正在加载的任务，等待它退出，避免迟到的回放或重新注册。
-3. 用 `AgentState::for_session` 为活动会话建立新的运行时。恢复时重建系统提示，按 `SessionContext` 还原上下文，按可见事件回放历史。终端切换会话通过 `AgentState::replace_session` 重建运行时。清空同一打开句柄的上下文会保留本次授权，重新打开同一 ID 也须重建授权。审批选择、可执行工具实例、撤销栈和未完成的后台任务不跨端转移。
+3. 核心内部用 `AgentState::for_session` 为每个打开的会话建立新的运行时。恢复时重建系统提示，按 `SessionContext` 还原上下文，按可见事件回放历史。终端切换会话通过 `CoreEngine` 打开或新建目标会话并关闭旧句柄；清空同一打开句柄的上下文时，核心内部经 `AgentState::replace_session` 重置运行态并保留本次授权，重新打开同一 ID 则须重建授权。审批选择、可执行工具实例、撤销栈和未完成的后台任务不跨端转移。
 4. 所有入口用 `submit_turn` 提交有序的用户事件，纯文本由 `submit_text` 包装。共享入口按事件顺序生成用户消息，验证后再取得该 ID 的写入权。资源链接只提供引用，内嵌文本保留原文，图片与文本按输入顺序交给模型。会话在同一把锁内检查已选模型能否处理历史和本轮中的图片。终端菜单和文本提问会保存待答状态并释放锁，下一条输入作为回答。原生表单在当前轮次等待，提交后沿用同一个锁、文件版本和调用预算。
-5. `AgentState::begin_turn` 在取得写锁后统一初始化步数、工具和取消状态。跨轮补答仍属于原任务，同一运行时保留待验证改动。终端排队追问和取消后补充走 `submit_interjection`，开启新轮次时清理旧验证状态。桌面端用 `SessionHandle::interject_input` 在原轮次发送新消息，沿用写锁、文件版本、审批和剩余预算。被替换的模型请求仍计入步数。工具批次先配齐回执，再加入新消息和附件。
-6. 模型切换通过 `Session::change` 提交。先写入磁盘，成功后才发布新配置。已发出的请求继续使用其原有配置，后续模型调用读取最新选择。终端用 `toggle_thinking` 切换思考档位，无法关闭推理的模型只切换预览。终端允许任务节点显式指定模型，ACP 的子任务跟随会话模型。
-7. 两种驱动在 `AgentRuntime::advance` 中检查每轮主代理的 128 步上限。最后一批工具完成后，若还需继续请求模型，保存 `limit_reached`。收尾先等工具和子任务退出，再由 `finish_turn` 补齐中断回执并提交。成功提交后才向外报告完成。待答、取消、失败和超限时，终端列出未发送的追问并停止排队执行。未发送的追问不进入会话记录。
+5. `AgentState::begin_turn` 在取得写锁后统一初始化步数、工具和取消状态。跨轮补答仍属于原任务，同一运行时保留待验证改动。终端排队追问经 `SessionHandle::enqueue_followup` 在上一轮成功提交 `Completed` 后自动开启新轮次并清理旧验证状态；运行中的同轮插话（终端与桌面端）统一走 `SessionHandle::interject_input`，沿用写锁、文件版本、审批和剩余预算。被替换的模型请求仍计入步数。工具批次先配齐回执，再加入新消息和附件。
+6. 模型切换通过 `Session::change` 提交。先写入磁盘，成功后才发布新配置。已发出的请求继续使用其原有配置，后续模型调用读取最新选择。终端用 `SessionHandle::toggle_thinking` 切换思考档位，无法关闭推理的模型只切换预览。终端允许任务节点显式指定模型，ACP 的子任务跟随会话模型。
+7. 核心在 `AgentRuntime::advance` 中检查每轮主代理的 128 步上限。最后一批工具完成后，若还需继续请求模型，保存 `limit_reached`。收尾先等工具和子任务退出，再由 `finish_turn` 补齐中断回执并提交。成功提交后才向外报告完成。待答、取消、失败和超限时，终端列出未发送的追问并停止排队执行。未发送的追问不进入会话记录。
 
 ### 工具批次与回执
 
@@ -114,14 +113,14 @@ Goldesk 另在本机记住用户手动选择的自动批准。重开同一会话
 
 ### 同进程接入
 
-1. 为每个活动会话创建独立的 `AgentState`。异步宿主用 `HostProfile::hosted` 提供附件提示，调用 `AgentState::for_session`，由核心按 `profile.policy().project_scope` 发现技能。设置本次打开的目录授权和追加指令后调用 `rebuild_system_message`。按 `Session::history` 构造初始视图。
-2. 用 `TurnInput::new` 校验按顺序排列的输入块。含图片时，请在阻塞线程解码。调用 `AgentRuntime::run_turn`，传入执行状态、已校验的输入、宿主、HTTP 客户端和取消信号。运行时负责提交输入、挂接文件接口和回收任务。事件接收示例见 `crates/goldbot-core/src/agent/runtime.rs` 的 `RecordingHost` 测试。
-3. 实现 `Reviewer` 和 `Host`，接收事件、展示权限、处理提问，按需提供终端。工具 ID、预览、审批记忆、回执配对和中断收尾由核心负责。客户端收到的 `AgentEvent::History` 与 `Session::history` 采用同一数据结构，连续正文在保存时合并。
-4. 已有事件循环的 TUI 通过 `AgentRuntime::poll` 和 `advance` 驱动同一执行器，通过 `EventSink` 处理控件和状态栏。渲染缓存和按键不会进入会话记录。
+TUI（`crates/goldbot-cli`）、桌面端（`crates/goldesk`）与 ACP 适配器（`crates/goldbot-acp`）均通过 `goldbot-core` 的公开异步门面 `CoreEngine` / `SessionHandle` 接入（内部 `agent` / `session` / `memory` / `tools` 模块均为 `pub(crate)`）：
 
-清空上下文调用 `AgentState::clear_context`，同时重置执行状态。手动压缩可以直接调用 `compact` 或使用 `request_compaction` 等待下一个可用时机。独立压缩取得写锁并提交，取消或丢弃摘要请求会释放写锁，原对话仍可继续。轮内压缩沿用当前轮次。
+1. 创建 `CoreEngine`（非 Tokio 宿主用 `CoreEngine::start`，已有 Tokio 运行时用 `CoreEngine::with_runtime`）。按入口构造 `OpenSessionRequest` 与 `SessionPolicy`（如 `interactive_local`、`terminal_local`、`headless`、`unattended_readonly`、`acp_hosted`），需要自定义编辑器缓冲区或终端桥接时附加 `HostBridges`，按需附带附加目录与追加指令，再调用 `create_session` 或 `open_session` 取得 `OpenedSession`（`SessionHandle`、`EventReceiver` 与初始 `SessionSnapshot`）。
+2. 用 `SessionHandle::history()`（或 TUI 使用的 `raw_history()`）构造初始视图。提交输入前用 `TurnInput::new` 校验按顺序排列的内容块（含图片时在阻塞线程解码），再调用 `SessionHandle::submit_turn` / `submit_text`；运行中同轮插话调用 `interject_input` / `interject`，终端排队追问调用 `enqueue_followup`。
+3. 持续消费 `EventReceiver::recv` / `try_recv` 推送的 `CoreEvent` 更新界面状态；收到 `ApprovalRequested`、`QuestionRequested` 或 `McpConsentRequested` 时，分别通过 `respond_approval`、`respond_question` 与 `respond_mcp_consent` 无阻塞回传结果。工具 ID、预览、审批记忆、回执配对与中断收尾均由核心内部的 `SessionActor` 和 `AgentRuntime` 负责。
+4. 会话配置与维护统一经 `SessionHandle` 调用：`set_mode`、`set_model`、`set_thought_level`、`toggle_thinking`、`clear_context`、`compact`、`undo`、`archive`、`delete`、`close`；应用退出前调用 `CoreEngine::shutdown().await` 并行回收并落盘。独立压缩取得写锁并提交，取消或丢弃摘要请求会释放写锁，原对话仍可继续；轮内压缩沿用当前轮次。
 
-这些是仓库内部 Rust 接口。独立进程可直接使用下表中的 ACP 接口。
+以上为同进程 Rust 接入接口（参见 [核心库分层设计](core-architecture.md)）。独立进程可直接使用下表中的 ACP 接口。
 
 ### ACP 接入
 

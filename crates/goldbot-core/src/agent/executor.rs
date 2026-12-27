@@ -159,9 +159,19 @@ pub fn process_llm_result(
         mcp: &app.mcp_registry,
         suggest_followup: app.profile.policy().suggest_followup,
     };
-    let (actions, followup) = match app.engine.advance(&mut app.messages, result, policy) {
-        Ok(Step::Actions(actions, followup)) => (actions, followup),
-        Ok(Step::Retry) => {
+    let (actions, followup, content) = match app.engine.advance(&mut app.messages, result, policy) {
+        Ok(Step::Actions {
+            actions,
+            followup,
+            content,
+        }) => (actions, followup, content),
+        Ok(Step::Retry { preface_tail }) => {
+            if let Some(run) = &mut app.client_run {
+                run.sent.clear();
+            }
+            if let Some(tail) = preface_tail {
+                app.emit(out, AgentEvent::TextDelta(format!("{tail}\n\n")));
+            }
             app.needs_agent_executor = true;
             if let Some(retry) = &app.engine.retry {
                 app.emit(out, AgentEvent::Status(retry.status()));
@@ -217,14 +227,13 @@ pub fn process_llm_result(
     };
     if let Some(run) = &mut app.client_run {
         // 工具前言和已流出的前缀属于同一段模型正文，不能把后缀当成运行时通知。
-        if !response.tool_calls.is_empty() && !response.content.trim().is_empty() {
-            let tail = &response.content[run.sent.len()..];
+        if !response.tool_calls.is_empty() && !content.trim().is_empty() {
+            let tail = &content[run.sent.len()..];
             app.emit(out, AgentEvent::TextDelta(format!("{tail}\n\n")));
         }
     } else if !response.tool_calls.is_empty() {
         // 调用工具时附带的文字作为中间进度展示，不进入最终回复。
-        let progress = response.content.clone();
-        emit_phase_summary_event(app, out, &progress);
+        emit_phase_summary_event(app, out, &content);
     }
     report_context_budget(app, out);
 

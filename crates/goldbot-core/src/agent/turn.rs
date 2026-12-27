@@ -203,7 +203,7 @@ impl AgentState {
         self.needs_agent_executor = true;
         self.final_summary = None;
         self.followup_suggestion = None;
-        self.engine.retry = None;
+        self.engine.clear_retry();
         self.messages.push(message);
         executor::report_context_budget(self, out);
     }
@@ -257,8 +257,12 @@ impl AgentState {
                 self.emit(out, AgentEvent::Todo(self.todo_items.clone()));
             }
             self.pending_question = None;
+            if let Some(preface) = self.engine.take_retry_preface() {
+                self.messages.push(Message::assistant(preface));
+            }
             self.messages.push(Message::user(format!("[{reason}]")));
         }
+        self.engine.clear_retry();
         self.client_run = None;
         self.running = false;
         self.needs_agent_executor = false;
