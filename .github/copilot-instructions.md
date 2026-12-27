@@ -1,23 +1,26 @@
 # GoldBot — Copilot Instructions
 
-GoldBot is a cross-platform Rust coding assistant with **one shared Agent core (`crates/goldbot-core`), multiple entrypoints (TUI, `-p` headless, ACP v1, and the planned GPUI desktop client `goldesk`), and one unified session store**. See [README.md](../README.md#共享架构), [AGENTS.md](../AGENTS.md), [docs/session.md](../docs/session.md), and [docs/core-architecture.md](../docs/core-architecture.md) for the authoritative architecture guide.
+GoldBot is a cross-platform Rust coding assistant with **one shared Agent core (`crates/goldbot-core`), multiple entrypoints (TUI, `-p` headless, ACP v1, and the GPUI desktop client `goldesk`), and one unified session store**. See [README.md](../README.md#共享架构), [AGENTS.md](../AGENTS.md), [docs/session.md](../docs/session.md), and [docs/core-architecture.md](../docs/core-architecture.md) for the authoritative architecture guide.
 
 ## Build, Test & Lint
 
 ```bash
-cargo fmt --check
-cargo check --locked --all-targets
-cargo test --locked
-cargo clippy --locked --all-targets --all-features
+cargo fmt --all --check
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features
 ```
 
 Run targeted suites during iteration:
 
 ```bash
-cargo run                                    # launch TUI
-cargo run -- acp                             # launch ACP v1 stdio process
-cargo test --locked session::                # session core & concurrency tests
-cargo test --locked --test acp               # cross-client & ACP integration tests
+cargo run                                          # launch Goldesk
+cargo run -p goldbot-cli                           # launch TUI
+cargo run -p goldbot-acp                           # standalone ACP v1 stdio process
+cargo run -p goldbot-cli -- acp                    # compatibility entry point
+cargo test --locked -p goldbot-acp                 # protocol and standalone process tests
+cargo test --locked -p goldbot-core session::      # session core & concurrency tests
+cargo test --locked -p goldbot-cli --test acp      # cross-client & ACP integration tests
 ```
 
 ## Architecture & Module Map
@@ -26,8 +29,8 @@ Execution rules live in the core; frontends handle input, rendering, and authori
 
 | Area | Location |
 | --- | --- |
-| Terminal startup, key handling, rendering | `src/main.rs` (`App`) and `src/ui/` (`Screen`, `events.rs`, `session.rs`, `input/`) |
-| ACP v1 protocol, capability negotiation, host requests | `src/acp/` (stdout is strictly JSON-RPC) |
+| Terminal startup, key handling, rendering | `crates/goldbot-cli/src/main.rs` (`App`) and `crates/goldbot-cli/src/ui/` (`Screen`, `events.rs`, `session.rs`, `input/`) |
+| ACP v1 protocol, capability negotiation, host requests | `crates/goldbot-acp/src/` (stdout is strictly JSON-RPC) |
 | GPUI / runtime-agnostic async facade (`goldesk` target) | `crates/goldbot-core/src/core/` (`CoreEngine`, `SessionHandle`, `CoreEvent`, `HistoryItem`, `SessionPolicy`) |
 | Host capabilities & execution policy | `crates/goldbot-core/src/agent/profile.rs` (`HostProfile`, `ExecutionPolicy`) |
 | Shared session operations (clear, compact, undo, queue, thinking) | `crates/goldbot-core/src/agent/operations.rs` |
@@ -57,5 +60,5 @@ Execution rules live in the core; frontends handle input, rendering, and authori
 - **Rust 2024**, default `rustfmt`, Chinese comments, keep short function signatures on one line where practical.
 - Group imports in order: `std`, external crates, `crate::` modules. Place shared cross-module types in `crates/goldbot-core/src/types.rs`.
 - Propagate errors with `?`, add boundary context without leaking secrets/tokens, keep Tokio tasks cancellable/drainable, and offload blocking work from async executor threads.
-- Keep unit tests in nearby `#[cfg(test)]` modules using isolated temp directories. Cover cross-client behavior (success, denial, cancel, replay, reopen parity) in `tests/acp.rs`, `tests/acp/`, and `tests/acp/parity.rs`.
+- Keep unit tests in nearby `#[cfg(test)]` modules using isolated temp directories. Cover cross-client behavior (success, denial, cancel, replay, reopen parity) in `crates/goldbot-cli/tests/acp.rs`, `crates/goldbot-cli/tests/acp/`, and `crates/goldbot-cli/tests/acp/parity.rs`.
 - Follow Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`). Never commit `target/`, API keys, or runtime data.

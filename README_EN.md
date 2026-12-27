@@ -14,7 +14,7 @@ flowchart TD
     D["Goldesk · GPUI Kit desktop"] --> C
     W["Web (planned)"] -.-> G["Local web service (planned)"]
     G -.->|"Rust direct"| C
-    I["Third-party editor"] --> A["goldbot acp · ACP v1 adapter"]
+    I["Third-party editor"] --> A["goldbot-acp / goldbot acp · ACP v1 adapter"]
     A --> C
     subgraph Core["goldbot-core · UI-free and ACP-free core library"]
         C["CoreEngine / SessionHandle · CoreEvent / HistoryItem / SessionPolicy"] --> R
@@ -28,7 +28,7 @@ flowchart TD
 Solid lines show existing integrations. [Goldesk](crates/goldesk/) links to [goldbot-core](crates/goldbot-core/) in process. Third-party editors use ACP. The dashed lines show the planned local web service.
 
 - **To resume**, use the same workspace and data directory (`~/.goldbot` by default, configurable with `GOLDBOT_MEMORY_DIR`). [Session](crates/goldbot-core/src/session/) keeps visible history separate from the next model request. Replay never runs tools. Wait for active writes to finish and reopen a session if another process has updated it.
-- **To run a turn**, the [terminal](src/ui/) uses `poll` and `advance`, and the [ACP adapter](src/acp/) and [Goldesk](crates/goldesk/) connect through [CoreEngine](crates/goldbot-core/src/core/), all backed by [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs). Each open receives a fresh [SessionPolicy](crates/goldbot-core/src/core/policy.rs) / [HostProfile](crates/goldbot-core/src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
+- **To run a turn**, the [terminal](crates/goldbot-cli/src/ui/) uses `poll` and `advance`, and the [ACP adapter](crates/goldbot-acp/src/) and [Goldesk](crates/goldesk/) connect through [CoreEngine](crates/goldbot-core/src/core/), all backed by [AgentRuntime](crates/goldbot-core/src/agent/runtime.rs). Each open receives a fresh [SessionPolicy](crates/goldbot-core/src/core/policy.rs) / [HostProfile](crates/goldbot-core/src/agent/profile.rs). Approval choices, grants for additional directories and running jobs stay with the original process.
 - **Completion** follows a successful [turn commit](crates/goldbot-core/src/agent/turn.rs). Text can stream earlier. If saving fails, the terminal marks the reply as unsaved and restores the last committed context. Check any files already changed in the workspace separately.
 - **To add a feature**, put execution rules and [shared session operations](crates/goldbot-core/src/agent/operations.rs) in the core. Keep interaction and rendering in the UI and protocol translation in ACP. Use session APIs instead of reading session files directly or rebuilding model requests from displayed text. See the [developer guide](AGENTS.md), [integration notes](docs/session.md), and [core architecture](docs/core-architecture.md).
 
@@ -55,11 +55,12 @@ curl -fsSL https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/inst
 irm "https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1" | iex
 ```
 
-**Build from source** with Rust 1.100.0 or later. Use `cargo run` for terminal development.
+**Build from source** with Rust 1.100.0 or later. The repository root is a virtual workspace. By default, `cargo run` launches Goldesk. The `goldbot-cli` package builds the `GoldBot` terminal executable. The `goldbot-acp` package can run independently.
 
 ```bash
-cargo build --locked --release -p GoldBot -p goldesk
-cargo run --locked -p goldesk -- --project .
+cargo run -- --project .
+cargo run -p goldbot-cli
+cargo build --locked --release --workspace
 ```
 
 The release binaries appear together in `target/release`. The Windows names end in `.exe`. Use `goldbot update` to check for updates.
@@ -156,7 +157,9 @@ In the editor, find the same ID with `session/list` and open it with `session/lo
 
 ## ACP
 
-Editors launch `goldbot acp` using [ACP v1](https://agentclientprotocol.com/protocol/v1/overview). Merge the relevant example into your existing settings and replace `command` with the absolute path to the executable. GoldBot reads API keys from local environment variables or the `.env` file in its data directory.
+Run `cargo run -p goldbot-acp` to start the standalone agent. It waits for JSON-RPC requests on standard input. Editors can launch the built `goldbot-acp` executable (`goldbot-acp.exe` on Windows) with an empty argument list (`[]`). Existing configurations and the two-program release bundle can keep using `goldbot acp`. Both entry points use the same protocol implementation.
+
+The [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) examples below use the compatibility command. Merge the relevant example into your existing settings and replace `command` with the absolute path to the executable. GoldBot reads API keys from local environment variables or the `.env` file in its data directory.
 
 **[Zed](https://zed.dev/docs/ai/external-agents#custom-agents)**  Add a custom agent under External Agents.
 

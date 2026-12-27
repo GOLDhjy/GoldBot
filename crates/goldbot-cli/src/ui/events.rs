@@ -131,7 +131,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             }
             screen.refresh();
         }
-        CoreEvent::TurnFinished { status } => {
+        CoreEvent::TurnFinished { status, .. } => {
             app.sync_snapshot();
             app.llm_calling = false;
             app.last_retry_status = None;
@@ -628,6 +628,7 @@ mod tests {
             &mut app,
             &mut screen,
             CoreEvent::TurnFinished {
+                duration_ms: None,
                 status: TurnStatus::Failed,
             },
         );
@@ -717,6 +718,7 @@ mod tests {
             &mut app,
             &mut screen,
             CoreEvent::TurnFinished {
+                duration_ms: None,
                 status: TurnStatus::Completed,
             },
         );

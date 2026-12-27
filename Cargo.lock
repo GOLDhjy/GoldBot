@@ -3,28 +3,6 @@
 version = 4
 
 [[package]]
-name = "GoldBot"
-version = "1.2.0"
-dependencies = [
- "agent-client-protocol",
- "anyhow",
- "arboard",
- "base64 0.22.1",
- "chrono",
- "clipboard-win",
- "crossterm",
- "goldbot-core",
- "goldbot-updater",
- "image",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "unicode-width 0.1.14",
- "uuid",
-]
-
-[[package]]
 name = "accesskit"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2479,6 +2457,41 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c4ee00b289aba7a9e5306d57c2d05499b2e5dc427f84ac708bd2c090212cf3e"
 dependencies = [
  "gl_generator",
+]
+
+[[package]]
+name = "goldbot-acp"
+version = "1.2.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "goldbot-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "goldbot-cli"
+version = "1.2.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "base64 0.22.1",
+ "chrono",
+ "clipboard-win",
+ "crossterm",
+ "goldbot-acp",
+ "goldbot-core",
+ "goldbot-updater",
+ "image",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "unicode-width 0.1.14",
+ "uuid",
 ]
 
 [[package]]

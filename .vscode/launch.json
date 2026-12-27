@@ -2,12 +2,23 @@
     "version": "0.2.0",
     "configurations": [
         {
+            "type": "lldb",
+            "request": "launch",
+            "name": "Goldesk (GUI)",
+            "cargo": {
+                "args": ["build", "-p", "goldesk"],
+                "filter": { "name": "goldesk", "kind": "bin" }
+            },
+            "args": ["--project", "."],
+            "cwd": "${workspaceFolder}"
+        },
+        {
             // 普通交互模式（TUI）
             "type": "lldb",
             "request": "launch",
             "name": "GoldBot (TUI)",
             "cargo": {
-                "args": ["build", "--bin=GoldBot"],
+                "args": ["build", "-p", "goldbot-cli", "--bin=GoldBot"],
                 "filter": { "name": "GoldBot", "kind": "bin" }
             },
             "args": [],
@@ -23,7 +34,7 @@
             "request": "launch",
             "name": "GoldBot (headless -p)",
             "cargo": {
-                "args": ["build", "--bin=GoldBot"],
+                "args": ["build", "-p", "goldbot-cli", "--bin=GoldBot"],
                 "filter": { "name": "GoldBot", "kind": "bin" }
             },
             "args": ["-p", "列出当前目录下的 Rust 文件"],
@@ -36,7 +47,7 @@
             "request": "launch",
             "name": "GoldBot (GOLDBOT_TASK)",
             "cargo": {
-                "args": ["build", "--bin=GoldBot"],
+                "args": ["build", "-p", "goldbot-cli", "--bin=GoldBot"],
                 "filter": { "name": "GoldBot", "kind": "bin" }
             },
             "args": [],
@@ -52,7 +63,7 @@
             "request": "launch",
             "name": "GoldBot (cargo test)",
             "cargo": {
-                "args": ["test", "--no-run", "--bin=GoldBot"],
+                "args": ["test", "--no-run", "-p", "goldbot-cli", "--bin=GoldBot"],
                 "filter": { "name": "GoldBot", "kind": "bin" }
             },
             "args": [],

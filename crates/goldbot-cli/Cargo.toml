@@ -1,0 +1,29 @@
+[package]
+name = "goldbot-cli"
+version.workspace = true
+edition = "2024"
+
+[[bin]]
+name = "GoldBot"
+path = "src/main.rs"
+
+[dependencies]
+goldbot-acp = { path = "../goldbot-acp" }
+goldbot-core = { path = "../goldbot-core" }
+goldbot-updater = { path = "../goldbot-updater" }
+crossterm = "0.29"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+unicode-width = "0.1"
+arboard = "3"
+
+[dev-dependencies]
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.4"

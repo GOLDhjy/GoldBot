@@ -279,7 +279,7 @@ impl Conversation {
                 CoreEvent::Failed { message, .. } => {
                     failure_reason.get_or_insert(message);
                 }
-                CoreEvent::TurnFinished { status } => break status,
+                CoreEvent::TurnFinished { status, .. } => break status,
                 other => {
                     if send_error.is_none()
                         && let Err(err) = events::send_core_event(&id, &client, other)

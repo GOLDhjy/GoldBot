@@ -32,7 +32,7 @@ async fn desktop_event(events: &mut EventReceiver) -> CoreEvent {
 async fn desktop_finished(events: &mut EventReceiver, expected: TurnStatus) {
     loop {
         match desktop_event(events).await {
-            CoreEvent::TurnFinished { status } => {
+            CoreEvent::TurnFinished { status, .. } => {
                 assert_eq!(status, expected);
                 return;
             }
@@ -100,7 +100,9 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
     let mut opened = engine.open_session(id.clone(), request()).await.unwrap();
     let h = &opened.handle;
     assert_eq!(h.snapshot().settings.mode, AssistMode::Off);
-    assert_eq!(h.history().await.unwrap().len(), 1);
+    let initial_history = h.history().await.unwrap();
+    assert_eq!(initial_history.len(), 1);
+    assert!(initial_history[0].duration_ms.is_some());
     assert!(matches!(
         engine.open_session(id.clone(), request()).await,
         Err(SessionError::Busy)
@@ -168,6 +170,13 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
     assert!(reloaded.handle.undo_preview().await.unwrap().is_empty());
     let saved = reloaded.handle.history().await.unwrap();
     assert!(saved.iter().any(|t| t.status == TurnStatus::Cancelled));
+    assert_eq!(saved[0].duration_ms, initial_history[0].duration_ms);
+    assert!(
+        saved
+            .iter()
+            .filter(|t| t.status == TurnStatus::Completed)
+            .all(|t| t.duration_ms.is_some())
+    );
     assert!(
         saved
             .last()

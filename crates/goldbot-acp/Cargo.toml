@@ -1,0 +1,17 @@
+[package]
+name = "goldbot-acp"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+goldbot-core = { path = "../goldbot-core" }
+agent-client-protocol = { version = "5.9", features = ["stdio", "unstable_session_options"] }
+anyhow = "1"
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+uuid = "1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "process"] }

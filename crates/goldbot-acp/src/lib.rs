@@ -22,7 +22,7 @@ use goldbot_core::{SessionError, paths::display_path as protocol_path};
 
 type Connection = ConnectionTo<Client>;
 
-pub(super) fn map_session_error(error: SessionError) -> Error {
+fn map_session_error(error: SessionError) -> Error {
     use SessionError::*;
     let code = match error {
         NotFound => -32002,
@@ -49,7 +49,9 @@ fn session_error(id: &schema::SessionId, error: SessionError) -> Error {
     }
 }
 
-pub(crate) async fn run() -> anyhow::Result<()> {
+/// 独立程序和 `goldbot acp` 共用的入口。标准输出只用于 JSON-RPC。
+pub async fn run_stdio() -> anyhow::Result<()> {
+    goldbot_core::ensure_default_dot_env();
     agent::serve().await?;
     Ok(())
 }

@@ -96,13 +96,3 @@ pub(crate) fn parse_cli_args() -> anyhow::Result<Options> {
 pub(crate) fn is_update_subcommand() -> bool {
     std::env::args().nth(1).is_some_and(|arg| arg == "update")
 }
-
-/// 若 `~/.goldbot/.env` 不存在，则从内置模板创建。
-pub(crate) fn ensure_dot_env() {
-    let home = goldbot_core::paths::data_dir();
-    let env_path = home.join(".env");
-    if env_path.exists() {
-        return;
-    }
-    let _ = goldbot_core::ensure_dot_env_template(&home, include_str!("../.env.example"));
-}

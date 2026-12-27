@@ -6,8 +6,8 @@
 
 | 改动 | 入口 |
 | --- | --- |
-| 终端启动、按键、渲染 | `src/main.rs` 的 `App` 和 `src/ui/` 的 `Screen` |
-| 协议、能力协商、宿主请求 | `src/acp/`，标准输出只传 JSON-RPC |
+| 终端启动、按键、渲染 | `crates/goldbot-cli/src/main.rs` 的 `App` 和 `crates/goldbot-cli/src/ui/` 的 `Screen` |
+| 协议、能力协商、宿主请求 | `crates/goldbot-acp/src/`，标准输出只传 JSON-RPC |
 | GPUI / 非 Tokio 异步门面 | `crates/goldbot-core/src/core/` 的 `CoreEngine`、`SessionHandle`、`CoreEvent`、`HistoryItem`、`SessionPolicy` |
 | 宿主能力与执行策略 | `crates/goldbot-core/src/agent/profile.rs` 的 `HostProfile` |
 | 清空上下文、压缩、撤销、排队与思考等级 | `crates/goldbot-core/src/agent/operations.rs` 中的 `AgentState` 方法 |
@@ -18,7 +18,7 @@
 
 ## 架构约束
 
-- 核心库位于 `crates/goldbot-core`，不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK。`App` 不实现 `DerefMut<Target = AgentState>`。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`；异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`；第三方编辑器走 `goldbot acp`，未来 GPUI 桌面端 `goldesk` 直连 `goldbot-core`。不要为新入口复制执行循环、拼接上下文或直接操作会话文件。
+- 核心库位于 `crates/goldbot-core`，不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK。`App` 不实现 `DerefMut<Target = AgentState>`。TUI 用 `poll` 和 `advance` 驱动 `AgentRuntime`；异步宿主实现 `Host` 和 `Reviewer`，调用 `AgentRuntime::run_turn`；第三方编辑器通过 `goldbot-acp` 或兼容命令 `goldbot acp` 接入，未来 GPUI 桌面端 `goldesk` 直连 `goldbot-core`。不要为新入口复制执行循环、拼接上下文或直接操作会话文件。
 - 入口通过 `HostProfile::local`、`headless`、`hosted` 选择预设；`ExecutionPolicy` 限制项目范围、模型选择和 MCP 配置；`ClientRun` 仅存异步宿主轮内数据，禁止据此授予权限。
 - 用 `TurnInput::new` 校验输入，新任务、跨轮补答与追问共用 `begin_turn`，在 `advance` 检查每轮 128 步上限。先回收工具和子任务，再由 `finish_turn` 提交并释放写锁；仅成功提交 `completed` 才报告完成或继续下一条排队追问。撤销与独立压缩经 `commit_context` 提交并保留待答状态。
 - 换端使用相同工作区、数据目录和会话 ID，经 `SessionManager` 打开已提交版本再重建 `AgentState`；写入忙时等待或返回占用，版本过期必须重开，禁止覆盖新版本。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不跨端恢复。
@@ -30,15 +30,15 @@
 
 - Rust 2024，默认 `rustfmt`，中文注释，短函数签名尽量单行。按标准库、外部 crate、仓库模块分组导入。共享类型放 `crates/goldbot-core/src/types.rs`，按需公开。
 - 沿用模块的错误类型，用 `?` 传播错误，在边界补充上下文并隐藏敏感输入。Tokio 任务应可取消、可回收，阻塞操作移出异步执行线程。
-- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，跨端测试复用 `tests/acp.rs`、`tests/acp/` 与 `tests/acp/parity.rs`，覆盖成功、拒绝、取消、回放及重开后的授权差异。
+- 单元测试就近放在 `#[cfg(test)]` 模块，隔离临时目录。核心用无界面宿主测试，独立 ACP 进程测试放在 `crates/goldbot-acp/tests/`，跨端测试复用 `crates/goldbot-cli/tests/acp.rs`、`crates/goldbot-cli/tests/acp/` 与 `crates/goldbot-cli/tests/acp/parity.rs`，覆盖成功、拒绝、取消、回放及重开后的授权差异。
 
 ```bash
-cargo fmt --check
-cargo check --locked --all-targets
-cargo test --locked
-cargo clippy --locked --all-targets --all-features
+cargo fmt --all --check
+cargo check --locked --workspace --all-targets
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --all-features
 ```
 
-`cargo run` 启动 TUI，`cargo run -- acp` 启动协议进程。用 `cargo test --locked --test acp` 或 `cargo test --locked session::` 做定向回归。
+根目录是虚拟工作区，使用 Rust 1.100.0 或更新版本。`cargo run` 启动 Goldesk，`cargo run -- --project .` 打开当前项目。`cargo run -p goldbot-cli` 启动 TUI，`cargo run -p goldbot-acp` 启动独立协议进程。`cargo run -p goldbot-cli -- acp` 保留兼容入口，两者共用 `goldbot_acp::run_stdio`。用 `cargo test --locked -p goldbot-cli --test acp` 或 `cargo test --locked -p goldbot-core session::` 做定向回归。
 
-提交前运行 `cargo fmt`，遵循 Conventional Commits。PR 说明动机、验证结果和配置影响，TUI 渲染改动附截图或 GIF。不要提交 `target/`、密钥或运行时数据。
+提交前运行 `cargo fmt --all`，遵循 Conventional Commits。PR 说明动机、验证结果和配置影响，TUI 渲染改动附截图或 GIF。不要提交 `target/`、密钥或运行时数据。

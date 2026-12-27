@@ -66,7 +66,7 @@ Windows 安装脚本校验线上压缩包的 SHA-256，替换程序失败时尝�
 | 恢复会话 | 点侧栏底部「已归档」，核对会话标题和项目路径后点「恢复」 |
 | 从侧栏移除项目 | 右键项目名或点项目右侧「…」，选择「从侧栏移除项目」，核对目录后确认 |
 | 恢复已移除的项目 | 点「项目」标题旁的「已移除」，选择要恢复的路径，或用 Ctrl+O 重新打开目录 |
-| 查看工具调用和输出 | 点击对话里的操作摘要展开整组，再点单项查看或复制输出 |
+| 查看执行过程和工具输出 | 点击最终答复上方的「执行过程」查看进度记录。点击工具摘要展开整组，再点单项查看或复制输出 |
 | 打开设置、变更主题和字号、配置发送键 | Ctrl+, 或侧栏底部的设置 |
 | 发送、换行 | Enter、Shift+Enter，可在设置改用 Ctrl+Enter 发送 |
 | 复制消息 | 拖选文字后按 Ctrl+C，或点消息下方的复制按钮复制整条原文 |
@@ -162,7 +162,9 @@ flowchart LR
 - 左侧为可收起的浅色或深色导航区，新对话、搜索、按工作区分组的会话、运行与待回应标记，设置固定在底部。侧栏还提供自动化与插件入口。
 - 同名项目显示各自的路径。移除项目会关闭桌面端该目录的空闲会话，并在 `goldesk.json` 中记住路径。刷新和重启后仍会隐藏。磁盘文件、Git 仓库和共享会话历史均保留，终端可继续使用原会话 ID。请先处理运行中的任务、未发送的草稿与附件，并关闭项目终端。
 - 新对话在中央显示项目选择器，输入框始终在底部。顶部「打开」可选择外部编辑器或项目文件夹。消息支持 Markdown、代码复制、可折叠的工具过程与内联确认。中文输入法选词不应发送消息。
-- 同一轮相邻工具默认收成一行，正文、计划和新轮次会分隔不同操作组。摘要保留失败和中断数量。展开长列表时保持点击处的位置，回到底部后自动跟随新消息。重新加载历史时恢复折叠。
+- 运行中按顺序显示进度，相邻工具合并为一行。任务成功结束且有最终答复时，自动收起之前的进度文字、工具、计划和子任务，保留用户消息、附件与最终答复。重新打开历史时也默认收起。取消、失败、待答或没有最终答复时保留过程。
+- 只有一组工具时直接显示工具摘要，可查看失败和中断数量。展开长列表时保持点击处的位置，回到底部后自动跟随新消息。
+- 成功完成后，最后一个过程摘要显示本轮总用时，包含模型生成、工具执行和同轮等待审批或回答的时间。重开会话时沿用保存的用时，旧记录缺少计时时省略这一项。
 - 运行中显示旋转指示器和本轮已用时间，执行工具时进度显示在组标题里。等待审批或回答时显示时钟和等待原因，批准与回答入口始终可见。轮次结束或取消后停止计时。
 - 权限、模型和推理强度菜单贴近各自的按钮。用 ↑ ↓ 移动高亮，按 Enter 确认。未移动高亮时，Enter 只收起菜单，保留草稿。再次点击按钮、点击菜单外或按 Esc 也可收起。推理强度只列出模型实际支持的选项。
 - 输入 `@`、`/` 或 `$` 时，补全列表浮在输入框上方。底部圆环显示上下文占用，悬停可看用量，点击 MCP 连接告警可查看失败的服务。
@@ -191,18 +193,18 @@ P0 至 P6 已按下表顺序落到源码。Windows 可本地构建和打包，ma
 
 ## 源码构建与验证
 
-GoldBot 和 Goldesk 共用工作区版本。当前为 `1.2.0`。桌面依赖锁定 [GPUI Kit 1.1.0](https://gpui-kit.com/zh-CN/docs/installation/)，对应 GPUI 0.3.0，完整工作区使用 Rust 1.100.0。仅开发终端和核心时，仓库根目录的 `cargo run`、`cargo test --locked` 仍走默认成员。
+GoldBot 和 Goldesk 共用工作区版本。当前为 `1.2.0`。桌面依赖锁定 [GPUI Kit 1.1.0](https://gpui-kit.com/zh-CN/docs/installation/)，对应 GPUI 0.3.0，完整工作区使用 Rust 1.100.0。仓库根目录是虚拟工作区，默认成员为 `goldesk`。`cargo run` 启动桌面端，`cargo run -p goldbot-cli` 启动终端。`cargo test` 仅测试桌面端，全量测试需加 `--workspace`。
 
 Windows 使用 x64 MSVC Rust 工具链、Visual Studio C++ Build Tools 和 Windows SDK。macOS 需要 Xcode 及相应的构建工具。Linux 需要图形和字体开发包，Ubuntu 的安装命令见 [发布工作流](https://github.com/GOLDhjy/GoldBot/blob/master/.github/workflows/release.yml) 和 [GPUI Linux 构建指南](https://github.com/zed-industries/gpui/blob/main/docs/src/platforms/linux.md)。Git 审查与工作树功能需要 PATH 中有 Git。
 
 ```bash
 rustup toolchain install 1.100.0
-cargo +1.100.0 run --locked -p goldesk -- --project .
+cargo +1.100.0 run --locked -- --project .
 cargo +1.100.0 fmt --all --check
 cargo +1.100.0 check --locked --workspace --all-targets
 cargo +1.100.0 test --locked --workspace
 cargo +1.100.0 clippy --locked --workspace --all-targets --all-features
-cargo +1.100.0 build --release --locked -p GoldBot -p goldesk
+cargo +1.100.0 build --release --locked -p goldbot-cli -p goldesk
 ```
 
 Windows 在仓库根目录执行下列命令，生成 ZIP、离线 Setup 和 `SHA256SUMS.txt`。向导使用 NSIS 3.11，可通过 `-MakeNSIS` 给打包和向导测试脚本指定 `makensis.exe`，也会查找 PATH、Tauri 已有缓存和标准安装目录。只打 ZIP 时可加 `-ZipOnly`，无需 NSIS。自定义了 `CARGO_TARGET_DIR` 时，将 `-BinaryDir` 指向对应的 `release` 目录。下例使用当前工作区版本号。
@@ -221,7 +223,7 @@ Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/insta
 
 - `crates/goldesk/src/ui_tests.rs` 使用 GPUI 测试窗口覆盖窄窗口、深色主题、中文输入、发送与审批、提问、撤销、重载和一万条消息的滚动。独立 PTY 测试检查真实 Shell 的输入输出、尺寸变化和结束回收。
 - `crates/goldesk/src/ui_tests/project_editor.rs` 检查多选与分批添加、主目录切换、附加目录读取与补全、重开和移除授权。`project_and_tools.rs` 检查项目移除与恢复、草稿保护、工具分组、逆序回执、长列表展开定位和计时结束。核心测试将工作区和会话存储放在独立临时目录中。
-- `tests/acp/parity.rs` 用本地模拟模型和临时数据目录检查不同入口的续聊、审批、取消、回放、并行路由与写入冲突。模型调用不依赖真实用户密钥。需要测试项目 MCP 时，用 `CoreEngine::without_user_mcp()` 排除主目录和环境变量中的服务配置。其他界面测试使用 `McpPolicy::Disabled`。
+- `crates/goldbot-cli/tests/acp/parity.rs` 用本地模拟模型和临时数据目录检查不同入口的续聊、审批、取消、回放、并行路由与写入冲突。模型调用不依赖真实用户密钥。需要测试项目 MCP 时，用 `CoreEngine::without_user_mcp()` 排除主目录和环境变量中的服务配置。其他界面测试使用 `McpPolicy::Disabled`。
 - `crates/goldbot-core/src/tools/git.rs` 在临时仓库验证暂存区、分支变动、路径范围、撤销和独立工作树。Windows 安装测试核对 ZIP 中的安装脚本，并在临时目录验证桌面和开始菜单快捷方式、跳过和自定义目录、重复安装、缺少文件、校验错误、并发安装和升级回滚。
 - 发版前应在各原生系统分别检查启动、中文输入法、系统对话框、窗口缩放、真实模型接入和跨端续聊。示例、截图与测试不得包含真实用户数据。
 

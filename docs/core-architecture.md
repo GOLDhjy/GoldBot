@@ -10,8 +10,8 @@
 
 **一套纯 Rust 的 Agent 核心库（`goldbot-core`），多种宿主入口，统一会话存储。**
 
-- **第三方编辑器（`goldbot acp`，已接入 `CoreEngine`）**：`src/acp/` 已通过 `CoreEngine::with_runtime` + `SessionPolicy::acp_hosted` + `HostBridges` 驱动核心，仅负责 ACP v1 JSON-RPC 翻译与能力桥接。
-- **终端（TUI / `-p`，当前直连 `AgentRuntime`）**：`src/main.rs` 与 `src/ui/` 仍通过 `AgentRuntime::poll` / `advance` 直接驱动 `AgentState`（压缩与本地 MCP 均已改为后台可取消），迁移至 `SessionHandle` 排在后续阶段。
+- **第三方编辑器（`goldbot-acp` 或 `goldbot acp`，已接入 `CoreEngine`）**：`crates/goldbot-acp/src/` 已通过 `CoreEngine::with_runtime` + `SessionPolicy::acp_hosted` + `HostBridges` 驱动核心，仅负责 ACP v1 JSON-RPC 翻译与能力桥接。
+- **终端（TUI / `-p`，当前直连 `AgentRuntime`）**：`crates/goldbot-cli/src/main.rs` 与 `crates/goldbot-cli/src/ui/` 仍通过 `AgentRuntime::poll` / `advance` 直接驱动 `AgentState`（压缩与本地 MCP 均已改为后台可取消），迁移至 `SessionHandle` 排在后续阶段。
 - **[Goldesk 桌面端](goldesk.md)** 在 GPUI Kit 窗口中持有一个 `CoreEngine`。每个打开的会话各有一份 `SessionHandle`、事件接收任务和界面状态。后续本地 Web 服务也可复用同一接口。
 - **跨端无常驻续聊**：所有入口共用 `~/.goldbot`（或 `GOLDBOT_MEMORY_DIR`）下的会话存储，以已提交的轮次（Turn）为续聊边界。
 
@@ -19,7 +19,7 @@
 flowchart TD
     G["Goldesk · GPUI Kit 桌面端"] --> C
     W["本地 Web 服务（规划）"] -.-> C
-    A["goldbot acp（已接入 CoreEngine）"] --> C
+    A["goldbot-acp / goldbot acp"] --> C
     T["TUI / -p（待迁至 SessionHandle）"] --> R
 
     subgraph Core["crates/goldbot-core（零 UI / 零 ACP SDK 依赖）"]
@@ -40,17 +40,20 @@ flowchart TD
 
 ```text
 GoldBot/
-├── Cargo.toml                  # workspace + 根二进制包 GoldBot（保持发布产物名兼容）
-├── crates/
-│   ├── goldbot-core/           # [已落地] 纯核心库：不依赖 gpui / crossterm / agent-client-protocol / arboard
-│   ├── goldbot-acp/            # [规划] 独立拆出 ACP v1 协议适配器
-│   └── goldesk/                # GPUI Kit 桌面客户端，与 GoldBot 同版本发布
-└── src/                        # CLI / TUI / ACP 入口（依赖 goldbot-core）
+├── Cargo.toml                  # 虚拟工作区，默认成员为 goldesk
+└── crates/
+    ├── goldesk/                # GPUI Kit 桌面客户端
+    ├── goldbot-cli/            # TUI、单次任务与 goldbot acp 兼容入口
+    ├── goldbot-acp/            # ACP v1 协议库与独立标准输入输出程序
+    ├── goldbot-core/           # 各入口共享的 Agent 核心
+    └── goldbot-updater/        # 更新库
 ```
+
+`goldbot-acp` 通过 `goldbot-core` 运行会话，不依赖 CLI、桌面端或更新库。独立程序和 `goldbot acp` 都在当前进程内调用 `goldbot_acp::run_stdio`，共同维护握手、审批、取消和断开连接后的回收逻辑。CLI 发行文件可单独处理 ACP 请求。
 
 ### 硬性依赖约束（已通过编译期落地）
 - `goldbot-core` **禁止依赖** `gpui`、`crossterm`、`agent-client-protocol`、`arboard`、`clipboard-win` 等任何前端或协议 SDK。
-- 核心层**禁止反向引用**二进制入口（`src/main.rs`、`src/ui/`、`src/acp/`）。
+- 核心层**禁止反向引用**二进制入口（`crates/goldbot-cli/src/main.rs`、`crates/goldbot-cli/src/ui/`、`crates/goldbot-acp/src/`）。
 - `App` 仅实现 `Deref`，禁止实现 `DerefMut<Target = AgentState>`，前端不得绕过 `SessionManager` / `Session` 直接读写会话文件。
 
 ---
@@ -86,7 +89,7 @@ GoldBot/
 - **`SessionPolicy`** 预设：
   - `SessionPolicy::interactive_local()`：`GitRoot` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::Local`（项目内未信任 MCP 触发 `McpConsentRequested`）。
   - `SessionPolicy::terminal_local(explicit_yes)`：`GitRoot` + `restrict_files: false` + `ApprovalPolicy::LOCAL_SHELL_CONFIRM` + `McpPolicy::Local`。
-  - `SessionPolicy::acp_hosted(servers)`：`WorkspaceOnly` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::HostProvided(servers)` + `eager_persist: true`（`src/acp/` 唯一策略来源）。
+  - `SessionPolicy::acp_hosted(servers)`：`WorkspaceOnly` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::HostProvided(servers)` + `eager_persist: true`（`crates/goldbot-acp/src/` 唯一策略来源）。
   - `SessionPolicy::headless(explicit_yes)`：`GitRoot` + `restrict_files: false` + `ApprovalPolicy::LOCAL_SHELL_CONFIRM` + `non_interactive: true`。
 - **`HostBridges`**：支持静态注入 `fs` / `terminal`，也支持按会话 ID 延迟构造 `with_session_fs` / `with_session_terminal`（ACP 用于绑定新生成的 `SessionId`）。
 

@@ -10,7 +10,7 @@ pub(crate) mod tools;
 pub mod types;
 
 pub use crate::agent::credentials::{
-    create_template as ensure_dot_env_template, normalize_api_key_value,
+    create_template as ensure_dot_env_template, ensure_default_dot_env, normalize_api_key_value,
 };
 pub use crate::agent::provider::{
     IMAGE_LABEL, ImageError, ImageInput, ImageLimits, LlmBackend, LlmError, TransportKind, Usage,

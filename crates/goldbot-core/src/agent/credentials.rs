@@ -157,7 +157,15 @@ fn parse_dotenv_value(raw: &str) -> String {
     raw.to_owned()
 }
 
-/// 终端首次启动只创建缺失的模板，避免覆盖另一个入口刚保存的凭据。
+/// 终端和 ACP 首次启动时尝试创建默认模板，已有环境变量时也允许从只读目录启动。
+pub fn ensure_default_dot_env() {
+    let home = crate::paths::data_dir();
+    if !home.join(".env").exists() {
+        let _ = create_template(&home, include_str!("../../../../.env.example"));
+    }
+}
+
+/// 只创建缺失的模板，避免覆盖另一个入口刚保存的凭据。
 pub fn create_template(data_dir: &Path, template: &str) -> Result<()> {
     crate::tools::atomic_file::create_private(&data_dir.join(".env"), template)
 }

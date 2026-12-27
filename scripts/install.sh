@@ -253,7 +253,7 @@ install_from_source() {
 
   echo "Building $BIN_NAME from source..."
   CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$TARGET_DIR" \
-    cargo build --locked --release -p GoldBot -p goldesk --manifest-path "$source_root/Cargo.toml"
+    cargo build --locked --release -p goldbot-cli -p goldesk --manifest-path "$source_root/Cargo.toml"
 
   if [[ -f "$TARGET_DIR/release/GoldBot" ]]; then
     built_bin="$TARGET_DIR/release/GoldBot"

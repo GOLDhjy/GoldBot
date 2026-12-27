@@ -1,4 +1,3 @@
-mod acp;
 mod cli;
 mod ui;
 mod update;
@@ -345,8 +344,7 @@ impl Drop for RawModeGuard {
 async fn main() -> anyhow::Result<()> {
     // ACP 独占协议管道，不修改控制台、工作目录或解析终端任务参数。
     if cli::is_acp_subcommand() {
-        cli::ensure_dot_env();
-        return acp::run().await;
+        return goldbot_acp::run_stdio().await;
     }
 
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "gui") {
@@ -399,7 +397,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    cli::ensure_dot_env();
+    goldbot_core::ensure_default_dot_env();
     let engine =
         CoreEngine::with_runtime(CoreConfig::default(), tokio::runtime::Handle::current())?;
     let startup_task = options

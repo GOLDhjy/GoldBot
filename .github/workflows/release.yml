@@ -61,7 +61,7 @@ jobs:
         run: cargo test --workspace --locked --target ${{ matrix.target }}
 
       - name: Build both entry points
-        run: cargo build --release --locked --target ${{ matrix.target }} -p GoldBot -p goldesk
+        run: cargo build --release --locked --target ${{ matrix.target }} -p goldbot-cli -p goldesk
 
       - name: Package and verify (unix)
         if: runner.os != 'Windows'
