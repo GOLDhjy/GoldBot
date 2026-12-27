@@ -683,6 +683,7 @@ fn sent_user_message_copies_selection_or_original_text(cx: &mut TestAppContext) 
                 }],
             },
             CoreEvent::TurnFinished {
+                duration_ms: None,
                 status: TurnStatus::Completed,
             },
         ];
@@ -729,6 +730,7 @@ fn long_conversation_tracks_the_tail_until_the_reader_scrolls_up(cx: &mut TestAp
                 text: "正文与 **Markdown**".into(),
             }));
             batch.push(CoreEvent::TurnFinished {
+                duration_ms: None,
                 status: TurnStatus::Completed,
             });
         }
@@ -945,6 +947,7 @@ fn image_preview_keeps_the_history_dialog_open(cx: &mut TestAppContext) {
 
     let host = Fixture::start(cx);
     let history = Timeline::replay(vec![TurnHistory {
+        duration_ms: None,
         status: TurnStatus::Completed,
         items: vec![HistoryItem::UserImage {
             image: ImageInput::from_rgba(1, 2, &[255; 8]).unwrap(),

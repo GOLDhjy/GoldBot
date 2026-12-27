@@ -70,10 +70,9 @@ impl Chat {
             Ok(()) => {
                 // 核心在回放时提供完整问答，同轮不会回显；这里只补当前列表。
                 if let Some((text, answer)) = summary {
-                    let row = self.history.lines.len();
-                    self.history
-                        .lines
-                        .extend([Line::Note(text), Line::User(answer)]);
+                    let row = self.history.rows.len();
+                    self.history.push(Line::Note(text));
+                    self.history.push(Line::User(answer));
                     self.scroll.splice(row..row, 2);
                 }
             }

@@ -650,7 +650,7 @@ async fn core_event_failed_preserves_structured_llm_error_and_fallback_message()
             CoreEvent::Failed { message, llm_error } => {
                 failed = Some((message, llm_error));
             }
-            CoreEvent::TurnFinished { status } => {
+            CoreEvent::TurnFinished { status, .. } => {
                 assert_eq!(status, TurnStatus::Failed);
                 break;
             }

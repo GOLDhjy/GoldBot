@@ -16,8 +16,30 @@ use crate::{
     composer::Menu,
     projects::Popup,
     style::*,
-    timeline::{FailureLevel, Line, Timeline},
+    timeline::{FailureLevel, Line, Row, Timeline},
 };
+
+fn format_elapsed(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    match secs {
+        0..60 => format!("{secs} 秒"),
+        60..3600 => format!("{} 分 {} 秒", secs / 60, secs % 60),
+        _ => format!(
+            "{} 小时 {} 分 {} 秒",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60
+        ),
+    }
+}
+
+fn process_label(history: &Timeline, index: usize, label: String) -> String {
+    match history.turn_durations.get(&index) {
+        Some(time) if time.as_secs() == 0 => format!("{label} · 用时不足 1 秒"),
+        Some(time) => format!("{label} · 用时 {}", format_elapsed(*time)),
+        None => label,
+    }
+}
 
 pub fn copy_button(id: impl Into<ElementId>, text: String, p: Palette) -> Stateful<Div> {
     button(id, "copy", "复制", p)
@@ -83,8 +105,12 @@ impl Chat {
     pub fn apply_event_batch(&mut self, batch: Vec<CoreEvent>, is_active: bool) -> (bool, bool) {
         let mut refresh = false;
         let had_workers = !self.history.worker_rows.is_empty();
-        let previous = self.history.lines.len();
+        let previous = self.history.rows.len();
+        let mut unchanged = previous;
         for event in batch {
+            if matches!(event, CoreEvent::TurnFinished { .. }) {
+                unchanged = unchanged.min(self.history.turn_row());
+            }
             if matches!(
                 event,
                 CoreEvent::TurnFinished { .. } | CoreEvent::TitleChanged(_)
@@ -105,19 +131,20 @@ impl Chat {
                 self.unread = true;
             }
             if let Some(i) = self.history.updated_row(&event)
-                && i + 1 < previous
                 && self.history.expanded.contains(&i)
+                && let Some(row) = self.history.row_for_line(i)
+                && row + 1 < unchanged
             {
-                self.scroll.remeasure_items(i..i + 1);
+                self.scroll.remeasure_items(row..row + 1);
             }
             self.history.apply(event);
         }
-        let count = self.history.lines.len();
+        let count = self.history.rows.len();
         if count != previous {
-            self.scroll.splice(previous..previous, count - previous);
+            self.scroll.splice(unchanged..previous, count - unchanged);
         }
         self.scroll
-            .remeasure_items(previous.saturating_sub(1)..count + 1);
+            .remeasure_items(unchanged.saturating_sub(1)..count + 1);
         let first_worker = !had_workers && self.history.active_workers() > 0;
         (refresh, first_worker)
     }
@@ -229,6 +256,32 @@ impl Goldesk {
         cx.notify();
     }
 
+    // 回放窗口与底下的会话各自保留展开状态和滚动位置。
+    fn playback_mut(&mut self, id: &str) -> Option<(&mut Timeline, &ListState)> {
+        if let Some(Popup::WorktreeHistory(view)) = &mut self.ui.project_popup {
+            return (view.id == id).then_some((&mut view.history, &view.scroll));
+        }
+        let chat = self.chats.get_mut(id)?;
+        Some((&mut chat.history, &chat.scroll))
+    }
+
+    fn toggle_process(&mut self, id: &str, row: usize, cx: &mut Context<Self>) {
+        let Some((history, scroll)) = self.playback_mut(id) else {
+            return;
+        };
+        let Some((open, count)) = history.toggle_process(row) else {
+            return;
+        };
+        let next = row + 1;
+        if open {
+            scroll.pause_following_tail();
+            scroll.splice(next..next, count);
+        } else {
+            scroll.splice(next..next + count, 0);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn toggle_detail(
         &mut self,
         id: &str,
@@ -236,19 +289,12 @@ impl Goldesk {
         step: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        // 回放窗口与底下的会话各自保留展开状态和滚动位置。
-        let (history, scroll) =
-            if let Some(Popup::WorktreeHistory(view)) = &mut self.ui.project_popup {
-                if view.id != id {
-                    return;
-                }
-                (&mut view.history, &view.scroll)
-            } else {
-                let Some(chat) = self.chats.get_mut(id) else {
-                    return;
-                };
-                (&mut chat.history, &chat.scroll)
-            };
+        let Some((history, scroll)) = self.playback_mut(id) else {
+            return;
+        };
+        let Some(visible) = history.row_for_line(row) else {
+            return;
+        };
         let opening = match (history.lines.get_mut(row), step) {
             (Some(Line::Tools(steps)), Some(i)) => {
                 let Some(step) = steps.get_mut(i) else {
@@ -270,7 +316,7 @@ impl Goldesk {
             // 让新内容从点击处往下展开。收起后回到底部，列表会自动恢复跟随。
             scroll.pause_following_tail();
         }
-        scroll.remeasure_items(row..row + 1);
+        scroll.remeasure_items(visible..visible + 1);
         cx.notify();
     }
 
@@ -282,9 +328,57 @@ impl Goldesk {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(line) = history.lines.get(i) else {
-            return div();
-        };
+        match history.rows.get(i).copied() {
+            Some(Row::Process { start, end, open }) => {
+                let id = id.to_owned();
+                let count = end - start;
+                col().w_full().items_start().py_1().child(
+                    control(("process", start), p)
+                        .max_w_full()
+                        .px_1()
+                        .gap_2()
+                        .text_color(p.muted)
+                        .text_size(px(14.))
+                        .child(icon("list-tree", 16.))
+                        .child(div().min_w_0().truncate().child(process_label(
+                            history,
+                            start,
+                            format!("执行过程 · {count} 条记录"),
+                        )))
+                        .child(icon(
+                            if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            14.,
+                        ))
+                        .on_click(
+                            cx.listener(move |desk, _, _, cx| desk.toggle_process(&id, i, cx)),
+                        )
+                        .test_support(),
+                )
+            }
+            Some(Row::Line(line)) => self.message_line(id, history, line, p, cx),
+            Some(Row::Step(line)) => div()
+                .w_full()
+                .pl_3()
+                .border_l_1()
+                .border_color(p.line)
+                .child(self.message_line(id, history, line, p, cx)),
+            None => div(),
+        }
+    }
+
+    fn message_line(
+        &self,
+        id: &str,
+        history: &Timeline,
+        i: usize,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let line = &history.lines[i];
         let expanded = history.expanded.contains(&i);
         let mut block = col().flex_shrink_0().w_full().gap(px(5.));
         let disclosure = |name: &'static str, title: String, color: Hsla| {
@@ -349,7 +443,7 @@ impl Goldesk {
             Line::Assistant(text) => block
                 .py_2()
                 .child(markdown(format!("md-{id}-{i}").into(), text.clone(), p))
-                .child(row().child(copy_button(("copy", i), text.clone(), p))),
+                .child(row().child(copy_button(("copy", i), text.clone(), p).test_support())),
             Line::Tools(steps) => tools::tool_group(id, history, i, steps, p, cx),
             Line::Plan(items) => {
                 block = block.py_2().gap_1();
@@ -376,7 +470,11 @@ impl Goldesk {
             } => {
                 block = block.items_start().child(disclosure(
                     "bot",
-                    format!("{title} · {}", crate::workers::status_label(*state)),
+                    process_label(
+                        history,
+                        i,
+                        format!("{title} · {}", crate::workers::status_label(*state)),
+                    ),
                     p.muted,
                 ));
                 if expanded {
@@ -391,7 +489,7 @@ impl Goldesk {
                 }
                 block
             }
-            Line::Note(message) => block
+            Line::Note(message) | Line::Compaction(message) => block
                 .py_2()
                 .text_color(p.muted)
                 .text_size(px(13.))
@@ -446,7 +544,7 @@ impl Goldesk {
                     container = container.pt_4();
                 }
                 let mut content = col().w_full().max_w(px(748.));
-                if i < chat.history.lines.len() {
+                if i < chat.history.rows.len() {
                     content = content.child(desk.playback_line(&showing, &chat.history, i, p, cx));
                 } else {
                     content = content.pb_4().children(tools::progress(chat, p));
@@ -822,5 +920,58 @@ impl Goldesk {
             center = center.child(hints);
         }
         center.child(lower.child(status))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use goldbot_core::{ActivityState, HistoryItem, TurnHistory, TurnStatus};
+
+    use super::{Row, Timeline, format_elapsed, process_label};
+
+    #[test]
+    fn process_label_uses_saved_time_after_compaction_and_omits_unknown_time() {
+        let label = |duration_ms| {
+            let history = Timeline::replay(vec![TurnHistory {
+                status: TurnStatus::Completed,
+                duration_ms,
+                items: vec![
+                    HistoryItem::Plan { items: vec![] },
+                    HistoryItem::AssistantText {
+                        text: "完成".into(),
+                    },
+                    HistoryItem::Compaction {
+                        id: "compact".into(),
+                        state: ActivityState::Completed,
+                        dropped: 1,
+                    },
+                ],
+            }]);
+            assert!(matches!(
+                history.rows.as_slice(),
+                [
+                    Row::Process {
+                        start: 0,
+                        end: 1,
+                        ..
+                    },
+                    Row::Line(1),
+                    Row::Line(2)
+                ]
+            ));
+            process_label(&history, 0, "执行过程 · 1 条记录".into())
+        };
+        assert_eq!(label(None), "执行过程 · 1 条记录");
+        assert_eq!(label(Some(999)), "执行过程 · 1 条记录 · 用时不足 1 秒");
+        assert_eq!(
+            label(Some(505_123)),
+            "执行过程 · 1 条记录 · 用时 8 分 25 秒"
+        );
+        assert_eq!(
+            format_elapsed(Duration::from_secs(3661)),
+            "1 小时 1 分 1 秒"
+        );
     }
 }

@@ -247,7 +247,7 @@ pub async fn run_automation_rule_with_timeout(
             break;
         };
         match event {
-            CoreEvent::TurnFinished { status } => {
+            CoreEvent::TurnFinished { status, .. } => {
                 report.status = if timed_out && status == TurnStatus::Cancelled {
                     "已超时"
                 } else {

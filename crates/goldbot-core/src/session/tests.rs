@@ -201,6 +201,18 @@ fn drafts_are_lazy_names_are_unique_and_workspace_is_required() {
 }
 
 #[test]
+fn legacy_turn_has_no_inferred_duration() {
+    let turn: Turn = serde_json::from_str(r#"{"status":"completed","events":[]}"#).unwrap();
+    assert_eq!(turn.duration_ms, None);
+    assert!(
+        serde_json::to_value(turn)
+            .unwrap()
+            .get("duration_ms")
+            .is_none()
+    );
+}
+
+#[test]
 fn reloading_restores_only_conversation_and_uses_current_system_message() {
     let s = Sandbox::new();
     let session = s.create();

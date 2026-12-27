@@ -362,12 +362,12 @@ fn arrow(open: bool) -> &'static str {
 }
 
 fn elapsed(history: &Timeline) -> String {
-    let secs = history.started.map_or(0, |start| start.elapsed().as_secs());
-    if secs < 60 {
-        format!("{secs} 秒")
-    } else {
-        format!("{} 分 {} 秒", secs / 60, secs % 60)
-    }
+    super::format_elapsed(
+        history
+            .started
+            .map(|start| start.elapsed())
+            .unwrap_or_default(),
+    )
 }
 
 pub(super) fn progress(chat: &Chat, p: Palette) -> Option<impl IntoElement> {
@@ -435,7 +435,11 @@ pub(super) fn tool_group(
         } else {
             head.child(icon(summary.glyph, 16.))
         };
-        head = head.child(div().min_w_0().truncate().child(summary.label));
+        head = head.child(div().min_w_0().truncate().child(super::process_label(
+            history,
+            row_index,
+            summary.label,
+        )));
         if summary.running {
             head = head.child(
                 div()

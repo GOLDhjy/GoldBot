@@ -267,8 +267,11 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
                 {
                     got_reply = true
                 }
-                CoreEvent::TurnFinished { status } => {
-                    finished = Some(status);
+                CoreEvent::TurnFinished {
+                    status,
+                    duration_ms,
+                } => {
+                    finished = Some((status, duration_ms));
                     break;
                 }
                 _ => {}
@@ -276,7 +279,9 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
         }
         assert!(got_started && got_reply);
         assert_eq!(got_auto_title.as_deref(), Some("你好 GPUI"));
-        assert_eq!(finished, Some(TurnStatus::Completed));
+        let Some((TurnStatus::Completed, Some(duration_ms))) = finished else {
+            panic!("完成事件应带有整轮用时");
+        };
 
         // 列表分页、改名、只读 inspect 与关闭后重开（yolo 应降回 agent）
         let renamed = engine
@@ -306,6 +311,7 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
             .unwrap();
         assert_eq!(info.id, id);
         assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].duration_ms, Some(duration_ms));
 
         opened.handle.close().await.unwrap();
         let reopened = engine
@@ -313,7 +319,9 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
             .await
             .unwrap();
         assert_eq!(reopened.snapshot.settings.mode, AssistMode::Off);
-        assert_eq!(reopened.handle.history().await.unwrap().len(), 1);
+        let history = reopened.handle.history().await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].duration_ms, Some(duration_ms));
         reopened.handle.close().await.unwrap();
     });
 
@@ -434,7 +442,9 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
                     ));
                     break req.id;
                 }
-                CoreEvent::TurnFinished { status } => panic!("未收到审批请求就结束了: {status:?}"),
+                CoreEvent::TurnFinished { status, .. } => {
+                    panic!("未收到审批请求就结束了: {status:?}")
+                }
                 _ => {}
             }
         };
@@ -457,7 +467,7 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
             .unwrap();
 
         loop {
-            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+            if let CoreEvent::TurnFinished { status, .. } = next_event(&mut opened.events).await {
                 assert_eq!(status, TurnStatus::Completed);
                 break;
             }
@@ -475,7 +485,7 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
         let second_id = loop {
             match next_event(&mut opened.events).await {
                 CoreEvent::ApprovalRequested(req) => break req.id,
-                CoreEvent::TurnFinished { status } => panic!("提前结束: {status:?}"),
+                CoreEvent::TurnFinished { status, .. } => panic!("提前结束: {status:?}"),
                 _ => {}
             }
         };
@@ -485,7 +495,7 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
         loop {
             match next_event(&mut opened.events).await {
                 CoreEvent::ApprovalCancelled { id } if id == second_id => cancelled_req = true,
-                CoreEvent::TurnFinished { status } => {
+                CoreEvent::TurnFinished { status, .. } => {
                     assert_eq!(status, TurnStatus::Cancelled);
                     break;
                 }
@@ -576,7 +586,7 @@ fn interjection_replaces_an_unfinished_stream_in_the_same_turn() {
                     }
                     live.push(item);
                 }
-                CoreEvent::TurnFinished { status } => {
+                CoreEvent::TurnFinished { status, .. } => {
                     assert_eq!(status, TurnStatus::Completed);
                     break;
                 }
@@ -664,7 +674,7 @@ fn question_elicitation_and_followup_queue_run_cleanly() {
         let qid = loop {
             match next_event(&mut opened.events).await {
                 CoreEvent::QuestionRequested(req) => break req.id,
-                CoreEvent::TurnFinished { status } => panic!("未收到提问: {status:?}"),
+                CoreEvent::TurnFinished { status, .. } => panic!("未收到提问: {status:?}"),
                 _ => {}
             }
         };
@@ -688,7 +698,7 @@ fn question_elicitation_and_followup_queue_run_cleanly() {
                         saw_followup_started = true;
                     }
                 }
-                CoreEvent::TurnFinished { status } => {
+                CoreEvent::TurnFinished { status, .. } => {
                     assert_eq!(status, TurnStatus::Completed);
                     completed_turns += 1;
                 }
@@ -824,7 +834,7 @@ fn turn_finished_snapshot_is_idle_and_host_bridges_and_compact_work() {
         opened.handle.submit_text("测试桥接").await.unwrap();
 
         loop {
-            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+            if let CoreEvent::TurnFinished { status, .. } = next_event(&mut opened.events).await {
                 assert_eq!(status, TurnStatus::Completed);
                 // 收到最后一个 TurnFinished 时快照必须已更新为空闲，不能残留 running=true。
                 assert!(!opened.handle.snapshot().running);
@@ -1066,7 +1076,7 @@ fn local_shell_confirm_policy_auto_approves_edits_and_safe_shell_in_agent_mode()
                         .respond_approval(req.id, ApprovalDecision::RejectOnce)
                         .unwrap();
                 }
-                CoreEvent::TurnFinished { status } => {
+                CoreEvent::TurnFinished { status, .. } => {
                     assert_eq!(status, TurnStatus::Completed);
                     break;
                 }
@@ -1240,7 +1250,7 @@ fn interactive_local_mcp_uses_local_executor_for_stateless_remote_and_preserves_
 
         opened.handle.submit_text("调用本地 MCP").await.unwrap();
         loop {
-            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+            if let CoreEvent::TurnFinished { status, .. } = next_event(&mut opened.events).await {
                 assert_eq!(status, TurnStatus::Completed);
                 break;
             }
@@ -1287,7 +1297,8 @@ fn compact_blocks_followup_and_emits_cancelled_on_cancel_turn() {
                 .await
                 .unwrap();
             loop {
-                if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+                if let CoreEvent::TurnFinished { status, .. } = next_event(&mut opened.events).await
+                {
                     assert_eq!(status, TurnStatus::Completed);
                     break;
                 }
@@ -1347,7 +1358,7 @@ fn compact_blocks_followup_and_emits_cancelled_on_cancel_turn() {
         // 取消后锁已释放，可直接发起新轮次。
         opened.handle.submit_text("继续对话").await.unwrap();
         loop {
-            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+            if let CoreEvent::TurnFinished { status, .. } = next_event(&mut opened.events).await {
                 assert_eq!(status, TurnStatus::Completed);
                 break;
             }
@@ -1401,7 +1412,7 @@ fn rich_turn_input_image_and_embedded_text_roundtrip() {
         loop {
             match next_event(&mut opened.events).await {
                 CoreEvent::TurnStarted { input } => started_items = input,
-                CoreEvent::TurnFinished { status } => {
+                CoreEvent::TurnFinished { status, .. } => {
                     assert_eq!(status, TurnStatus::Completed);
                     break;
                 }
@@ -1478,7 +1489,7 @@ fn engine_shutdown_and_same_process_session_tracking_and_undo_error_type() {
         // 1. 写入文件并外部篡改，校验 undo() 返回统一的 SessionError::Operation。
         opened.handle.submit_text("写 conflict.txt").await.unwrap();
         loop {
-            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+            if let CoreEvent::TurnFinished { status, .. } = next_event(&mut opened.events).await {
                 assert_eq!(status, TurnStatus::Completed);
                 break;
             }
@@ -1510,7 +1521,7 @@ fn engine_shutdown_and_same_process_session_tracking_and_undo_error_type() {
 
         opened.handle.submit_text("改名后继续").await.unwrap();
         loop {
-            if let CoreEvent::TurnFinished { status } = next_event(&mut opened.events).await {
+            if let CoreEvent::TurnFinished { status, .. } = next_event(&mut opened.events).await {
                 assert_eq!(status, TurnStatus::Completed);
                 break;
             }

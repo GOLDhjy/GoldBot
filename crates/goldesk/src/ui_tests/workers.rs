@@ -55,6 +55,7 @@ fn worker_summary_groups_live_and_finished_jobs_and_keeps_details(cx: &mut TestA
             desk.receive(
                 &id,
                 vec![CoreEvent::TurnFinished {
+                    duration_ms: None,
                     status: TurnStatus::Cancelled,
                 }],
                 cx,

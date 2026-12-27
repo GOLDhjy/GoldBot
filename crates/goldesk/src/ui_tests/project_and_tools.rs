@@ -272,6 +272,7 @@ fn consecutive_tools_fold_into_one_row_and_expand_independently(cx: &mut TestApp
             text: "项目说明".into(),
         }));
         updates.push(CoreEvent::TurnFinished {
+            duration_ms: None,
             status: TurnStatus::Completed,
         });
         host.view.update(cx, |d, cx| d.receive(&id, updates, cx));
@@ -288,10 +289,88 @@ fn consecutive_tools_fold_into_one_row_and_expand_independently(cx: &mut TestApp
         assert!(steps[0].preview.is_empty() && steps[0].expanded);
         assert!(chat.progress_tick.is_none() && chat.history.started.is_none());
         assert_eq!(chat.scroll.item_count(), 4);
-        w.click(("tool-group", 1usize), cx);
         assert!(w.try_find("tool-output-1-0").is_none());
         assert!(w.try_find("tool-step-1-0").is_none());
         assert!(w.try_find("turn-progress").is_none());
+        w.click(("tool-group", 1usize), cx);
+        assert!(w.try_find("tool-output-1-0").is_some());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn completed_turn_folds_progress_and_keeps_the_final_answer_visible(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        let text =
+            |s: &str| CoreEvent::HistoryAppended(HistoryItem::AssistantText { text: s.into() });
+        let events = vec![
+            CoreEvent::TurnStarted {
+                input: vec![HistoryItem::UserText {
+                    text: "为什么会提示？".into(),
+                }],
+            },
+            tool_started(0),
+            result(0, false),
+            text("已找到来源，继续核实。"),
+            tool_started(1),
+            result(1, false),
+            text("这是"),
+            text("一条误报。"),
+        ];
+        host.view
+            .update(cx, |desk, cx| desk.receive(&id, events, cx));
+        w.render_frame(cx);
+        let process = ("process", 1usize);
+        let progress = ("copy", 2usize);
+        let answer = ("copy", 4usize);
+        assert!(w.try_find(process).is_none());
+        assert!(w.find(progress).visible());
+        assert!(w.find(answer).visible());
+
+        host.view.update(cx, |desk, cx| {
+            desk.receive(
+                &id,
+                vec![CoreEvent::TurnFinished {
+                    duration_ms: Some(505_123),
+                    status: TurnStatus::Completed,
+                }],
+                cx,
+            )
+        });
+        w.render_frame(cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(
+            chat.history.turn_durations[&1],
+            Duration::from_millis(505_123)
+        );
+        let scroll = chat.scroll.clone();
+        assert_eq!(scroll.item_count(), 4);
+        assert!(w.find(("copy-user", 0usize)).visible());
+        assert!(w.find(process).visible());
+        assert!(w.try_find(progress).is_none());
+        assert!(w.try_find(("tool-group", 1usize)).is_none());
+        assert!(w.try_find(("tool-group", 3usize)).is_none());
+        w.click(answer, cx);
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "这是一条误报。"
+        );
+
+        let top = w.find(process).bounds().top();
+        w.click(process, cx);
+        assert_eq!(w.find(process).bounds().top(), top);
+        assert_eq!(scroll.item_count(), 7);
+        assert!(w.find(progress).visible());
+        assert!(w.find(("tool-group", 1usize)).visible());
+        w.click(("tool-group", 3usize), cx);
+        w.click("tool-step-3-0", cx);
+        assert!(w.find("tool-output-3-0").visible());
+        w.click(process, cx);
+        assert_eq!(scroll.item_count(), 4);
+        assert!(w.try_find("tool-output-3-0").is_none());
+        assert!(w.find(answer).visible());
     });
     host.close(cx);
 }
@@ -409,6 +488,7 @@ fn completed_new_file_diff_scrolls_and_copies_all_lines(cx: &mut TestAppContext)
             },
             CoreEvent::HistoryAppended(HistoryItem::ToolCall(call)),
             CoreEvent::TurnFinished {
+                duration_ms: None,
                 status: TurnStatus::Completed,
             },
         ];
@@ -463,6 +543,7 @@ fn opening_long_tool_history_keeps_the_clicked_row_in_place(cx: &mut TestAppCont
             batch.push(result(i, false));
         }
         batch.push(CoreEvent::TurnFinished {
+            duration_ms: None,
             status: TurnStatus::Completed,
         });
         host.view

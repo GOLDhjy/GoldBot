@@ -150,6 +150,7 @@ pub enum HistoryItem {
 #[derive(Debug, Clone)]
 pub struct TurnHistory {
     pub status: TurnStatus,
+    pub duration_ms: Option<u64>,
     pub items: Vec<HistoryItem>,
 }
 
@@ -157,6 +158,7 @@ impl From<&Turn> for TurnHistory {
     fn from(turn: &Turn) -> Self {
         Self {
             status: turn.status,
+            duration_ms: turn.duration_ms,
             items: turn.events.iter().map(HistoryItem::from_event).collect(),
         }
     }

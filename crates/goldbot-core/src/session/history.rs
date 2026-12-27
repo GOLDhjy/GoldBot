@@ -385,6 +385,9 @@ impl TurnStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub status: TurnStatus,
+    /// 整轮用时。旧记录和独立上下文操作没有计时。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub events: Vec<HistoryEvent>,
 }
 

@@ -1171,6 +1171,7 @@ impl SessionActor {
             let status = self
                 .execute_turn(current_input, current_cancel_rx, inbox)
                 .await;
+            let duration_ms = self.state.completed_duration_ms(status);
             self.bridge_pending_mcp_rx();
 
             let can_continue = status == TurnStatus::Completed
@@ -1237,7 +1238,10 @@ impl SessionActor {
                 } => {
                     self.sync_snapshot();
                     self.control.emit(CoreEvent::QueueChanged(remaining));
-                    self.control.emit(CoreEvent::TurnFinished { status });
+                    self.control.emit(CoreEvent::TurnFinished {
+                        status,
+                        duration_ms,
+                    });
                     next = Some((prepared, cancel_rx));
                 }
                 StepOutcome::Stop {
@@ -1256,7 +1260,10 @@ impl SessionActor {
                         self.control.emit(CoreEvent::QueuedMessagesReturned(unsent));
                         self.control.emit(CoreEvent::QueueChanged(Vec::new()));
                     }
-                    self.control.emit(CoreEvent::TurnFinished { status });
+                    self.control.emit(CoreEvent::TurnFinished {
+                        status,
+                        duration_ms,
+                    });
                 }
             }
         }

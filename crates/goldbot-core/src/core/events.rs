@@ -252,6 +252,8 @@ pub enum CoreEvent {
     },
     TurnFinished {
         status: TurnStatus,
+        /// 已完成轮次的总用时，与重新打开时的 TurnHistory 一致。
+        duration_ms: Option<u64>,
     },
     ModelStarted,
     ModelProgress(Option<String>),

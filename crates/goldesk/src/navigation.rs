@@ -487,7 +487,7 @@ impl Goldesk {
             }
         });
         // 末尾保留一行运行状态，滚回历史时暂停自动跟随。
-        let scroll = ListState::new(history.lines.len() + 1, ListAlignment::Top, px(360.));
+        let scroll = ListState::new(history.rows.len() + 1, ListAlignment::Top, px(360.));
         scroll.set_follow_mode(FollowMode::Tail);
         let view = cx.weak_entity();
         let mut following = true;

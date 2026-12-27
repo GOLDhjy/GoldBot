@@ -242,7 +242,10 @@ impl AgentState {
         if status != TurnStatus::WaitingForAnswer {
             self.verification = Verification::default();
         }
-        let result = self.commit_context(status);
+        if let Some(started) = self.task_started_at.take() {
+            self.last_task_elapsed = Some(started.elapsed());
+        }
+        let result = self.save_context(status, self.completed_duration_ms(status));
         if result.is_err() || status.interruption().is_some() {
             self.pending_manual_compact = false;
         }
@@ -252,11 +255,25 @@ impl AgentState {
         result
     }
 
-    /// 撤销和独立压缩只提交快照，不终止待答问题或修改执行进度。
+    pub(crate) fn completed_duration_ms(&self, status: TurnStatus) -> Option<u64> {
+        if status != TurnStatus::Completed {
+            return None;
+        }
+        self.last_task_elapsed?.as_millis().try_into().ok()
+    }
+
+    /// 撤销和独立压缩只提交快照，不沿用上一轮的计时。
     pub(super) fn commit_context(&mut self, status: TurnStatus) -> Result<()> {
+        self.save_context(status, None)
+    }
+
+    fn save_context(&mut self, status: TurnStatus, duration_ms: Option<u64>) -> Result<()> {
         let context =
             SessionContext::capture(&self.messages, self.pending_question.clone(), &self.task);
-        if let Err(error) = self.session.finish(status, context) {
+        if let Err(error) = self
+            .session
+            .finish_with_duration(status, context, duration_ms)
+        {
             // 保存失败时恢复最近一次已提交的上下文，不能带着未保存的状态继续执行。
             self.restore_context()?;
             return Err(error);

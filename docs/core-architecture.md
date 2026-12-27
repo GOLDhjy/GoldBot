@@ -102,7 +102,7 @@ GoldBot/
 ### 4.4 强类型事件流：`CoreEvent` 与 `HistoryItem`（`core/events.rs`, `core/history.rs`）
 
 - **`CoreEvent`**：
-  - 生命周期：`TurnStarted { input: Vec<HistoryItem> }`（同时覆盖手动提交与排队追问自动出队）、`TurnFinished { status }`、`Failed { message, llm_error }`
+  - 生命周期：`TurnStarted { input: Vec<HistoryItem> }`（同时覆盖手动提交与排队追问自动出队）、`TurnFinished { status, duration_ms }`、`Failed { message, llm_error }`。成功完成的任务把整轮用时同步写入 `TurnHistory.duration_ms`，旧历史缺少该值时返回 `None`。
   - 实时流式：`ThoughtSummary`、`ShellOutput`、`WorkerProgress`（助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共享同一模型）
   - 可回放领域事件：`HistoryAppended(HistoryItem)`
   - 交互请求：`ApprovalRequested`、`ApprovalCancelled`、`QuestionRequested`、`QuestionCancelled`、`McpConsentRequested`

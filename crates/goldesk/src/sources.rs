@@ -113,7 +113,9 @@ pub(crate) fn render_summary(
                         chat.show_review = false;
                     }
                     if let Some(index) = row {
-                        chat.scroll.scroll_to_reveal_item(index);
+                        if let Some(visible) = chat.history.row_for_line(index) {
+                            chat.scroll.scroll_to_reveal_item(visible);
+                        }
                     } else {
                         chat.input.update(cx, |s, cx| s.focus(w, cx));
                     }
@@ -161,6 +163,7 @@ mod tests {
     #[test]
     fn sources_prioritize_drafts_and_reuse_replayed_picture_handles() {
         let mut log = Timeline::replay(vec![TurnHistory {
+            duration_ms: None,
             status: TurnStatus::Completed,
             items: vec![
                 HistoryItem::UserText {

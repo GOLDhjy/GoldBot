@@ -100,7 +100,7 @@ impl Goldesk {
                         Ok(mut latest) => {
                             latest.consent = chat.history.consent.take();
                             chat.history = latest;
-                            chat.scroll.reset(chat.history.lines.len() + 1);
+                            chat.scroll.reset(chat.history.rows.len() + 1);
                             chat.scroll.set_follow_mode(FollowMode::Tail);
                         }
                         Err(err) => chat.report(err),

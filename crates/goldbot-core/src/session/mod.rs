@@ -632,6 +632,15 @@ impl Session {
     }
 
     pub fn finish(&self, status: TurnStatus, context: SessionContext) -> Result<()> {
+        self.finish_with_duration(status, context, None)
+    }
+
+    pub(crate) fn finish_with_duration(
+        &self,
+        status: TurnStatus,
+        context: SessionContext,
+        duration_ms: Option<u64>,
+    ) -> Result<()> {
         let mut state = self.state()?;
         let State {
             record,
@@ -659,6 +668,7 @@ impl Session {
         } else if !turn.events.is_empty() || status != TurnStatus::Completed {
             record.append(Turn {
                 status,
+                duration_ms,
                 events: std::mem::take(&mut turn.events),
             });
         }

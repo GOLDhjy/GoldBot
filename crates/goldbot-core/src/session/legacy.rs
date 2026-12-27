@@ -223,6 +223,7 @@ fn imported(mut info: SessionInfo, events: Vec<HistoryEvent>) -> Record {
     }
     let history = vec![Turn {
         status: TurnStatus::Completed,
+        duration_ms: None,
         events,
     }];
     Record {

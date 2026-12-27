@@ -36,7 +36,7 @@ pub(crate) struct WorktreeHistory {
 
 impl WorktreeHistory {
     pub fn new(id: String, history: Timeline, home: PathBuf) -> Self {
-        let scroll = ListState::new(history.lines.len(), ListAlignment::Top, px(360.));
+        let scroll = ListState::new(history.rows.len(), ListAlignment::Top, px(360.));
         Self {
             id,
             history,

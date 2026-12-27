@@ -172,6 +172,7 @@ pub enum Line {
     Assistant(String),
     Tools(Vec<ToolStep>),
     Plan(Vec<TodoItem>),
+    Compaction(String),
     Worker {
         title: String,
         state: ActivityState,
@@ -244,9 +245,25 @@ impl ToolStep {
     }
 }
 
+/// 列表只保存原文索引。展开过程时明细仍按行虚拟化，工具、附件和子任务的索引不变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Line(usize),
+    Process {
+        start: usize,
+        end: usize,
+        open: bool,
+    },
+    Step(usize),
+}
+
 #[derive(Default)]
 pub struct Timeline {
     pub lines: Vec<Line>,
+    pub rows: Vec<Row>,
+    turn_start: usize,
+    // 以原文索引定位计时，展开其他轮次不影响归属。
+    pub turn_durations: HashMap<usize, Duration>,
     calls: HashMap<String, (usize, usize)>,
     workers: HashMap<String, usize>,
     // 面板按创建顺序索引全部轮次，活动事件只查当前轮的 ID。
@@ -266,6 +283,36 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    pub fn push(&mut self, line: Line) {
+        self.rows.push(Row::Line(self.lines.len()));
+        self.lines.push(line);
+    }
+
+    pub fn row_for_line(&self, index: usize) -> Option<usize> {
+        let row = self.rows.partition_point(|row| match *row {
+            Row::Process { start, .. } => start <= index,
+            Row::Line(i) | Row::Step(i) => i < index,
+        });
+        matches!(self.rows.get(row), Some(Row::Line(i) | Row::Step(i)) if *i == index)
+            .then_some(row)
+    }
+
+    pub fn toggle_process(&mut self, row: usize) -> Option<(bool, usize)> {
+        let Row::Process { start, end, open } = self.rows.get_mut(row)? else {
+            return None;
+        };
+        *open = !*open;
+        let (open, range) = (*open, *start..*end);
+        let count = range.len();
+        let next = row + 1;
+        if open {
+            self.rows.splice(next..next, range.map(Row::Step));
+        } else {
+            self.rows.drain(next..next + count);
+        }
+        Some((open, count))
+    }
+
     pub fn replay(turns: Vec<TurnHistory>) -> Self {
         let mut history = Self::default();
         for turn in turns {
@@ -273,7 +320,7 @@ impl Timeline {
             for item in turn.items {
                 history.append(item);
             }
-            history.finish(turn.status);
+            history.finish(turn.status, turn.duration_ms);
         }
         history
     }
@@ -318,6 +365,7 @@ impl Timeline {
     }
 
     fn start_turn(&mut self) {
+        self.turn_start = self.lines.len();
         self.calls.clear();
         self.stop_workers(TurnStatus::Cancelled);
         self.summary.clear();
@@ -340,7 +388,70 @@ impl Timeline {
         }
     }
 
-    fn finish(&mut self, status: TurnStatus) {
+    // 完成前本轮每条原文都独占一行。之前的轮次可以随时展开或收起。
+    pub fn turn_row(&self) -> usize {
+        self.rows.len() - (self.lines.len() - self.turn_start)
+    }
+
+    fn fold_process(&mut self, duration_ms: Option<u64>) {
+        // 独立压缩会追加在已提交的答复后，不改变原轮次的折叠和计时。
+        let Some(last) = self.lines[self.turn_start..]
+            .iter()
+            .rposition(|line| !matches!(line, Line::Compaction(_)))
+        else {
+            return;
+        };
+        let answer = self.turn_start + last;
+        if last == 0
+            || !matches!(&self.lines[answer], Line::Assistant(text) if !text.trim().is_empty())
+        {
+            return;
+        }
+        self.rows.truncate(self.turn_row());
+        let mut start = self.turn_start;
+        let mut last_process = None;
+        // 插话、附件和错误保留在原位，过程不能跨过这些消息。
+        for end in self.turn_start..=answer {
+            if end != answer
+                && matches!(
+                    self.lines[end],
+                    Line::Assistant(_)
+                        | Line::Tools(_)
+                        | Line::Worker { .. }
+                        | Line::Plan(_)
+                        | Line::Compaction(_)
+                )
+            {
+                continue;
+            }
+            if start < end {
+                last_process = Some(start);
+            }
+            match &self.lines[start..end] {
+                [] => {}
+                // 单组工具或子任务已有自己的摘要，避免再套一层。
+                [Line::Tools(_) | Line::Worker { .. }] => {
+                    self.expanded.remove(&start);
+                    self.rows.push(Row::Line(start));
+                }
+                _ => self.rows.push(Row::Process {
+                    start,
+                    end,
+                    open: false,
+                }),
+            }
+            self.rows.push(Row::Line(end));
+            start = end + 1;
+        }
+        self.rows
+            .extend((answer + 1..self.lines.len()).map(Row::Line));
+        // 同轮插话会把过程分段。整轮用时只在最后一段展示一次。
+        if let (Some(index), Some(ms)) = (last_process, duration_ms) {
+            self.turn_durations.insert(index, Duration::from_millis(ms));
+        }
+    }
+
+    fn finish(&mut self, status: TurnStatus, duration_ms: Option<u64>) {
         for &(row, step) in self.calls.values() {
             if let Line::Tools(steps) = &mut self.lines[row] {
                 let item = &mut steps[step];
@@ -354,13 +465,16 @@ impl Timeline {
         self.approvals.clear();
         self.question = None;
         self.summary.clear();
-        if let Some(message) = status.interruption() {
-            self.lines.push(Line::Note(message.into()));
+        if status == TurnStatus::Completed {
+            self.fold_process(duration_ms);
+        } else if let Some(message) = status.interruption() {
+            self.push(Line::Note(message.into()));
         } else if status == TurnStatus::ContextCleared
             && !matches!(self.lines.last(),Some(Line::Assistant(t)) if t.contains("上下文已清空"))
         {
-            self.lines.push(Line::Note("上下文已清空".into()));
+            self.push(Line::Note("上下文已清空".into()));
         }
+        self.turn_start = self.lines.len();
     }
 
     fn tool_mut(&mut self, id: &str) -> Option<&mut ToolStep> {
@@ -386,15 +500,15 @@ impl Timeline {
 
     fn add_resource(&mut self, name: &str) {
         self.source_rows.push((self.lines.len(), name.to_owned()));
-        self.lines.push(Line::Resource(format!("附件 · {name}")));
+        self.push(Line::Resource(format!("附件 · {name}")));
     }
 
     fn append(&mut self, item: HistoryItem) {
         match item {
-            HistoryItem::UserText { text } => self.lines.push(Line::User(text)),
+            HistoryItem::UserText { text } => self.push(Line::User(text)),
             HistoryItem::UserImage { image } => {
                 self.source_rows.push((self.lines.len(), "图片附件".into()));
-                self.lines.push(Line::Picture(Picture {
+                self.push(Line::Picture(Picture {
                     source: image,
                     decoded: OnceLock::new(),
                 }));
@@ -402,16 +516,18 @@ impl Timeline {
             HistoryItem::UserResource { name, .. } => self.add_resource(&name),
             HistoryItem::UserEmbeddedResource { resource } => self.add_resource(resource.uri()),
             HistoryItem::AssistantText { text } => {
-                if let Some(Line::Assistant(last)) = self.lines.last_mut() {
+                if self.lines.len() > self.turn_start
+                    && let Some(Line::Assistant(last)) = self.lines.last_mut()
+                {
                     last.push_str(&text)
                 } else {
-                    self.lines.push(Line::Assistant(text))
+                    self.push(Line::Assistant(text))
                 }
             }
             HistoryItem::ToolCall(call) => {
                 // 仅合并当前轮的相邻工具。正文、计划、子任务和新轮次都会开启新组。
                 if self.calls.is_empty() || !matches!(self.lines.last(), Some(Line::Tools(_))) {
-                    self.lines.push(Line::Tools(Vec::new()));
+                    self.push(Line::Tools(Vec::new()));
                 }
                 let row = self.lines.len() - 1;
                 if let Line::Tools(steps) = &mut self.lines[row] {
@@ -448,7 +564,7 @@ impl Timeline {
                     step.exit_code = update.exit_code.or(step.exit_code);
                 }
             }
-            HistoryItem::Plan { items } => self.lines.push(Line::Plan(items)),
+            HistoryItem::Plan { items } => self.push(Line::Plan(items)),
             HistoryItem::Worker { id, title, state } => {
                 let live = self.started.is_some();
                 if let Some(&i) = self.workers.get(&id)
@@ -463,7 +579,7 @@ impl Timeline {
                     view.transition(state, live);
                     self.workers.insert(id, self.lines.len());
                     self.worker_rows.push(self.lines.len());
-                    self.lines.push(Line::Worker {
+                    self.push(Line::Worker {
                         title,
                         state,
                         details: vec![],
@@ -511,7 +627,7 @@ impl Timeline {
                     ActivityState::Cancelled => "已取消压缩".into(),
                     ActivityState::Failed => "压缩失败".into(),
                 };
-                self.lines.push(Line::Note(label));
+                self.push(Line::Compaction(label));
             }
         }
     }
@@ -537,7 +653,10 @@ impl Timeline {
                 }
                 self.append(item);
             }
-            CoreEvent::TurnFinished { status } => self.finish(status),
+            CoreEvent::TurnFinished {
+                status,
+                duration_ms,
+            } => self.finish(status, duration_ms),
             CoreEvent::ThoughtSummary(text) | CoreEvent::WorkerProgress(text) => {
                 self.summary = text
             }
@@ -549,8 +668,7 @@ impl Timeline {
                 }
             }
             CoreEvent::Failed { message, llm_error } => {
-                self.lines
-                    .push(Line::Error(FailureDisplay::from_event(message, llm_error)));
+                self.push(Line::Error(FailureDisplay::from_event(message, llm_error)));
             }
             // 连接失败已经由快照的 mcp_status 逐项呈现。不要把服务启动命令和参数回显到输入区。
             CoreEvent::Notice {
@@ -638,10 +756,109 @@ mod tests {
         }
     }
 
+    fn assistant(text: &str) -> HistoryItem {
+        HistoryItem::AssistantText { text: text.into() }
+    }
+
+    #[test]
+    fn replay_folds_each_process_without_hiding_user_input_or_merging_turns() {
+        let mut log = Timeline::replay(vec![
+            TurnHistory {
+                duration_ms: Some(505_000),
+                status: TurnStatus::Completed,
+                items: vec![
+                    HistoryItem::UserText {
+                        text: "检查".into(),
+                    },
+                    call(),
+                    update(),
+                    assistant("已定位"),
+                    HistoryItem::UserResource {
+                        name: "说明".into(),
+                        uri: "file:///说明".into(),
+                    },
+                    HistoryItem::UserText {
+                        text: "再核实一下".into(),
+                    },
+                    HistoryItem::Plan { items: vec![] },
+                    worker(ActivityState::Completed),
+                    HistoryItem::Compaction {
+                        id: "1".into(),
+                        state: ActivityState::Completed,
+                        dropped: 1,
+                    },
+                    assistant("第一轮结论"),
+                ],
+            },
+            TurnHistory {
+                duration_ms: None,
+                status: TurnStatus::Completed,
+                items: vec![assistant("第二轮结论")],
+            },
+        ]);
+        assert_eq!(
+            log.rows,
+            [
+                Row::Line(0),
+                Row::Process {
+                    start: 1,
+                    end: 3,
+                    open: false
+                },
+                Row::Line(3),
+                Row::Line(4),
+                Row::Process {
+                    start: 5,
+                    end: 8,
+                    open: false
+                },
+                Row::Line(8),
+                Row::Line(9),
+            ]
+        );
+        let source = log.source_rows[0].0;
+        assert_eq!(
+            log.turn_durations,
+            HashMap::from([(5, Duration::from_secs(505))])
+        );
+        assert_eq!(log.row_for_line(source), Some(2));
+        assert_eq!(log.row_for_line(1), None);
+        assert_eq!(log.toggle_process(1), Some((true, 2)));
+        assert_eq!(log.row_for_line(1), Some(2));
+        assert_eq!(log.row_for_line(source), Some(4));
+        assert_eq!(log.toggle_process(6), Some((true, 3)));
+        assert_eq!(log.toggle_process(1), Some((false, 2)));
+        assert_eq!(log.row_for_line(log.worker_rows[0]), Some(6));
+        assert_eq!(log.row_for_line(8), Some(8));
+    }
+
+    #[test]
+    fn unfinished_turns_and_turns_without_an_answer_keep_their_progress() {
+        for status in [
+            TurnStatus::Cancelled,
+            TurnStatus::Failed,
+            TurnStatus::LimitReached,
+            TurnStatus::WaitingForAnswer,
+            TurnStatus::Completed,
+        ] {
+            let mut items = vec![assistant("继续排查"), call(), update()];
+            if status != TurnStatus::Completed {
+                items.push(assistant("部分输出"));
+            }
+            let log = Timeline::replay(vec![TurnHistory {
+                status,
+                duration_ms: None,
+                items,
+            }]);
+            assert!(log.rows.iter().all(|row| matches!(row, Row::Line(_))));
+        }
+    }
+
     #[test]
     fn replay_keeps_workers_in_their_turn_without_restarting_the_clock() {
         let mut log = Timeline::replay(vec![
             TurnHistory {
+                duration_ms: None,
                 status: TurnStatus::Completed,
                 items: vec![
                     worker(ActivityState::Running),
@@ -652,6 +869,7 @@ mod tests {
                 ],
             },
             TurnHistory {
+                duration_ms: None,
                 status: TurnStatus::Failed,
                 items: vec![worker(ActivityState::Running)],
             },
@@ -714,6 +932,7 @@ mod tests {
             size: 30,
         })));
         log.apply(CoreEvent::TurnFinished {
+            duration_ms: None,
             status: TurnStatus::Cancelled,
         });
         log.apply(CoreEvent::HistoryAppended(detail(WorkerEvent::Message {
@@ -745,12 +964,14 @@ mod tests {
             });
         }
         b.apply(CoreEvent::TurnFinished {
+            duration_ms: None,
             status: TurnStatus::Cancelled,
         });
         a.apply(CoreEvent::HistoryAppended(HistoryItem::AssistantText {
             text: "成功".into(),
         }));
         a.apply(CoreEvent::TurnFinished {
+            duration_ms: None,
             status: TurnStatus::Completed,
         });
         assert!(matches!(&a.lines[..],[Line::User(_),Line::Assistant(s)] if s=="成功"));
@@ -765,6 +986,7 @@ mod tests {
             text: "临时".into(),
         });
         log.apply(CoreEvent::TurnFinished {
+            duration_ms: None,
             status: TurnStatus::Completed,
         });
         assert!(log.lines.is_empty() && log.summary.is_empty());
@@ -778,6 +1000,7 @@ mod tests {
         another.id = "other".into();
         let log = Timeline::replay(vec![
             TurnHistory {
+                duration_ms: None,
                 status: TurnStatus::Completed,
                 items: vec![
                     call(),
@@ -789,6 +1012,7 @@ mod tests {
                 ],
             },
             TurnHistory {
+                duration_ms: None,
                 status: TurnStatus::Completed,
                 items: vec![call(), update()],
             },
@@ -820,6 +1044,7 @@ mod tests {
         });
         assert!(log.started.is_some());
         log.apply(CoreEvent::TurnFinished {
+            duration_ms: None,
             status: TurnStatus::Cancelled,
         });
         log.apply(CoreEvent::ShellOutput {
@@ -837,6 +1062,7 @@ mod tests {
     #[test]
     fn replay_merges_stream_and_keeps_reused_ids_in_their_turn() {
         let mut log = Timeline::replay(vec![TurnHistory {
+            duration_ms: None,
             status: TurnStatus::Completed,
             items: vec![call(), update()],
         }]);
