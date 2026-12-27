@@ -231,6 +231,7 @@ impl Client {
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
     }
 
+    #[track_caller]
     fn recv(&self) -> Value {
         loop {
             let msg = self.recv_raw();
@@ -243,6 +244,7 @@ impl Client {
         }
     }
 
+    #[track_caller]
     fn recv_raw(&self) -> Value {
         let line = self.rx.recv_timeout(WAIT).expect("ACP 无应答");
         let msg: Value = serde_json::from_str(&line).expect("stdout 混入协议外的内容");
@@ -250,6 +252,7 @@ impl Client {
         msg
     }
 
+    #[track_caller]
     fn result(&self, id: u64) -> Value {
         let response = self.recv();
         assert_eq!(response["id"], id, "{response}");
@@ -290,6 +293,7 @@ impl Client {
         );
     }
 
+    #[track_caller]
     fn update(&self, kind: &str) -> Value {
         let msg = self.recv();
         assert_eq!(msg["method"], "session/update", "{msg}");
@@ -298,6 +302,7 @@ impl Client {
         update.clone()
     }
 
+    #[track_caller]
     fn permission(&mut self, call: &Value, decision: &str) {
         let req = self.recv();
         assert_eq!(req["method"], "session/request_permission");
@@ -306,6 +311,7 @@ impl Client {
             "result":{"outcome":{"outcome":"selected","optionId":decision}}}));
     }
 
+    #[track_caller]
     fn status(&self, call: &Value, expected: &str) -> Value {
         loop {
             let update = self.update("tool_call_update");
@@ -818,13 +824,28 @@ fn streams_clean_text_before_provider_eof_and_fills_in_buffered_tail() {
 fn approved_shell_uses_only_the_selected_workspace_and_can_be_cancelled() {
     let mut c = Client::new();
     let id = c.agent_session("shell");
+    let cwd = c.root.join("shell");
+    // Windows 上 PowerShell 冷启动可能超过一次 ACP 收包时限，单独等命令写出文件。
+    let wait_for_file = |name: &str| {
+        let path = cwd.join(name);
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(30)
+        } else {
+            WAIT
+        };
+        let start = Instant::now();
+        while !path.is_file() {
+            assert!(start.elapsed() < timeout, "Shell 未写出 {name}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
     c.prompt(3, &id, "run");
     c.tool("shell", json!({"command":"echo hello > result.txt"}));
     let call = c.update("tool_call");
     c.permission(&call, "allow");
     c.status(&call, "in_progress");
+    wait_for_file("result.txt");
     c.status(&call, "completed");
-    assert!(c.root.join("shell/result.txt").exists());
     assert!(!c.root.join("result.txt").exists());
     c.answer("done");
     c.finished(3, "done");
@@ -838,11 +859,7 @@ fn approved_shell_uses_only_the_selected_workspace_and_can_be_cancelled() {
     let call = c.update("tool_call");
     c.permission(&call, "allow");
     c.status(&call, "in_progress");
-    let start = Instant::now();
-    while !c.root.join("shell/started.txt").exists() {
-        assert!(start.elapsed() < WAIT);
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_file("started.txt");
     c.cancel(&id);
     c.status(&call, "failed");
     assert_eq!(c.result(4)["stopReason"], "cancelled");
