@@ -246,12 +246,12 @@ impl McpRegistry {
         // 2. 全局配置（用户主目录下）。
         let mut global_entries: BTreeMap<String, RawServerEntry> = BTreeMap::new();
         if inherit_user_mcp && let Some(home) = crate::paths::home_dir() {
-            for &sub in GLOBAL_MCP_CONFIG_FILES {
+            for &(sub, kind) in GLOBAL_MCP_CONFIG_FILES {
                 let path = home.join(sub);
                 if let Ok(text) = fs::read_to_string(&path)
                     && !text.trim().is_empty()
                 {
-                    match parse_server_entries(&text) {
+                    match kind.parse(&text) {
                         Ok(entries) => {
                             for (k, v) in entries {
                                 global_entries.entry(k).or_insert(v);

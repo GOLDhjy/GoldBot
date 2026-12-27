@@ -219,27 +219,41 @@ pub(super) fn walk_to_git_root_mcp(start: &std::path::Path) -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum JsonConfigKind {
+    Dedicated,
+    Settings,
+}
+
+impl JsonConfigKind {
+    pub(super) fn parse(
+        self,
+        raw: &str,
+    ) -> std::result::Result<BTreeMap<String, RawServerEntry>, String> {
+        let mut value: Value =
+            serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {e}"))?;
+        let Some(root) = value.as_object_mut() else {
+            return Err("top-level JSON must be an object".to_string());
+        };
+        let inner = ["mcp", "mcpServers"]
+            .into_iter()
+            .find_map(|key| root.get_mut(key).filter(|v| v.is_object()).map(Value::take));
+        if let Some(servers) = inner {
+            value = servers;
+        } else if matches!(self, Self::Settings) {
+            if root.contains_key("mcp") || root.contains_key("mcpServers") {
+                return Err("MCP server list must be an object".to_string());
+            }
+            return Ok(BTreeMap::new());
+        }
+        serde_json::from_value(value).map_err(|e| format!("unsupported config shape: {e}"))
+    }
+}
+
 pub(super) fn parse_server_entries(
     raw: &str,
 ) -> std::result::Result<BTreeMap<String, RawServerEntry>, String> {
-    let value: Value = serde_json::from_str(raw).map_err(|e| format!("not valid JSON: {e}"))?;
-    let normalized = normalize_server_root(value)?;
-    serde_json::from_value(normalized).map_err(|e| format!("unsupported config shape: {e}"))
-}
-
-fn normalize_server_root(value: Value) -> std::result::Result<Value, String> {
-    let Some(root) = value.as_object() else {
-        return Err("top-level JSON must be an object".to_string());
-    };
-
-    if let Some(inner) = root.get("mcp").and_then(Value::as_object) {
-        return Ok(Value::Object(inner.clone()));
-    }
-    if let Some(inner) = root.get("mcpServers").and_then(Value::as_object) {
-        return Ok(Value::Object(inner.clone()));
-    }
-
-    Ok(value)
+    JsonConfigKind::Dedicated.parse(raw)
 }
 
 pub(super) fn extract_local_command_and_args(

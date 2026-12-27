@@ -235,6 +235,30 @@ fn failed_discovery_has_elapsed_time_but_no_token_estimate() {
 }
 
 #[test]
+fn global_settings_ignore_unrelated_sections_and_read_explicit_servers() {
+    let settings = r#"{"ide":{"hasSeenNudge":true},"security":{"auth":{}}}"#;
+    for (path, kind) in super::GLOBAL_MCP_CONFIG_FILES {
+        let entries = kind.parse(settings).unwrap();
+        match *path {
+            ".goldbot/mcp_servers.json" | ".kiro/settings/mcp.json" => {
+                let bare = kind.parse(r#"{"security":{"command":"echo"}}"#).unwrap();
+                assert!(bare.contains_key("security"), "{path}");
+            }
+            _ => {
+                assert!(entries.is_empty(), "{path}");
+                assert!(kind.parse(r#"{"mcpServers":[]}"#).is_err(), "{path}");
+            }
+        }
+        for key in ["mcp", "mcpServers"] {
+            let raw = json!({"ide": {}, (key): {"security": {"command": "echo"}}});
+            let parsed = kind.parse(&raw.to_string()).unwrap();
+            assert_eq!(parsed.len(), 1, "{path}");
+            assert!(parsed.contains_key("security"), "{path}");
+        }
+    }
+}
+
+#[test]
 fn parse_server_entries_accepts_mcp_wrapper() {
     let raw = r#"{
         "mcp": {

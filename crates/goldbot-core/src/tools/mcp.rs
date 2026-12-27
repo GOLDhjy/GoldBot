@@ -11,6 +11,7 @@ mod tests;
 mod types;
 mod util;
 
+use self::config::JsonConfigKind;
 pub use self::config::{CodexServerInfo, create_mcp_server};
 pub(crate) use self::config::{codex_server_info, validate_env_names};
 pub(crate) use self::discovery::Discovery;
@@ -27,13 +28,16 @@ const ENV_MCP_DISCOVERY_TIMEOUT_MS: &str = "GOLDBOT_MCP_DISCOVERY_TIMEOUT_MS";
 const DEFAULT_MCP_SERVERS_FILENAME: &str = "mcp_servers.json";
 const DEFAULT_MCP_DISCOVERY_TIMEOUT_MS: u64 = 3000;
 
-// Global MCP config files relative to $HOME. GoldBot's own file is checked first.
-const GLOBAL_MCP_CONFIG_FILES: &[&str] = &[
-    ".goldbot/mcp_servers.json",
-    ".kiro/settings/mcp.json",
-    ".config/opencode/opencode.json",
-    ".gemini/settings.json",
-    ".claude/claude_desktop_config.json",
+// 按优先级读取全局配置，只有 MCP 专用文件允许在顶层直接列出服务。
+const GLOBAL_MCP_CONFIG_FILES: &[(&str, JsonConfigKind)] = &[
+    (".goldbot/mcp_servers.json", JsonConfigKind::Dedicated),
+    (".kiro/settings/mcp.json", JsonConfigKind::Dedicated),
+    (".config/opencode/opencode.json", JsonConfigKind::Settings),
+    (".gemini/settings.json", JsonConfigKind::Settings),
+    (
+        ".claude/claude_desktop_config.json",
+        JsonConfigKind::Settings,
+    ),
 ];
 
 // Global TOML config files relative to $HOME (each parsed separately).
