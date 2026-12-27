@@ -1,33 +1,24 @@
 //! 模型目录只在启动时读取本机配置。用户主动刷新时，只允许远端补充 ID 与能力。
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt, fs,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     path::Path,
     sync::{Arc, RwLock},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::models_dev::{self, DiscoveredModel};
-use super::spec::{
-    self, CustomProvider, CustomProviderDecl, Provider, ProviderSpec, RefreshSource,
-};
-use super::{BACKEND_PRESETS, mimo, valid_model_id};
-use crate::{agent::credentials::resolve_key, paths::sha256_hex, tools::atomic_file};
-
-const CACHE_FILE: &str = "mimo-models.json";
-const MAX_BYTES: usize = 512 * 1024;
-const MAX_MODELS: usize = 128;
+use super::spec::{self, CustomProvider, CustomProviderDecl, Provider, RefreshSource};
+use super::{BACKEND_PRESETS, valid_model_id};
 
 /// 刷新失败的原因。内置目录始终可用，宿主按类型分流，无需匹配文案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelRefreshError {
     Unsupported,
-    MissingKey(&'static str),
     Network,
     Status(u16),
     InvalidResponse,
@@ -39,8 +30,7 @@ impl fmt::Display for ModelRefreshError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Unsupported => "此供应商不支持刷新模型列表",
-            Self::MissingKey(name) => return write!(f, "请先配置 {name}"),
-            Self::Network => "请求模型列表失败，请检查服务地址和网络；已保留内置目录",
+            Self::Network => "请求 models.dev 模型目录失败，请检查网络；已保留内置目录",
             Self::Status(status) => return write!(f, "获取模型列表失败，HTTP {status}"),
             Self::InvalidResponse => "无法解析模型列表；已保留内置目录",
             Self::TooLarge => "模型列表过大；已保留内置目录",
@@ -82,15 +72,8 @@ pub(super) struct ModelProfile {
     pub images: Option<bool>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ModelCache {
-    scope: String,
-    models: Vec<String>,
-}
-
 // 与凭据表相同，本机模型目录由同一进程内的会话共享。会话独立保留选中模型的能力。
 static PROFILES: RwLock<BTreeMap<String, ModelProfile>> = RwLock::new(BTreeMap::new());
-static CACHE: RwLock<Option<ModelCache>> = RwLock::new(None);
 
 /// 解析 `models.toml`：顶层 `"供应商/模型"` 表是模型能力覆盖，`[providers.<名称>]` 声明
 /// 通用 OpenAI 兼容供应商。只解析不登记，错误信息不回显任何取值。
@@ -176,46 +159,10 @@ pub fn load_model_cache(data_dir: &Path) -> Result<()> {
     };
     let custom = spec::prepare_custom_providers(providers)?;
     validate_profile_providers(&profiles, &custom)?;
-    let cache = fs::File::open(data_dir.join(CACHE_FILE))
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, ModelCache>(file.take(MAX_BYTES as u64)).ok())
-        .filter(|cache| {
-            cache.models.len() <= MAX_MODELS
-                && cache
-                    .models
-                    .iter()
-                    .all(|id| mimo::chat_id(id) == Some(id.as_str()))
-        });
     models_dev::load(data_dir);
     spec::install_custom_providers(custom);
     *PROFILES.write().unwrap_or_else(|e| e.into_inner()) = profiles;
-    *CACHE.write().unwrap_or_else(|e| e.into_inner()) = cache;
     Ok(())
-}
-
-// 缓存按端点和凭据隔离。文件中不写地址、密钥或原始响应。
-fn scope(url: &str, key: &str) -> String {
-    sha256_hex(format!("{url}\0{key}").as_bytes())
-}
-
-fn cached_models() -> Vec<String> {
-    let cache = CACHE.read().unwrap_or_else(|e| e.into_inner());
-    let Some(cache) = cache.as_ref() else {
-        return Vec::new();
-    };
-    if resolve_key("MIMO_API_KEY").is_some_and(|key| scope(&mimo::base_url(), &key) == cache.scope)
-    {
-        cache.models.clone()
-    } else {
-        Vec::new()
-    }
-}
-
-/// MiMo 私有的额外模型：环境变量追加的型号与端点列表缓存。
-pub(super) fn mimo_extra_models(_spec: &ProviderSpec) -> Vec<String> {
-    let mut ids = mimo::extra_models();
-    ids.extend(cached_models());
-    ids
 }
 
 pub(super) fn profile(provider: &Provider, model: &str) -> ModelProfile {
@@ -266,27 +213,12 @@ pub(super) fn extra_models(provider: &Provider) -> Vec<String> {
     ids
 }
 
-/// 按供应商声明的来源刷新：MiMo 请求自己的列表接口，其余读取 models.dev。
+/// 内置供应商从 models.dev 刷新，通用供应商不参与刷新。
 pub fn can_refresh_models(label: &str) -> bool {
     Provider::from_label(label).is_some_and(|p| p.spec().refresh_source != RefreshSource::None)
 }
 
-fn parse_models(body: &[u8]) -> Result<Vec<String>> {
-    let data: serde_json::Value =
-        serde_json::from_slice(body).map_err(|_| ModelRefreshError::InvalidResponse)?;
-    let items = data["data"]
-        .as_array()
-        .ok_or(ModelRefreshError::InvalidResponse)?;
-    let ids = items
-        .iter()
-        .filter_map(|item| mimo::chat_id(item["id"].as_str()?))
-        .collect::<BTreeSet<_>>();
-    ensure!(!ids.is_empty(), ModelRefreshError::InvalidResponse);
-    ensure!(ids.len() <= MAX_MODELS, ModelRefreshError::TooLarge);
-    Ok(ids.into_iter().map(str::to_owned).collect())
-}
-
-/// 复用已保存的地址、密钥与 HTTP 客户端。校验和落盘均成功后才更新选择器。
+/// 从 models.dev 拉取公共目录，校验和落盘均成功后才更新选择器。
 /// 失败时内存与磁盘都保留上一次结果。
 pub async fn refresh_models(
     label: &str,
@@ -300,51 +232,7 @@ pub async fn refresh_models(
         RefreshSource::ModelsDev => {
             models_dev::refresh(spec.id, &provider.base_url(), client, data_dir).await
         }
-        RefreshSource::EndpointList => refresh_endpoint_list(client, data_dir).await,
     }
-}
-
-/// `GET {base_url}/models`。目前只有 MiMo 使用，凭据与地址都取自它的 spec。
-async fn refresh_endpoint_list(client: &reqwest::Client, data_dir: &Path) -> Result<usize> {
-    let key = resolve_key("MIMO_API_KEY").ok_or(ModelRefreshError::MissingKey("MIMO_API_KEY"))?;
-    let url = mimo::base_url();
-    let mut response = client
-        .get(format!("{url}/models"))
-        .bearer_auth(&key)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|_| ModelRefreshError::Network)?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(ModelRefreshError::Status(status.as_u16()).into());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| ModelRefreshError::Network)?
-    {
-        ensure!(
-            body.len() + chunk.len() <= MAX_BYTES,
-            ModelRefreshError::TooLarge
-        );
-        body.extend_from_slice(&chunk);
-    }
-    let cache = ModelCache {
-        scope: scope(&url, &key),
-        models: parse_models(&body)?,
-    };
-    let path = data_dir.join(CACHE_FILE);
-    tokio::task::spawn_blocking(move || {
-        let count = cache.models.len();
-        atomic_file::write_overwrite(&path, &serde_json::to_string(&cache)?, true)
-            .map_err(|_| ModelRefreshError::Storage)?;
-        *CACHE.write().unwrap_or_else(|e| e.into_inner()) = Some(cache);
-        Ok(count)
-    })
-    .await
-    .context("保存模型列表的后台任务中止")?
 }
 
 #[cfg(test)]
@@ -586,18 +474,6 @@ mod tests {
         for &(label, presets) in BACKEND_PRESETS {
             let provider = Provider::from_label(label).unwrap();
             assert_eq!(provider.spec().presets.as_ref(), presets, "{label}");
-        }
-    }
-
-    #[test]
-    fn empty_invalid_and_non_chat_responses_cannot_replace_the_cache() {
-        for body in [
-            "invalid",
-            r#"{"object":"list"}"#,
-            r#"{"data":[]}"#,
-            r#"{"data":[{"id":"mimo-v3-tts-voiceclone"},{"id":"mimo-v2.5-asr"}]}"#,
-        ] {
-            assert!(parse_models(body.as_bytes()).is_err());
         }
     }
 }

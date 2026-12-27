@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use super::{Confirmation, Goldesk, Settings, card, hint};
-use crate::{composer::Menu, style::*};
+use crate::style::*;
 
 impl Settings {
     pub(super) fn pick_provider(&mut self, i: usize, w: &mut Window, cx: &mut Context<Goldesk>) {
@@ -79,11 +79,11 @@ impl Settings {
             .child(provider.name)
             .when(provider.is_default, |el| el.child(hint("默认", p)))
             .child(div().flex_1())
-            .when(provider.can_refresh && provider.configured, |el| {
+            .when(provider.can_refresh, |el| {
                 el.child(refresh_models_button(
                     self.provider,
                     provider.name,
-                    false,
+                    self.refreshing.is_some(),
                     p,
                     cx,
                 ))
@@ -147,7 +147,7 @@ impl Settings {
     }
 }
 
-pub(crate) fn refresh_models_button(
+fn refresh_models_button(
     i: usize,
     name: &'static str,
     refreshing: bool,
@@ -157,13 +157,15 @@ pub(crate) fn refresh_models_button(
     control(("refresh-models", i), p)
         .child(icon("refresh-cw", 14.))
         .child(if refreshing {
-            format!("正在刷新 {name} 模型…")
+            "正在刷新模型列表…"
         } else {
-            format!("刷新 {name} 模型")
+            "刷新模型列表"
         })
         .tooltip(|w, cx| {
-            Tooltip::new("使用已保存的地址和密钥。新模型未声明思考能力时使用服务端默认值。")
-                .build(w, cx)
+            Tooltip::new(
+                "从 models.dev 拉取最新模型目录，按已保存的服务地址匹配端点并同步全部内置供应商。",
+            )
+            .build(w, cx)
         })
         .on_click(cx.listener(move |this, _, _, cx| refresh_models(this, name, cx)))
         .test_support()
@@ -187,50 +189,41 @@ fn format_refresh_failure(
 }
 
 fn refresh_models(desk: &mut Goldesk, name: &'static str, cx: &mut Context<Goldesk>) {
-    if desk.ui.picker.refreshing.is_some() || desk.ui.settings.as_ref().is_some_and(Settings::busy)
-    {
+    let Some(s) = &mut desk.ui.settings else {
+        return;
+    };
+    if s.busy || s.refreshing.is_some() {
         return;
     }
-    if let Some(s) = &mut desk.ui.settings {
-        s.notice = Some(format!("正在使用已保存的配置刷新 {name} 模型…"));
-    }
+    s.notice = Some(format!("正在从 models.dev 刷新 {name} 模型列表…"));
     let engine = desk.engine.clone();
     let task = cx.spawn(async move |this, cx| {
         let result = engine.refresh_models(name).await;
         let _ = this.update(cx, |desk, cx| {
-            desk.ui.picker.refreshing = None;
-            let (kind, notice) = match result {
-                Ok(count) => {
-                    if desk.ui.menu == Some(Menu::Model) {
-                        desk.start_picker(Menu::Model);
-                    }
-                    if let Some(s) = &mut desk.ui.settings
-                        && s.page == super::Page::Models
-                    {
-                        // 不重填表单，保留尚未保存的地址、模型和密钥。
-                        s.providers = desk.engine.provider_settings();
-                    }
-                    (
-                        NoticeKind::General,
-                        format!("已刷新 {name} 模型列表，发现 {count} 个模型。"),
-                    )
-                }
-                Err(e) => {
+            let (_, notice) = match result {
+                Ok(count) => (
+                    NoticeKind::General,
+                    format!("已刷新 {name} 模型列表，发现 {count} 个模型。"),
+                ),
+                Err(ref e) => {
                     let fallback = format!("{e:#}");
-                    format_refresh_failure(name, refresh_failure_notice(&e), &fallback)
+                    format_refresh_failure(name, refresh_failure_notice(e), &fallback)
                 }
             };
             if let Some(s) = &mut desk.ui.settings
                 && s.page == super::Page::Models
             {
+                s.refreshing = None;
+                if result.is_ok() {
+                    // 不重填表单，保留尚未保存的地址、模型和密钥。
+                    s.providers = desk.engine.provider_settings();
+                }
                 s.notice = Some(notice);
-            } else {
-                desk.ui.set_notice(kind, notice);
             }
             cx.notify();
         });
     });
-    desk.ui.picker.refreshing = Some((name, task));
+    s.refreshing = Some(task);
     cx.notify();
 }
 
@@ -259,14 +252,13 @@ pub(super) fn save_provider(
         .chats
         .values()
         .any(|c| c.handle.snapshot().running || c.history.submitting);
-    let refreshing_picker = desk.ui.picker.refreshing.is_some();
     let Some(s) = &mut desk.ui.settings else {
         return;
     };
     if s.busy {
         return;
     }
-    if refreshing_picker {
+    if s.refreshing.is_some() {
         s.notice = Some("请等模型列表刷新完成后再保存配置。".into());
         cx.notify();
         return;

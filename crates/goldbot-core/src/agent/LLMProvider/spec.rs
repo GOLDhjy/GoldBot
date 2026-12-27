@@ -41,8 +41,6 @@ pub(crate) enum RefreshSource {
     None,
     /// models.dev 公共目录。
     ModelsDev,
-    /// 供应商自己的 `GET {base_url}/models`。
-    EndpointList,
 }
 
 /// 单个供应商的全部事实与行为。字符串字段均为常量或已驻留的名称。

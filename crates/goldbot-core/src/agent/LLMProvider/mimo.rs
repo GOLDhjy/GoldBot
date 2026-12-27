@@ -67,8 +67,8 @@ pub(super) fn extra_models() -> Vec<String> {
         .collect()
 }
 
-/// 模型列表混有语音等专用接口。未识别的网关别名可由本机显式添加。
-pub(super) fn chat_id(raw: &str) -> Option<&str> {
+/// 过滤语音等专用接口。未识别的网关别名可由本机显式添加。
+fn chat_id(raw: &str) -> Option<&str> {
     let id = normalize(raw);
     let lower = id.to_ascii_lowercase();
     (valid_model_id(id)
@@ -143,7 +143,7 @@ pub(super) fn spec() -> &'static ProviderSpec {
         default_base_url: "https://api.xiaomimimo.com/v1".to_string(),
         protocol: WireProtocol::OpenAiChatCompletions,
         reasoning_replay: ReasoningReplay::ToolCalls,
-        refresh_source: RefreshSource::EndpointList,
+        refresh_source: RefreshSource::ModelsDev,
         default_thinking: ThinkingMode::Toggle,
         fixed_thinking_is_server: false,
         presets: Arc::from(PRESETS.iter().map(|m| m.to_string()).collect::<Vec<_>>()),
@@ -156,8 +156,8 @@ pub(super) fn spec() -> &'static ProviderSpec {
         context_window_tokens: |_, model| context_window(model),
         supports_images,
         unknown_model_thinking,
-        // 环境变量追加的型号与端点列表缓存都在目录层维护。
-        extra_models: super::catalog::mimo_extra_models,
+        // 环境变量追加的型号。
+        extra_models: |_| extra_models(),
         generation_params: request_params,
         extra_headers: no_extra_headers,
     })

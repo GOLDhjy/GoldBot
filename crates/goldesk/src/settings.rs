@@ -6,8 +6,6 @@ mod servers;
 mod skills;
 mod worktree;
 
-pub(crate) use models::refresh_models_button;
-
 use goldbot_core::{ManagedSkill, ProviderSettings, ServerSetting};
 use gpui_kit::{
     component::{
@@ -59,6 +57,7 @@ pub struct Settings {
     catalog: bool,
     skill_error: Option<String>,
     busy: bool,
+    refreshing: Option<Task<()>>,
     notice: Option<String>,
     confirm: Option<Confirmation>,
 }
@@ -186,6 +185,7 @@ impl Goldesk {
             catalog: false,
             skill_error: None,
             busy: false,
+            refreshing: None,
             notice: None,
             confirm: None,
         };

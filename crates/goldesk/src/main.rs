@@ -333,20 +333,13 @@ impl Render for Goldesk {
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         let update_notice = None::<String>;
         if let Some(msg) = update_notice.as_ref().or(self.ui.notice.as_ref()) {
-            let bg = if update_notice.is_none()
-                && self.ui.notice_kind == goldbot_core::NoticeKind::ModelCatalogRefreshFailed
-            {
-                p.accent.opacity(0.08)
-            } else {
-                p.warn.opacity(0.1)
-            };
             main = main.child(
                 row()
                     .p_2()
                     .mx_4()
                     .mt_2()
                     .rounded_lg()
-                    .bg(bg)
+                    .bg(p.warn.opacity(0.1))
                     .child(div().min_w_0().flex_1().child(msg.clone()))
                     .child(button("dismiss", "x", "关闭", p).on_click(cx.listener(
                         |this, _, _, cx| {

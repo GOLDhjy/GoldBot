@@ -280,6 +280,11 @@ mod tests {
                 "deepseek-old": {"tool_call": true, "status": "deprecated"},
                 "bad id": {"tool_call": true}
             }},
+            "xiaomi": {"api": "https://api.xiaomimimo.com/v1", "models": {
+                "mimo-v3-pro": {"tool_call": true, "limit": {"context": 512000, "output": 65536}},
+                "mimo-v2-old": {"tool_call": true, "status": "deprecated"},
+                "mimo-v3-tts": {"tool_call": false}
+            }},
             "openai": {"api": "https://api.openai.com/v1", "models": {
                 "gpt-9": {"tool_call": true, "limit": {"context": 1000}}
             }}
@@ -322,7 +327,7 @@ mod tests {
     #[test]
     fn parse_keeps_only_mapped_providers_and_bounded_fields() {
         let cache = parse(remote().to_string().as_bytes()).unwrap();
-        assert_eq!(cache.providers.len(), 3, "openai 不在映射表");
+        assert_eq!(cache.providers.len(), 4, "openai 不在映射表");
         let coding = &cache.providers["zhipuai-coding-plan"];
         assert_eq!(coding.api, "https://open.bigmodel.cn/api/coding/paas/v4");
         assert_eq!(coding.models.len(), 4);
@@ -589,14 +594,33 @@ mod tests {
                 Some(&ModelRefreshError::InvalidResponse)
             );
             assert!(glm_models().contains(&"glm-5.3".to_owned()));
+            // MiMo 共享同一 models.dev 缓存：只追加支持工具且未废弃的新模型。
+            let mimo_models: Vec<_> = LlmBackend::session_models()
+                .into_iter()
+                .filter(|m| m.backend_label() == "Mimo")
+                .map(|m| m.model_name().to_owned())
+                .collect();
+            assert!(mimo_models.contains(&"mimo-v3-pro".to_owned()));
+            assert!(!mimo_models.contains(&"mimo-v2-old".to_owned()));
+            assert!(!mimo_models.contains(&"mimo-v3-tts".to_owned()));
+            let mimo = LlmBackend::from_label("Mimo", "mimo-v3-pro").unwrap();
+            assert_eq!(mimo.context_window_tokens(), 512_000);
+            assert_eq!(mimo.max_output_tokens(), Some(65_536));
+            assert!(mimo.thought_levels().is_empty() && !mimo.supports_images());
         }
         server.join().unwrap();
     }
 
     #[test]
-    fn every_builtin_provider_can_refresh_but_unknown_labels_cannot() {
+    fn every_builtin_provider_uses_models_dev_and_unknown_labels_cannot_refresh() {
         for &(label, _) in crate::agent::provider::BACKEND_PRESETS {
             assert!(super::super::can_refresh_models(label), "{label}");
+            let provider = crate::agent::provider::Provider::from_label(label).unwrap();
+            assert_eq!(
+                provider.spec().refresh_source,
+                crate::agent::provider::RefreshSource::ModelsDev,
+                "{label}"
+            );
         }
         assert!(!super::super::can_refresh_models("unknown"));
     }

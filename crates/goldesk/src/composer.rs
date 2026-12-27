@@ -48,10 +48,6 @@ impl Goldesk {
         menus::render_suggestions_popup(self, p, cx)
     }
 
-    pub(crate) fn start_picker(&mut self, menu: Menu) {
-        picker::start(self, menu);
-    }
-
     pub fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
         picker::handle_key(self, key, w, cx);
     }

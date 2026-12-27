@@ -355,19 +355,8 @@ fn menu_panel(desk: &Goldesk, menu: Menu, p: Palette, cx: &mut Context<Goldesk>)
         })
         .child(items)
         .when(menu == Menu::Model, |el| {
-            let mut footer = col().pt_1().mt_1().border_t_1().border_color(p.line);
-            let refreshing = desk.ui.picker.refreshing.as_ref().map(|(name, _)| *name);
-            for (i, &name) in desk.ui.picker.refreshable.iter().enumerate() {
-                footer = footer.child(crate::settings::refresh_models_button(
-                    i,
-                    name,
-                    refreshing == Some(name),
-                    p,
-                    cx,
-                ));
-            }
             el.child(
-                footer.child(
+                col().pt_1().mt_1().border_t_1().border_color(p.line).child(
                     control("configure-model", p)
                         .child(icon("settings", 14.))
                         .child("模型与凭据")

@@ -12,8 +12,6 @@ pub struct Picker {
     cursor: Option<usize>,
     scroll: ScrollHandle,
     models: Rc<[ModelEntry]>,
-    pub(super) refreshable: Vec<&'static str>,
-    pub(crate) refreshing: Option<(&'static str, Task<()>)>,
 }
 
 impl Picker {
@@ -97,20 +95,13 @@ fn picker_position(desk: &Goldesk, menu: Menu) -> Option<(usize, usize)> {
     (count > 0).then_some((index.unwrap_or(0), count))
 }
 
-pub(crate) fn start(desk: &mut Goldesk, menu: Menu) {
+pub(super) fn start(desk: &mut Goldesk, menu: Menu) {
     if desk.ui.menu != Some(menu) {
         desk.ui.picker.cursor = None;
     }
     desk.ui.picker.scroll = ScrollHandle::default();
     if menu == Menu::Model {
         desk.ui.picker.set_models(desk.engine.catalog().models);
-        desk.ui.picker.refreshable = desk
-            .engine
-            .provider_settings()
-            .into_iter()
-            .filter(|v| v.can_refresh && v.configured)
-            .map(|v| v.name)
-            .collect();
     }
     if let Some((active, _)) = picker_position(desk, menu) {
         desk.ui
