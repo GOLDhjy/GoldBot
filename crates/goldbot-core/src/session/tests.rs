@@ -741,6 +741,17 @@ fn newer_storage_versions_are_never_silently_downgraded() {
     record["version"] = json!(999);
     let original = record.to_string();
     fs::write(&path, &original).unwrap();
+    // 在时间戳精度较低的文件系统上，连续写入可能与旧索引同一时刻。
+    let meta_time = fs::metadata(path.with_extension("meta.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(meta_time)
+        .unwrap();
     assert!(matches!(
         s.manager.open(&s.cwd, session.id()),
         Err(SessionError::Corrupt)

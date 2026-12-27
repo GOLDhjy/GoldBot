@@ -115,7 +115,8 @@ impl SessionStore {
         let meta_path = self.meta_path(id);
         let json_mtime = fs::metadata(json_path).ok()?.modified().ok()?;
         let meta_mtime = fs::metadata(&meta_path).ok()?.modified().ok()?;
-        if meta_mtime < json_mtime {
+        // 时间戳相同也可能是主文件在同一时钟刻度内又被改写，需回读主文件。
+        if meta_mtime <= json_mtime {
             return None;
         }
         let data = read(&meta_path).ok()?;
