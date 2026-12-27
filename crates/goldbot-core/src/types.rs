@@ -351,6 +351,13 @@ pub enum AgentAction {
     },
 }
 
+/// 单次精确或模糊文本替换块（对标 Pi `edit` 工具的 `edits[]` 项）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    pub old_text: String,
+    pub new_text: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum LlmAction {
     Shell {
@@ -385,9 +392,7 @@ pub enum LlmAction {
     },
     UpdateFile {
         path: String,
-        line_start: usize,
-        line_end: usize,
-        new_string: String,
+        edits: Vec<TextEdit>,
     },
     SearchFiles {
         pattern: String,

@@ -469,7 +469,7 @@ fn terminal_and_acp_run_a_mixed_batch_once_and_replay_its_ordered_results() {
         function_call("shell", json!({"command":"echo second-command"})),
         function_call(
             "update",
-            json!({"path":"item.txt","line_start":1,"line_end":1,"new_string":"after"}),
+            json!({"path":"item.txt","edits":[{"oldText":"before","newText":"after"}]}),
         ),
         function_call("read", json!({"path":"item.txt"})),
     ];
@@ -844,5 +844,68 @@ fn terminal_and_acp_recover_equally_from_streamed_preface_before_duplicate_tool_
             .map(|e| e["content"]["text"].as_str().unwrap())
             .collect();
         assert_eq!(texts, vec![format!("{preface}\n\n"), "done".into()]);
+    }
+}
+
+#[test]
+fn terminal_and_acp_apply_unread_batch_update_with_parity() {
+    let mut c = Client::new();
+    let cwd = c.root.join("unread-update-parity");
+    fs::create_dir(&cwd).unwrap();
+    let file = cwd.join("item.txt");
+    let original = "\u{feff}alpha\r\n“beta” — old  \r\ngamma\n";
+    let expected = "\u{feff}ALPHA\r\nreplaced\r\ngamma\n";
+    // 不提前调用 read，单次 update 同时做精确替换与模糊匹配替换，并保留 BOM 与原始换行符。
+    let call = function_call(
+        "update",
+        json!({
+            "path": "item.txt",
+            "edits": [
+                {"oldText": "\"beta\" - old", "newText": "replaced"},
+                {"oldText": "alpha", "newText": "ALPHA"}
+            ]
+        }),
+    );
+
+    fs::write(&file, original).unwrap();
+    let terminal = c
+        .terminal(&cwd)
+        .args(["-p", "edit directly"])
+        .spawn()
+        .unwrap();
+    reply_batch(c.accept().0, std::slice::from_ref(&call));
+    let local = c.answer("done");
+    terminal_done(terminal, "done");
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    let local_id = only_session(&mut c, &cwd);
+
+    fs::write(&file, original).unwrap();
+    let id = c.agent_session("unread-update-parity");
+    c.prompt(3, &id, "edit directly");
+    reply_batch(c.accept().0, std::slice::from_ref(&call));
+    let tool = c.update("tool_call");
+    assert_eq!(tool["name"], "update");
+    assert_eq!(tool["content"][0]["oldText"], original);
+    assert_eq!(tool["content"][0]["newText"], expected);
+    c.permission(&tool, "allow");
+    c.status(&tool, "in_progress");
+    c.status(&tool, "completed");
+    let hosted = c.answer("done");
+    c.finished(3, "done");
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+
+    let local_replies = batch_replies(&local, std::slice::from_ref(&call));
+    let hosted_replies = batch_replies(&hosted, std::slice::from_ref(&call));
+    assert_eq!(local_replies, hosted_replies);
+    assert!(
+        local_replies[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Successfully replaced 2 block(s) in item.txt.")
+    );
+    for session in [&local_id, &id] {
+        assert_eq!(c.history(session)["history"][0]["status"], "completed");
+        let (_, replay) = c.reload(session, &cwd);
+        assert!(replay.iter().any(|e| e["status"] == "completed"));
     }
 }

@@ -9,9 +9,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use super::atomic_file;
+use super::{atomic_file, edit_diff};
+use crate::types::TextEdit;
 
 /// 由宿主明确选择读取来源。拒绝、取消或断开均为错误，不能转为本机读取。
 pub enum BufferRead {
@@ -84,20 +85,16 @@ impl std::fmt::Debug for TextFileReader {
 
 pub enum Edit<'a> {
     Write(&'a str),
-    Update {
-        first: usize,
-        last: usize,
-        text: &'a str,
-    },
+    Update(&'a [TextEdit]),
 }
 
 impl Edit<'_> {
-    fn render(&self, before: Option<&str>) -> Result<Arc<str>> {
+    fn render(&self, label: &str, before: Option<&str>) -> Result<Arc<str>> {
         Ok(match self {
             Self::Write(text) => (*text).into(),
-            Self::Update { first, last, text } => {
+            Self::Update(edits) => {
                 let raw = before.context("文件不存在，无法更新")?;
-                replace_lines(raw, *first, *last, text)?.into()
+                edit_diff::apply_text_edits(raw, edits, label)?.into()
             }
         })
     }
@@ -131,6 +128,8 @@ pub struct FileEdits {
     history: Arc<Mutex<Changes>>,
     host: FileHost,
     verified: Option<PathBuf>,
+    // 为未提前 read 的 update 保存审批预览时读到的基线，审批与写入按同一版本核对。
+    pending_update: Option<(PathBuf, FileVersion)>,
     worker: Option<uuid::Uuid>,
     // 共享写入结果供主代理验证，各代理的读取版本和单次审批仍独立。
     editor_writes: Arc<Mutex<HashMap<PathBuf, EditorWrite>>>,
@@ -257,6 +256,7 @@ impl FileEdits {
 
     pub(crate) fn set_host(&mut self, host: FileHost) {
         self.verified = None;
+        self.pending_update = None;
         self.host = host;
     }
 
@@ -310,7 +310,12 @@ impl FileEdits {
             self.verified = Some(path);
             return Ok(());
         };
-        let before = self.versions.get(&path);
+        let before = self
+            .pending_update
+            .as_ref()
+            .filter(|(p, _)| p == &path)
+            .map(|(_, v)| v)
+            .or_else(|| self.versions.get(&path));
         let unchanged = match reader.read(&path).await? {
             BufferRead::Text(content) | BufferRead::Editable(content) => {
                 before.is_some_and(|v| v.raw.as_ref() == content)
@@ -321,10 +326,10 @@ impl FileEdits {
                     && before.is_none_or(|v| matches!(v.origin, Origin::Disk))
             }
         };
-        ensure!(
-            unchanged,
-            "编辑器内容已变化或无法核对，已保留磁盘内容，请先保存文件并重新 read"
-        );
+        if !unchanged {
+            self.pending_update = None;
+            bail!("编辑器内容已变化或无法核对，已保留磁盘内容，请先保存文件并重新 read");
+        }
         self.verified = Some(path);
         Ok(())
     }
@@ -345,18 +350,90 @@ impl FileEdits {
         FileRead::load(path, offset, limit)?.record(self)
     }
 
-    /// 审批预览使用与实际写入相同的版本和行替换规则，不推进版本。
+    #[cfg(test)]
     pub(crate) fn preview(&self, path: &Path, edit: Edit<'_>) -> Result<Change> {
-        let (change, _) = self.prepare_change(&std::path::absolute(path)?, edit)?;
+        let abs = std::path::absolute(path)?;
+        let label = crate::paths::display_path(path).display().to_string();
+        let (change, _) = self.prepare_change(&abs, &label, edit, None)?;
         Ok(change)
     }
 
-    fn prepare_change(&self, path: &Path, edit: Edit<'_>) -> Result<(Change, Option<Arc<str>>)> {
+    /// 审批预览使用与实际写入相同的版本和文本替换规则，不推进已读版本。
+    /// `update` 无需提前调用 `read`：未读取时按需读取当前编辑器缓冲区或磁盘内容作为本次审批基线。
+    pub(crate) async fn preview_edit(
+        &mut self,
+        path: &Path,
+        label: &str,
+        edit: Edit<'_>,
+    ) -> Result<Change> {
+        self.pending_update = None;
+        let abs = std::path::absolute(path)?;
+        match edit {
+            Edit::Write(_) => {
+                let (change, _) = self.prepare_change(&abs, label, edit, None)?;
+                Ok(change)
+            }
+            Edit::Update(_) => {
+                ensure!(
+                    !matches!(self.editor_writes().get(&abs), Some(EditorWrite::Unknown)),
+                    "上次编辑器写入状态未知，请重新 read"
+                );
+                let baseline = self.load_update_baseline(&abs).await?;
+                let (change, _) = self.prepare_change(&abs, label, edit, Some(&baseline))?;
+                self.pending_update = Some((abs, baseline));
+                Ok(change)
+            }
+        }
+    }
+
+    async fn load_update_baseline(&self, abs: &Path) -> Result<FileVersion> {
+        if let Some(reader) = &self.host.reader {
+            if let Some(known) = self.versions.get(abs) {
+                return Ok(known.clone());
+            }
+            return match reader.read(abs).await? {
+                BufferRead::Text(text) => Ok(FileVersion {
+                    raw: text.into(),
+                    origin: Origin::Buffer,
+                }),
+                BufferRead::Editable(text) => {
+                    let origin = match disk_version(abs) {
+                        Ok(disk) => Origin::Editable { disk },
+                        Err(_) => Origin::Buffer,
+                    };
+                    let raw: Arc<str> = match &origin {
+                        Origin::Editable { disk: Some(disk) } if disk.as_ref() == text => {
+                            disk.clone()
+                        }
+                        _ => text.into(),
+                    };
+                    Ok(FileVersion { raw, origin })
+                }
+                BufferRead::Missing => bail!("文件不存在，无法更新"),
+                BufferRead::Unsupported => Ok(FileVersion {
+                    raw: read_writable_disk(abs)?,
+                    origin: Origin::Disk,
+                }),
+            };
+        }
+        Ok(FileVersion {
+            raw: read_writable_disk(abs)?,
+            origin: Origin::Disk,
+        })
+    }
+
+    fn prepare_change(
+        &self,
+        path: &Path,
+        label: &str,
+        edit: Edit<'_>,
+        baseline: Option<&FileVersion>,
+    ) -> Result<(Change, Option<Arc<str>>)> {
         ensure!(
             !matches!(self.editor_writes().get(path), Some(EditorWrite::Unknown)),
             "上次编辑器写入状态未知，请重新 read"
         );
-        let before = self.versions.get(path);
+        let before = baseline.or_else(|| self.versions.get(path));
         let disk = if let Some(version) = before {
             if let Origin::Editable { disk } = &version.origin
                 && self.host.writer.is_some()
@@ -387,24 +464,37 @@ impl FileEdits {
             None
         };
         let before = before.map(|v| v.raw.clone());
-        let after = edit.render(before.as_deref())?;
+        let after = edit.render(label, before.as_deref())?;
         Ok((Change { before, after }, disk))
     }
 
-    /// 在审批和工作区复核通过后调用。发送写请求后，任何错误都不能触发本地重写。
+    #[cfg(test)]
     pub(crate) async fn apply_approved(
         &mut self,
         path: &Path,
         edit: Edit<'_>,
     ) -> Result<Option<Change>> {
+        let label = crate::paths::display_path(path).display().to_string();
+        self.apply_approved_labeled(path, &label, edit).await
+    }
+
+    /// 在审批和工作区复核通过后调用。发送写请求后，任何错误都不能触发本地重写。
+    pub(crate) async fn apply_approved_labeled(
+        &mut self,
+        path: &Path,
+        label: &str,
+        edit: Edit<'_>,
+    ) -> Result<Option<Change>> {
         // 分派时会重新解析目标。即使宿主没有写接口，也只能使用刚刚核准的路径一次。
         let verified = self.verified.take();
+        let pending = self.pending_update.take();
         let path = std::path::absolute(path)?;
         ensure!(verified.as_ref() == Some(&path), "尚未核对此文件的写入版本");
+        let baseline = pending.filter(|(p, _)| p == &path).map(|(_, v)| v);
         let Some(write) = self.host.writer.clone() else {
-            return self.apply(&path, edit);
+            return self.apply_with_baseline(&path, label, edit, baseline);
         };
-        let (change, disk) = self.prepare_change(&path, edit)?;
+        let (change, disk) = self.prepare_change(&path, label, edit, baseline.as_ref())?;
         if change.before.as_ref() == Some(&change.after) {
             return Ok(None);
         }
@@ -446,29 +536,80 @@ impl FileEdits {
         Ok(Some(change))
     }
 
+    #[cfg(test)]
     pub fn apply(&mut self, path: &Path, edit: Edit<'_>) -> Result<Option<Change>> {
+        let label = crate::paths::display_path(path).display().to_string();
+        self.apply_labeled(path, &label, edit)
+    }
+
+    pub(crate) fn apply_labeled(
+        &mut self,
+        path: &Path,
+        label: &str,
+        edit: Edit<'_>,
+    ) -> Result<Option<Change>> {
+        self.apply_with_baseline(path, label, edit, None)
+    }
+
+    fn apply_with_baseline(
+        &mut self,
+        path: &Path,
+        label: &str,
+        edit: Edit<'_>,
+        baseline: Option<FileVersion>,
+    ) -> Result<Option<Change>> {
         ensure!(self.host.writer.is_none(), "文件修改必须由编辑器执行");
         let path = std::path::absolute(path)?;
         ensure!(
             !matches!(self.editor_writes().get(&path), Some(EditorWrite::Unknown)),
             "上次编辑器写入状态未知，请重新 read"
         );
-        let version = self.versions.get(&path);
-        let from_buffer = version.is_some_and(|v| !matches!(v.origin, Origin::Disk));
-        let before = version.map(|v| v.raw.clone());
         // 同一任务的发布和撤销串行化；最终写入前仍要核对外部进程的修改。
         let mut changes = self.changes()?;
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "仅允许修改普通文件，不能替换符号链接或目录");
-                ensure!(before.is_some(), "覆盖已有文件前请先用 read 读取当前版本");
+        let (before, from_buffer) = match (&edit, baseline) {
+            (_, Some(version)) => {
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        ensure!(meta.is_file(), "仅允许修改普通文件，不能替换符号链接或目录");
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        bail!("文件已被删除，请重新 read 确认");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                let from_buffer = !matches!(version.origin, Origin::Disk);
+                (Some(version.raw), from_buffer)
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                ensure!(before.is_none(), "文件已被删除，请重新 read 确认");
+            (Edit::Update(_), None) => {
+                if let Some(version) = self.versions.get(&path)
+                    && !matches!(version.origin, Origin::Disk)
+                {
+                    check_current(&path, &version.raw).context(
+                        "编辑器内容与磁盘版本不一致或文件不可写，请先保存文件并重新 read",
+                    )?;
+                    (Some(version.raw.clone()), true)
+                } else {
+                    (Some(read_writable_disk(&path)?), false)
+                }
             }
-            Err(e) => return Err(e.into()),
-        }
-        let after = edit.render(before.as_deref())?;
+            (Edit::Write(_), None) => {
+                let version = self.versions.get(&path);
+                let from_buffer = version.is_some_and(|v| !matches!(v.origin, Origin::Disk));
+                let before = version.map(|v| v.raw.clone());
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        ensure!(meta.is_file(), "仅允许修改普通文件，不能替换符号链接或目录");
+                        ensure!(before.is_some(), "覆盖已有文件前请先用 read 读取当前版本");
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        ensure!(before.is_none(), "文件已被删除，请重新 read 确认");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                (before, from_buffer)
+            }
+        };
+        let after = edit.render(label, before.as_deref())?;
         if before.as_ref() == Some(&after) {
             check_current(&path, &after)?;
             return Ok(None);
@@ -515,6 +656,7 @@ impl FileEdits {
 
     pub(crate) fn undo(&mut self) -> Result<usize> {
         self.versions.clear();
+        self.pending_update = None;
         let mut changes = self.changes()?;
         // 先检查整批，避免已知冲突造成部分撤销。发布时再次检查。
         for (path, change) in changes.iter() {
@@ -552,6 +694,25 @@ fn disk_version(path: &Path) -> Result<Option<Arc<str>>> {
     Ok(Some(fs::read_to_string(path)?.into()))
 }
 
+fn read_writable_disk(path: &Path) -> Result<Arc<str>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => bail!("文件不存在，无法更新"),
+        Err(error) => {
+            return Err(error).with_context(|| format!("无法检查文件 {}", path.display()));
+        }
+    };
+    ensure!(meta.is_file(), "仅允许修改普通文件，不能替换符号链接或目录");
+    ensure!(
+        !meta.permissions().readonly(),
+        "{} 只读，无法更新",
+        path.display()
+    );
+    Ok(fs::read_to_string(path)
+        .context("无法读取 UTF-8 文件")?
+        .into())
+}
+
 fn check_current(path: &Path, expected: &str) -> Result<()> {
     let meta =
         fs::symlink_metadata(path).with_context(|| format!("无法检查文件 {}", path.display()))?;
@@ -561,45 +722,6 @@ fn check_current(path: &Path, expected: &str) -> Result<()> {
         path.display()
     );
     Ok(())
-}
-
-fn replace_lines(raw: &str, first: usize, last: usize, text: &str) -> Result<String> {
-    let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let lines: Vec<_> = body.split_inclusive('\n').collect();
-    ensure!(
-        first > 0 && first <= last && last <= lines.len(),
-        "行号范围 {first}-{last} 无效（共 {} 行），请重新 read",
-        lines.len()
-    );
-    // 只替换选中范围，保留 BOM、未选中区域的混合换行及末行换行状态。
-    let start = raw.len() - body.len()
-        + lines[..first - 1]
-            .iter()
-            .map(|line| line.len())
-            .sum::<usize>();
-    let end = start
-        + lines[first - 1..last]
-            .iter()
-            .map(|line| line.len())
-            .sum::<usize>();
-    let newline = if lines[first - 1].ends_with("\r\n")
-        || (!lines[first - 1].ends_with('\n') && body.contains("\r\n"))
-    {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut result = raw[..start].to_string();
-    if !text.is_empty() {
-        let normalized = text.replace("\r\n", "\n");
-        let replacement = normalized.strip_suffix('\n').unwrap_or(&normalized);
-        result.push_str(&replacement.replace('\n', newline));
-        if lines[last - 1].ends_with('\n') {
-            result.push_str(newline);
-        }
-    }
-    result.push_str(&raw[end..]);
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -612,21 +734,38 @@ mod tests {
         root
     }
 
+    fn text_edit(old: &str, new: &str) -> TextEdit {
+        TextEdit {
+            old_text: old.into(),
+            new_text: new.into(),
+        }
+    }
+
     #[test]
-    fn update_preserves_unaffected_bytes_and_handles_explicit_deletions() {
-        let raw = "\u{feff}甲\r\n乙\r\n丙\n丁";
+    fn update_works_without_prior_read_and_supports_undo_and_external_edits() {
+        let root = workspace();
+        let path = root.join("file.txt");
+        fs::write(&path, "\u{feff}甲\r\n乙\r\n丙\n").unwrap();
+        let mut edits = FileEdits::default();
+        // 未提前调用 read 也可以直接 update，并保留 BOM 与 CRLF。
+        let batch = [text_edit("乙", "B"), text_edit("丙", "C")];
+        edits.apply(&path, Edit::Update(&batch)).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}甲\r\nB\r\nC\n");
+
+        // 外部进程修改了其他行后，依然无需重新 read 即可按匹配文本 update，撤销仅回到外部修改版。
+        fs::write(&path, "\u{feff}外部修改\r\nB\r\nC\n").unwrap();
+        let second = [text_edit("C", "D")];
+        edits.apply(&path, Edit::Update(&second)).unwrap().unwrap();
         assert_eq!(
-            replace_lines(raw, 1, 2, "a\nb").unwrap(),
-            "\u{feff}a\r\nb\r\n丙\n丁"
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}外部修改\r\nB\r\nD\n"
         );
+        assert_eq!(edits.undo().unwrap(), 1);
         assert_eq!(
-            replace_lines(raw, 2, 2, "").unwrap(),
-            "\u{feff}甲\r\n丙\n丁"
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}外部修改\r\nB\r\nC\n"
         );
-        assert_eq!(replace_lines("a\nb", 2, 2, "c").unwrap(), "a\nc");
-        assert_eq!(replace_lines("a\r\n", 1, 1, "").unwrap(), "");
-        assert!(replace_lines(raw, 1, usize::MAX, "x").is_err());
-        assert!(replace_lines(raw, 0, 1, "x").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -635,14 +774,9 @@ mod tests {
         let path = root.join("file.txt");
         fs::write(&path, "a\nb\n").unwrap();
         let mut edits = FileEdits::default();
-        edits.read(&path, Some(1), Some(2)).unwrap();
-        for (line, text) in [(2, "B"), (1, "A")] {
-            let edit = Edit::Update {
-                first: line,
-                last: line,
-                text,
-            };
-            edits.apply(&path, edit).unwrap().unwrap();
+        for (old, new) in [("b", "B"), ("a", "A")] {
+            let change = [text_edit(old, new)];
+            edits.apply(&path, Edit::Update(&change)).unwrap().unwrap();
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), "A\nB\n");
         assert_eq!(edits.undo().unwrap(), 1);
@@ -708,12 +842,8 @@ mod tests {
         assert!(edits.apply(&path, Edit::Write("")).is_err());
         edits.read(&path, Some(2), Some(1)).unwrap();
         fs::write(&path, "a\nc").unwrap();
-        let edit = Edit::Update {
-            first: 2,
-            last: 2,
-            text: "",
-        };
-        assert!(edits.apply(&path, edit).is_err());
+        let batch = [text_edit("b", "")];
+        assert!(edits.apply(&path, Edit::Update(&batch)).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\nc");
         edits.read(&path, None, None).unwrap();
         fs::remove_file(&path).unwrap();
@@ -920,6 +1050,94 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(&file).unwrap(), "original");
         fs::set_permissions(&file, initial).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unread_update_preview_and_approval_detect_race_and_do_not_grant_write() {
+        let root = workspace().canonicalize().unwrap();
+        let path = root.join("sample.txt");
+        fs::write(&path, "alpha\nbeta\n").unwrap();
+        let mut files = FileEdits::default();
+        let change = [text_edit("beta", "BETA")];
+        // 未提前 read 即可预览 update 差异；预览本身不得授予 write 覆盖权限。
+        let preview = files
+            .preview_edit(&path, "sample.txt", Edit::Update(&change))
+            .await
+            .unwrap();
+        assert_eq!(preview.before.as_deref(), Some("alpha\nbeta\n"));
+        assert_eq!(preview.after.as_ref(), "alpha\nBETA\n");
+        assert!(files.preview(&path, Edit::Write("overwrite")).is_err());
+
+        // 审批等待期间文件被外部修改，即使目标词仍存在也必须拒绝落地，保护审批快照一致性。
+        files
+            .preview_edit(&path, "sample.txt", Edit::Update(&change))
+            .await
+            .unwrap();
+        fs::write(&path, "changed\nbeta\n").unwrap();
+        files.verify_buffer(&path).await.unwrap();
+        assert!(
+            files
+                .apply_approved(&path, Edit::Update(&change))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed\nbeta\n");
+
+        // 重新预览后审批通过即可落地并支持撤销。
+        files
+            .preview_edit(&path, "sample.txt", Edit::Update(&change))
+            .await
+            .unwrap();
+        files.verify_buffer(&path).await.unwrap();
+        files
+            .apply_approved(&path, Edit::Update(&change))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed\nBETA\n");
+        assert_eq!(files.undo().unwrap(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "changed\nbeta\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unread_update_uses_editor_buffer_on_demand_in_hosted_mode() {
+        let root = workspace().canonicalize().unwrap();
+        let path = root.join("draft.txt");
+        fs::write(&path, "disk-line\n").unwrap();
+        let buffer = Arc::new(Mutex::new("draft-1\ndraft-2\n".to_owned()));
+        let reader_buf = Arc::clone(&buffer);
+        let writer_buf = Arc::clone(&buffer);
+        let mut files = FileEdits::default();
+        files.set_host(
+            FileHost::new(Some(TextFileReader::new(move |_, _| {
+                let text = reader_buf.lock().unwrap().clone();
+                async move { Ok(BufferRead::Editable(text)) }
+            })))
+            .with_writer(move |_, text, _| {
+                let target = Arc::clone(&writer_buf);
+                async move {
+                    *target.lock().unwrap() = text;
+                    Ok(())
+                }
+            }),
+        );
+        let batch = [text_edit("draft-2", "edited-2")];
+        let preview = files
+            .preview_edit(&path, "draft.txt", Edit::Update(&batch))
+            .await
+            .unwrap();
+        assert_eq!(preview.before.as_deref(), Some("draft-1\ndraft-2\n"));
+        assert_eq!(preview.after.as_ref(), "draft-1\nedited-2\n");
+        files.verify_buffer(&path).await.unwrap();
+        files
+            .apply_approved(&path, Edit::Update(&batch))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*buffer.lock().unwrap(), "draft-1\nedited-2\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "disk-line\n");
         fs::remove_dir_all(root).unwrap();
     }
 }

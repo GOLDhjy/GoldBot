@@ -26,8 +26,8 @@ pub(super) const RETRY_INSTRUCTION: &str = "\
 上一条回复未通过校验，未执行其中的操作。请使用原生工具调用并提供完整的 JSON 对象参数。\
 同一回复可混用不同工具，每项操作单独调用。所有调用均按原顺序逐项执行，包括 read、search 和 glob。\
 如需根据前一项的结果决定下一步，请等结果返回后再调用。完成后直接用正文答复。\
-本轮首次修改已有文件前先 read，版本冲突或行号不确定时重新 read。\
-write 需要 content，update 需要 new_string。长文件请分段 update，不要用 Shell 绕过文件检查。";
+本轮首次用 write 覆盖已有文件前先 read，匹配失败或版本冲突时重新 read。\
+write 需要 content，update 需要 edits（每项含 oldText 和 newText）。长文件优先用 update 做局部替换，不要用 Shell 绕过文件检查。";
 
 const DUPLICATE_ARGUMENT_INSTRUCTION: &str = "\
 上一批操作均未执行。本次只发一个原生工具调用，先完成第一项操作，等结果返回后再继续。\
@@ -545,7 +545,7 @@ mod tests {
         let update = ToolCall::new(
             "u",
             "update",
-            r#"{"path":"a","line_start":1,"line_end":1,"new_string":"b"}"#,
+            r#"{"path":"a","edits":[{"oldText":"hello","newText":"b"}]}"#,
         );
         let invalid = ToolCall::new("x", "write", r#"{"path":"private-file"}"#);
         let todo = ToolCall::new("t", "todo", r#"{"items":[]}"#);

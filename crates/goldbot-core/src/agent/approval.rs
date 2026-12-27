@@ -8,15 +8,12 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::{
-    dispatch::{Local, Tool},
-    sub_agent::{WorkerPermit, WorkerReview},
-};
+use super::sub_agent::{WorkerPermit, WorkerReview};
 use crate::{
     agent::state::AgentState,
     session::{HistoryEvent, SessionError},
     tools::{
-        file_edits::{Change, FileEdits},
+        file_edits::{Change, Edit, FileEdits},
         safety::{RiskLevel, assess_command_in},
     },
     types::{AgentAction, AgentEvent, AssistMode, LlmAction, ToolCategory},
@@ -101,7 +98,11 @@ impl AgentState {
     }
 
     /// 直接规范化待执行的动作，确保展示、授权和实际调用指向同一个目标。
-    fn review(&self, action: &mut LlmAction, worker: Option<&FileEdits>) -> Result<Review> {
+    async fn review(
+        &mut self,
+        action: &mut LlmAction,
+        worker: Option<&mut FileEdits>,
+    ) -> Result<Review> {
         let settings = self.session.settings();
         if let Some(reason) = settings.action_denial(action) {
             bail!(reason);
@@ -126,11 +127,18 @@ impl AgentState {
                     "不能通过符号链接修改文件"
                 );
                 let target = self.resolve_tool_path(path, settings.mode)?;
-                let prepared = self.prepare_tool(action)?;
-                let Tool::Local(Local::Edit { edit, .. }) = prepared else {
-                    bail!("无效的编辑操作");
+                let display = target
+                    .strip_prefix(&self.workspace)
+                    .unwrap_or(&target)
+                    .display()
+                    .to_string();
+                let edit = match &*action {
+                    LlmAction::WriteFile { content, .. } => Edit::Write(content),
+                    LlmAction::UpdateFile { edits, .. } => Edit::Update(edits),
+                    _ => unreachable!(),
                 };
-                change = Some(worker.unwrap_or(&self.file_edits).preview(&target, edit)?);
+                let files = worker.unwrap_or(&mut self.file_edits);
+                change = Some(files.preview_edit(&target, &display, edit).await?);
                 if !approval.file_edits {
                     auto_approve = AutoApproval::Policy;
                 }
@@ -309,7 +317,7 @@ impl AgentState {
         ui: &mut R,
         action: &mut LlmAction,
     ) -> Result<Option<String>, R::Error> {
-        let review = self.review(action, None);
+        let review = self.review(action, None).await;
         let event = describe(self, action, review.as_ref().ok());
         self.session.record(event.clone())?;
         ui.present_event(AgentEvent::History(event.clone()))?;
@@ -376,7 +384,7 @@ impl AgentState {
                 ),
             "子代理不支持该工具"
         );
-        let review = self.review(action, Some(files))?;
+        let review = self.review(action, Some(files)).await?;
         let mut event = describe(self, action, Some(&review));
         if let HistoryEvent::Tool { id, title, .. } = &mut event {
             *id = call_id.to_owned();
@@ -390,16 +398,16 @@ impl AgentState {
             ConfirmOutcome::Revised(note) => return Ok(WorkerPermit::Revise(note)),
         };
         match self.prepare_tool(action)? {
-            Tool::Local(edit) => {
+            super::dispatch::Tool::Local(edit) => {
                 let observed = edit.apply_approved(files).await?;
                 self.record_edit(&observed);
                 Ok(WorkerPermit::Edited(observed.into_reply()))
             }
-            Tool::Shell { .. } => Ok(WorkerPermit::Run {
+            super::dispatch::Tool::Shell { .. } => Ok(WorkerPermit::Run {
                 terminal: ui.terminal(call_id, Some(id)),
                 auto,
             }),
-            Tool::Web(_) => Ok(WorkerPermit::Run {
+            super::dispatch::Tool::Web(_) => Ok(WorkerPermit::Run {
                 terminal: None,
                 auto,
             }),
@@ -450,13 +458,13 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
                     call(ToolCategory::Search, format!("查找 {pattern}"))
                 }
                 LlmAction::WriteFile { .. } => call(ToolCategory::Edit, format!("写入 {display}")),
-                LlmAction::UpdateFile {
-                    line_start,
-                    line_end,
-                    ..
-                } => call(
+                LlmAction::UpdateFile { edits, .. } => call(
                     ToolCategory::Edit,
-                    format!("修改 {display} 第 {line_start}–{line_end} 行"),
+                    if edits.len() == 1 {
+                        format!("修改 {display}")
+                    } else {
+                        format!("修改 {display}（{} 处）", edits.len())
+                    },
                 ),
                 _ => call(ToolCategory::Read, format!("读取 {display}")),
             };

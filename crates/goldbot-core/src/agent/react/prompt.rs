@@ -39,11 +39,11 @@ On failure, diagnose the cause from the result and try a viable alternative with
 const FILE_RULES: &str = "\
 ## Files
 Prefer read, search, glob, write and update for file operations. Shell environment: {SHELL_HINT}.
-Check the current file before applying changes from an earlier diff.
-Use read before your first edit to an existing file in this task. After a successful write or update,
-you can edit the same file again using the version you just wrote. Use current line numbers.
-For independent changes, edit from bottom to top. A failed or denied edit skips later write/update calls in that batch. Other tools can still run.
-Re-read if line numbers are uncertain or there is a version conflict.
+Use update for targeted changes and batch multiple disjoint changes to one file in a single call.
+Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.
+Use write only for new files or complete rewrites; use read before overwriting an existing file with write.
+A failed or denied edit skips later write/update calls in that batch. Other tools can still run.
+Re-read if a match fails or there is a version conflict.
 Never use shell to bypass file checks.";
 
 const READ_ONLY_RULES: &str = "Read-only subagent. Use only read, search, glob and skill. Stay inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots. Do not execute commands, modify files or access the web.";
@@ -364,7 +364,7 @@ mod tests {
                 assert_eq!(prompt.contains("set_mode"), has("set_mode"));
                 assert_eq!(prompt.contains("Call memory"), has("memory"));
                 assert_eq!(prompt.contains("Shell environment"), has("shell"));
-                assert_eq!(prompt.contains("read before your first edit"), has("write"));
+                assert_eq!(prompt.contains("read before overwriting"), has("write"));
                 assert_eq!(
                     prompt.contains("<goldbot_followup>"),
                     policy.suggest_followup
@@ -442,8 +442,8 @@ mod tests {
         let files = build_workspace_context(&root, AssistMode::Off, &store, ExecutionPolicy::LOCAL);
         for prompt in [&files, &worker] {
             assert!(prompt.contains("skips later write/update calls"));
-            assert!(prompt.contains("read before your first edit"));
-            assert!(prompt.contains("version you just wrote"));
+            assert!(prompt.contains("edits[].oldText"));
+            assert!(prompt.contains("read before overwriting"));
             assert!(prompt.contains("version conflict"));
         }
         let plan = build_workspace_context(&root, AssistMode::Plan, &store, ExecutionPolicy::LOCAL);

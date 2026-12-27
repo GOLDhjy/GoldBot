@@ -213,7 +213,7 @@ fn edit_batch(after: &str) -> [Value; 2] {
         function_call("write", json!({"path":"item.txt","content":"first\n"})),
         function_call(
             "update",
-            json!({"path":"item.txt","line_start":1,"line_end":1,"new_string":after}),
+            json!({"path":"item.txt","edits":[{"oldText":"first","newText":after}]}),
         ),
     ]
 }

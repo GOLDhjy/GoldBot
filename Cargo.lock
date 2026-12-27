@@ -1545,7 +1545,6 @@ dependencies = [
  "cssparser-macros",
  "dtoa-short",
  "itoa",
- "phf 0.14.0",
  "smallvec",
 ]
 
@@ -2573,6 +2572,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "unicode-normalization",
  "uuid",
 ]
 
@@ -4852,7 +4852,6 @@ dependencies = [
  "merman-ascii-sequence",
  "merman-ascii-structured",
  "merman-model",
- "ryu-js",
  "serde",
  "serde_json",
  "unicode-segmentation",
@@ -4884,8 +4883,6 @@ dependencies = [
  "merman-model",
  "pulldown-cmark",
  "rustc-hash 2.1.5",
- "ryu-js",
- "serde_json",
 ]
 
 [[package]]
@@ -4923,7 +4920,6 @@ dependencies = [
  "merman-core-structured",
  "merman-markup",
  "merman-model",
- "ryu-js",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
@@ -4954,7 +4950,6 @@ dependencies = [
  "merman-core-preprocess",
  "merman-markup",
  "merman-model",
- "serde",
  "serde_json",
 ]
 
@@ -4985,7 +4980,6 @@ dependencies = [
  "rustc-hash 2.1.5",
  "serde",
  "serde_json",
- "unicode-general-category",
 ]
 
 [[package]]
@@ -4999,7 +4993,6 @@ dependencies = [
  "merman-markup",
  "merman-model",
  "ryu-js",
- "serde_json",
 ]
 
 [[package]]
@@ -5077,10 +5070,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d42f4837f358a686df69bc14f52d257fdae111d0366bc71c674d91ed1faf35d7"
 dependencies = [
  "cssparser",
- "indexmap 2.15.0",
  "kurbo",
- "libm",
- "merman-markup",
  "merman-model",
  "merman-render-core",
  "merman-theme-contract",
@@ -5089,7 +5079,6 @@ dependencies = [
  "serde",
  "serde_json",
  "svgtypes",
- "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -5182,7 +5171,6 @@ dependencies = [
  "merman-model",
  "merman-render-core",
  "merman-theme-contract",
- "pulldown-cmark",
  "rustc-hash 2.1.5",
  "ryu-js",
  "serde",
@@ -5196,7 +5184,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7fd5631498647be500b84daeaabd6f927d01acad88db10971eba37867ba979b5"
 dependencies = [
  "base64 0.23.1",
- "cssparser",
  "indexmap 2.15.0",
  "kurbo",
  "merman-markup",
@@ -8663,12 +8650,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
-name = "unicode-general-category"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
-
-[[package]]
 name = "unicode-id"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8685,6 +8666,15 @@ name = "unicode-linebreak"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

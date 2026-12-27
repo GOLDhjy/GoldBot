@@ -288,7 +288,7 @@ fn file_tools_share_the_roots_and_approval_uses_the_canonical_target() {
     c.status(&primary, "failed");
     c.tool(
         "update",
-        json!({"path":file,"line_start":1,"line_end":1,"new_string":"three"}),
+        json!({"path":file,"edits":[{"oldText":"two","newText":"three"}]}),
     );
     let edit = c.update("tool_call");
     assert_eq!(edit["content"][0]["oldText"], "two\n");

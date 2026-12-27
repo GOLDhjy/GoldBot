@@ -75,7 +75,7 @@ impl ApprovalKind {
     pub fn session_scope_label(&self) -> &'static str {
         match self {
             Self::WriteFile(_) => "写入此文件",
-            Self::UpdateFile(_) => "按行修改此文件",
+            Self::UpdateFile(_) => "修改此文件",
             Self::ShellCommand(_) => "执行完全相同的命令",
             Self::VerificationCommand(_) => "执行完全相同的项目验证命令",
             Self::McpTool { .. } => "以相同参数调用此工具",

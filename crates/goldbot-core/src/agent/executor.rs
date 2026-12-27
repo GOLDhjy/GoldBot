@@ -867,11 +867,11 @@ fn local_call(action: &LlmAction) -> AgentEvent {
 
 fn run_local(app: &mut AgentState, tool: Local<'_>) -> (i32, String) {
     let command = match &tool {
-        Local::Edit { path, .. } => *path,
-        _ => "",
+        Local::Edit { display, .. } => display.clone(),
+        _ => String::new(),
     };
     let result = tool.run(&mut app.file_edits, &app.skills);
-    finish_local(app, command, result)
+    finish_local(app, &command, result)
 }
 
 fn finish_local(
@@ -1788,7 +1788,7 @@ mod tests {
                 ToolCall::new(
                     "bad",
                     "update",
-                    r#"{"path":"a","line_start":2,"line_end":2,"new_string":"invalid"}"#,
+                    r#"{"path":"a","edits":[{"oldText":"missing","newText":"invalid"}]}"#,
                 ),
                 ToolCall::new("last", "write", r#"{"path":"a","content":"last"}"#),
             ];
@@ -1843,7 +1843,7 @@ mod tests {
         let write = ("write", r#"{"path":"sample.txt","content":"partial"#);
         let update = (
             "update",
-            r#"{"path":"sample.txt","line_start":2,"line_end":2,"new_string":"partial"#,
+            r#"{"path":"sample.txt","edits":[{"oldText":"bravo","newText":"partial"#,
         );
         for invalid in [write, update] {
             send(&mut app, &mut events, read);

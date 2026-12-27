@@ -201,7 +201,7 @@ mod tests {
             ToolCall::new(
                 "u",
                 "update",
-                r#"{"path":"a","line_start":1,"line_end":1,"new_string":"updated"}"#,
+                r#"{"path":"a","edits":[{"oldText":"new","newText":"updated"}]}"#,
             ),
         ];
         let actions = parse_main(&mut response).unwrap();

@@ -8,7 +8,15 @@ publish = false
 [dependencies]
 goldbot-core = { path = "../goldbot-core" }
 gpui-kit = { version = "=1.1.0", features = ["syntect"] }
-merman = { version = "0.14.0", features = ["parity-svg"] }
+merman = { version = "0.14.0", default-features = false, features = [
+    "core-diagrams",
+    "diagram-git-graph",
+    "diagram-timeline",
+    "svg",
+    "layout-shoal",
+    "native-compact",
+    "parity-svg",
+] }
 portable-pty = "0.9"
 vt100 = "0.16"
 async-channel = "2"

@@ -97,7 +97,7 @@ fn approval_kind_maps_every_scope_to_clear_label() {
         (ApprovalKind::WriteFile(PathBuf::from("a.rs")), "写入此文件"),
         (
             ApprovalKind::UpdateFile(PathBuf::from("a.rs")),
-            "按行修改此文件",
+            "修改此文件",
         ),
         (
             ApprovalKind::ShellCommand("cargo test".into()),

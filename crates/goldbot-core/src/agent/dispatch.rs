@@ -44,7 +44,7 @@ pub(super) enum Tool<'a> {
 
 pub(super) enum Local<'a> {
     Edit {
-        path: &'a str,
+        display: String,
         target: PathBuf,
         edit: Edit<'a>,
     },
@@ -96,25 +96,22 @@ pub(super) fn prepare<'a>(
             offset: *offset,
             limit: *limit,
         }),
-        LlmAction::WriteFile { path, content } => Tool::Local(Local::Edit {
-            path,
-            target: resolve(path)?,
-            edit: Edit::Write(content),
-        }),
-        LlmAction::UpdateFile {
-            path,
-            line_start,
-            line_end,
-            new_string,
-        } => Tool::Local(Local::Edit {
-            path,
-            target: resolve(path)?,
-            edit: Edit::Update {
-                first: *line_start,
-                last: *line_end,
-                text: new_string,
-            },
-        }),
+        LlmAction::WriteFile { path, content } => {
+            let target = resolve(path)?;
+            Tool::Local(Local::Edit {
+                display: display_target(workspace, &target),
+                target,
+                edit: Edit::Write(content),
+            })
+        }
+        LlmAction::UpdateFile { path, edits } => {
+            let target = resolve(path)?;
+            Tool::Local(Local::Edit {
+                display: display_target(workspace, &target),
+                target,
+                edit: Edit::Update(edits),
+            })
+        }
         LlmAction::Skill { name } => Tool::Local(Local::Skill(name)),
         LlmAction::SearchFiles { pattern, path } => Tool::Read(Read::Search {
             pattern: pattern.clone(),
@@ -180,14 +177,15 @@ impl Observation {
     }
 }
 
+fn display_target(workspace: &Path, target: &Path) -> String {
+    let shown = target.strip_prefix(workspace).unwrap_or(target);
+    crate::paths::display_path(shown).display().to_string()
+}
+
 fn edit_summary(path: &str, edit: &Edit<'_>) -> String {
     match edit {
         Edit::Write(_) => format!("File written: {path}"),
-        Edit::Update { first, last, text } => format!(
-            "File updated: lines {first}-{last} replaced (+{} -{})",
-            text.lines().count(),
-            last.saturating_sub(*first).saturating_add(1)
-        ),
+        Edit::Update(edits) => format!("Successfully replaced {} block(s) in {path}.", edits.len()),
     }
 }
 fn edited(target: PathBuf, summary: String, change: Option<Change>) -> Observation {
@@ -210,12 +208,17 @@ fn edited(target: PathBuf, summary: String, change: Option<Change>) -> Observati
 
 impl Local<'_> {
     pub async fn apply_approved(self, files: &mut FileEdits) -> Result<Observation> {
-        let Self::Edit { path, target, edit } = self else {
+        let Self::Edit {
+            display,
+            target,
+            edit,
+        } = self
+        else {
             bail!("仅支持文件编辑")
         };
-        let summary = edit_summary(path, &edit);
+        let summary = edit_summary(&display, &edit);
         let change = files
-            .apply_approved(&target, edit)
+            .apply_approved_labeled(&target, &display, edit)
             .await
             .context("文件修改失败")?;
         Ok(edited(target, summary, change))
@@ -223,9 +226,15 @@ impl Local<'_> {
 
     pub fn run(self, files: &mut FileEdits, skills: &[Skill]) -> Result<Observation> {
         Ok(match self {
-            Self::Edit { path, target, edit } => {
-                let summary = edit_summary(path, &edit);
-                let change = files.apply(&target, edit).context("文件修改失败")?;
+            Self::Edit {
+                display,
+                target,
+                edit,
+            } => {
+                let summary = edit_summary(&display, &edit);
+                let change = files
+                    .apply_labeled(&target, &display, edit)
+                    .context("文件修改失败")?;
                 edited(target, summary, change)
             }
             Self::Skill(name) => Observation::Skill {

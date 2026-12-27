@@ -228,7 +228,7 @@ fn file_access_is_scoped_to_the_operation_and_path_but_requires_a_current_versio
     for text in ["third", "fourth"] {
         c.tool(
             "update",
-            json!({"path":"a.txt","line_start":1,"line_end":1,"new_string":text}),
+            json!({"path":"a.txt","edits":[{"oldText":"second","newText":text}]}),
         );
         let update = c.update("tool_call");
         if text == "third" {

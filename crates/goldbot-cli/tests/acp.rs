@@ -478,9 +478,10 @@ fn permissions_are_scoped_to_the_exact_file_version() {
         let read = c.update("tool_call");
         c.status(&read, "in_progress");
         c.status(&read, "completed");
+        let old = if i == 2 { "external" } else { "original" };
         c.tool(
             "update",
-            json!({"path":"a.txt","line_start":1,"line_end":1,"new_string":"new"}),
+            json!({"path":"a.txt","edits":[{"oldText":old,"newText":"new"}]}),
         );
         let call = c.update("tool_call");
         let diff = &call["content"][0];
@@ -518,10 +519,10 @@ fn consecutive_updates_preview_each_new_version_after_one_read() {
     let read = c.update("tool_call");
     c.status(&read, "in_progress");
     c.status(&read, "completed");
-    for (line, text, expected) in [(2, "B", "a\nB\n"), (1, "A", "A\nB\n")] {
+    for (old, text, expected) in [("b", "B", "a\nB\n"), ("a", "A", "A\nB\n")] {
         c.tool(
             "update",
-            json!({"path":"a.txt","line_start":line,"line_end":line,"new_string":text}),
+            json!({"path":"a.txt","edits":[{"oldText":old,"newText":text}]}),
         );
         let call = c.update("tool_call");
         let diff = &call["content"][0];
@@ -1005,8 +1006,9 @@ fn other_process_must_reload_before_acting_on_a_stale_session() {
     second.result(5);
     second.prompt(6, &id, "continue");
     let context = second.answer("ok");
-    assert!(context.to_string().contains("declined"));
-    assert!(!context.to_string().contains("overlap"));
+    let turns = Value::Array(context.as_array().unwrap()[1..].to_vec()).to_string();
+    assert!(turns.contains("declined"));
+    assert!(!turns.contains("overlap"));
     second.finished(6, "ok");
     assert!(!first.root.join("shared/unused.txt").exists());
 }

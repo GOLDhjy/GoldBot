@@ -1,5 +1,6 @@
 pub(crate) mod atomic_file;
 pub mod command;
+pub(crate) mod edit_diff;
 pub mod file_edits;
 pub mod git;
 pub mod glob;

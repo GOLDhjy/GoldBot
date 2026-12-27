@@ -21,7 +21,7 @@ use super::{
 };
 use crate::types::{
     AgentAction, AgentIdentity, ArgumentDiagnostic, ArgumentIssue, AssistMode, LlmAction, Question,
-    TodoItem,
+    TextEdit, TodoItem,
 };
 
 const MODES: &[&str] = &["agent", "yolo", "plan"];
@@ -142,21 +142,43 @@ pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
     if read_only {
         return tools;
     }
+    let replace_edit = object(
+        json!({
+            "oldText": {
+                "type": "string",
+                "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."
+            },
+            "newText": {
+                "type": "string",
+                "description": "Replacement text for this targeted edit."
+            }
+        }),
+        &["oldText", "newText"],
+    );
     tools.extend([
         tool(
             "write",
-            "Write a whole file including trailing newlines. Use read before your first edit to an existing file.",
+            "Write a whole file including trailing newlines. Use write for new files or complete rewrites; use read before overwriting an existing file.",
             json!({"path":string(),"content":{"type":"string"}}),
             &["path", "content"],
         ),
         tool(
             "update",
-            "Replace inclusive lines in the version you last read or wrote. An empty new_string deletes the lines.",
+            "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
             json!({
-                "path":string(),"line_start":positive,"line_end":positive,
-                "new_string":{"type":"string"}
+                "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Path to the file to edit (relative or absolute)"
+                },
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": replace_edit,
+                    "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead."
+                }
             }),
-            &["path", "line_start", "line_end", "new_string"],
+            &["path", "edits"],
         ),
         tool(
             "shell",
@@ -617,6 +639,78 @@ pub(super) fn parse_call(call: usize, name: &str, arguments: &str) -> Result<Llm
     })
 }
 
+fn parse_unique_json(raw: &str) -> Result<Value> {
+    let mut decoder = serde_json::Deserializer::from_str(raw);
+    let mut duplicate = None;
+    JsonVisitor {
+        top_level: false,
+        duplicate: &mut duplicate,
+    }
+    .deserialize(&mut decoder)
+    .and_then(|value| decoder.end().map(|()| value))
+    .map_err(|_| {
+        if duplicate.is_some() {
+            anyhow!("工具参数 edits 存在重复字段")
+        } else {
+            anyhow!("工具参数 edits JSON 无效")
+        }
+    })
+}
+
+fn parse_single_edit(value: Value) -> Result<TextEdit> {
+    let Value::Object(mut fields) = value else {
+        bail!("工具参数 edits 的每一项必须是对象");
+    };
+    let old_text = match fields.remove("oldText") {
+        Some(Value::String(s)) => s,
+        Some(_) => bail!("工具参数 oldText 必须是字符串"),
+        None => bail!("缺少工具参数 oldText"),
+    };
+    let new_text = match fields.remove("newText") {
+        Some(Value::String(s)) => s,
+        Some(_) => bail!("工具参数 newText 必须是字符串"),
+        None => bail!("缺少工具参数 newText"),
+    };
+    ensure!(fields.is_empty(), "工具参数 edits 项存在未声明的字段");
+    Ok(TextEdit { old_text, new_text })
+}
+
+fn parse_update_edits(args: &mut Arguments) -> Result<Vec<TextEdit>> {
+    let mut edits = Vec::new();
+    // 兼容部分模型（如 GLM / Opus）把 edits 序列化为 JSON 字符串或直接传入单个对象的情况（对齐 Pi）。
+    if let Some(raw_edits) = args.0.remove("edits") {
+        let normalized = match raw_edits {
+            Value::String(text) => parse_unique_json(&text)?,
+            other => other,
+        };
+        match normalized {
+            Value::Array(items) => {
+                for item in items {
+                    edits.push(parse_single_edit(item)?);
+                }
+            }
+            obj @ Value::Object(_) => {
+                edits.push(parse_single_edit(obj)?);
+            }
+            _ => bail!("工具参数 edits 类型或值无效"),
+        }
+    }
+    // 兼容单处替换的旧式顶层参数：{ path, oldText, newText }（对齐 Pi legacy shim）。
+    if matches!(args.0.get("oldText"), Some(Value::String(_)))
+        && matches!(args.0.get("newText"), Some(Value::String(_)))
+    {
+        let Some(Value::String(old_text)) = args.0.remove("oldText") else {
+            unreachable!()
+        };
+        let Some(Value::String(new_text)) = args.0.remove("newText") else {
+            unreachable!()
+        };
+        edits.push(TextEdit { old_text, new_text });
+    }
+    ensure!(!edits.is_empty(), "工具参数 edits 至少需要包含一项替换");
+    Ok(edits)
+}
+
 fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
     let action = match name {
         "read" => {
@@ -639,15 +733,8 @@ fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
         },
         "update" => {
             let path = args.file_path()?;
-            let line_start = args.required("line_start")?;
-            let line_end = args.required("line_end")?;
-            ensure!(line_start > 0 && line_end >= line_start, "更新行号范围无效");
-            LlmAction::UpdateFile {
-                path,
-                line_start,
-                line_end,
-                new_string: args.required("new_string")?,
-            }
+            let edits = parse_update_edits(&mut args)?;
+            LlmAction::UpdateFile { path, edits }
         }
         "search" => LlmAction::SearchFiles {
             pattern: args.text("pattern")?,
@@ -756,7 +843,7 @@ mod tests {
             "glob":{"pattern":"*.rs"},
             "skill":{"name":"review"},
             "write":{"path":"file","content":""},
-            "update":{"path":"file","line_start":1,"line_end":1,"new_string":""},
+            "update":{"path":"file","edits":[{"oldText":"a","newText":"b"}]},
             "shell":{"command":"pwd"},
             "web_search":{"query":"abc"},
             "memory":{"note":"记录"},
@@ -904,12 +991,11 @@ mod tests {
             assert!(matches!(write, LlmAction::WriteFile { content,.. } if content == body));
             let update = call(
                 "update",
-                json!({"path":"a","line_start":1,"line_end":2,"new_string":body}),
+                json!({"path":"a","edits":[{"oldText":body,"newText":body}]}),
             )
             .unwrap();
-            assert!(
-                matches!(update, LlmAction::UpdateFile { new_string,.. } if new_string == body)
-            );
+            assert!(matches!(update, LlmAction::UpdateFile { edits, .. }
+                    if edits.len() == 1 && edits[0].old_text == body && edits[0].new_text == body));
         }
     }
 
@@ -989,24 +1075,58 @@ mod tests {
             let error = parse_call("write", raw).unwrap_err();
             assert!(!format!("{error:#}").contains("secret"));
         }
-        for (start, end) in [(0, 1), (-1, 1), (2, 1), (1, 0)] {
-            assert!(
-                call(
-                    "update",
-                    json!({"path":"a","line_start":start,"line_end":end,"new_string":"x"})
-                )
-                .is_err()
-            );
+        for bad in [
+            json!({"path":"a","edits":[]}),
+            json!({"path":"a","edits":"not-json-secret"}),
+            json!({"path":"a","edits":[{"oldText":"x"}]}),
+            json!({"path":"a","edits":[{"oldText":"x","newText":"y","extra":true}]}),
+            json!({"path":"a","edits":[{"oldText":1,"newText":"y"}]}),
+            json!({"path":"a","oldText":"only-old"}),
+            json!({"path":"a","line_start":1,"line_end":1,"new_string":"x"}),
+        ] {
+            let error = call("update", bad).unwrap_err();
+            assert!(!format!("{error:#}").contains("secret"));
         }
         assert!(
             parse_call(
                 "update",
-                r#"{"path":"a","line_start":1,"line_end":18446744073709551616,"new_string":""}"#
+                r#"{"path":"a","edits":"[{\"oldText\":\"secret\",\"oldText\":\"dup\",\"newText\":\"y\"}]"}"#
             )
             .is_err()
         );
         assert!(parse_call("final", r#"{"summary":"done"}"#).is_err());
         assert!(parse_call("unknown", "{}").is_err());
+    }
+
+    #[test]
+    fn update_supports_pi_argument_shims_for_stringified_single_and_legacy_inputs() {
+        let expected = vec![TextEdit {
+            old_text: "foo".into(),
+            new_text: "bar".into(),
+        }];
+        for args in [
+            json!({"path":"a.rs","edits":[{"oldText":"foo","newText":"bar"}]}),
+            json!({"path":"a.rs","edits":r#"[{"oldText":"foo","newText":"bar"}]"#}),
+            json!({"path":"a.rs","edits":r#"{"oldText":"foo","newText":"bar"}"#}),
+            json!({"path":"a.rs","edits":{"oldText":"foo","newText":"bar"}}),
+            json!({"path":"a.rs","oldText":"foo","newText":"bar"}),
+        ] {
+            let parsed = call("update", args).unwrap();
+            assert!(
+                matches!(parsed, LlmAction::UpdateFile { path, edits } if path == "a.rs" && edits == expected)
+            );
+        }
+        let combined = call(
+            "update",
+            json!({
+                "path":"a.rs",
+                "edits":[{"oldText":"one","newText":"ONE"}],
+                "oldText":"two",
+                "newText":"TWO"
+            }),
+        )
+        .unwrap();
+        assert!(matches!(combined, LlmAction::UpdateFile { edits, .. } if edits.len() == 2));
     }
 
     #[test]

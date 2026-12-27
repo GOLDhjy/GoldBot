@@ -82,10 +82,10 @@ fn read(c: &Client, id: &str) -> (Value, Value) {
     (call, request(c, id))
 }
 
-fn start_update(c: &Client) -> Value {
+fn start_update(c: &Client, old_text: &str) -> Value {
     c.tool(
         "update",
-        json!({"path":"a.txt","line_start":2,"line_end":2,"new_string":"新内容"}),
+        json!({"path":"a.txt","edits":[{"oldText":old_text,"newText":"新内容"}]}),
     );
     c.update("tool_call")
 }
@@ -116,7 +116,7 @@ fn unsaved_buffer_is_readable_but_does_not_grant_a_disk_edit() {
         out["content"][0]["content"]["text"],
         "2: 草稿✓\n... (1 more lines, use offset and limit to read further)\n"
     );
-    let edit = start_update(&c);
+    let edit = start_update(&c, "草稿✓");
     assert!(c.status(&edit, "failed").to_string().contains("保存文件"));
     let context = c.answer("请先保存");
     assert!(context.to_string().contains("草稿✓"));
@@ -196,7 +196,7 @@ fn unsupported_editor_can_still_edit_a_file_read_from_disk() {
     let (call, req) = read(&c, &id);
     fail(&mut c, &req, -32601, Value::Null);
     c.status(&call, "completed");
-    let edit = start_update(&c);
+    let edit = start_update(&c, "乙");
     c.permission(&edit, "allow");
     let req = request(&c, &id);
     fail(&mut c, &req, -32601, Value::Null);
@@ -270,7 +270,7 @@ fn approval_rechecks_the_entire_buffer_and_preserves_bom_and_crlf() {
         let (call, req) = read(&c, &id);
         reply(&mut c, &req, original);
         c.status(&call, "completed");
-        let edit = start_update(&c);
+        let edit = start_update(&c, "乙");
         assert_eq!(edit["content"][0]["oldText"], original);
         c.permission(&edit, "allow");
         let req = request(&c, &id);
@@ -307,7 +307,7 @@ fn revoking_write_access_or_yolo_during_buffer_verification_prevents_publication
         let (call, req) = read(&c, &id);
         reply(&mut c, &req, original);
         c.status(&call, "completed");
-        let edit = start_update(&c);
+        let edit = start_update(&c, "乙");
         if start == "agent" {
             c.permission(&edit, "allow");
         }
@@ -401,7 +401,7 @@ fn worker_approval_previews_the_draft_and_rechecks_editor_and_disk_versions() {
         reply(&mut c, &read, draft);
         let messages = c.tool(
             "update",
-            json!({"path":"a.txt","line_start":2,"line_end":2,"new_string":"新内容"}),
+            json!({"path":"a.txt","edits":[{"oldText":"草稿","newText":"新内容"}]}),
         );
         assert!(messages.to_string().contains("草稿"));
         let permission = c.recv();
@@ -463,7 +463,7 @@ fn worker_write_does_not_advance_the_parents_read_version() {
     c.answer("已修改");
     c.update("agent_message_chunk");
     c.status(&wait, "completed");
-    let edit = start_update(&c);
+    let edit = start_update(&c, "b");
     let check = request(&c, &id);
     reply(&mut c, &check, "child");
     assert!(c.status(&edit, "failed").to_string().contains("重新 read"));
@@ -525,7 +525,7 @@ fn default_yolo_rechecks_the_buffer_before_writing_without_a_permission_request(
         let (call, req) = read(&c, &id);
         reply(&mut c, &req, draft);
         c.status(&call, "completed");
-        let edit = start_update(&c);
+        let edit = start_update(&c, "草稿");
         assert_eq!(edit["content"][0]["oldText"], draft);
         // 默认模式直接请求版本复核，发生冲突时不得发出写请求。
         let check = request(&c, &id);
@@ -554,7 +554,7 @@ fn editor_writes_preserve_unsaved_text_and_recheck_the_last_acknowledged_version
     let (call, req) = read(&c, &id);
     reply(&mut c, &req, draft);
     c.status(&call, "completed");
-    let edit = start_update(&c);
+    let edit = start_update(&c, "草稿");
     let updated = "\u{feff}甲\r\n新内容\r\n丙";
     assert_eq!(edit["content"][0]["oldText"], draft);
     assert_eq!(edit["content"][0]["newText"], updated);
@@ -570,7 +570,7 @@ fn editor_writes_preserve_unsaved_text_and_recheck_the_last_acknowledged_version
 
     c.tool(
         "update",
-        json!({"path":"a.txt","line_start":3,"line_end":3,"new_string":"完成"}),
+        json!({"path":"a.txt","edits":[{"oldText":"丙","newText":"完成"}]}),
     );
     let edit = c.update("tool_call");
     assert_eq!(edit["content"][0]["oldText"], updated);
@@ -586,8 +586,10 @@ fn editor_writes_preserve_unsaved_text_and_recheck_the_last_acknowledged_version
     acknowledge(&mut c, &req);
     c.status(&edit, "completed");
 
-    let unchanged = start_update(&c);
+    c.tool("write", json!({"path":"a.txt","content":saved}));
+    let unchanged = c.update("tool_call");
     assert_eq!(unchanged["content"][0]["oldText"], saved);
+    c.permission(&unchanged, "allow");
     let req = request(&c, &id);
     reply(&mut c, &req, saved);
     c.status(&unchanged, "in_progress");
@@ -609,7 +611,7 @@ fn editor_write_rejects_buffer_and_disk_conflicts_and_respects_denial() {
         let (call, req) = read(&c, &id);
         reply(&mut c, &req, draft);
         c.status(&call, "completed");
-        let edit = start_update(&c);
+        let edit = start_update(&c, "草稿");
         c.permission(&edit, if n == 3 { "reject" } else { "allow" });
         if n != 3 {
             let req = request(&c, &id);
@@ -704,7 +706,7 @@ fn cancellation_before_and_after_editor_write_preserves_only_acknowledged_edits(
         let (call, req) = read(&c, &id);
         reply(&mut c, &req, "甲\n草稿");
         c.status(&call, "completed");
-        let edit = start_update(&c);
+        let edit = start_update(&c, "草稿");
         edits.push(edit["toolCallId"].clone());
         c.permission(&edit, "allow");
         let check = request(&c, &id);
@@ -755,7 +757,7 @@ fn write_only_client_must_publish_the_requested_content_on_disk() {
         let read = c.update("tool_call");
         c.status(&read, "in_progress");
         assert!(c.status(&read, "completed").to_string().contains("原文"));
-        let edit = start_update(&c);
+        let edit = start_update(&c, "原文");
         c.permission(&edit, "allow");
         c.status(&edit, "in_progress");
         let write = write_request(&c, &id, "甲\n新内容");
@@ -797,7 +799,7 @@ fn verification_only_checks_acknowledged_editor_text_after_it_reaches_disk() {
             let (call, req) = read(&c, &id);
             reply(&mut c, &req, "甲\n草稿");
             c.status(&call, "completed");
-            let edit = start_update(&c);
+            let edit = start_update(&c, "草稿");
             c.permission(&edit, "allow");
             let check = request(&c, &id);
             reply(&mut c, &check, "甲\n草稿");
@@ -825,4 +827,42 @@ fn verification_only_checks_acknowledged_editor_text_after_it_reaches_disk() {
         assert_eq!(message.matches("编辑完成").count(), 1);
         assert_eq!(c.result(n)["stopReason"], "end_turn");
     }
+}
+
+#[test]
+fn unread_update_reads_editor_buffer_on_demand_and_respects_approval_conflicts() {
+    let (mut c, id) = writable_editor(true);
+    let file = c.root.join("work/a.txt");
+    fs::write(&file, "磁盘旧稿\n").unwrap();
+    let draft = "第一行\n草稿\n第三行\n";
+    let expected = "第一行\n新内容\n第三行\n";
+
+    // 未提前调用 read 时，update 直接向编辑器读取缓冲区生成预览；审批期间若缓冲区被修改须拒绝写入。
+    for (n, verify_reply, ok) in [(3, "第一行\n并发改写\n第三行\n", false), (4, draft, true)]
+    {
+        c.prompt(n, &id, "直接修改草稿");
+        c.tool(
+            "update",
+            json!({"path":"a.txt","edits":[{"oldText":"草稿","newText":"新内容"}]}),
+        );
+        let initial_read = request(&c, &id);
+        reply(&mut c, &initial_read, draft);
+        let edit = c.update("tool_call");
+        assert_eq!(edit["content"][0]["oldText"], draft);
+        assert_eq!(edit["content"][0]["newText"], expected);
+        c.permission(&edit, "allow");
+        let check = request(&c, &id);
+        reply(&mut c, &check, verify_reply);
+        if ok {
+            c.status(&edit, "in_progress");
+            let write = write_request(&c, &id, expected);
+            acknowledge(&mut c, &write);
+            c.status(&edit, "completed");
+        } else {
+            c.status(&edit, "failed");
+        }
+        c.answer("完成");
+        c.finished(n, "完成");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), "磁盘旧稿\n");
 }
