@@ -92,7 +92,7 @@ pub enum WorkerEvent {
 }
 
 /// 保留资源和工具的结构化附加字段，供支持富文本、文件差异等能力的前端使用。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HistoryEvent {
     User {
@@ -131,6 +131,68 @@ pub enum HistoryEvent {
         #[serde(flatten)]
         fields: Map<String, Value>,
     },
+    Todo {
+        items: Vec<TodoItem>,
+    },
+    Compaction {
+        id: String,
+        state: ActivityState,
+        dropped: usize,
+    },
+    WorkerDetail {
+        id: String,
+        detail: WorkerEvent,
+    },
+    Worker {
+        id: String,
+        title: String,
+        state: ActivityState,
+    },
+}
+
+/// 兼容旧会话快照中以 ACP `plan` 结构保存的待办记录，反序列化时统一转换为 `HistoryEvent::Todo`。
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum HistoryEventWire {
+    User {
+        text: String,
+    },
+    Image {
+        #[serde(flatten)]
+        image: ImageInput,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    Assistant {
+        text: String,
+    },
+    Resource {
+        name: String,
+        uri: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    EmbeddedResource {
+        resource: EmbeddedText,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    Tool {
+        #[serde(rename = "toolCallId")]
+        id: String,
+        title: String,
+        #[serde(flatten)]
+        extra: Map<String, Value>,
+    },
+    ToolUpdate {
+        #[serde(rename = "toolCallId")]
+        id: String,
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+    },
+    Todo {
+        items: Vec<TodoItem>,
+    },
     Plan {
         entries: Vec<Value>,
     },
@@ -148,6 +210,32 @@ pub enum HistoryEvent {
         title: String,
         state: ActivityState,
     },
+}
+
+impl<'de> Deserialize<'de> for HistoryEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = HistoryEventWire::deserialize(deserializer)?;
+        Ok(match wire {
+            HistoryEventWire::User { text } => Self::User { text },
+            HistoryEventWire::Image { image, extra } => Self::Image { image, extra },
+            HistoryEventWire::Assistant { text } => Self::Assistant { text },
+            HistoryEventWire::Resource { name, uri, extra } => Self::Resource { name, uri, extra },
+            HistoryEventWire::EmbeddedResource { resource, extra } => {
+                Self::EmbeddedResource { resource, extra }
+            }
+            HistoryEventWire::Tool { id, title, extra } => Self::Tool { id, title, extra },
+            HistoryEventWire::ToolUpdate { id, fields } => Self::ToolUpdate { id, fields },
+            HistoryEventWire::Todo { items } => Self::Todo { items },
+            HistoryEventWire::Plan { entries } => Self::Todo {
+                items: Self::parse_legacy_plan_entries(&entries),
+            },
+            HistoryEventWire::Compaction { id, state, dropped } => {
+                Self::Compaction { id, state, dropped }
+            }
+            HistoryEventWire::WorkerDetail { id, detail } => Self::WorkerDetail { id, detail },
+            HistoryEventWire::Worker { id, title, state } => Self::Worker { id, title, state },
+        })
+    }
 }
 
 /// 所有入口在获取会话锁前校验整轮输入。模型消息与可见历史从同一组块生成。
@@ -206,19 +294,24 @@ impl TurnInput {
 }
 
 impl HistoryEvent {
-    pub fn plan(items: &[TodoItem]) -> Self {
-        let entries = items
+    pub fn todo(items: Vec<TodoItem>) -> Self {
+        Self::Todo { items }
+    }
+
+    pub(super) fn parse_legacy_plan_entries(entries: &[Value]) -> Vec<TodoItem> {
+        entries
             .iter()
-            .map(|item| {
-                let status = match item.status {
-                    TodoStatus::Pending => "pending",
-                    TodoStatus::Running => "in_progress",
-                    TodoStatus::Done => "completed",
+            .filter_map(|entry| {
+                let label = entry.get("content").and_then(Value::as_str)?.to_owned();
+                let status = match entry.get("status").and_then(Value::as_str)? {
+                    "pending" => TodoStatus::Pending,
+                    "in_progress" => TodoStatus::Running,
+                    "completed" => TodoStatus::Done,
+                    _ => return None,
                 };
-                json!({"content":item.label, "priority":"medium", "status":status})
+                Some(TodoItem { label, status })
             })
-            .collect();
-        Self::Plan { entries }
+            .collect()
     }
 
     pub fn user(text: impl Into<String>) -> Self {

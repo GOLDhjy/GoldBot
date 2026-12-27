@@ -109,8 +109,8 @@ GoldBot/
   - 实时流式：`ThoughtSummary`、`ShellOutput`、`WorkerProgress`（助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共享同一模型）
   - 可回放领域事件：`HistoryAppended(HistoryItem)`
   - 交互请求：`ApprovalRequested`、`ApprovalCancelled`、`QuestionRequested`、`QuestionCancelled`、`McpConsentRequested`
-  - 状态同步：`ContextUsage`、`SettingsChanged`、`TitleChanged`（含首轮自动标题）、`QueueChanged`、`QueuedMessagesReturned`、`McpStatusChanged`、`Notice`
-- **`HistoryItem`**：强类型枚举（`UserText` / `UserImage` / `UserResource` / `UserEmbeddedResource` / `AssistantText` / `ToolCall(ToolCallRecord)` / `ToolUpdate(ToolUpdateRecord)` / `Plan` / `Compaction` / `Worker` / `WorkerDetail`），当前由 `FORMAT_VERSION = 1` 的 `HistoryEvent` 无损转换；`ImageInput` 提供 `from_bytes` / `from_rgba` / `mime_type` / `decode_bytes`，`EmbeddedText` 提供 `new` / `uri` / `text` / `mime_type`。
+  - 状态同步：`ContextUsage`、`SettingsChanged`、`TitleChanged`（含首轮自动标题）、`QueueChanged`、`QueuedMessagesReturned`、`McpStatusChanged`、`TodosChanged`、`Notice`
+- **`HistoryItem`**：强类型枚举（`UserText` / `UserImage` / `UserResource` / `UserEmbeddedResource` / `AssistantText` / `ToolCall(ToolCallRecord)` / `ToolUpdate(ToolUpdateRecord)` / `Todo` / `Compaction` / `Worker` / `WorkerDetail`），当前由 `FORMAT_VERSION = 1` 的 `HistoryEvent` 无损转换（反序列化兼容旧历史中的 `plan` 记录）；`ImageInput` 提供 `from_bytes` / `from_rgba` / `mime_type` / `decode_bytes`，`EmbeddedText` 提供 `new` / `uri` / `text` / `mime_type`。
 
 ### 4.5 GPUI (`goldesk`) 接入约定
 

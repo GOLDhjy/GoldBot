@@ -24,15 +24,29 @@ fn plan_format_follows_the_current_connection_on_live_updates_and_replay() {
     assert_eq!(plans[0]["plan"]["planId"], plans[1]["plan"]["planId"]);
     c.answer("ok");
     c.finished(3, "ok");
+
+    // 共享会话历史以领域 `todo` 事件保存，同一轮内只保留最新一份快照。
+    let stored_events = c.history(&id)["history"][0]["events"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let stored_todos: Vec<_> = stored_events
+        .iter()
+        .filter(|event| event["event"] == "todo")
+        .collect();
+    assert_eq!(stored_todos.len(), 1);
+    assert_eq!(stored_todos[0]["items"][0]["status"], "done");
+    assert!(!stored_events.iter().any(|event| event["event"] == "plan"));
+
     let (_, replay) = c.reload(&id, &cwd);
-    assert_eq!(replay[1..3], plans);
+    assert_eq!(replay[1], plans[1]);
+    assert_eq!(replay[2]["sessionUpdate"], "agent_message_chunk");
 
     let mut older = Client::with_memory(Some(c.root.join("home")));
     let (_, replay) = older.reload(&id, &cwd);
-    for (plain, identified) in replay[1..3].iter().zip(plans) {
-        assert_eq!(plain["sessionUpdate"], "plan");
-        assert_eq!(plain["entries"], identified["plan"]["entries"]);
-    }
+    assert_eq!(replay[1]["sessionUpdate"], "plan");
+    assert_eq!(replay[1]["entries"], plans[1]["plan"]["entries"]);
+    assert_eq!(replay[2]["sessionUpdate"], "agent_message_chunk");
 }
 
 #[test]

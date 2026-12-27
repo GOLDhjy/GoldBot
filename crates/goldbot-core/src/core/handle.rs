@@ -777,6 +777,7 @@ pub(super) fn spawn_session_actor(
         verification_label: state.verification_label(),
         use_memory: state.use_memory,
         pending_question: state.pending_question.clone(),
+        todos: state.todo_items.clone(),
         queued_messages: Vec::new(),
         context_usage: Some(compute_context_usage(&state)),
         skills: state.skills.iter().map(|s| s.name.clone()).collect(),
@@ -1034,6 +1035,7 @@ impl SessionActor {
                 if res.is_ok() {
                     self.state.followup_suggestion = None;
                     self.control.emit(CoreEvent::FollowUpSuggestion(None));
+                    self.control.emit(CoreEvent::TodosChanged(Vec::new()));
                 }
                 self.sync_snapshot();
                 let _ = reply.send(res);
@@ -1295,7 +1297,13 @@ impl SessionActor {
         inbox: mpsc::Receiver<Interjection>,
     ) -> TurnStatus {
         let items: Vec<HistoryItem> = input.events().iter().map(HistoryItem::from_event).collect();
-        self.control.update_snapshot(|s| s.running = true);
+        let clear_todos = self.state.pending_question.is_none();
+        self.control.update_snapshot(|s| {
+            s.running = true;
+            if clear_todos {
+                s.todos.clear();
+            }
+        });
         self.control.emit(CoreEvent::TurnStarted { input: items });
         let mut host = ActorHost {
             control: Arc::clone(&self.control),
@@ -1379,6 +1387,7 @@ impl SessionActor {
             s.verification_label = verification_label;
             s.use_memory = use_memory;
             s.pending_question = self.state.pending_question.clone();
+            s.todos = self.state.todo_items.clone();
             s.queued_messages = queued_messages;
             s.mcp_status = mcp_status;
         });
@@ -1607,6 +1616,10 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
         AgentEvent::Status(status) => control.emit(CoreEvent::Status(status)),
         AgentEvent::ThoughtSummary(text) => control.emit(CoreEvent::ThoughtSummary(text)),
         AgentEvent::Agents(views) => control.emit(CoreEvent::AgentsChanged(views)),
+        AgentEvent::Todo(items) => {
+            control.update_snapshot(|s| s.todos = items.clone());
+            control.emit(CoreEvent::TodosChanged(items));
+        }
         AgentEvent::ShellOutput { id, text } => control.emit(CoreEvent::ShellOutput { id, text }),
         AgentEvent::WorkerProgress(text) => control.emit(CoreEvent::WorkerProgress(text)),
         AgentEvent::Usage {

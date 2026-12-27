@@ -12,8 +12,8 @@ use agent_client_protocol::{
 use serde_json::{Value, json};
 
 use goldbot_core::{
-    ActivityState, CoreEngine, HistoryEvent, PageRequest, SessionFilter, Turn, TurnInput,
-    WorkerEvent, workspace,
+    ActivityState, CoreEngine, HistoryEvent, PageRequest, SessionFilter, TodoItem, TodoStatus,
+    Turn, TurnInput, WorkerEvent, workspace,
 };
 
 use super::{capabilities::Client, invalid, map_session_error, protocol_path};
@@ -114,7 +114,10 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
             fields.insert("toolCallId".into(), json!(id));
             Value::Object(fields)
         }
-        HistoryEvent::Plan { entries } => json!({"sessionUpdate":"plan", "entries":entries}),
+        HistoryEvent::Todo { items } => {
+            let entries = acp_plan_entries(&items);
+            json!({"sessionUpdate":"plan", "entries":entries})
+        }
         HistoryEvent::Compaction { id, state, dropped } => {
             let status = match state {
                 ActivityState::Running => CompactionStatus::InProgress,
@@ -183,6 +186,21 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
         }
     };
     serde_json::from_value(value).map_err(|_| Error::internal_error())
+}
+
+/// 仅在 ACP 协议出口把领域待办映射为协议标准的 `plan` 条目格式。
+fn acp_plan_entries(items: &[TodoItem]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            let status = match item.status {
+                TodoStatus::Pending => "pending",
+                TodoStatus::Running => "in_progress",
+                TodoStatus::Done => "completed",
+            };
+            json!({"content": item.label, "priority": "medium", "status": status})
+        })
+        .collect()
 }
 
 /// 子会话的登记与终态在父会话发送，工具、结果和预算沿用子会话自身的标识。

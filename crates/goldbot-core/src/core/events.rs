@@ -18,7 +18,7 @@ use crate::{
     },
     session::TurnStatus,
     tools::mcp::McpStartupStatus,
-    types::{Question, SessionSettings},
+    types::{Question, SessionSettings, TodoItem},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,6 +234,7 @@ pub struct SessionSnapshot {
     pub verification_label: Option<String>,
     pub use_memory: bool,
     pub pending_question: Option<(String, Vec<String>)>,
+    pub todos: Vec<TodoItem>,
     pub queued_messages: Vec<String>,
     pub context_usage: Option<ContextUsage>,
     pub skills: Vec<String>,
@@ -260,6 +261,7 @@ pub enum CoreEvent {
     Status(String),
     ThoughtSummary(String),
     AgentsChanged(Vec<AgentView>),
+    TodosChanged(Vec<TodoItem>),
     HistoryAppended(HistoryItem),
     ShellOutput {
         id: String,

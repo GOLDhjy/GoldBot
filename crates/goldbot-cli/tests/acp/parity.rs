@@ -716,3 +716,60 @@ fn terminal_allows_outside_read_while_acp_enforces_workspace_boundary() {
             .contains("outside-secret")
     );
 }
+
+#[test]
+fn terminal_and_acp_persist_only_latest_todo_snapshot_and_share_it_on_reopen() {
+    let mut c = Client::new();
+    let cwd = c.root.join("todos");
+    fs::create_dir(&cwd).unwrap();
+
+    // 终端轮次内连续更新两次待办，磁盘仅保留最后一份且以 `todo` 领域事件持久化。
+    let terminal = c
+        .terminal(&cwd)
+        .args(["-p", "track progress"])
+        .spawn()
+        .unwrap();
+    Client::reply_tool(
+        c.accept().0,
+        "todo",
+        json!({"items":[
+            {"label":"读取代码","status":"running"},
+            {"label":"补齐测试","status":"pending"}
+        ]}),
+    );
+    Client::reply_tool(
+        c.accept().0,
+        "todo",
+        json!({"items":[
+            {"label":"读取代码","status":"done"},
+            {"label":"补齐测试","status":"done"}
+        ]}),
+    );
+    c.answer("all done");
+    terminal_done(terminal, "all done");
+
+    let id = only_session(&mut c, &cwd);
+    let stored = c.history(&id);
+    let todos: Vec<_> = stored["history"][0]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["event"] == "todo")
+        .collect();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(todos[0]["items"][0]["status"], "done");
+    assert_eq!(todos[0]["items"][1]["status"], "done");
+
+    // 换端由 ACP 重新加载，仅回放这份最新状态并映射为 ACP `plan`。
+    let (_, replay) = c.reload(&id, &cwd);
+    let plans: Vec<_> = replay
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "plan")
+        .collect();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0]["entries"][0]["content"], "读取代码");
+    assert_eq!(plans[0]["entries"][0]["status"], "completed");
+    assert_eq!(plans[0]["entries"][1]["content"], "补齐测试");
+    assert_eq!(plans[0]["entries"][1]["status"], "completed");
+}

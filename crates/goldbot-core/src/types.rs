@@ -29,7 +29,7 @@ pub(crate) enum ArgumentIssue {
     InvalidParameters,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
     Pending,
@@ -37,7 +37,7 @@ pub enum TodoStatus {
     Done,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TodoItem {
     pub label: String,
@@ -182,7 +182,7 @@ pub enum AgentEvent {
     /// 模型明确给出的可展示摘要，不包含原始推理。
     ThoughtSummary(String),
     Question(Question),
-    Plan(crate::session::HistoryEvent),
+    Todo(Vec<TodoItem>),
     Usage {
         used: u32,
         size: u32,

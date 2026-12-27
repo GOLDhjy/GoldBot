@@ -7,7 +7,7 @@ use super::{
 use crate::{
     agent::{events::EventSink, state::AgentState},
     session::{HistoryEvent, Result, SessionContext, SessionError, TurnInput, TurnStatus},
-    types::{AgentEvent, Question, QuestionReply, TodoItem},
+    types::{AgentEvent, Question, QuestionReply, TodoItem, TodoStatus},
 };
 
 impl AgentState {
@@ -25,6 +25,7 @@ impl AgentState {
         context.restore(&mut self.messages);
         self.pending_question = context.question;
         self.task = context.task;
+        self.todo_items = self.session.latest_todos()?;
         // 跨端补答没有上一进程的验证状态。仅重新读取当前工作区的规则，不恢复旧任务。
         if self.pending_question.is_some() {
             self.verification =
@@ -118,10 +119,9 @@ impl AgentState {
         Ok(())
     }
 
-    pub(crate) fn update_todos(&mut self, items: Vec<TodoItem>) -> HistoryEvent {
+    pub(crate) fn update_todos(&mut self, items: Vec<TodoItem>) {
         self.todo_items = items;
         reply_to_tool(&mut self.messages, "[todo updated]");
-        HistoryEvent::plan(&self.todo_items)
     }
 
     pub(crate) fn save_project_memory(&mut self, note: &str) -> (i32, &'static str) {
@@ -244,6 +244,17 @@ impl AgentState {
         if let Some(reason) = status.interruption() {
             for event in self.session.interrupt_tools(reason)? {
                 self.emit(out, AgentEvent::History(event));
+            }
+            let mut todos_changed = false;
+            for item in &mut self.todo_items {
+                if item.status == TodoStatus::Running {
+                    item.status = TodoStatus::Pending;
+                    todos_changed = true;
+                }
+            }
+            if todos_changed {
+                self.session.record_todo(self.todo_items.clone())?;
+                self.emit(out, AgentEvent::Todo(self.todo_items.clone()));
             }
             self.pending_question = None;
             self.messages.push(Message::user(format!("[{reason}]")));

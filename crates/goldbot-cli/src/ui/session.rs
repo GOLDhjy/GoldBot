@@ -3,7 +3,7 @@
 use chrono::{DateTime, Local};
 use goldbot_core::{
     ActivityState, AgentEvent, AgentView, HistoryEvent, PageRequest, SessionFilter, SessionInfo,
-    SessionResult as Result, ToolResult,
+    SessionResult as Result, TodoStatus, ToolResult,
 };
 
 use super::{
@@ -291,11 +291,17 @@ fn display(event: HistoryEvent) -> Option<AgentEvent> {
             };
             Some(AgentEvent::PhaseSummary { text })
         }
-        HistoryEvent::Plan { entries } => Some(AgentEvent::PhaseSummary {
-            text: entries
-                .iter()
-                .filter_map(|entry| entry["content"].as_str())
-                .map(safe_text)
+        HistoryEvent::Todo { items } => (!items.is_empty()).then(|| AgentEvent::PhaseSummary {
+            text: items
+                .into_iter()
+                .map(|item| {
+                    let mark = match item.status {
+                        TodoStatus::Done => "✓",
+                        TodoStatus::Running => "•",
+                        TodoStatus::Pending => "○",
+                    };
+                    format!("{mark} {}", safe_text(&item.label))
+                })
                 .collect::<Vec<_>>()
                 .join("\n"),
         }),

@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use crate::{
     agent::provider::ImageInput,
     session::{ActivityState, EmbeddedText, HistoryEvent, Turn, TurnStatus, WorkerEvent},
-    types::{CommandTiming, TodoItem, TodoStatus, ToolCategory, ToolOrigin},
+    types::{CommandTiming, TodoItem, ToolCategory, ToolOrigin},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +128,7 @@ pub enum HistoryItem {
     },
     ToolCall(ToolCallRecord),
     ToolUpdate(ToolUpdateRecord),
-    Plan {
+    Todo {
         items: Vec<TodoItem>,
     },
     Compaction {
@@ -185,8 +185,8 @@ impl HistoryItem {
             HistoryEvent::ToolUpdate { id, fields } => {
                 Self::ToolUpdate(parse_tool_update(id, fields))
             }
-            HistoryEvent::Plan { entries } => Self::Plan {
-                items: parse_plan_entries(entries),
+            HistoryEvent::Todo { items } => Self::Todo {
+                items: items.clone(),
             },
             HistoryEvent::Compaction { id, state, dropped } => Self::Compaction {
                 id: id.clone(),
@@ -378,7 +378,7 @@ impl HistoryItem {
             Self::AssistantText { text } => HistoryEvent::Assistant { text: text.clone() },
             Self::ToolCall(record) => record.to_history_event(),
             Self::ToolUpdate(record) => record.to_history_event(),
-            Self::Plan { items } => HistoryEvent::plan(items),
+            Self::Todo { items } => HistoryEvent::todo(items.clone()),
             Self::Compaction { id, state, dropped } => HistoryEvent::Compaction {
                 id: id.clone(),
                 state: *state,
@@ -432,20 +432,4 @@ fn parse_category(raw: &str) -> Option<ToolCategory> {
         "other" => Some(ToolCategory::Other),
         _ => None,
     }
-}
-
-fn parse_plan_entries(entries: &[Value]) -> Vec<TodoItem> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            let label = entry.get("content").and_then(Value::as_str)?.to_owned();
-            let status = match entry.get("status").and_then(Value::as_str)? {
-                "pending" => TodoStatus::Pending,
-                "in_progress" => TodoStatus::Running,
-                "completed" => TodoStatus::Done,
-                _ => return None,
-            };
-            Some(TodoItem { label, status })
-        })
-        .collect()
 }

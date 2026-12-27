@@ -112,10 +112,15 @@ pub(super) fn stop_progress(app: &mut AgentState, out: &mut dyn EventSink) {
     app.running = false;
     app.needs_agent_executor = false;
 
+    let mut todos_changed = false;
     for item in &mut app.todo_items {
         if item.status == TodoStatus::Running {
             item.status = TodoStatus::Pending;
+            todos_changed = true;
         }
+    }
+    if todos_changed {
+        app.emit(out, AgentEvent::Todo(app.todo_items.clone()));
     }
     app.emit(out, AgentEvent::Stopped);
     app.last_task_elapsed = app.task_started_at.take().map(|t| t.elapsed());
@@ -459,11 +464,14 @@ pub(super) fn execute_batch(
                 return;
             }
             LlmAction::Todo { items } => {
-                let event = app.update_todos(items);
-                if !hosted {
-                    app.record_history(out, event.clone());
+                app.update_todos(items);
+                if !hosted
+                    && app.session.is_active()
+                    && let Err(error) = app.session.record_todo(app.todo_items.clone())
+                {
+                    app.report_session_error(out, &error);
                 }
-                app.emit(out, AgentEvent::Plan(event));
+                app.emit(out, AgentEvent::Todo(app.todo_items.clone()));
             }
             LlmAction::Final { summary } => {
                 verification::before_finish(app, out, summary);
@@ -1095,7 +1103,6 @@ fn create_mcp(app: &mut AgentState, out: &mut dyn EventSink, config: &Value) {
 }
 
 pub(crate) fn finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
-    app.todo_items.clear();
     app.last_task_elapsed = app.task_started_at.take().map(|t| t.elapsed());
     app.running = false;
     app.needs_agent_executor = false;

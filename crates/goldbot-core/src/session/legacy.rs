@@ -274,7 +274,9 @@ fn decode_update(update: Value) -> Result<HistoryEvent> {
             let Some(Value::Array(entries)) = obj.remove("entries") else {
                 return Err(SessionError::Corrupt);
             };
-            HistoryEvent::Plan { entries }
+            HistoryEvent::Todo {
+                items: HistoryEvent::parse_legacy_plan_entries(&entries),
+            }
         }
         _ => return Err(SessionError::Corrupt),
     };

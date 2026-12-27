@@ -232,7 +232,7 @@ impl AgentRuntime {
         self.settle_turn(state, &mut events, status).await;
         state.finish_turn(&mut events, status)?;
         for event in events {
-            if matches!(event, AgentEvent::History(_)) {
+            if matches!(event, AgentEvent::History(_) | AgentEvent::Todo(_)) {
                 host.present_event(event)?;
             }
         }
@@ -299,7 +299,10 @@ impl AgentRuntime {
                     AgentEvent::TextDelta(text) => {
                         Self::deliver(state, host, session::HistoryEvent::assistant(text))?
                     }
-                    AgentEvent::Plan(plan) => Self::deliver(state, host, plan)?,
+                    AgentEvent::Todo(items) => {
+                        state.session.record_todo(items.clone())?;
+                        host.present_event(AgentEvent::Todo(items))?;
+                    }
                     event => host.present_event(event)?,
                 }
             }

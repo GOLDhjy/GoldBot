@@ -10,7 +10,8 @@ use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 use goldbot_core::{
     ActivityState, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, LlmError,
     McpConsentRequest, NoticeKind, QuestionRequest, ToolCallRecord, ToolStatus, TurnHistory,
-    TurnStatus, WorkerEvent, types::TodoItem,
+    TurnStatus, WorkerEvent,
+    types::{TodoItem, TodoStatus},
 };
 
 // 核心保存压缩图片。只有进入可见范围的附件才需要解码，重复渲染复用同一个句柄。
@@ -171,7 +172,6 @@ pub enum Line {
     User(String),
     Assistant(String),
     Tools(Vec<ToolStep>),
-    Plan(Vec<TodoItem>),
     Compaction(String),
     Worker {
         title: String,
@@ -280,6 +280,11 @@ pub struct Timeline {
     pub notice_kind: NoticeKind,
     /// 当前会话最新一轮完成时顺带预测的下一步追问建议，仅保留在内存中。
     pub followup: Option<String>,
+    /// 固定展示在输入框上方的任务待办清单，原地更新，不混入对话消息流。
+    pub todos: Vec<TodoItem>,
+    pub todo_expanded: bool,
+    todo_toggled: bool,
+    last_status: Option<TurnStatus>,
     pub submitting: bool,
     pub started: Option<Instant>,
 }
@@ -366,6 +371,28 @@ impl Timeline {
                 .any(|req| req.tool_call.id == step.call.id)
     }
 
+    pub fn toggle_todo(&mut self) {
+        self.todo_expanded = !self.todo_expanded;
+        self.todo_toggled = true;
+    }
+
+    fn set_todos(&mut self, items: Vec<TodoItem>) {
+        let was_empty = self.todos.is_empty();
+        self.todos = items;
+        if self.todos.is_empty() {
+            self.todo_expanded = false;
+            self.todo_toggled = false;
+        } else if was_empty && !self.todo_toggled {
+            self.todo_expanded = true;
+        }
+    }
+
+    fn clear_todos(&mut self) {
+        self.todos.clear();
+        self.todo_expanded = false;
+        self.todo_toggled = false;
+    }
+
     fn start_turn(&mut self) {
         self.turn_start = self.lines.len();
         self.calls.clear();
@@ -374,6 +401,9 @@ impl Timeline {
         self.notice = None;
         self.notice_kind = NoticeKind::General;
         self.followup = None;
+        if self.last_status != Some(TurnStatus::WaitingForAnswer) {
+            self.clear_todos();
+        }
     }
 
     // 旧历史或被中断的轮次可能没有最后一条子任务回执，不能留下永远运行的行。
@@ -418,11 +448,7 @@ impl Timeline {
             if end != answer
                 && matches!(
                     self.lines[end],
-                    Line::Assistant(_)
-                        | Line::Tools(_)
-                        | Line::Worker { .. }
-                        | Line::Plan(_)
-                        | Line::Compaction(_)
+                    Line::Assistant(_) | Line::Tools(_) | Line::Worker { .. } | Line::Compaction(_)
                 )
             {
                 continue;
@@ -468,6 +494,25 @@ impl Timeline {
         self.approvals.clear();
         self.question = None;
         self.summary.clear();
+        self.last_status = Some(status);
+        if status == TurnStatus::ContextCleared {
+            self.clear_todos();
+        } else if !self.todos.is_empty() {
+            if status.interruption().is_some() {
+                for item in &mut self.todos {
+                    if item.status == TodoStatus::Running {
+                        item.status = TodoStatus::Pending;
+                    }
+                }
+            }
+            if !self.todo_toggled {
+                let all_done = self
+                    .todos
+                    .iter()
+                    .all(|item| item.status == TodoStatus::Done);
+                self.todo_expanded = !(status == TurnStatus::Completed && all_done);
+            }
+        }
         if status == TurnStatus::Completed {
             self.fold_process(duration_ms);
         } else {
@@ -570,7 +615,7 @@ impl Timeline {
                     step.exit_code = update.exit_code.or(step.exit_code);
                 }
             }
-            HistoryItem::Plan { items } => self.push(Line::Plan(items)),
+            HistoryItem::Todo { items } => self.set_todos(items),
             HistoryItem::Worker { id, title, state } => {
                 let live = self.started.is_some();
                 if let Some(&i) = self.workers.get(&id)
@@ -664,6 +709,7 @@ impl Timeline {
                 duration_ms,
             } => self.finish(status, duration_ms),
             CoreEvent::FollowUpSuggestion(text) => self.followup = text,
+            CoreEvent::TodosChanged(items) => self.set_todos(items),
             CoreEvent::ThoughtSummary(text) | CoreEvent::WorkerProgress(text) => {
                 self.summary = text
             }
@@ -787,7 +833,7 @@ mod tests {
                     HistoryItem::UserText {
                         text: "再核实一下".into(),
                     },
-                    HistoryItem::Plan { items: vec![] },
+                    assistant("继续复核"),
                     worker(ActivityState::Completed),
                     HistoryItem::Compaction {
                         id: "1".into(),
@@ -1243,5 +1289,90 @@ mod tests {
         assert_eq!(plain.level, FailureLevel::ActionRequired);
         assert_eq!(plain.message, "纯文本失败");
         assert_eq!(plain.metadata_line(), None);
+    }
+
+    #[test]
+    fn todo_updates_in_place_without_polluting_lines_and_replays_consistently() {
+        let todo = |label: &str, status| TodoItem {
+            label: label.into(),
+            status,
+        };
+        let mut log = Timeline::default();
+        log.apply(CoreEvent::TurnStarted {
+            input: vec![HistoryItem::UserText {
+                text: "重构待办".into(),
+            }],
+        });
+        log.apply(CoreEvent::TodosChanged(vec![
+            todo("梳理事件", TodoStatus::Running),
+            todo("实现固定面板", TodoStatus::Pending),
+        ]));
+        assert_eq!(log.lines.len(), 1);
+        assert_eq!(log.todos.len(), 2);
+        assert!(log.todo_expanded);
+
+        // 用户手动折叠后，后续原地更新不应强行重新展开。
+        log.toggle_todo();
+        assert!(!log.todo_expanded);
+        log.apply(CoreEvent::TodosChanged(vec![
+            todo("梳理事件", TodoStatus::Done),
+            todo("实现固定面板", TodoStatus::Running),
+        ]));
+        assert_eq!(log.lines.len(), 1);
+        assert!(!log.todo_expanded);
+        assert_eq!(log.todos[0].status, TodoStatus::Done);
+        assert_eq!(log.todos[1].status, TodoStatus::Running);
+
+        // 等待回答跨轮续聊时，待办清单保留。
+        log.apply(CoreEvent::TurnFinished {
+            status: TurnStatus::WaitingForAnswer,
+            duration_ms: None,
+        });
+        log.apply(CoreEvent::TurnStarted {
+            input: vec![HistoryItem::UserText {
+                text: "继续".into(),
+            }],
+        });
+        assert_eq!(log.todos.len(), 2);
+
+        // 正常完成且全部完成时，未手动折叠的面板自动收起为单行摘要。
+        let mut done_log = Timeline::default();
+        done_log.apply(CoreEvent::TurnStarted { input: vec![] });
+        done_log.apply(CoreEvent::TodosChanged(vec![
+            todo("一步", TodoStatus::Done),
+            todo("二步", TodoStatus::Done),
+        ]));
+        assert!(done_log.todo_expanded);
+        done_log.apply(CoreEvent::TurnFinished {
+            status: TurnStatus::Completed,
+            duration_ms: Some(1200),
+        });
+        assert_eq!(done_log.todos.len(), 2);
+        assert!(!done_log.todo_expanded);
+
+        // 开启下一轮新任务时清空上一轮待办。
+        done_log.apply(CoreEvent::TurnStarted { input: vec![] });
+        assert!(done_log.todos.is_empty());
+
+        // 中断轮次回放时将运行中的条目归回待办，并保持展开以便查看剩余项。
+        let replayed = Timeline::replay(vec![TurnHistory {
+            status: TurnStatus::Cancelled,
+            duration_ms: None,
+            items: vec![
+                HistoryItem::UserText {
+                    text: "检查".into(),
+                },
+                HistoryItem::Todo {
+                    items: vec![
+                        todo("步骤一", TodoStatus::Done),
+                        todo("步骤二", TodoStatus::Running),
+                    ],
+                },
+            ],
+        }]);
+        assert_eq!(replayed.lines.len(), 2); // 用户输入 + 中断提示，无 todo 消息行
+        assert!(replayed.todo_expanded);
+        assert_eq!(replayed.todos[0].status, TodoStatus::Done);
+        assert_eq!(replayed.todos[1].status, TodoStatus::Pending);
     }
 }

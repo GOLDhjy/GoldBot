@@ -245,6 +245,10 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             }
             screen.refresh();
         }
+        CoreEvent::TodosChanged(items) => {
+            screen.todo_items = items;
+            screen.refresh();
+        }
         CoreEvent::ShellOutput { text, .. } => {
             let label = app
                 .snapshot
@@ -471,7 +475,7 @@ fn handle_history_item(app: &mut App, screen: &mut Screen, item: HistoryItem) {
             emit_live_event(screen, &ev);
             app.task_events.push(ev);
         }
-        HistoryItem::Plan { items } => {
+        HistoryItem::Todo { items } => {
             screen.todo_items = items;
             screen.refresh();
         }

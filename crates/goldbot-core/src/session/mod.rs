@@ -21,7 +21,7 @@ use std::{
 
 use tokio::sync::watch;
 
-use crate::types::{SessionSettings, ToolResult};
+use crate::types::{SessionSettings, TodoItem, TodoStatus, ToolResult};
 pub use cancel::TurnCancel;
 use history::Record;
 pub use history::{
@@ -426,6 +426,38 @@ impl Session {
         Ok(self.state()?.record.history.clone())
     }
 
+    /// 返回当前任务关联的最新待办清单；跨待答补答延续上一轮，遇到新任务或清空则止步。
+    pub fn latest_todos(&self) -> Result<Vec<TodoItem>> {
+        let state = self.state()?;
+        let history = &state.record.history;
+        for index in (0..history.len()).rev() {
+            let turn = &history[index];
+            if turn.status == TurnStatus::ContextCleared {
+                return Ok(Vec::new());
+            }
+            if let Some(HistoryEvent::Todo { items }) = turn
+                .events
+                .iter()
+                .rev()
+                .find(|event| matches!(event, HistoryEvent::Todo { .. }))
+            {
+                let mut items = items.clone();
+                if turn.status.interruption().is_some() {
+                    for item in &mut items {
+                        if item.status == TodoStatus::Running {
+                            item.status = TodoStatus::Pending;
+                        }
+                    }
+                }
+                return Ok(items);
+            }
+            if index == 0 || history[index - 1].status != TurnStatus::WaitingForAnswer {
+                break;
+            }
+        }
+        Ok(Vec::new())
+    }
+
     pub fn info(&self) -> Result<SessionInfo> {
         Ok(self.state()?.record.info.clone())
     }
@@ -590,6 +622,23 @@ impl Session {
             previous.push_str(text);
         } else {
             active.push(event);
+        }
+        Ok(())
+    }
+
+    /// 同一轮内的待办更新原地替换，避免在持久化历史中堆积多份快照，同时不移动已有工具索引。
+    pub fn record_todo(&self, items: Vec<TodoItem>) -> Result<()> {
+        let mut state = self.state()?;
+        let active = state.runtime.current()?;
+        if let Some(HistoryEvent::Todo { items: existing }) = active
+            .events
+            .iter_mut()
+            .rev()
+            .find(|event| matches!(event, HistoryEvent::Todo { .. }))
+        {
+            *existing = items;
+        } else {
+            active.push(HistoryEvent::Todo { items });
         }
         Ok(())
     }

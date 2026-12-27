@@ -7,7 +7,7 @@ use agent_client_protocol::{
         ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
     },
 };
-use goldbot_core::CoreEvent;
+use goldbot_core::{CoreEvent, HistoryEvent};
 
 use super::{capabilities::Client, history};
 
@@ -15,6 +15,9 @@ pub(super) fn send_core_event(id: &SessionId, client: &Client, event: CoreEvent)
     let update = match event {
         CoreEvent::HistoryAppended(item) => {
             return history::send_event(id, client, item.to_history_event());
+        }
+        CoreEvent::TodosChanged(items) => {
+            return history::send_event(id, client, HistoryEvent::todo(items));
         }
         CoreEvent::ContextUsage(usage) => {
             SessionUpdate::UsageUpdate(UsageUpdate::new(usage.used.into(), usage.size.into()))

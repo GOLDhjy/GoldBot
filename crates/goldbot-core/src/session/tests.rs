@@ -914,3 +914,123 @@ fn metadata_sidecar_accelerates_listing_and_is_removed_on_delete() {
     fresh.delete().unwrap();
     assert!(!meta_path.exists());
 }
+
+#[test]
+fn record_todo_updates_in_place_without_shifting_pending_tool_indices() {
+    let sandbox = Sandbox::new();
+    let session = sandbox.create();
+    session
+        .begin_edit(vec![HistoryEvent::user("多步任务")])
+        .unwrap();
+    session
+        .record_todo(vec![TodoItem {
+            label: "第一步".into(),
+            status: TodoStatus::Running,
+        }])
+        .unwrap();
+    let call = HistoryEvent::pending_tool("read", crate::types::ToolCategory::Read, "read".into());
+    let HistoryEvent::Tool { id, .. } = &call else {
+        unreachable!()
+    };
+    let call_id = id.clone();
+    session.record(call).unwrap();
+    session.start_tool().unwrap();
+    session
+        .record_todo(vec![
+            TodoItem {
+                label: "第一步".into(),
+                status: TodoStatus::Done,
+            },
+            TodoItem {
+                label: "第二步".into(),
+                status: TodoStatus::Running,
+            },
+        ])
+        .unwrap();
+    let update = session.tool_result(&ToolResult::new(0, "ok")).unwrap();
+    assert!(matches!(
+        update,
+        HistoryEvent::ToolUpdate { id, .. } if id == call_id
+    ));
+    session
+        .finish(TurnStatus::Completed, Default::default())
+        .unwrap();
+
+    let reopened = sandbox.open(session.id());
+    let events = &reopened.history().unwrap()[0].events;
+    let todos: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            HistoryEvent::Todo { items } => Some(items),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].len(), 2);
+    assert_eq!(todos[0][0].status, TodoStatus::Done);
+    assert_eq!(todos[0][1].status, TodoStatus::Running);
+}
+
+#[test]
+fn legacy_plan_history_event_deserializes_as_todo_and_latest_todos_tracks_turn_boundaries() {
+    let sandbox = Sandbox::new();
+    let session = sandbox.create();
+    let id = session.id().to_owned();
+    answer(&session, "初始化");
+
+    // 模拟历史磁盘文件中以旧 `event: "plan"` 写入的记录，验证可无损加载为 `Todo`。
+    let path = sandbox.file(&id);
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    raw["history"][0]["status"] = json!("cancelled");
+    raw["history"][0]["events"] = json!([
+        {"event": "user", "text": "旧任务"},
+        {
+            "event": "plan",
+            "entries": [
+                {"content": "旧步骤一", "priority": "medium", "status": "completed"},
+                {"content": "旧步骤二", "priority": "medium", "status": "in_progress"}
+            ]
+        }
+    ]);
+    fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let reopened = sandbox.open(&id);
+    let latest = reopened.latest_todos().unwrap();
+    assert_eq!(
+        latest,
+        vec![
+            TodoItem {
+                label: "旧步骤一".into(),
+                status: TodoStatus::Done,
+            },
+            TodoItem {
+                label: "旧步骤二".into(),
+                status: TodoStatus::Pending,
+            },
+        ]
+    );
+
+    // 新一轮不带待办完成后，latest_todos 应归空。
+    answer(&reopened, "下一轮");
+    assert!(reopened.latest_todos().unwrap().is_empty());
+
+    // 待答补答场景下，跨轮应延续上一轮待办；清空上下文后应立即归空。
+    reopened
+        .begin_edit(vec![HistoryEvent::user("带问题的任务")])
+        .unwrap();
+    reopened
+        .record_todo(vec![TodoItem {
+            label: "等确认".into(),
+            status: TodoStatus::Running,
+        }])
+        .unwrap();
+    reopened
+        .finish(TurnStatus::WaitingForAnswer, Default::default())
+        .unwrap();
+    answer(&reopened, "确认继续");
+    assert_eq!(reopened.latest_todos().unwrap().len(), 1);
+
+    reopened.clear_context().unwrap();
+    assert!(reopened.latest_todos().unwrap().is_empty());
+}
