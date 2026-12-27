@@ -9,6 +9,7 @@ mod editor;
 mod git_coordinator;
 mod image_preview;
 mod interaction;
+mod mermaid;
 mod navigation;
 mod preferences;
 mod projects;

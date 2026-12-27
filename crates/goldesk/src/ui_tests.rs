@@ -1,6 +1,7 @@
 //! GPUI Kit 的内存窗口走正式渲染、键盘和鼠标路径，不需要桌面会话或远程模型。
 mod archive;
 mod composer;
+mod mermaid;
 mod project_editor;
 mod servers;
 mod splitter;

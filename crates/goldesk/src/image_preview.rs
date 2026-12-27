@@ -6,8 +6,23 @@ use gpui_kit::{component::tooltip::Tooltip, *};
 use crate::{Goldesk, style::*};
 
 pub(crate) struct ImagePreview {
-    image: Arc<Image>,
+    source: ImageSource,
     previous_focus: Option<FocusHandle>,
+}
+
+pub(crate) fn open(
+    desk: &mut Goldesk,
+    source: ImageSource,
+    w: &mut Window,
+    cx: &mut Context<Goldesk>,
+) {
+    desk.ui.menu = None;
+    desk.ui.image_preview = Some(ImagePreview {
+        source,
+        previous_focus: w.focused(cx),
+    });
+    w.focus(&desk.ui.focus, cx);
+    cx.notify();
 }
 
 pub(crate) fn thumbnail(
@@ -25,14 +40,8 @@ pub(crate) fn thumbnail(
             cx.stop_propagation();
         })
         .on_click(cx.listener(move |desk, _, w, cx| {
-            desk.ui.menu = None;
-            desk.ui.image_preview = Some(ImagePreview {
-                image: image.clone(),
-                previous_focus: w.focused(cx),
-            });
-            w.focus(&desk.ui.focus, cx);
+            open(desk, ImageSource::Image(image.clone()), w, cx);
             cx.stop_propagation();
-            cx.notify();
         }))
 }
 
@@ -66,7 +75,7 @@ pub(crate) fn render_overlay(
         .p(px(48.))
         .on_click(dismiss())
         .child(
-            img(preview.image.clone())
+            img(preview.source.clone())
                 .id("preview-image")
                 .size_full()
                 .object_fit(ObjectFit::Contain)

@@ -50,10 +50,20 @@ pub fn copy_button(id: impl Into<ElementId>, text: String, p: Palette) -> Statef
 }
 
 pub fn markdown(id: SharedString, text: String, p: Palette) -> TextView {
+    markdown_view(id, text, p, None)
+}
+
+fn markdown_view(
+    id: SharedString,
+    text: String,
+    p: Palette,
+    desk: Option<WeakEntity<Goldesk>>,
+) -> TextView {
     TextView::markdown(id, text)
         .selectable(true)
         .scrollable(false)
         .stream_fade(true)
+        .markdown_extensions(crate::mermaid::markdown_extensions(desk))
         .image_source(|_| ImageSource::from("icons/image.svg"))
         .on_link_click(|url, _, _, cx| {
             if url.starts_with("https://") || url.starts_with("http://") {
@@ -593,10 +603,18 @@ impl Goldesk {
                 .when(matches!(line, Line::User(_)), |block| {
                     block.child(copy_button(("copy-user", i), text.clone(), p).test_support())
                 }),
-            Line::Assistant(text) => block
-                .py_2()
-                .child(markdown(format!("md-{id}-{i}").into(), text.clone(), p))
-                .child(row().child(copy_button(("copy", i), text.clone(), p).test_support())),
+            Line::Assistant(text) => {
+                crate::mermaid::sync_theme(gpui_kit::component::Theme::global(cx).is_dark());
+                block
+                    .py_2()
+                    .child(markdown_view(
+                        format!("md-{id}-{i}").into(),
+                        text.clone(),
+                        p,
+                        Some(cx.weak_entity()),
+                    ))
+                    .child(row().child(copy_button(("copy", i), text.clone(), p).test_support()))
+            }
             Line::Tools(steps) => tools::tool_group(id, history, i, steps, p, cx),
             Line::Worker {
                 title,
