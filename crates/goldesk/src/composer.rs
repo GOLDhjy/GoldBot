@@ -16,6 +16,9 @@ mod picker;
 pub use menus::Menu;
 pub use picker::Picker;
 
+pub(crate) const DEFAULT_COMPOSER_PLACEHOLDER: &str =
+    "向 Goldesk 提问，输入 @ 添加内容、/ 使用命令、$ 选择技能";
+
 /// 只保留当前会话翻历史前的草稿，已发送内容直接从时间线读取。
 pub(super) struct Recall {
     row: usize,
@@ -26,6 +29,35 @@ pub(super) struct Recall {
 impl Chat {
     fn has_input(&self, cx: &App) -> bool {
         !self.input.read(cx).value().trim().is_empty() || !self.files.is_empty() || self.attaching
+    }
+
+    pub(crate) fn followup_placeholder(&self) -> &str {
+        if !self.stale
+            && self.history.started.is_none()
+            && self.history.question.is_none()
+            && self.history.approvals.is_empty()
+            && let Some(text) = self.history.followup.as_deref()
+        {
+            text
+        } else {
+            DEFAULT_COMPOSER_PLACEHOLDER
+        }
+    }
+
+    pub(crate) fn active_followup(&self, cx: &App) -> Option<&str> {
+        if self.stale
+            || self.busy()
+            || self.history.started.is_some()
+            || self.history.question.is_some()
+            || !self.history.approvals.is_empty()
+        {
+            return None;
+        }
+        let input = self.input.read(cx);
+        if !input.value().is_empty() || input.is_composing() {
+            return None;
+        }
+        self.history.followup.as_deref()
     }
 }
 
@@ -50,6 +82,46 @@ impl Goldesk {
 
     pub fn picker_key(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) {
         picker::handle_key(self, key, w, cx);
+    }
+
+    pub(crate) fn sync_followup_placeholder(&mut self, id: &str, w: &mut Window, cx: &mut App) {
+        let Some(chat) = self.chats.get_mut(id) else {
+            return;
+        };
+        let expected = chat.followup_placeholder();
+        if chat.placeholder.as_ref() != expected {
+            let next = SharedString::from(expected.to_owned());
+            chat.placeholder = next.clone();
+            chat.input.update(cx, |state, cx| {
+                state.set_placeholder(next, w, cx);
+            });
+        }
+    }
+
+    pub(crate) fn can_accept_followup(&self, cx: &App) -> Option<&str> {
+        if self.ui.has_modal() || self.ui.menu.is_some() {
+            return None;
+        }
+        self.chat()?.active_followup(cx)
+    }
+
+    pub(super) fn accept_followup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(suggestion) = self.can_accept_followup(cx).map(str::to_owned) else {
+            return;
+        };
+        let Some(chat) = self.active_chat_mut() else {
+            return;
+        };
+        chat.recall = None;
+        let caret = suggestion.len();
+        chat.input.update(cx, |input, cx| {
+            input.set_value(SharedString::from(suggestion), w, cx);
+            input.set_selected_range(caret..caret, cx);
+            input.focus(w, cx);
+        });
+        w.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub(super) fn recall_input(&mut self, older: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -237,6 +309,7 @@ impl Goldesk {
                             chat.report(err);
                         }
                     }
+                    desk.sync_followup_placeholder(&id, w, cx);
                     cx.notify();
                 }
             });
@@ -500,6 +573,7 @@ impl Goldesk {
                 }))
                 .test_support(),
         );
+        let show_tab_hint = self.can_accept_followup(cx).is_some();
         panel.child(
             col()
                 .border_1()
@@ -519,7 +593,36 @@ impl Goldesk {
                     self.composer_field(cx)
                         .id("composer-input")
                         .test_support()
-                        .child(input),
+                        .child(
+                            row()
+                                .items_start()
+                                .gap_2()
+                                .w_full()
+                                .child(div().flex_1().min_w_0().child(input))
+                                .when(show_tab_hint, |el| {
+                                    el.child(
+                                        hit("followup-tab-hint")
+                                            .h(px(22.))
+                                            .px(px(6.))
+                                            .mt(px(3.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .bg(p.rail)
+                                            .text_size(px(11.))
+                                            .text_color(p.muted)
+                                            .hover(move |el| el.bg(p.hover).text_color(p.text))
+                                            .child("Tab")
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("按 Tab 采纳建议").build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.accept_followup(w, cx)
+                                            }))
+                                            .test_support(),
+                                    )
+                                }),
+                        ),
                 )
                 .child(toolbar),
         )

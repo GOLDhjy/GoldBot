@@ -51,6 +51,8 @@ pub struct SessionPolicy {
     pub non_interactive: bool,
     /// `false` 表示新建会话先以草稿存在，首轮提交时再落盘；`true` 表示立即创建会话文件。
     pub eager_persist: bool,
+    /// `true` 表示主代理在最终答复末尾顺带生成下一条追问建议。
+    pub suggest_followup: bool,
     pub image_enabled_hint: &'static str,
     pub image_disabled_hint: &'static str,
 }
@@ -70,6 +72,7 @@ impl SessionPolicy {
             explicit_yes: false,
             non_interactive: false,
             eager_persist: false,
+            suggest_followup: true,
             image_enabled_hint: "This model accepts image attachments provided by the client.",
             image_disabled_hint: "This model cannot accept images. Select a vision model before attaching images.",
         }
@@ -89,6 +92,7 @@ impl SessionPolicy {
             explicit_yes: false,
             non_interactive: true,
             eager_persist: false,
+            suggest_followup: false,
             image_enabled_hint: "This model accepts image attachments provided by the client.",
             image_disabled_hint: "This model cannot accept images. Select a vision model before attaching images.",
         }
@@ -108,6 +112,7 @@ impl SessionPolicy {
             explicit_yes: false,
             non_interactive: false,
             eager_persist: true,
+            suggest_followup: false,
             image_enabled_hint: "This model accepts image blocks sent by the ACP client. Attachment controls depend on the client.",
             image_disabled_hint: "This model cannot accept images. Select a vision model in the ACP client before attaching images.",
         }
@@ -127,6 +132,7 @@ impl SessionPolicy {
             explicit_yes,
             non_interactive: false,
             eager_persist: false,
+            suggest_followup: true,
             image_enabled_hint: "This model accepts images. The user can paste clipboard images with Ctrl+V in the terminal.",
             image_disabled_hint: "This model cannot accept images. If the user asks to inspect an image, tell them to switch to a vision model with /model.",
         }
@@ -146,6 +152,7 @@ impl SessionPolicy {
             explicit_yes,
             non_interactive: true,
             eager_persist: false,
+            suggest_followup: false,
             image_enabled_hint: "Headless mode accepts only text for new input.",
             image_disabled_hint: "Headless mode accepts only text for new input.",
         }
@@ -165,6 +172,7 @@ impl SessionPolicy {
             mcp_source,
             allow_worker_model_override: self.allow_worker_model_override,
             approval: self.approval,
+            suggest_followup: self.suggest_followup,
         }
     }
 

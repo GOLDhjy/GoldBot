@@ -674,3 +674,170 @@ async fn core_event_failed_preserves_structured_llm_error_and_fallback_message()
         "应透传结构化 LlmError，实际：{llm_error:?}"
     );
 }
+
+// 全程持锁：避免其他测试在请求完成前修改进程内 .env 凭据覆盖。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn interactive_session_streams_clean_answer_and_emits_transient_followup() {
+    use std::io::{Read, Write};
+
+    use crate::agent::provider::ENV_LOCK;
+    use crate::core::history::HistoryItem;
+    use crate::session::TurnStatus;
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sse_chunks = [
+        "已完成重构",
+        "。\n\n<goldbot_",
+        "followup>帮我跑一下全量测试</gold",
+        "bot_followup>\n",
+    ];
+    let server = std::thread::spawn(move || {
+        // 服务两次请求：第一次交互式本地会话，第二次 ACP 宿主会话。
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let mut body = String::new();
+            for piece in sse_chunks {
+                let data = serde_json::json!({
+                    "choices": [{"delta": {"content": piece}, "finish_reason": null}]
+                });
+                body.push_str(&format!("data: {data}\n\n"));
+            }
+            body.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");
+            body.push_str("data: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let workspace = dir.path().join("work");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let env_text = format!(
+        "LLM_PROVIDER=glm\nBIGMODEL_API_KEY=test-key-123456\nBIGMODEL_CODING_BASE_URL=http://{addr}\n"
+    );
+    std::fs::write(data.join(".env"), env_text).unwrap();
+
+    let mut config = CoreConfig::with_data_dir(&data).with_dot_env(true);
+    config.http_client = Some(reqwest::Client::builder().no_proxy().build().unwrap());
+    let engine = CoreEngine::with_runtime(config, RuntimeHandle::current())
+        .unwrap()
+        .without_user_mcp();
+
+    // 1. 交互式本地会话：剥离标签并下发 FollowUpSuggestion，历史保持干净。
+    let mut req = OpenSessionRequest::interactive_local(&workspace);
+    req.policy.mcp = McpPolicy::Disabled;
+    let mut opened = engine.create_session(req).await.unwrap();
+    let id = opened.handle.id().to_owned();
+    opened.handle.submit_text("整理一下模块").await.unwrap();
+    let mut streamed = String::new();
+    let mut followup = None;
+    while let Some(event) = opened.events.recv().await {
+        match event {
+            CoreEvent::HistoryAppended(HistoryItem::AssistantText { text }) => {
+                assert!(!text.contains("<goldbot_followup>"));
+                streamed.push_str(&text);
+            }
+            CoreEvent::FollowUpSuggestion(text) => followup = text,
+            CoreEvent::TurnFinished { status, .. } => {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(streamed, "已完成重构。");
+    assert_eq!(followup.as_deref(), Some("帮我跑一下全量测试"));
+
+    // 持久化历史中不包含建议标签。
+    let turns = opened.handle.history().await.unwrap();
+    let assistant_texts: Vec<_> = turns
+        .iter()
+        .flat_map(|t| &t.items)
+        .filter_map(|item| match item {
+            HistoryItem::AssistantText { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_texts, vec!["已完成重构。"]);
+
+    // 清空上下文应主动清除建议。
+    opened.handle.clear_context().await.unwrap();
+    let mut cleared = false;
+    while let Ok(event) = opened.events.try_recv() {
+        if matches!(event, CoreEvent::FollowUpSuggestion(None)) {
+            cleared = true;
+        }
+    }
+    assert!(cleared);
+    opened.handle.close().await.unwrap();
+
+    // 重新打开会话只从磁盘回放历史，不恢复内存追问建议。
+    let mut reopen_req = OpenSessionRequest::interactive_local(&workspace);
+    reopen_req.policy.mcp = McpPolicy::Disabled;
+    let mut reopened = engine.open_session(id, reopen_req).await.unwrap();
+    assert!(reopened.events.try_recv().is_err());
+    reopened.handle.close().await.unwrap();
+
+    // 2. ACP 宿主关闭 suggest_followup，不下发追问建议。
+    let mut acp_req = OpenSessionRequest::interactive_local(&workspace);
+    acp_req.policy = SessionPolicy::acp_hosted(std::collections::BTreeMap::new());
+    let mut acp_opened = engine.create_session(acp_req).await.unwrap();
+    acp_opened.handle.submit_text("整理一下模块").await.unwrap();
+    let mut acp_followup = None;
+    while let Some(event) = acp_opened.events.recv().await {
+        match event {
+            CoreEvent::FollowUpSuggestion(text) => acp_followup = text,
+            CoreEvent::TurnFinished { status, .. } => {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(acp_followup, None);
+
+    let _ = server.join();
+    engine.shutdown().await;
+    let empty_env = dir.path().join("empty.env");
+    std::fs::write(&empty_env, "").unwrap();
+    crate::agent::credentials::load_dotenv(&empty_env);
+}

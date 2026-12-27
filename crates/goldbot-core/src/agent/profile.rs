@@ -63,6 +63,8 @@ pub struct ExecutionPolicy {
     pub mcp_source: McpSource,
     pub allow_worker_model_override: bool,
     pub approval: ApprovalPolicy,
+    /// 允许主代理在最终答复末尾顺带生成下一条用户追问建议。
+    pub suggest_followup: bool,
 }
 
 impl ExecutionPolicy {
@@ -73,6 +75,7 @@ impl ExecutionPolicy {
         mcp_source: McpSource::Local { allow_setup: true },
         allow_worker_model_override: true,
         approval: ApprovalPolicy::LOCAL_SHELL_CONFIRM,
+        suggest_followup: true,
     };
 
     pub const HOSTED: Self = Self {
@@ -82,6 +85,7 @@ impl ExecutionPolicy {
         mcp_source: McpSource::HostProvided,
         allow_worker_model_override: false,
         approval: ApprovalPolicy::HOSTED_STRICT,
+        suggest_followup: false,
     };
 
     /// 本机严格交互策略：异步统一审批 + 限制文件越界 + 保留 Git 根目录发现与子代理模型覆写。
@@ -92,6 +96,7 @@ impl ExecutionPolicy {
         mcp_source: McpSource::Local { allow_setup: false },
         allow_worker_model_override: true,
         approval: ApprovalPolicy::HOSTED_STRICT,
+        suggest_followup: true,
     };
 
     pub fn uses_local_mcp(self) -> bool {

@@ -257,10 +257,22 @@ pub struct Question {
     pub text: String,
     pub options: Vec<String>,
     pub allow_custom: bool,
+    /// 第一项是否为模型推荐选项；回答仍使用干净选项文本，不附带推荐标签。
+    pub recommended: bool,
 }
 
 impl Question {
     pub const MAX_ANSWER_CHARS: u32 = 8192;
+
+    pub fn is_recommended(&self, index: usize) -> bool {
+        self.recommended && index == 0
+    }
+
+    pub fn recommended_option(&self) -> Option<&str> {
+        self.recommended
+            .then(|| self.options.first().map(String::as_str))
+            .flatten()
+    }
 
     pub fn valid_answer(s: &str) -> bool {
         !s.trim().is_empty()

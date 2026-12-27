@@ -171,6 +171,7 @@ fn reset_screen(app: &App, screen: &mut Screen) {
     screen.command_labels.clear();
     screen.model_picker_labels.clear();
     screen.status.clear();
+    screen.followup_suggestion = None;
     screen.clear_input();
     screen.assist_mode = app.snapshot.settings.mode;
     screen.is_running = false;
@@ -203,7 +204,7 @@ pub(crate) async fn replay(app: &App, screen: &mut Screen) -> Result<()> {
         screen.set_agents(agents);
     }
     if let Some((_, options)) = &app.snapshot.pending_question {
-        screen.question_labels = question_labels(options);
+        screen.question_labels = question_labels(options, false);
         screen.confirm_selected = Some(0);
         screen.input_focused = false;
     }
@@ -216,15 +217,18 @@ pub(crate) async fn replay(app: &App, screen: &mut Screen) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn question_labels(options: &[String]) -> Vec<String> {
+pub(crate) fn question_labels(options: &[String], recommended: bool) -> Vec<String> {
     if options.is_empty() {
         return vec!["自定义输入".into()];
     }
     options
         .iter()
-        .map(|option| {
+        .enumerate()
+        .map(|(i, option)| {
             if option == "<user_input>" {
                 "自定义输入".into()
+            } else if recommended && i == 0 {
+                format!("{}（推荐）", safe_text(option))
             } else {
                 safe_text(option)
             }
@@ -474,7 +478,7 @@ mod tests {
     async fn keyboard_settings_follow_the_committed_session_and_reopen_restores_them() {
         let mut t = Terminal::new().await;
         let id = t.app.handle.id().to_owned();
-        t.key(KeyCode::Tab).await;
+        t.command("/thinking").await;
         assert!(!t.app.snapshot.show_thinking);
         assert_eq!(
             t.app.snapshot.settings.backend,
@@ -520,7 +524,7 @@ mod tests {
             t.app.snapshot.settings.backend,
             t.inspect_settings(&id).await.backend
         );
-        t.key(KeyCode::Tab).await;
+        t.command("/thinking").await;
         assert!(t.app.snapshot.show_thinking);
         assert_eq!(t.app.snapshot.settings.backend.thought_level(), Some("low"));
     }
@@ -529,7 +533,7 @@ mod tests {
     async fn keyboard_new_picker_clear_and_delete_have_distinct_effects() {
         let mut t = Terminal::new().await;
         let original = t.app.handle.id().to_owned();
-        t.key(KeyCode::Tab).await;
+        t.command("/thinking").await;
         assert_eq!(
             t.inspect_settings(&original).await.backend.thought_level(),
             Some("off")
@@ -605,5 +609,75 @@ mod tests {
             assert!(text.contains("a[2Jb") && text.contains("\tc"));
         }
         assert!(t.app.task.contains("\u{1b}[2J"));
+    }
+
+    #[test]
+    fn question_labels_mark_only_the_first_option_when_recommended() {
+        let options = vec!["方案 A".into(), "方案 B".into(), "<user_input>".into()];
+        assert_eq!(
+            question_labels(&options, true),
+            ["方案 A（推荐）", "方案 B", "自定义输入"]
+        );
+        assert_eq!(
+            question_labels(&options, false),
+            ["方案 A", "方案 B", "自定义输入"]
+        );
+    }
+
+    #[tokio::test]
+    async fn followup_suggestion_accepts_on_tab_and_does_not_toggle_thinking() {
+        let mut t = Terminal::new().await;
+        let initial_thinking = t.app.snapshot.show_thinking;
+
+        // 没有建议时按 Tab：既不填入文本，也不再切换思考模式。
+        assert_eq!(t.screen.visible_followup_suggestion(), None);
+        t.key(KeyCode::Tab).await;
+        assert!(t.screen.input.is_empty());
+        assert_eq!(t.app.snapshot.show_thinking, initial_thinking);
+
+        // 收到追问建议后：空输入框展示灰色建议与 [Tab] 提示。
+        crate::ui::events::handle_core_event(
+            &mut t.app,
+            &mut t.screen,
+            goldbot_core::CoreEvent::FollowUpSuggestion(Some("帮我运行全量测试".into())),
+        );
+        assert_eq!(
+            t.screen.visible_followup_suggestion(),
+            Some("帮我运行全量测试")
+        );
+        let rendered = crate::ui::screen::strip_ansi(&Screen::format_followup_placeholder(
+            "帮我运行全量测试",
+            40,
+        ));
+        assert_eq!(rendered, "帮我运行全量测试 [Tab]");
+
+        // 输入文字后建议消失，按 Tab 不覆盖已有输入；删光后建议恢复。
+        t.key(KeyCode::Char('查')).await;
+        assert_eq!(t.screen.visible_followup_suggestion(), None);
+        t.key(KeyCode::Tab).await;
+        assert_eq!(t.screen.input, "查");
+        t.key(KeyCode::Backspace).await;
+        assert!(t.screen.input.is_empty());
+        assert_eq!(
+            t.screen.visible_followup_suggestion(),
+            Some("帮我运行全量测试")
+        );
+
+        // 空输入框按 Tab 填入建议且光标位于末尾。
+        t.key(KeyCode::Tab).await;
+        assert_eq!(t.screen.input, "帮我运行全量测试");
+        assert_eq!(t.screen.input_cursor, "帮我运行全量测试".len());
+        assert_eq!(t.screen.visible_followup_suggestion(), None);
+        assert_eq!(t.app.snapshot.show_thinking, initial_thinking);
+
+        // /clear 清空后移除建议，恢复默认空状态。
+        t.screen.clear_input();
+        assert_eq!(
+            t.screen.visible_followup_suggestion(),
+            Some("帮我运行全量测试")
+        );
+        t.command("/clear").await;
+        assert_eq!(t.screen.followup_suggestion, None);
+        assert_eq!(t.screen.visible_followup_suggestion(), None);
     }
 }

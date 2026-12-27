@@ -285,6 +285,9 @@ impl Goldesk {
                 )
                 .capture_action(
                     cx.listener(|this, _: &MoveDown, w, cx| this.recall_input(false, w, cx)),
+                )
+                .capture_action(
+                    cx.listener(|this, _: &IndentInline, w, cx| this.accept_followup(w, cx)),
                 );
         }
         field

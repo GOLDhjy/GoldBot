@@ -252,6 +252,7 @@ pub(super) fn render_card(
         .max_h(px(144.));
     for (i, value) in request.question.options.iter().enumerate() {
         let selected = focused && form.cursor == i;
+        let recommended = request.question.is_recommended(i);
         let value = value.clone();
         choices = choices.child(
             control(("answer", i), p)
@@ -266,6 +267,22 @@ pub(super) fn render_card(
                         .child(format!("{}.", i + 1)),
                 )
                 .child(div().flex_1().min_w_0().child(value.clone()))
+                .when(recommended, |el| {
+                    el.child(
+                        div()
+                            .id(("answer-recommended", i))
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(6.))
+                            .bg(p.accent.opacity(0.12))
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(p.accent)
+                            .child("推荐")
+                            .test_support(),
+                    )
+                })
                 .when(selected, |el| {
                     el.child(icon("corner-down-left", 14.).text_color(p.muted))
                 })

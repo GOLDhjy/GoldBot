@@ -54,7 +54,7 @@ Use the user's language. Understand the goal from context and make low-cost, rea
 Only claim to see images supplied as image blocks. Typed paths and placeholders are plain text. The read tool reads text only.
 If the user's intent, scope or acceptance criteria remain unclear and different interpretations could materially change the outcome, you MUST call question before any dependent action.
 Never guess or substitute a plain-text question.
-Ask one short, specific question at a time. Offer meaningful options with trade-offs. For open answers, set allow_custom to true and include at least one useful option.
+Ask one short, specific question at a time. Offer meaningful options with trade-offs. When you have a clear recommendation, place it first and set recommended to true without adding a recommended label to the option text. For open answers, set allow_custom to true and include at least one useful option.
 Put question last in the batch and wait for the user's answer, even across turns. Later calls are skipped if the turn ends while waiting.
 If question is not listed, report the missing decision as a blocker. Skip questions about known facts, routine implementation choices or permission already granted.
 Clarification does not replace required approvals.
@@ -85,6 +85,12 @@ const MEMORY_RULES: &str = "\
 Before each answer consider whether to save a durable user preference, rule or environment fact.
 Call memory once per note when useful or explicitly requested. Skip one-off results and facts available in code or git.";
 
+const FOLLOWUP_RULES: &str = "\
+## Predicted follow-up
+At the very end of a final answer (only when making no tool calls), if there is a natural next step, append one predicted next user message on its own final line wrapped in `<goldbot_followup>...</goldbot_followup>`.
+Write it as what the user would type next (not as a question from you), in the user's language, concise and single-line, with no quotes, Markdown or extra text after the closing tag.
+Omit the tag if no meaningful follow-up exists or when invoking tools.";
+
 const WORKER_RULES: &str = "\
 Mandatory sub-agent execution rules
 Work only on the delegated task. Report the result and any limitations directly to the parent.
@@ -107,6 +113,10 @@ pub(crate) fn build_system_prompt(policy: ExecutionPolicy) -> String {
     let mut prompt = format!("{SYSTEM_PROMPT}\n\n{MAIN_RULES}");
     if !policy.allow_worker_model_override {
         prompt.push_str("\nAll workers inherit the session model and thinking level.");
+    }
+    if policy.suggest_followup {
+        prompt.push_str("\n\n");
+        prompt.push_str(FOLLOWUP_RULES);
     }
     prompt
 }
@@ -354,6 +364,10 @@ mod tests {
                 assert_eq!(prompt.contains("Call memory"), has("memory"));
                 assert_eq!(prompt.contains("Shell environment"), has("shell"));
                 assert_eq!(prompt.contains("read before your first edit"), has("write"));
+                assert_eq!(
+                    prompt.contains("<goldbot_followup>"),
+                    policy.suggest_followup
+                );
                 assert_eq!(prompt.contains("Plan Mode Rules"), plan);
                 assert_eq!(prompt.contains("three meaningful choices"), plan);
                 assert_eq!(prompt.contains("Subagents may only read"), plan);
@@ -376,6 +390,7 @@ mod tests {
         for prompt in [&main, &client] {
             assert!(prompt.contains("MUST call question before any dependent action"));
             assert!(prompt.contains("Put question last in the batch and wait"));
+            assert!(prompt.contains("set recommended to true"));
             assert!(prompt.contains("allow_custom to true"));
             assert!(prompt.contains("Text without calls is a final answer"));
             assert!(prompt.contains("with the first tool call"));
@@ -412,6 +427,7 @@ mod tests {
             "set_mode",
             "Call memory",
             "question",
+            "<goldbot_followup>",
         ] {
             assert!(!worker.contains(main_only));
         }

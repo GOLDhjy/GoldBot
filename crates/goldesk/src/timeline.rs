@@ -278,6 +278,8 @@ pub struct Timeline {
     pub consent: Option<McpConsentRequest>,
     pub notice: Option<String>,
     pub notice_kind: NoticeKind,
+    /// 当前会话最新一轮完成时顺带预测的下一步追问建议，仅保留在内存中。
+    pub followup: Option<String>,
     pub submitting: bool,
     pub started: Option<Instant>,
 }
@@ -371,6 +373,7 @@ impl Timeline {
         self.summary.clear();
         self.notice = None;
         self.notice_kind = NoticeKind::General;
+        self.followup = None;
     }
 
     // 旧历史或被中断的轮次可能没有最后一条子任务回执，不能留下永远运行的行。
@@ -467,12 +470,15 @@ impl Timeline {
         self.summary.clear();
         if status == TurnStatus::Completed {
             self.fold_process(duration_ms);
-        } else if let Some(message) = status.interruption() {
-            self.push(Line::Note(message.into()));
-        } else if status == TurnStatus::ContextCleared
-            && !matches!(self.lines.last(),Some(Line::Assistant(t)) if t.contains("上下文已清空"))
-        {
-            self.push(Line::Note("上下文已清空".into()));
+        } else {
+            self.followup = None;
+            if let Some(message) = status.interruption() {
+                self.push(Line::Note(message.into()));
+            } else if status == TurnStatus::ContextCleared
+                && !matches!(self.lines.last(),Some(Line::Assistant(t)) if t.contains("上下文已清空"))
+            {
+                self.push(Line::Note("上下文已清空".into()));
+            }
         }
         self.turn_start = self.lines.len();
     }
@@ -657,6 +663,7 @@ impl Timeline {
                 status,
                 duration_ms,
             } => self.finish(status, duration_ms),
+            CoreEvent::FollowUpSuggestion(text) => self.followup = text,
             CoreEvent::ThoughtSummary(text) | CoreEvent::WorkerProgress(text) => {
                 self.summary = text
             }

@@ -202,3 +202,43 @@ fn question_batch_keeps_separate_replies_and_continues_to_read(cx: &mut TestAppC
             .contains("layout-sample")
     );
 }
+
+#[gpui_kit::test]
+fn recommended_option_shows_badge_and_submits_clean_answer(cx: &mut TestAppContext) {
+    let recommended = tool(
+        "question",
+        json!({
+            "text":"采用哪种布局？",
+            "options":["双栏布局","单栏布局"],
+            "allow_custom":false,
+            "recommended":true
+        }),
+    );
+    let model = TestModel::new(vec![recommended, question(false), finished()]);
+    let host = Fixture::open(cx, Some(&model));
+    ask(&host, cx);
+    host.window(cx, |w, cx| {
+        assert!(w.find(("answer-recommended", 0usize)).visible());
+        assert!(w.try_find(("answer-recommended", 1usize)).is_none());
+        // 默认光标就在首项推荐选项，直接回车即可提交干净文本。
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| {
+        d.chat()
+            .unwrap()
+            .history
+            .question
+            .as_ref()
+            .is_some_and(|r| !r.question.recommended)
+    });
+    host.window(cx, |w, cx| {
+        assert!(w.try_find(("answer-recommended", 0usize)).is_none());
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().busy());
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    check_reply(&requests[1], "双栏布局");
+    check_reply(&requests[2], "双栏布局");
+}

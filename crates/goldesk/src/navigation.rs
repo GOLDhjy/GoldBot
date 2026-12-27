@@ -415,13 +415,17 @@ impl Goldesk {
         let path = opened.handle.cwd().to_path_buf();
         desk.remember_project(&path, project);
         let input = if let Some(existing) = desk.chats.get(&key) {
-            existing.input.clone()
+            let reused = existing.input.clone();
+            reused.update(cx, |state, cx| {
+                state.set_placeholder(crate::composer::DEFAULT_COMPOSER_PLACEHOLDER, window, cx);
+            });
+            reused
         } else {
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(1, 8)
                     .submit_on_enter(!desk.workspace.prefs.ctrl_enter)
-                    .placeholder("向 Goldesk 提问，输入 @ 添加内容、/ 使用命令、$ 选择技能")
+                    .placeholder(crate::composer::DEFAULT_COMPOSER_PLACEHOLDER)
             });
             let input_key = key.clone();
             cx.subscribe_in(&input, window, move |desk, _, ev: &InputEvent, w, cx| {
@@ -479,6 +483,7 @@ impl Goldesk {
                     .update_in(cx, |desk, w, cx| {
                         desk.receive(&event_key, batch, cx);
                         desk.sync_question(&event_key, w, cx);
+                        desk.sync_followup_placeholder(&event_key, w, cx);
                     })
                     .is_err()
                 {
@@ -500,6 +505,7 @@ impl Goldesk {
         let mut next = Chat {
             handle: opened.handle,
             input,
+            placeholder: SharedString::from(crate::composer::DEFAULT_COMPOSER_PLACEHOLDER),
             recall: None,
             answer: None,
             rename,

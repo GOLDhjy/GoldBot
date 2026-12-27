@@ -39,10 +39,15 @@ impl AgentState {
             text,
             mut options,
             allow_custom,
+            recommended,
         } = question;
         let mut body = text.clone();
-        for option in &options {
-            body.push_str(&format!("\n- {option}"));
+        for (i, option) in options.iter().enumerate() {
+            if recommended && i == 0 {
+                body.push_str(&format!("\n- {option}（推荐）"));
+            } else {
+                body.push_str(&format!("\n- {option}"));
+            }
         }
         // 兼容已有的待答问题快照和终端菜单。协议与模型只接触真实选项。
         if allow_custom {
@@ -91,6 +96,7 @@ impl AgentState {
             }
             QuestionReply::Declined => {
                 self.running = false;
+                self.followup_suggestion = None;
                 reply_to_tool(&mut self.messages, "[用户已跳过该问题]");
                 self.emit(
                     out,
@@ -99,8 +105,12 @@ impl AgentState {
                     },
                 );
             }
-            QuestionReply::Cancelled => self.emit(out, AgentEvent::Cancelled),
+            QuestionReply::Cancelled => {
+                self.followup_suggestion = None;
+                self.emit(out, AgentEvent::Cancelled);
+            }
             QuestionReply::AwaitText => {
+                self.followup_suggestion = None;
                 let body = self.ask_question(question);
                 self.emit(out, AgentEvent::Final { summary: body });
             }
@@ -134,6 +144,7 @@ impl AgentState {
         self.task_started_at = Some(std::time::Instant::now());
         self.last_task_elapsed = None;
         self.final_summary = None;
+        self.followup_suggestion = None;
         self.current_phase_summary = None;
         self.batch = Default::default();
         self.buffered_shell = None;
@@ -191,6 +202,7 @@ impl AgentState {
         self.running = true;
         self.needs_agent_executor = true;
         self.final_summary = None;
+        self.followup_suggestion = None;
         self.engine.retry = None;
         self.messages.push(message);
         executor::report_context_budget(self, out);
@@ -239,6 +251,9 @@ impl AgentState {
         self.client_run = None;
         self.running = false;
         self.needs_agent_executor = false;
+        if status != TurnStatus::Completed {
+            self.followup_suggestion = None;
+        }
         if status != TurnStatus::WaitingForAnswer {
             self.verification = Verification::default();
         }

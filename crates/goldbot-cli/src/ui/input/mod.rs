@@ -1,7 +1,4 @@
-use crossterm::{
-    event::{self, Event as CEvent, KeyCode, KeyEventKind, KeyModifiers},
-    style::Stylize,
-};
+use crossterm::event::{self, Event as CEvent, KeyCode, KeyEventKind, KeyModifiers};
 use std::time::Duration;
 
 use crate::App;
@@ -74,23 +71,18 @@ pub(crate) async fn handle_key(
     }
     if key == KeyCode::Tab
         && modifiers.is_empty()
-        && app.cmd_picker.query.is_none()
+        && !app.is_running()
+        && !app.pending_confirm_note
+        && !app.answering_question
+        && !app.interjection_mode
+        && app.pending_api_key_name.is_none()
         && app.at_file.query.is_none()
+        && app.cmd_picker.query.is_none()
         && app.model_picker.labels.is_empty()
         && screen.confirm_selected.is_none()
-        && !app.pending_confirm_note
     {
-        if let Err(error) = pickers::toggle_thinking(app, screen).await {
-            app.report_session_error(screen, &error);
-            return false;
-        }
-        let label = if app.snapshot.show_thinking {
-            format!("{} {}", "Thinking:".grey(), "ON".green().bold())
-        } else {
-            format!("{} {}", "Thinking:".grey(), "OFF".yellow().bold())
-        };
-        if !app.llm_calling {
-            screen.status = label;
+        if let Some(suggestion) = screen.visible_followup_suggestion().map(str::to_owned) {
+            screen.insert_at_cursor(&suggestion);
             screen.refresh();
         }
         return false;

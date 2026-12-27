@@ -152,9 +152,10 @@ pub fn process_llm_result(
         sent: app.client_run.as_ref().map_or("", |run| &run.sent),
         unclaimed: app.subagents.manager.has_unclaimed(),
         mcp: &app.mcp_registry,
+        suggest_followup: app.profile.policy().suggest_followup,
     };
-    let actions = match app.engine.advance(&mut app.messages, result, policy) {
-        Ok(Step::Actions(actions)) => actions,
+    let (actions, followup) = match app.engine.advance(&mut app.messages, result, policy) {
+        Ok(Step::Actions(actions, followup)) => (actions, followup),
         Ok(Step::Retry) => {
             app.needs_agent_executor = true;
             if let Some(retry) = &app.engine.retry {
@@ -204,6 +205,11 @@ pub fn process_llm_result(
         }
     };
     let response = app.messages.last().expect("引擎已记录本步回复");
+    app.followup_suggestion = if response.tool_calls.is_empty() {
+        followup
+    } else {
+        None
+    };
     if let Some(run) = &mut app.client_run {
         // 工具前言和已流出的前缀属于同一段模型正文，不能把后缀当成运行时通知。
         if !response.tool_calls.is_empty() && !response.content.trim().is_empty() {
@@ -1335,6 +1341,7 @@ pub(super) async fn spawn_llm_worker(
     let messages = app.messages.clone();
     let tools = Arc::clone(&app.llm_tools);
     let show_thinking = app.show_thinking;
+    let suggest_followup = app.profile.policy().suggest_followup;
     let preview = !app.profile.is_hosted();
     let mut forward_text =
         !app.subagents.manager.has_unclaimed() && (preview || app.verification.can_stream_answer());
@@ -1357,15 +1364,21 @@ pub(super) async fn spawn_llm_worker(
             step_instruction: None,
         };
         let mut pending_summary = String::new();
+        let mut followup_filter = suggest_followup.then(super::react::FollowUpFilter::new);
         let result = request
             .send(
                 show_thinking,
                 |piece| {
+                    let filtered = match &mut followup_filter {
+                        Some(filter) => filter.push(piece),
+                        None => piece.to_string(),
+                    };
+                    if filtered.is_empty() {
+                        return;
+                    }
                     // 队列满时客户端停止预览，结束后从完整答案补齐剩余正文。
                     if forward_text
-                        && tx_delta
-                            .try_send(LlmWorkerEvent::Delta(piece.to_string()))
-                            .is_err()
+                        && tx_delta.try_send(LlmWorkerEvent::Delta(filtered)).is_err()
                         && !preview
                     {
                         forward_text = false;

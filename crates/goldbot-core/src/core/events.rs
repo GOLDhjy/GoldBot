@@ -269,6 +269,8 @@ pub enum CoreEvent {
     ContextUsage(ContextUsage),
     SettingsChanged(SessionSettings),
     TitleChanged(String),
+    /// 模型在最终答复末尾顺带预测的下一条追问建议（仅内存保留，不写入历史）。
+    FollowUpSuggestion(Option<String>),
     QueueChanged(Vec<String>),
     QueuedMessagesReturned(Vec<String>),
     ApprovalRequested(ApprovalRequest),

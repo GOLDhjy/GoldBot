@@ -108,6 +108,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             }
             screen.clear_preview();
             screen.reset_task_lines();
+            screen.followup_suggestion = None;
             screen.confirm_selected = None;
             screen.question_labels.clear();
             screen.input_focused = true;
@@ -150,6 +151,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                     let summary = app.turn_assistant_text.trim().to_string();
                     app.final_summary = Some(summary.clone());
                     if !screen.message_queue_labels.is_empty() {
+                        screen.followup_suggestion = None;
                         emit_live_event(
                             screen,
                             &AgentEvent::Final {
@@ -179,11 +181,12 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                     }
                 }
                 TurnStatus::WaitingForAnswer => {
+                    screen.followup_suggestion = None;
                     let summary = app.turn_assistant_text.trim().to_string();
                     if app.headless {
                         app.final_summary = Some(summary);
                     } else if let Some((_, options)) = &app.snapshot.pending_question {
-                        screen.question_labels = super::session::question_labels(options);
+                        screen.question_labels = super::session::question_labels(options, false);
                         screen.confirm_selected = Some(0);
                         screen.input_focused = false;
                     }
@@ -193,6 +196,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                 | TurnStatus::Failed
                 | TurnStatus::LimitReached
                 | TurnStatus::ContextCleared => {
+                    screen.followup_suggestion = None;
                     screen.status.clear();
                     screen.confirm_selected = None;
                     screen.question_labels.clear();
@@ -260,6 +264,10 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
         }
         CoreEvent::TitleChanged(title) => {
             app.snapshot.title = Some(title);
+        }
+        CoreEvent::FollowUpSuggestion(text) => {
+            screen.followup_suggestion = text;
+            screen.refresh();
         }
         CoreEvent::QueueChanged(labels) => {
             app.snapshot.queued_messages = labels.clone();
@@ -338,7 +346,8 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             if req.question.allow_custom && !options.iter().any(|o| o == "<user_input>") {
                 options.push("<user_input>".into());
             }
-            screen.question_labels = super::session::question_labels(&options);
+            screen.question_labels =
+                super::session::question_labels(&options, req.question.recommended);
             app.pending_live_question = Some(req);
             screen.confirm_selected = Some(0);
             screen.input_focused = false;

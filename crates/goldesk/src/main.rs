@@ -58,6 +58,7 @@ use style::*;
 struct Chat {
     handle: SessionHandle,
     input: Entity<TextareaState>,
+    placeholder: SharedString,
     recall: Option<composer::Recall>,
     scroll: ListState,
     history: timeline::Timeline,
@@ -93,6 +94,7 @@ impl Chat {
     fn report(&mut self, error: goldbot_core::SessionError) {
         if matches!(error, goldbot_core::SessionError::Stale) {
             self.stale = true;
+            self.history.followup = None;
         }
         self.history.notice = Some(error.to_string());
     }

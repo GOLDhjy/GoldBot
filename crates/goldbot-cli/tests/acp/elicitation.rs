@@ -243,3 +243,49 @@ fn an_empty_or_url_only_capability_does_not_enable_forms() {
         c.finished(3, "好？\n- 好");
     }
 }
+
+#[test]
+fn recommended_option_sets_acp_hint_and_preserves_clean_answer() {
+    let mut c = form();
+    let id = c.session("recommended");
+    for (custom, content, expected) in [
+        (false, json!({"answer":"月球"}), "月球"),
+        (true, json!({"custom":"木星"}), "木星"),
+    ] {
+        c.prompt(3, &id, "选择目标");
+        c.tool(
+            "question",
+            json!({
+                "text":"去哪？",
+                "options":["月球","火星"],
+                "allow_custom":custom,
+                "recommended":true
+            }),
+        );
+        let req = c.recv();
+        assert_eq!(req["method"], "elicitation/create", "{req}");
+        let answer = &req["params"]["requestedSchema"]["properties"]["answer"];
+        assert_eq!(answer["enum"], json!(["月球", "火星"]));
+        assert_eq!(answer["description"], json!("推荐：月球"));
+        if custom {
+            assert!(answer.get("default").is_none());
+        } else {
+            assert_eq!(answer["default"], json!("月球"));
+        }
+        reply(
+            &mut c,
+            &req["id"],
+            json!({"action":"accept","content":content}),
+        );
+        let context = c.answer("出发");
+        let last = context.as_array().unwrap().last().unwrap();
+        assert_eq!(last["content"], format!("[回答]: {expected}"));
+        c.finished(3, "出发");
+    }
+    let (_, events) = c.reload(&id, &c.root.join("recommended"));
+    assert_eq!(
+        events[1]["content"]["text"],
+        "去哪？\n- 月球（推荐）\n- 火星"
+    );
+    assert_eq!(events[2]["content"]["text"], "月球");
+}

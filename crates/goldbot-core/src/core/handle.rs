@@ -1031,6 +1031,10 @@ impl SessionActor {
                 self.sync_settings_from_session();
                 let res =
                     crate::agent::executor::run_blocking_compat(|| self.state.clear_context());
+                if res.is_ok() {
+                    self.state.followup_suggestion = None;
+                    self.control.emit(CoreEvent::FollowUpSuggestion(None));
+                }
                 self.sync_snapshot();
                 let _ = reply.send(res);
             }
@@ -1042,6 +1046,10 @@ impl SessionActor {
                 let mut sink = ActorSink::new(&self.control, false);
                 let res =
                     crate::agent::executor::run_blocking_compat(|| self.state.undo(&mut sink));
+                if res.is_ok() {
+                    self.state.followup_suggestion = None;
+                    self.control.emit(CoreEvent::FollowUpSuggestion(None));
+                }
                 self.sync_snapshot();
                 let _ = reply.send(res);
             }
@@ -1236,6 +1244,7 @@ impl SessionActor {
                     cancel_rx,
                     remaining,
                 } => {
+                    self.state.followup_suggestion = None;
                     self.sync_snapshot();
                     self.control.emit(CoreEvent::QueueChanged(remaining));
                     self.control.emit(CoreEvent::TurnFinished {
@@ -1248,6 +1257,11 @@ impl SessionActor {
                     unsent,
                     invalid_followup,
                 } => {
+                    let suggestion = if status == TurnStatus::Completed {
+                        self.state.followup_suggestion.clone()
+                    } else {
+                        None
+                    };
                     self.sync_snapshot();
                     if let Some(message) = invalid_followup {
                         self.control.emit(CoreEvent::Notice {
@@ -1260,6 +1274,7 @@ impl SessionActor {
                         self.control.emit(CoreEvent::QueuedMessagesReturned(unsent));
                         self.control.emit(CoreEvent::QueueChanged(Vec::new()));
                     }
+                    self.control.emit(CoreEvent::FollowUpSuggestion(suggestion));
                     self.control.emit(CoreEvent::TurnFinished {
                         status,
                         duration_ms,

@@ -459,3 +459,168 @@ fn reopening_remembers_only_the_mode_chosen_for_that_chat(cx: &mut TestAppContex
     host.close(cx);
     assert_eq!(model.requests().len(), 2);
 }
+
+#[gpui_kit::test]
+fn followup_suggestion_distinguishes_default_placeholder_and_accepts_on_tab(
+    cx: &mut TestAppContext,
+) {
+    use crate::composer::DEFAULT_COMPOSER_PLACEHOLDER;
+
+    let model = TestModel::new(vec![
+        json!({
+            "role": "assistant",
+            "content": "分析完成。\n\n<goldbot_followup>帮我运行测试并提交</goldbot_followup>"
+        }),
+        json!({
+            "role": "assistant",
+            "content": "测试全部通过。"
+        }),
+        json!({
+            "role": "assistant",
+            "content": "已整理变更。\n\n<goldbot_followup>生成提交说明</goldbot_followup>"
+        }),
+    ]);
+    let host = Fixture::open(cx, Some(&model));
+
+    // 无建议时显示默认提示，按 Tab 不能把默认提示填入输入框。
+    host.window(cx, |w, cx| {
+        let input = {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.placeholder.as_ref(), DEFAULT_COMPOSER_PLACEHOLDER);
+            chat.input.clone()
+        };
+        assert!(w.try_find("followup-tab-hint").is_none());
+        w.press("tab", cx);
+        assert!(input.read(cx).value().is_empty());
+    });
+
+    // 第一轮完成后：正文不含标签，输入框占位切换为追问建议且展示 Tab 提示。
+    let first_id = host.window(cx, |w, cx| {
+        w.input("分析改动", cx);
+        w.click("send", cx);
+        host.view.read(cx).active.clone().unwrap()
+    });
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && d.chat().unwrap().history.followup.is_some()
+    });
+    host.window(cx, |w, cx| {
+        let input = {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.placeholder.as_ref(), "帮我运行测试并提交");
+            assert!(chat.history.lines.iter().all(|line| match line {
+                crate::timeline::Line::Assistant(text) => !text.contains("<goldbot_followup>"),
+                _ => true,
+            }));
+            chat.input.clone()
+        };
+        assert!(w.find("followup-tab-hint").visible());
+
+        // 输入内容后提示消失，按 Tab 不会覆盖用户输入；删光后重新出现。
+        w.input("自己写", cx);
+        assert!(w.try_find("followup-tab-hint").is_none());
+        w.press("tab", cx);
+        assert!(input.read(cx).value().contains("自己写"));
+        assert!(!input.read(cx).value().contains("帮我运行测试并提交"));
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+        assert!(input.read(cx).value().is_empty());
+        assert!(w.find("followup-tab-hint").visible());
+        assert_eq!(
+            host.view.read(cx).chat().unwrap().placeholder.as_ref(),
+            "帮我运行测试并提交"
+        );
+
+        // 空输入框按 Tab 一键填入建议，光标在末尾。
+        w.press("tab", cx);
+        assert_eq!(input.read(cx).value().as_str(), "帮我运行测试并提交");
+        assert_eq!(input.read(cx).cursor(), "帮我运行测试并提交".len());
+        assert!(w.try_find("followup-tab-hint").is_none());
+
+        // 删光已采纳的文本后，建议与 Tab 提示再次出现。
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+        assert!(input.read(cx).value().is_empty());
+        assert!(w.find("followup-tab-hint").visible());
+    });
+
+    // 切换到新建对话时回到默认提示；切回原对话仍保留原建议。
+    host.window(cx, |w, cx| w.click("new", cx));
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        {
+            let desk = host.view.read(cx);
+            assert_ne!(desk.active.as_deref(), Some(first_id.as_str()));
+            assert_eq!(
+                desk.chat().unwrap().placeholder.as_ref(),
+                DEFAULT_COMPOSER_PLACEHOLDER
+            );
+        }
+        assert!(w.try_find("followup-tab-hint").is_none());
+        w.click(SharedString::from(format!("thread-{first_id}")), cx);
+    });
+    let lines_before_second = host.window(cx, |w, cx| {
+        let count = {
+            let desk = host.view.read(cx);
+            assert_eq!(desk.active.as_deref(), Some(first_id.as_str()));
+            let chat = desk.chat().unwrap();
+            assert_eq!(chat.placeholder.as_ref(), "帮我运行测试并提交");
+            chat.history.lines.len()
+        };
+        assert!(w.find("followup-tab-hint").visible());
+
+        // 按 Tab 填入并发送第二轮（第二轮模型无追问建议）。
+        w.press("tab", cx);
+        w.click("send", cx);
+        count
+    });
+    host.until(cx, |d| {
+        let chat = d.chat().unwrap();
+        !chat.busy() && chat.history.lines.len() > lines_before_second + 1
+    });
+    host.window(cx, |w, cx| {
+        let input = {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.history.followup, None);
+            assert_eq!(chat.placeholder.as_ref(), DEFAULT_COMPOSER_PLACEHOLDER);
+            chat.input.clone()
+        };
+        assert!(w.try_find("followup-tab-hint").is_none());
+        w.press("tab", cx);
+        assert!(input.read(cx).value().is_empty());
+    });
+
+    // 第三轮产生建议后重新加载，内存建议应清空并恢复默认提示。
+    let lines_before_third = host.window(cx, |w, cx| {
+        let count = host.view.read(cx).chat().unwrap().history.lines.len();
+        w.input("整理变更", cx);
+        w.click("send", cx);
+        count
+    });
+    host.until(cx, |d| {
+        let chat = d.chat().unwrap();
+        !chat.busy()
+            && chat.history.lines.len() > lines_before_third + 1
+            && chat.history.followup.as_deref() == Some("生成提交说明")
+    });
+    host.window(cx, |w, cx| {
+        assert!(w.find("followup-tab-hint").visible());
+        w.click("thread-settings", cx);
+        w.click("reload-history", cx);
+        w.click("confirm-operation", cx);
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        let input = {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.history.followup, None);
+            assert_eq!(chat.placeholder.as_ref(), DEFAULT_COMPOSER_PLACEHOLDER);
+            chat.input.clone()
+        };
+        assert!(w.try_find("followup-tab-hint").is_none());
+        w.press("tab", cx);
+        assert!(input.read(cx).value().is_empty());
+    });
+
+    host.close(cx);
+    assert_eq!(model.requests().len(), 3);
+}

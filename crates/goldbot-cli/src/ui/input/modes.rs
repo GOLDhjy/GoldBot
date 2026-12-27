@@ -72,6 +72,7 @@ pub(super) async fn handle_confirm_mode(
                         .await
                         .unwrap_or_else(|error| format!("{error:#}"));
                     app.sync_snapshot();
+                    screen.followup_suggestion = None;
                     screen.emit(&[format!("  /undo  {notice}")]);
                 } else {
                     screen.emit(&["  已取消撤销。".to_string()]);
@@ -672,6 +673,7 @@ pub(super) fn begin_confirm_note_mode(
     }
 
     app.pending_confirm_note = true;
+    screen.followup_suggestion = None;
     screen.confirm_selected = None;
     screen.input_focused = true;
     screen.status = "✍ 输入补充说明后按 Enter；Esc 返回确认菜单"

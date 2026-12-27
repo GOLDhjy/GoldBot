@@ -26,13 +26,17 @@ pub(super) async fn ask(
     }
     let choices = &question.options;
     let custom = question.allow_custom;
-    let mut schema = ElicitationSchema::new().property(
-        "answer",
-        StringPropertySchema::new()
-            .title("选择")
-            .enum_values(choices.to_vec()),
-        !custom,
-    );
+    let mut answer = StringPropertySchema::new()
+        .title("选择")
+        .enum_values(choices.to_vec());
+    if let Some(recommended) = question.recommended_option() {
+        answer = answer.description(format!("推荐：{recommended}"));
+        // 允许自定义输入时不预填下拉默认值，避免同时提交 answer 与 custom 产生冲突。
+        if !custom {
+            answer = answer.default_value(recommended.to_owned());
+        }
+    }
+    let mut schema = ElicitationSchema::new().property("answer", answer, !custom);
     if custom {
         schema = schema.property(
             "custom",

@@ -200,10 +200,11 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         ),
         tool(
             "question",
-            "Ask for one user decision as the last call in a batch. Provide at least one option even when allow_custom is true for free text. Never request passwords, secrets, authentication codes or payment details.",
+            "Ask for one user decision as the last call in a batch. Provide at least one option even when allow_custom is true for free text. When you have a clear recommendation, place it first in options and set recommended to true without writing a recommended tag inside the option text. Never request passwords, secrets, authentication codes or payment details.",
             json!({
                 "text":string(),"options":{"type":"array","items":string(),"minItems":1},
-                "allow_custom":{"type":"boolean","default":false}
+                "allow_custom":{"type":"boolean","default":false},
+                "recommended":{"type":"boolean","default":false}
             }),
             &["text","options"],
         ),
@@ -486,6 +487,7 @@ impl Arguments {
             "问题选项无效"
         );
         let allow_custom = self.optional("allow_custom")?.unwrap_or(false);
+        let recommended = self.optional("recommended")?.unwrap_or(false);
         if allow_custom {
             ensure!(
                 !SECRET_REQUEST.is_match(&text)
@@ -497,6 +499,7 @@ impl Arguments {
             text,
             options,
             allow_custom,
+            recommended,
         }))
     }
 
@@ -1031,7 +1034,26 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(question, LlmAction::Question(Question {text,options,allow_custom:true}) if text == "a < b?" && options == ["yes"])
+            matches!(question, LlmAction::Question(Question {text,options,allow_custom:true,recommended:false}) if text == "a < b?" && options == ["yes"])
+        );
+        let recommended = call(
+            "question",
+            json!({"text":"用哪个？","options":["方案 A","方案 B"],"recommended":true}),
+        )
+        .unwrap();
+        match recommended {
+            LlmAction::Question(q) => {
+                assert!(q.recommended && q.is_recommended(0) && !q.is_recommended(1));
+                assert_eq!(q.recommended_option(), Some("方案 A"));
+            }
+            _ => panic!("未得到提问动作"),
+        }
+        assert!(
+            call(
+                "question",
+                json!({"text":"Q","options":["a"],"recommended":"yes"})
+            )
+            .is_err()
         );
         assert!(call("question", json!({"text":"Q","options":[]})).is_err());
         for invalid in ["<user_input>", "bad\x1b", &"x".repeat(8193)] {

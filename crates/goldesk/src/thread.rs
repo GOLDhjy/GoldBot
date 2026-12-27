@@ -66,7 +66,7 @@ impl Goldesk {
         cx.notify();
     }
 
-    fn edit_context(&mut self, menu: Menu, cx: &mut Context<Self>) {
+    fn edit_context(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.loading || self.ui.menu != Some(menu) {
             return;
         }
@@ -81,7 +81,7 @@ impl Goldesk {
         let id = handle.id().to_owned();
         let preview = std::mem::take(&mut chat.undo_files);
         self.ui.menu = None;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = match menu {
                 Menu::Clear => handle.clear_context().await,
                 Menu::Undo => undo(&handle, preview).await,
@@ -94,7 +94,7 @@ impl Goldesk {
                     .await),
                 Err(e) => Err(e),
             };
-            let _ = this.update(cx, |desk, cx| {
+            let _ = this.update_in(cx, |desk, w, cx| {
                 if let Some(chat) = desk.chats.get_mut(&id) {
                     match history {
                         Ok(mut latest) => {
@@ -110,6 +110,7 @@ impl Goldesk {
                     }
                     chat.changing = false;
                 }
+                desk.sync_followup_placeholder(&id, w, cx);
                 desk.refresh(cx);
                 cx.notify();
             });
@@ -303,7 +304,7 @@ impl Goldesk {
                             if menu == Menu::Reload {
                                 this.reload_chat(w, cx)
                             } else {
-                                this.edit_context(menu, cx)
+                                this.edit_context(menu, w, cx)
                             }
                         }))
                         .test_support(),

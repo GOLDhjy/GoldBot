@@ -15,7 +15,7 @@ use super::protocol::ArgumentError;
 use super::provider::{
     ChatOptions, LlmBackend, LlmError, Message, ThinkingDelta, Usage, incomplete_reason,
 };
-use super::react::{parse_llm_response, reply_to_tool};
+use super::react::{parse_llm_response, reply_to_tool, strip_followup};
 use crate::tools::mcp::McpRegistry;
 use crate::types::{ArgumentIssue, LlmAction};
 
@@ -132,6 +132,7 @@ pub(super) enum Policy<'a> {
         sent: &'a str,
         unclaimed: bool,
         mcp: &'a McpRegistry,
+        suggest_followup: bool,
     },
     Worker {
         accept_final: &'a mut dyn FnMut() -> bool,
@@ -141,7 +142,7 @@ pub(super) enum Policy<'a> {
 }
 
 pub(super) enum Step {
-    Actions(Vec<LlmAction>),
+    Actions(Vec<LlmAction>, Option<String>),
     /// 仍有新的输入需要处理，这一批草稿不写入历史，也不执行任何调用。
     Defer,
     Retry,
@@ -188,6 +189,21 @@ impl ReactEngine {
             }
             Policy::Worker { .. } | Policy::Summary => None,
         };
+        let suggest_followup = matches!(
+            policy,
+            Policy::Main {
+                suggest_followup: true,
+                ..
+            }
+        );
+        let mut followup = None;
+        if suggest_followup {
+            let (clean, suggested) = strip_followup(&response.content);
+            response.content = clean;
+            if response.tool_calls.is_empty() {
+                followup = suggested;
+            }
+        }
         let actions = match parse_llm_response(&mut response, registry) {
             Ok(actions) => actions,
             // 只回传已校验的工具名、序号和预设原因，不能回传原始调用或底层错误链。
@@ -223,7 +239,7 @@ impl ReactEngine {
             return Ok(Step::Defer);
         }
         messages.push(response);
-        Ok(Step::Actions(actions))
+        Ok(Step::Actions(actions, followup))
     }
 
     fn retry_validation(&mut self, policy: Policy<'_>, error: anyhow::Error) -> Step {
@@ -415,6 +431,7 @@ mod tests {
                 sent: "",
                 unclaimed: true,
                 mcp: &mcp,
+                suggest_followup: false,
             };
             let step = engine
                 .advance(&mut messages, Ok((response, Usage::default())), policy)
@@ -423,7 +440,7 @@ mod tests {
                 assert!(matches!(step, Step::Defer));
                 assert_eq!(messages.len(), 1);
             } else {
-                assert!(matches!(step, Step::Actions(actions) if actions.len() == 2));
+                assert!(matches!(step, Step::Actions(actions, None) if actions.len() == 2));
                 assert_eq!(messages[1].tool_calls.len(), 2);
             }
         }
@@ -465,7 +482,7 @@ mod tests {
                 .advance(&mut messages, Ok((response, Usage::default())), policy)
                 .unwrap();
             if accepted {
-                assert!(matches!(step, Step::Actions(actions) if actions.len() == 2));
+                assert!(matches!(step, Step::Actions(actions, None) if actions.len() == 2));
                 assert_eq!(messages[1].tool_calls.len(), 2);
             } else {
                 assert!(matches!(step, Step::Retry));
@@ -492,6 +509,7 @@ mod tests {
                         sent: "",
                         unclaimed: !ready,
                         mcp: &mcp,
+                        suggest_followup: false,
                     }
                 } else {
                     Policy::Worker {
@@ -510,7 +528,7 @@ mod tests {
             let mut call = Message::assistant("");
             call.tool_calls
                 .push(ToolCall::new("tool-1", "read", r#"{"path":"sample.txt"}"#));
-            assert!(matches!(step(call, false), Step::Actions(_)));
+            assert!(matches!(step(call, false), Step::Actions(_, None)));
             observe(&mut messages, "Tool result (exit=0):", "样本内容");
             assert_eq!(engine.steps, 3);
             assert!(engine.retry.is_none());
@@ -533,6 +551,7 @@ mod tests {
             sent: "已显示",
             unclaimed: false,
             mcp: &McpRegistry::default(),
+            suggest_followup: false,
         };
         let step = engine
             .advance(&mut messages, Ok((response, Usage::default())), policy)
@@ -686,5 +705,69 @@ mod tests {
         assert_eq!(retry_delay_for_attempt(1), Duration::from_millis(500));
         assert_eq!(retry_delay_for_attempt(2), Duration::from_secs(1));
         assert_eq!(retry_delay_for_attempt(3), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn followup_tag_is_stripped_from_final_answer_and_ignored_on_tool_calls() {
+        use super::super::react::FollowUpFilter;
+
+        let mcp = McpRegistry::default();
+        let raw = "改动已经生效。\n\n<goldbot_followup>帮我运行测试并提交</goldbot_followup>\n";
+        let mut filter = FollowUpFilter::new();
+        let mut streamed = String::new();
+        for ch in raw.chars() {
+            let mut buf = [0u8; 4];
+            streamed.push_str(&filter.push(ch.encode_utf8(&mut buf)));
+        }
+        assert!(!streamed.contains("<goldbot_followup>"));
+
+        let mut engine = ReactEngine::default();
+        let mut messages = vec![Message::user("修改文件")];
+        let policy = Policy::Main {
+            sent: &streamed,
+            unclaimed: false,
+            mcp: &mcp,
+            suggest_followup: true,
+        };
+        let step = engine
+            .advance(
+                &mut messages,
+                Ok((Message::assistant(raw), Usage::default())),
+                policy,
+            )
+            .unwrap();
+        let Step::Actions(actions, followup) = step else {
+            panic!("应返回最终动作");
+        };
+        assert_eq!(followup.as_deref(), Some("帮我运行测试并提交"));
+        assert!(matches!(
+            actions.as_slice(),
+            [LlmAction::Final { summary }] if summary == "改动已经生效。"
+        ));
+        assert_eq!(messages[1].content, "改动已经生效。");
+
+        // 带工具调用的中间步骤即使附带标签，也会剥离正文但不会产生追问建议。
+        let mut tool_msg =
+            Message::assistant("先查文件。\n<goldbot_followup>不应采用</goldbot_followup>");
+        tool_msg
+            .tool_calls
+            .push(ToolCall::new("c1", "read", r#"{"path":"a.rs"}"#));
+        let step = engine
+            .advance(
+                &mut messages,
+                Ok((tool_msg, Usage::default())),
+                Policy::Main {
+                    sent: "先查文件。",
+                    unclaimed: false,
+                    mcp: &mcp,
+                    suggest_followup: true,
+                },
+            )
+            .unwrap();
+        let Step::Actions(_, tool_followup) = step else {
+            panic!("应返回工具调用");
+        };
+        assert_eq!(tool_followup, None);
+        assert_eq!(messages[2].content, "先查文件。");
     }
 }

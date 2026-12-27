@@ -193,6 +193,8 @@ pub(crate) struct Screen {
     pub(super) agents: AgentPanel,
     /// 排队中的用户消息队列显示（预览文本）
     pub message_queue_labels: Vec<String>,
+    /// 最新完成轮次顺带预测的下一步追问建议（仅内存保留）。
+    pub followup_suggestion: Option<String>,
 }
 
 impl Screen {
@@ -231,6 +233,7 @@ impl Screen {
             model_picker_sel: 0,
             agents: AgentPanel::default(),
             message_queue_labels: Vec::new(),
+            followup_suggestion: None,
         })
     }
 
@@ -403,17 +406,28 @@ impl Screen {
             let indent = " ".repeat(prompt_width);
 
             for (i, line) in input_lines.iter().enumerate() {
-                let shown = fit_single_line_tail(line, input_budget);
                 let rendered = if i == 0 {
-                    if self.input_focused {
-                        format!("{}{}", prompt_str, shown)
+                    if let Some(suggestion) = self.visible_followup_suggestion() {
+                        format!(
+                            "{}{}",
+                            prompt_str,
+                            Self::format_followup_placeholder(suggestion, input_budget)
+                        )
                     } else {
-                        format!("{}{}", prompt_str, shown).grey().to_string()
+                        let shown = fit_single_line_tail(line, input_budget);
+                        if self.input_focused {
+                            format!("{}{}", prompt_str, shown)
+                        } else {
+                            format!("{}{}", prompt_str, shown).grey().to_string()
+                        }
                     }
-                } else if self.input_focused {
-                    format!("{}{}", indent, shown)
                 } else {
-                    format!("{}{}", indent, shown).grey().to_string()
+                    let shown = fit_single_line_tail(line, input_budget);
+                    if self.input_focused {
+                        format!("{}{}", indent, shown)
+                    } else {
+                        format!("{}{}", indent, shown).grey().to_string()
+                    }
                 };
                 let _ = queue!(self.stdout, Print(format!("{}\r\n", rendered)));
             }
@@ -987,6 +1001,36 @@ impl Screen {
         self.input.replace_range(range, text);
     }
 
+    pub(crate) fn visible_followup_suggestion(&self) -> Option<&str> {
+        if !self.input.is_empty()
+            || !self.input_focused
+            || self.is_running
+            || self.confirm_selected.is_some()
+            || !self.at_file_labels.is_empty()
+            || !self.command_labels.is_empty()
+            || !self.model_picker_labels.is_empty()
+        {
+            return None;
+        }
+        self.followup_suggestion.as_deref()
+    }
+
+    pub(crate) fn format_followup_placeholder(suggestion: &str, max_width: usize) -> String {
+        if max_width == 0 {
+            return String::new();
+        }
+        let badge = " [Tab]";
+        let badge_width = rendered_text_width(badge);
+        if max_width > badge_width + 4 {
+            let shown = fit_single_line_head(suggestion, max_width - badge_width);
+            format!("{}{}", shown.grey(), badge.dark_grey())
+        } else {
+            fit_single_line_head(suggestion, max_width)
+                .grey()
+                .to_string()
+        }
+    }
+
     pub(super) fn clear_input(&mut self) {
         self.input.clear();
         self.input_images.clear();
@@ -1129,6 +1173,43 @@ pub(crate) fn rendered_text_width(s: &str) -> usize {
         }
     }
     col
+}
+
+pub(crate) fn fit_single_line_head(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+
+    let plain = strip_ansi(s).replace('\t', " ");
+    if rendered_text_width(plain.as_str()) <= max_width {
+        return plain;
+    }
+
+    let ellipsis = Symbols::current().ellipsis;
+    let ellipsis_width = rendered_text_width(ellipsis);
+    if max_width <= ellipsis_width {
+        return ellipsis.to_string();
+    }
+    let budget = max_width - ellipsis_width;
+
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in plain.chars() {
+        if ch == '\r' || ch == '\n' || ch.is_control() {
+            continue;
+        }
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            continue;
+        }
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push_str(ellipsis);
+    out
 }
 
 pub(crate) fn fit_single_line_tail(s: &str, max_width: usize) -> String {

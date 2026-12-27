@@ -304,7 +304,7 @@ pub(super) async fn dispatch_builtin_command(
                 "    Ctrl+G         展开/收起子代理，↑/↓ 切换，PgUp/PgDn 翻阅活动".to_string(),
                 "    Ctrl+V         粘贴文本或截图，终端拦截时用 F4 粘贴图片".to_string(),
                 "    F4             从剪贴板附图，看到 [图片] 后按 Enter 发送".to_string(),
-                "    Tab            切换原生 Thinking ON/OFF".to_string(),
+                "    Tab            输入框为空时采纳追问建议 / 菜单补全".to_string(),
                 "    Shift+Tab      循环切换协助模式 (agent / Yolo / plan)".to_string(),
                 "    ↑ / ↓          导航菜单选项".to_string(),
                 "    Enter          确认选择 / 提交输入".to_string(),
@@ -761,6 +761,7 @@ async fn apply_model_selection(
         let key_name = entry.required_key_name.to_string();
         let env_path = app.engine.data_dir().join(".env");
         app.pending_api_key_name = Some(key_name.clone());
+        screen.followup_suggestion = None;
         screen.input_focused = true;
         lines.push(format!(
             "  {} {} 未配置，请编辑: {}",

@@ -322,6 +322,7 @@ pub(super) fn on_result(
             passed,
         } => report_and_finish(app, out, draft, report, passed),
         Next::Repair { status, feedback } => {
+            app.followup_suggestion = None;
             app.messages.push(Message::user(feedback));
             app.needs_agent_executor = true;
             let ev = AgentEvent::PhaseSummary { text: status };
@@ -409,6 +410,9 @@ fn report_and_finish(
     passed: bool,
 ) {
     app.verification_failed = !passed;
+    if !passed {
+        app.followup_suggestion = None;
+    }
     let report = format!("{report}\n{}", app.verification.scope());
     app.messages
         .push(Message::user(format!("[GoldBot 自动验证]\n{report}")));

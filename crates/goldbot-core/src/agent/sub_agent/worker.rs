@@ -444,7 +444,7 @@ async fn run_loop(
             &mut last_usage,
         );
         let actions = match step {
-            Step::Actions(actions) => actions,
+            Step::Actions(actions, _) => actions,
             Step::Retry | Step::Defer => continue,
             // 没有下一步可供纠错，保留历史供恢复，并由管理器附上最近的活动。
             Step::Failed(reason) if summary_only => {

@@ -73,6 +73,8 @@ pub struct AgentState {
     /// 模型上下文只从独立消息记录恢复。
     pub task_events: Vec<AgentEvent>,
     pub final_summary: Option<String>,
+    /// 本轮最终答复末尾顺带预测的下一条用户输入，仅保存在当前活动会话内存中。
+    pub followup_suggestion: Option<String>,
     pub show_thinking: bool,
     /// 待回答的问题及其选项。
     pub pending_question: Option<(String, Vec<String>)>,
@@ -166,6 +168,7 @@ impl AgentState {
             current_phase_summary: None,
             task_events: Vec::new(),
             final_summary: None,
+            followup_suggestion: None,
             show_thinking: thinking,
             pending_question: None,
             message_queue: VecDeque::new(),

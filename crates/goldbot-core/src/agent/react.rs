@@ -9,8 +9,10 @@ use super::{
 use crate::tools::mcp::{McpRegistry, McpToolSpec};
 use crate::types::LlmAction;
 
+mod followup;
 mod prompt;
 
+pub(crate) use followup::{FollowUpFilter, strip_followup};
 pub use prompt::find_nearest_agents_md;
 pub(crate) use prompt::{
     build_system_prompt, build_workspace_context, session_context, sync_worker_access,
