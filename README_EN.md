@@ -43,7 +43,7 @@ The terminal app `goldbot` and desktop app `goldesk` install and update together
 
 Both installers default to `%USERPROFILE%\.goldbot\bin` and update your user PATH. Older releases may only offer a ZIP. For an offline installation on macOS or Linux, run `bash ./install.sh` in the extracted folder.
 
-**macOS / Linux**
+**macOS (Apple Silicon) / Linux (x86_64)**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.sh | bash

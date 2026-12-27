@@ -93,8 +93,7 @@ jobs:
           set -euo pipefail
           LINUX_SHA="$(awk '/goldbot-v.*-linux-x86_64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
           MAC_ARM_SHA="$(awk '/goldbot-v.*-macos-aarch64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
-          MAC_X86_SHA="$(awk '/goldbot-v.*-macos-x86_64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
-          if [[ ! "$LINUX_SHA" =~ ^[a-f0-9]{64}$ || ! "$MAC_ARM_SHA" =~ ^[a-f0-9]{64}$ || ! "$MAC_X86_SHA" =~ ^[a-f0-9]{64}$ ]]; then
+          if [[ ! "$LINUX_SHA" =~ ^[a-f0-9]{64}$ || ! "$MAC_ARM_SHA" =~ ^[a-f0-9]{64}$ ]]; then
             echo "missing one or more required checksums"
             cat SHA256SUMS.txt
             exit 1
@@ -107,13 +106,9 @@ jobs:
             version "${VERSION}"
 
             on_macos do
-              if Hardware::CPU.arm?
-                url "https://github.com/${REPO}/releases/download/${TAG}/goldbot-v${VERSION}-macos-aarch64.tar.gz"
-                sha256 "${MAC_ARM_SHA}"
-              else
-                url "https://github.com/${REPO}/releases/download/${TAG}/goldbot-v${VERSION}-macos-x86_64.tar.gz"
-                sha256 "${MAC_X86_SHA}"
-              end
+              depends_on arch: :arm64
+              url "https://github.com/${REPO}/releases/download/${TAG}/goldbot-v${VERSION}-macos-aarch64.tar.gz"
+              sha256 "${MAC_ARM_SHA}"
             end
 
             on_linux do

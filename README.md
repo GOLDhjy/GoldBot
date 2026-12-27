@@ -43,7 +43,7 @@ flowchart TD
 
 这两种安装方式默认将程序放入 `%USERPROFILE%\.goldbot\bin` 并更新用户 PATH。旧版发布页可能只有 ZIP。macOS / Linux 在解压目录运行 `bash ./install.sh` 即可离线安装。
 
-**macOS / Linux**
+**macOS（Apple Silicon）/ Linux（x86_64）**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.sh | bash

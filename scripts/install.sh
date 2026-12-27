@@ -63,7 +63,6 @@ detect_suffix() {
     Darwin)
       case "$arch" in
         arm64|aarch64) echo "macos-aarch64" ;;
-        x86_64) echo "macos-x86_64" ;;
         *) return 1 ;;
       esac
       ;;
@@ -208,7 +207,7 @@ install_from_binary() {
   require_cmd curl
   require_cmd tar
   local suffix tag asset base_url tmp_dir asset_file expected actual
-  suffix="$(detect_suffix)" || { echo "Unsupported platform for prebuilt binaries." >&2; return 1; }
+  suffix="$(detect_suffix)" || { echo "Unsupported platform for prebuilt binaries. Use --source to build locally." >&2; return 1; }
   if [[ "$suffix" == windows-* ]]; then
     echo "On Windows use the PowerShell installer." >&2
     return 1

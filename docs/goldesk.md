@@ -217,7 +217,7 @@ Windows 在仓库根目录执行下列命令，生成 ZIP、离线 Setup 和 `SH
 
 向导测试校验两个发行文件，用相同的 NSIS 源文件和 ZIP 内容构建隔离版，临时替换桌面、菜单、PATH 和卸载登记位置，覆盖便携副本保护、安装、勾选、升级、卸载和数据保留。发布作业将两个 Windows 包与其他平台的包一起生成最终校验清单。
 
-Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/install.sh --source`。运行 `bash scripts/test-install.sh` 测试安装和回滚，也可以传入发布构建的 tar.gz 路径。发布工作流面向 Windows x64、Linux x64、macOS Intel 与 Apple Silicon，在对应系统构建并校验双入口。只有发布标签与工作区版本一致才可发布。
+Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/install.sh --source`。运行 `bash scripts/test-install.sh` 测试安装和回滚，也可以传入发布构建的 tar.gz 路径。发布工作流面向 Windows x64、Linux x64 和 macOS（Apple Silicon），在对应系统构建并校验双入口。只有发布标签与工作区版本一致才可发布。
 
 ### 回归检查
 

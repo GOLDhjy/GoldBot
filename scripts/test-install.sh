@@ -69,12 +69,18 @@ cp "$GOLDBOT_MIRROR/${3##*/}" "$2"
 CURL
 cat > "$root/shims/uname" <<'UNAME'
 #!/usr/bin/env bash
-if [[ "$1" == -s ]]; then echo "$GOLDBOT_TEST_OS"; else echo x86_64; fi
+if [[ "$1" == -s ]]; then echo "$GOLDBOT_TEST_OS"; else echo "$GOLDBOT_TEST_ARCH"; fi
 UNAME
 chmod +x "$root/shims/curl" "$root/shims/uname"
 for os in Linux Darwin; do
-  if [[ "$os" == Linux ]]; then target=linux; else target=macos; fi
-  pkg="goldbot-v1.2.3-$target-x86_64"
+  if [[ "$os" == Linux ]]; then
+    arch=x86_64
+    target=linux-x86_64
+  else
+    arch=arm64
+    target=macos-aarch64
+  fi
+  pkg="goldbot-v1.2.3-$target"
   mkdir "$root/$pkg"
   cp "$dir/goldbot" "$dir/goldesk" "$root/$pkg/"
   tar -czf "$GOLDBOT_MIRROR/$pkg.tar.gz" -C "$root" "$pkg"
@@ -84,7 +90,7 @@ for os in Linux Darwin; do
     digest="$(shasum -a 256 "$GOLDBOT_MIRROR/$pkg.tar.gz" | awk '{print $1}')"
   fi
   printf '%s  dist/%s.tar.gz\n' "$digest" "$pkg" > "$GOLDBOT_MIRROR/SHA256SUMS.txt"
-  PATH="$root/shims:$PATH" GOLDBOT_TEST_OS="$os" bash "$script_dir/install.sh" --version v1.2.3
+  PATH="$root/shims:$PATH" GOLDBOT_TEST_OS="$os" GOLDBOT_TEST_ARCH="$arch" bash "$script_dir/install.sh" --version v1.2.3
   cmp "$dir/goldbot" "$cli"
   cmp "$dir/goldesk" "$desk"
   if [[ "$os" == Linux ]]; then
@@ -94,10 +100,15 @@ for os in Linux Darwin; do
   fi
 done
 printf 'wrong  dist/%s.tar.gz\n' "$pkg" > "$GOLDBOT_MIRROR/SHA256SUMS.txt"
-if PATH="$root/shims:$PATH" GOLDBOT_TEST_OS=Darwin bash "$script_dir/install.sh" --version v1.2.3; then
+if PATH="$root/shims:$PATH" GOLDBOT_TEST_OS=Darwin GOLDBOT_TEST_ARCH=arm64 bash "$script_dir/install.sh" --version v1.2.3; then
   echo "Accepted an invalid remote checksum." >&2
   exit 1
 fi
+if PATH="$root/shims:$PATH" GOLDBOT_TEST_OS=Darwin GOLDBOT_TEST_ARCH=x86_64 bash "$script_dir/install.sh" --version v1.2.3 2>"$root/unsupported"; then
+  echo "Unexpected prebuilt installation on unsupported macOS architecture." >&2
+  exit 1
+fi
+grep -Fq -- '--source' "$root/unsupported"
 cmp "$dir/goldbot" "$cli"
 cmp "$dir/goldesk" "$desk"
 
