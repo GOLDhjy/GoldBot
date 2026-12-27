@@ -279,18 +279,31 @@ function Install-GoldeskShortcuts {
     }
     if (!$paths) { return }
     $target = Join-Path $InstallDir 'goldesk.exe'
-    $shell = New-Object -ComObject WScript.Shell
+    # WScript.Shell cannot set a target outside the system code page.
+    $shell = New-Object -ComObject Shell.Application
     foreach ($path in ($paths | Sort-Object -Unique)) {
         if (Test-Path -LiteralPath $path -PathType Container) { throw "A directory blocks the shortcut: $path" }
-        $link = $shell.CreateShortcut($path)
-        if ((Test-Path -LiteralPath $path) -and $link.TargetPath -ine $target) {
-            Write-Warning "Preserving an existing shortcut to another program: $path"
+        $folder = $shell.NameSpace([IO.Path]::GetDirectoryName($path))
+        if (Test-Path -LiteralPath $path) {
+            $link = $folder.ParseName('Goldesk.lnk').GetLink
+            if ($link.Path -ine $target) {
+                Write-Warning "Preserving an existing shortcut to another program: $path"
+            }
             continue
         }
-        $link.TargetPath = $target
-        $link.WorkingDirectory = $env:USERPROFILE
-        $link.Description = 'GoldBot Desktop'
-        $link.Save()
+        # GetLink needs a file. Publish a new shortcut only after Save succeeds.
+        $staged = [IO.Path]::ChangeExtension($path, "$([Guid]::NewGuid()).lnk")
+        [IO.File]::Open($staged, 'CreateNew', 'Write', 'None').Dispose()
+        try {
+            $link = $folder.ParseName([IO.Path]::GetFileName($staged)).GetLink
+            $link.Path = $target
+            $link.WorkingDirectory = $env:USERPROFILE
+            $link.Description = 'GoldBot Desktop'
+            $link.Save($staged)
+            [IO.File]::Move($staged, $path)
+        } finally {
+            if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
+        }
     }
 }
 

@@ -61,7 +61,8 @@ function Assert-Setup([int]$Mask) {
     foreach ($path in $menu, $desktop) {
         $flag = if ($path -eq $menu) { 1 } else { 2 }
         if ($Mask -band $flag) {
-            if (!(Test-Path -LiteralPath $path) -or (New-Object -ComObject WScript.Shell).CreateShortcut($path).TargetPath -ine $desk) {
+            $folder = (New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($path))
+            if (!(Test-Path -LiteralPath $path) -or $folder.ParseName('Goldesk.lnk').GetLink.Path -ine $desk) {
                 throw "Wrong shortcut: $path"
             }
         } elseif (Test-Path -LiteralPath $path) { throw "Unchecked shortcut created: $path" }

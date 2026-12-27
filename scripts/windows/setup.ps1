@@ -43,8 +43,8 @@ function Remove-GoldeskLink([string]$Directory) {
     if (!$Directory) { return }
     $file = Join-Path $Directory 'Goldesk.lnk'
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { return }
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($file)
-    if ($link.TargetPath -ieq (Join-Path $InstallDir 'goldesk.exe')) {
+    $link = (New-Object -ComObject Shell.Application).NameSpace($Directory).ParseName('Goldesk.lnk').GetLink
+    if ($link.Path -ieq (Join-Path $InstallDir 'goldesk.exe')) {
         Remove-Item -LiteralPath $file -Force
     }
 }

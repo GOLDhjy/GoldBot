@@ -8,8 +8,8 @@ function Assert-GoldeskShortcut {
     if ($links.Count -ne 1 -or $links[0].Name -cne 'Goldesk.lnk') {
         throw "Expected exactly one Goldesk.lnk in $Directory."
     }
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($links[0].FullName)
-    if ($link.TargetPath -ine $Target) { throw "Shortcut target mismatch in $Directory." }
+    $link = (New-Object -ComObject Shell.Application).NameSpace($Directory).ParseName('Goldesk.lnk').GetLink
+    if ($link.Path -ine $Target) { throw "Shortcut target mismatch in $Directory." }
 }
 
 $zip = (Resolve-Path -LiteralPath $ArchivePath).ProviderPath
@@ -17,7 +17,8 @@ $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $work = Join-Path $parent ("goldbot-test-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 try {
-    $bin = Join-Path $work 'Example 用户\bin'
+    # WScript.Shell 写入系统代码页之外的目标会失败，在中英文系统上都覆盖此情况。
+    $bin = Join-Path $work 'Example 用户🌐\bin'
     $custom = Join-Path $work '自定义目录'
     $extract = Join-Path $work 'bundle'
     $installer = Join-Path $PSScriptRoot 'install.ps1'
@@ -40,6 +41,19 @@ try {
     if ((& $cli gui --version | Out-String).Trim() -cne $expected) { throw 'CLI did not launch the matching desktop.' }
     if ($env:PATH -cne $originalPath) { throw 'Unexpected PATH update.' }
     Assert-GoldeskShortcut $custom $desk
+
+    # Windows 在版本查询退出后可能仍占用映像。等到可独占打开再测试原地升级。
+    foreach ($exe in $cli, $desk) {
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Open($exe, 'Open', 'ReadWrite', 'None').Dispose()
+                break
+            } catch [IO.IOException] {
+                if ($attempt -ge 50) { throw }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
 
     & {
         # 只替换系统目录查询。改 USERPROFILE 无法隔离 Windows 已知文件夹。
@@ -161,6 +175,9 @@ try {
     }
     if ($env:PATH -cne $originalPath) { throw 'Unexpected PATH update.' }
     Write-Host 'OK: bundled script, pair, desktop and Start menu links, custom/skip/reinstall, rollback, concurrent installer, local and remote upgrade, incomplete package and checksums.'
+} catch {
+    Write-Host $_.ScriptStackTrace
+    throw
 } finally {
     $full = [IO.Path]::GetFullPath($work)
     if (([IO.Path]::GetDirectoryName($full) -eq $parent.TrimEnd('\')) -and ([IO.Path]::GetFileName($full) -match '^goldbot-test-[0-9a-f]{32}$')) {
