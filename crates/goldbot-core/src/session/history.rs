@@ -66,6 +66,10 @@ impl EmbeddedText {
     pub fn mime_type(&self) -> Option<&str> {
         self.mime_type.as_deref()
     }
+
+    pub(crate) fn byte_len(&self) -> usize {
+        self.uri.len() + self.text.len() + self.mime_type.as_ref().map_or(0, String::len)
+    }
 }
 
 /// 子任务拥有独立时间线。仅保留公开结果、工具摘要和预算，不保存子代理的提示、原始思考或文件内容。
@@ -253,9 +257,7 @@ impl TurnInput {
         let mut previous_text = false;
         for event in &events {
             if let HistoryEvent::EmbeddedResource { resource, .. } = event {
-                embedded_bytes += resource.uri.len()
-                    + resource.text.len()
-                    + resource.mime_type.as_ref().map_or(0, String::len);
+                embedded_bytes += resource.byte_len();
                 if embedded_bytes > MAX_EMBEDDED_BYTES {
                     return Err(super::SessionError::Invalid(
                         "单次请求的内嵌文本资源合计不能超过 256 KiB",

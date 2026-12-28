@@ -817,11 +817,12 @@ impl Goldesk {
                         .test_support(),
                 ),
         );
-        let center = if let Some(menu) = self.ui.menu.filter(|m| m.thread()) {
+        let frame = if let Some(menu) = self.ui.menu.filter(|m| m.thread()) {
             center.child(div().w_full().px_5().child(self.thread_panel(menu, p, cx)))
         } else {
             center
         };
+        let center = col().relative().w_full().flex_1().items_center();
         let mut center = if fresh {
             center.child(
                 col()
@@ -1059,7 +1060,11 @@ impl Goldesk {
             }
             center = center.child(hints);
         }
-        center.child(lower.child(status))
+        frame.child(
+            center
+                .child(lower.child(status))
+                .children(self.attachment_drop_target(p, cx)),
+        )
     }
 }
 

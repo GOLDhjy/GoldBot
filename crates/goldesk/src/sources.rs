@@ -185,6 +185,7 @@ mod tests {
         });
         let files = [Attachment {
             name: "草稿.txt".into(),
+            path: None,
             event: HistoryEvent::embedded_resource(EmbeddedText::new("草稿.txt", "待发送", None)),
             preview: None,
         }];
