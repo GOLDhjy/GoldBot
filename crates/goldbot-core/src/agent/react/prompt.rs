@@ -77,9 +77,11 @@ If blocked, finish independent work and state what you completed, what is missin
 Use spawn_agent with a short public description and a self-contained prompt covering goal, scope and expected result. Workers cannot see this conversation.
 For tasks with known dependencies, sub_agent can run a DAG. Set task on each node and depends_on as needed. Assign concurrent writers different files when edits are allowed.
 Workers and nodes accept optional name and instructions in your own words. Only set template to the bare name of a known .goldbot/agents/<template>.md file. A name alone never loads a template.
-Use send_message for guidance, resume_agent for follow-up after completion, list_agents for status and cancel_agent to stop unnecessary work.
-If blocked on a worker, call wait_agent with its agent_id in your next response. Otherwise continue independent work.
-Each wait_agent collects one result. Omit agent_id for any uncollected result. Collect and review all results before asking the user or finishing.";
+Use resume_agent for follow-up work after completion.
+Continue independent work while workers run. When blocked, prefer one wait_agent call without agent_id to collect the next available result. Specify agent_id only when you need that worker.
+Waits in a batch share a 60-second budget by default. Use timeout_ms to shorten a wait. A waiting response is a successful progress check that leaves the result uncollected.
+Review activity, elapsed_ms, idle_ms and scanned_files when available. If progress stalls, check list_agents, narrow the task with send_message or stop unnecessary work with cancel_agent.
+Avoid rapid polling. Collect and review all results before asking the user or finishing.";
 
 const MEMORY_RULES: &str = "\
 ## Memory
@@ -400,6 +402,9 @@ mod tests {
             for key in [
                 "spawn_agent",
                 "wait_agent",
+                "timeout_ms",
+                "idle_ms",
+                "scanned_files",
                 "description",
                 "prompt",
                 "name",

@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use super::{
     dag::{TaskGraph, validate_graph},
     profile::ExecutionPolicy,
+    sub_agent::MAX_WAIT_MS,
 };
 use crate::types::{
     AgentAction, AgentIdentity, ArgumentDiagnostic, ArgumentIssue, AssistMode, LlmAction, Question,
@@ -112,7 +113,13 @@ fn graph_parameters(policy: ExecutionPolicy) -> Value {
 /// 仅向模型声明当前执行器能处理的内置工具。实际执行仍须经过权限和路径检查。
 pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
     let positive = json!({"type":"integer","minimum":1});
-    let search = json!({"pattern":string(),"path":{"type":"string","minLength":1,"default":"."}});
+    let search = json!({
+        "pattern":string(),
+        "path":{
+            "type":"string","minLength":1,"default":".",
+            "description":"Use the narrowest relevant path. Traversal skips build outputs, node_modules and Unreal Engine Content by default. Specify a skipped directory directly to search it."
+        }
+    });
     let mut tools = vec![
         tool(
             "read",
@@ -267,8 +274,11 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         ),
         tool(
             "wait_agent",
-            "Collect one worker result. Omit agent_id to wait for any uncollected result.",
-            json!({"agent_id":positive}),
+            "Collect one worker result. Omit agent_id for any uncollected result. At the deadline, status 'waiting' returns progress without collecting a result or stopping the worker.",
+            json!({
+                "agent_id":positive,
+                "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_WAIT_MS,"default":MAX_WAIT_MS}
+            }),
             &[],
         ),
         tool(
@@ -800,11 +810,20 @@ fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
             message: args.text("message")?,
         }),
         "list_agents" => LlmAction::Agent(AgentAction::List),
-        "wait_agent" => LlmAction::Agent(AgentAction::Wait {
-            agent_id: args
+        "wait_agent" => {
+            let agent_id = args
                 .optional::<NonZeroU64>("agent_id")?
-                .map(NonZeroU64::get),
-        }),
+                .map(NonZeroU64::get);
+            let timeout_ms = args.optional("timeout_ms")?;
+            ensure!(
+                timeout_ms.is_none_or(|ms| (1..=MAX_WAIT_MS).contains(&ms)),
+                "工具参数 timeout_ms 应为 1 至 {MAX_WAIT_MS} 的整数"
+            );
+            LlmAction::Agent(AgentAction::Wait {
+                agent_id,
+                timeout_ms,
+            })
+        }
         "cancel_agent" => LlmAction::Agent(AgentAction::Cancel {
             agent_id: args.agent_id()?,
         }),
@@ -1292,12 +1311,18 @@ mod tests {
             (
                 "wait_agent",
                 json!({}),
-                AgentAction::Wait { agent_id: None },
+                AgentAction::Wait {
+                    agent_id: None,
+                    timeout_ms: None,
+                },
             ),
             (
                 "wait_agent",
                 json!({"agent_id":7}),
-                AgentAction::Wait { agent_id: Some(7) },
+                AgentAction::Wait {
+                    agent_id: Some(7),
+                    timeout_ms: None,
+                },
             ),
             (
                 "cancel_agent",
@@ -1308,6 +1333,36 @@ mod tests {
             assert!(
                 matches!(call(name, args).unwrap(), LlmAction::Agent(action) if action == expected)
             );
+        }
+    }
+
+    #[test]
+    fn wait_timeout_schema_and_parser_agree_on_millisecond_limits() {
+        let tools = tools(ExecutionPolicy::LOCAL, false);
+        let wait = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "wait_agent")
+            .unwrap();
+        let timeout = &wait["function"]["parameters"]["properties"]["timeout_ms"];
+        assert_eq!(timeout["minimum"], 1);
+        assert_eq!(timeout["maximum"], MAX_WAIT_MS);
+        assert_eq!(timeout["default"], MAX_WAIT_MS);
+        for ms in [1, MAX_WAIT_MS] {
+            let wait = call("wait_agent", json!({"timeout_ms":ms})).unwrap();
+            assert!(matches!(
+                wait,
+                LlmAction::Agent(AgentAction::Wait { agent_id: None, timeout_ms: Some(n) }) if n == ms
+            ));
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(MAX_WAIT_MS + 1),
+            json!(1.5),
+            json!("1"),
+            json!(null),
+        ] {
+            assert!(call("wait_agent", json!({"agent_id":1,"timeout_ms":bad})).is_err());
         }
     }
 

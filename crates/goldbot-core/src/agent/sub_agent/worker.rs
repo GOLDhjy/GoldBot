@@ -476,16 +476,24 @@ async fn run_loop(
                 Ok(WorkerPermit::Run { terminal, auto }) => match config.prepare(&action, auto) {
                     Err(error) => Err(error),
                     Ok(Tool::Read(read)) => {
-                        let result = read
-                            .run(
-                                config.workspace.clone(),
-                                config.additional_directories.clone(),
-                                config.session_settings.clone(),
-                                Scope::Worker(config.profile.policy()),
-                                config.file_edits.reader(),
-                                request.cancel.clone(),
-                            )
-                            .await;
+                        let context = dispatch::ReadContext {
+                            workspace: config.workspace.clone(),
+                            directories: config.additional_directories.clone(),
+                            settings: config.session_settings.clone(),
+                            scope: Scope::Worker(config.profile.policy()),
+                            reader: config.file_edits.reader(),
+                            cancel: request.cancel.clone(),
+                            on_scan: if matches!(read, dispatch::Read::File { .. }) {
+                                None
+                            } else {
+                                let events = request.events.clone();
+                                let id = request.id;
+                                Some(Box::new(move |count| {
+                                    let _ = events.send((id, Activity::Scan(count)));
+                                }))
+                            },
+                        };
+                        let result = read.run(context).await;
                         Ok(dispatch::read_reply(&mut config.file_edits, result))
                     }
                     Ok(Tool::Web(query)) => tokio::select! {
@@ -663,7 +671,10 @@ mod tests {
                     prompt: "继续委派".into(),
                     identity: Default::default(),
                 }),
-                LlmAction::Agent(crate::types::AgentAction::Wait { agent_id: None }),
+                LlmAction::Agent(crate::types::AgentAction::Wait {
+                    agent_id: None,
+                    timeout_ms: None,
+                }),
                 LlmAction::Agent(crate::types::AgentAction::List),
                 LlmAction::SetMode {
                     mode: AssistMode::Yolo,

@@ -10,6 +10,7 @@ pub mod search;
 pub mod shell;
 pub mod skills;
 pub mod terminal;
+pub(crate) mod walk;
 pub mod web_search;
 mod workspace;
 pub mod workspace_index;

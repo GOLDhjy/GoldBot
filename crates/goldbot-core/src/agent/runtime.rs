@@ -259,6 +259,9 @@ impl AgentRuntime {
             {
                 self.interject(state, events, host, request).await?;
             }
+            if pending.is_some() {
+                state.subagents.wake_for_input(&mut state.batch);
+            }
             let mut output = HostOutput {
                 host,
                 pending: events,
@@ -278,6 +281,7 @@ impl AgentRuntime {
                         if !matches!(reply, QuestionReply::Answer(_)) {
                             // 跳过或结束提问不能因插话恢复本批剩余的调用。
                             inbox = None;
+                            pending = None;
                         }
                         state.resolve_question(events, question, reply)?;
                     }
@@ -309,7 +313,7 @@ impl AgentRuntime {
             // 工具批次和审批必须先配齐回执。最后一个验证工具也可能直接产出最终答复。
             if state.batch.is_empty()
                 && (finished || state.ready_to_advance())
-                && let Some(request) = inbox.as_mut().and_then(|rx| rx.try_recv().ok())
+                && let Some(request) = pending.take().or_else(|| inbox.as_mut()?.try_recv().ok())
                 && self.interject(state, events, host, request).await?
             {
                 if finished {
@@ -349,7 +353,12 @@ impl AgentRuntime {
             {
                 continue;
             }
-            pending = self.wait_for_progress(state, inbox.as_mut()).await;
+            // 耗时工具期间保留已收到的插话，不让后续输入越过它。
+            if pending.is_some() {
+                self.wait_for_progress(state, None).await;
+            } else {
+                pending = self.wait_for_progress(state, inbox.as_mut()).await;
+            }
         }
     }
 
@@ -430,7 +439,7 @@ impl AgentRuntime {
             _ = state.turn_cancel.cancelled(), if !state.turn_cancel.is_cancelled() => {}
             Some(request) = async {
                 inbox.expect("已检查存在").recv().await
-            }, if state.llm_calling && inbox.is_some() => return Some(request),
+            }, if (state.llm_calling || state.subagents.waiting_for_result()) && inbox.is_some() => return Some(request),
             msg = self.rx.recv(), if wait_llm => {
                 match msg {
                     Some(msg) => self.buffered_llm = Some(msg),
@@ -459,7 +468,7 @@ impl AgentRuntime {
                     Err(_) => state.shell_preview_rx = None,
                 }
             }
-            _ = state.subagents.manager.wait_next(), if wait_workers => {}
+            _ = state.subagents.wait_next(), if wait_workers => {}
         }
         None
     }

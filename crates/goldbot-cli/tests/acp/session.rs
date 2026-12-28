@@ -96,7 +96,7 @@ impl Client {
     }
 
     /// 一次回复派发两个子代理。在三个请求全部到达前不向任何一个模型回复。
-    fn spawn_pair(&self) -> [TcpStream; 3] {
+    pub(super) fn spawn_pair(&self) -> [TcpStream; 3] {
         let (initial, _) = self.accept();
         let mut calls = [
             function_call("spawn_agent", json!({"description":"first","prompt":"one"})),
@@ -160,7 +160,7 @@ fn agent_result(messages: &Value) -> Value {
     agent_receipt(messages.as_array().unwrap().last().unwrap())
 }
 
-fn agent_receipt(result: &Value) -> Value {
+pub(super) fn agent_receipt(result: &Value) -> Value {
     assert_eq!(result["role"], "tool");
     let text = result["content"].as_str().unwrap();
     let body = text.strip_prefix("Tool result (exit=0):\n").expect(text);

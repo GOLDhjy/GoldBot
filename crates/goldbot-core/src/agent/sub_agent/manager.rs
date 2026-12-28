@@ -7,6 +7,7 @@ use serde_json::json;
 use tokio::{
     sync::mpsc,
     task::{Id, JoinError, JoinSet},
+    time::Instant,
 };
 
 use super::{
@@ -28,6 +29,10 @@ struct Agent {
     cancel: TurnCancel,
     mailbox: Option<Mailbox>,
     result: Option<SubAgentResult>,
+    started: Instant,
+    last_activity: Instant,
+    tool_started: Option<Instant>,
+    scanned_files: usize,
 }
 
 impl Agent {
@@ -144,7 +149,7 @@ impl AgentView {
 
     fn activity(&mut self, event: Activity) {
         let text = match event {
-            Activity::Detail(_) | Activity::Review(_) => return,
+            Activity::Detail(_) | Activity::Review(_) | Activity::Scan(_) => return,
             Activity::Thinking => {
                 self.current = "等待模型响应".into();
                 return;
@@ -233,6 +238,10 @@ impl Manager {
                 cancel: TurnCancel::default(),
                 mailbox: None,
                 result: None,
+                started: Instant::now(),
+                last_activity: Instant::now(),
+                tool_started: None,
+                scanned_files: 0,
             },
         );
         self.transitions
@@ -251,6 +260,8 @@ impl Manager {
         }
         agent.view.active = true;
         agent.view.status = "排队中";
+        agent.started = Instant::now();
+        agent.last_activity = agent.started;
         agent.claimed = false;
         agent.cancel = TurnCancel::default();
         self.queue.push_back(Queued { id, job, inbox });
@@ -308,11 +319,28 @@ impl Manager {
 
     fn apply_activity(&mut self, id: u64, event: Activity) {
         if let Some(agent) = self.agents.get_mut(&id) {
+            agent.last_activity = Instant::now();
+            // 进度只用于本轮监督，不写入回放，也不为每次计数复制整个活动面板。
+            if let Activity::Scan(count) = event {
+                agent.scanned_files = agent.scanned_files.max(count);
+                return;
+            }
             if let Activity::Review(review) = event {
                 self.reviews.push_back((agent.runtime_id, review));
             } else if let Activity::Detail(detail) = event {
-                if let WorkerEvent::Usage { used, size } = &detail {
-                    agent.view.context_usage = Some((*used, *size));
+                match &detail {
+                    WorkerEvent::Usage { used, size } => {
+                        agent.view.context_usage = Some((*used, *size))
+                    }
+                    WorkerEvent::ToolStarted { .. } => {
+                        agent.tool_started = Some(agent.last_activity);
+                        agent.scanned_files = 0;
+                    }
+                    WorkerEvent::ToolFinished { .. } => {
+                        agent.tool_started = None;
+                        agent.scanned_files = 0;
+                    }
+                    WorkerEvent::Message { .. } => {}
                 }
                 self.transitions.push(agent.detail(detail));
             } else {
@@ -391,6 +419,9 @@ impl Manager {
         }
         agent.mailbox = None;
         agent.view.active = false;
+        agent.last_activity = Instant::now();
+        agent.tool_started = None;
+        agent.scanned_files = 0;
         agent.view.current.clear();
         agent.view.status = result.status.label();
         let state = match result.status {
@@ -500,19 +531,29 @@ impl Manager {
         ))
     }
 
-    pub(super) fn list(&self) -> String {
-        let rows: Vec<_> = self
-            .agents
+    pub(super) fn list(&self) -> serde_json::Value {
+        let now = Instant::now();
+        self.agents
             .values()
             .filter(|a| a.dynamic)
             .map(|a| {
                 let view = &a.view;
-                json!({"agent_id":view.id, "description":view.title, "status":view.status,
-                "activity":view.current, "tools":view.tools, "commands":view.commands,
-                "collected":a.claimed})
+                let end = if view.active { now } else { a.last_activity };
+                json!({
+                    "agent_id":view.id, "description":view.title, "status":view.status,
+                    "activity":view.current, "tools":view.tools, "commands":view.commands,
+                    "collected":a.claimed,
+                    "elapsed_ms":(end - a.started).as_millis(),
+                    "idle_ms":(end - a.last_activity).as_millis(),
+                    "tool_ms":a.tool_started.map(|start| (end - start).as_millis()),
+                    "scanned_files":a.scanned_files,
+                })
             })
-            .collect();
-        json!(rows).to_string()
+            .collect()
+    }
+
+    pub(super) fn waiting(&self) -> String {
+        json!({"status":"waiting", "agents":self.list()}).to_string()
     }
 
     pub(crate) fn snapshot(&mut self) -> Option<Vec<AgentView>> {
@@ -596,7 +637,13 @@ mod tests {
         let mut events = VecDeque::new();
         let id = app.subagents.manager.reserve("运行检查".into(), true);
         app.subagents
-            .manage(AgentAction::Wait { agent_id: Some(id) })
+            .manage(
+                AgentAction::Wait {
+                    agent_id: Some(id),
+                    timeout_ms: None,
+                },
+                &mut app.batch,
+            )
             .unwrap();
         for decision in [
             Some(CommandReply::Skip),
@@ -757,6 +804,39 @@ mod tests {
             (views[1].id, views[1].tools, views[1].status),
             (2, 0, "已取消")
         );
+    }
+
+    #[test]
+    fn scan_progress_is_live_only_and_resets_on_tool_completion() {
+        let mut manager = Manager::default();
+        let id = manager.reserve("搜索".into(), true);
+        manager.apply_activity(
+            id,
+            Activity::Detail(WorkerEvent::ToolStarted {
+                call_id: "find".into(),
+                name: "glob".into(),
+                target: Some("Game".into()),
+            }),
+        );
+        manager.apply_activity(id, Activity::Tool("glob", Some("Game".into())));
+        manager.transitions();
+        manager.apply_activity(id, Activity::Scan(54));
+        let rows = manager.list();
+        assert_eq!(rows[0]["scanned_files"], 54);
+        assert!(rows[0]["tool_ms"].is_number());
+        assert_eq!(rows[0]["activity"], "查找文件 Game");
+        assert!(manager.transitions().is_empty());
+        manager.apply_activity(
+            id,
+            Activity::Detail(WorkerEvent::ToolFinished {
+                call_id: "find".into(),
+                exit_code: 0,
+                summary: "完成".into(),
+            }),
+        );
+        let rows = manager.list();
+        assert_eq!(rows[0]["scanned_files"], 0);
+        assert!(rows[0]["tool_ms"].is_null());
     }
 
     #[test]

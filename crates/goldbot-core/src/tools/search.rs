@@ -1,257 +1,200 @@
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use std::{fs, path};
+use std::{borrow::Cow, fs::File, io::Read, sync::Mutex};
 
-use ignore::WalkBuilder;
-use regex::Regex;
+use anyhow::Result;
+use grep_regex::{ErrorKind, RegexMatcher};
+use grep_searcher::{Searcher, sinks::UTF8};
+use ignore::DirEntry;
+
+use super::walk::FileWalk;
 
 const MAX_MATCHES: usize = 300;
 const MAX_LINE_CHARS: usize = 200;
-const MAX_OUTPUT_CHARS: usize = 10_000;
+const MAX_OUTPUT_BYTES: usize = 10_000;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
-const DEFAULT_SEARCH_TIMEOUT_SECS: u64 = 30;
+const TRUNCATED: &str = "... (results truncated)\n";
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SearchResult {
     pub output: String,
     pub match_count: usize,
     pub file_count: usize,
+    truncated: bool,
 }
 
-/// 在文件树中搜索匹配 `pattern` 的行，`path` 为相对或绝对路径（默认 "."）。
-/// 使用 ignore crate 实现并行遍历，自动尊重 .gitignore。
-/// 超时时间由环境变量 `GOLDBOT_SEARCH_TIMEOUT` 控制（秒），默认 30s。
-pub fn search_files(
-    pattern: &str,
-    path: &str,
-    cancel: Option<&AtomicBool>,
-) -> anyhow::Result<SearchResult> {
-    let re = Regex::new(pattern)?;
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let search_root = {
-        let p = PathBuf::from(path);
-        if p.as_os_str().is_empty() || path == "." {
-            cwd
-        } else if p.is_absolute() {
-            p
-        } else {
-            cwd.join(p)
+impl SearchResult {
+    // 各线程共用同一份配额，命中上限时立即停止，避免单个大文件撑爆输出。
+    fn record(&mut self, path: &str, number: u64, line: &str, first: bool) -> bool {
+        if self.truncated {
+            return false;
         }
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let (text, suffix) = match line.char_indices().nth(MAX_LINE_CHARS) {
+            Some((end, _)) => (&line[..end], "…"),
+            None => (line, ""),
+        };
+        let row = format!("{path}:{number}: {text}{suffix}\n");
+        if self.output.len() + row.len() + TRUNCATED.len() <= MAX_OUTPUT_BYTES {
+            self.output.push_str(&row);
+            self.match_count += 1;
+            self.file_count += usize::from(first);
+            if self.match_count < MAX_MATCHES {
+                return true;
+            }
+        }
+        self.truncated = true;
+        self.output.push_str(TRUNCATED);
+        false
+    }
+}
+
+/// 对文件或目录逐行搜索，单个文件只计命中行数，同一行重复命中只输出一次。
+pub fn search_files(pattern: &str, walk: FileWalk<'_>) -> Result<SearchResult> {
+    let matcher = match RegexMatcher::new_line_matcher(pattern) {
+        // 含换行字面量的表达式无法使用快速匹配，仍按原来的逐行语义搜索。
+        Err(e) if matches!(e.kind(), ErrorKind::NotAllowed(_)) => RegexMatcher::new(pattern)?,
+        other => other?,
     };
-
-    let timeout_secs: u64 = crate::agent::credentials::resolve_env("GOLDBOT_SEARCH_TIMEOUT")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_SEARCH_TIMEOUT_SECS);
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-
-    if search_root.is_file() {
-        return Ok(search_single_file(&search_root, &re));
+    let results = Mutex::new(Ok(SearchResult::default()));
+    walk.run(|| {
+        let walk = &walk;
+        let results = &results;
+        let matcher = matcher.clone();
+        let mut searcher = Searcher::new();
+        let mut buffer = Vec::new();
+        move |entry: &DirEntry, relative: &str| {
+            let Some(text) = read_text(entry, &mut buffer) else {
+                return true;
+            };
+            let mut first = true;
+            let mut keep_going = true;
+            let sink = UTF8(|number, line: &str| {
+                keep_going = !walk.stopped()
+                    && results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                        .is_ok_and(|hits| hits.record(relative, number, line, first));
+                first = false;
+                Ok(keep_going)
+            });
+            if let Err(error) = searcher.search_slice(&matcher, text.as_bytes(), sink) {
+                *results.lock().unwrap_or_else(|e| e.into_inner()) = Err(error);
+                return false;
+            }
+            keep_going
+        }
+    })?;
+    let mut result = results.into_inner().unwrap_or_else(|e| e.into_inner())?;
+    if result.output.is_empty() {
+        result.output = "(no matches found)".to_owned();
     }
+    Ok(result)
+}
 
-    let re = Arc::new(re);
-    let root = Arc::new(search_root.clone());
-    let output: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let match_count = Arc::new(AtomicUsize::new(0));
-    let file_count = Arc::new(AtomicUsize::new(0));
-    let truncated = Arc::new(AtomicBool::new(false));
-
-    WalkBuilder::new(&search_root)
-        .standard_filters(true) // 尊重 .gitignore / .ignore，跳过隐藏文件
-        .build_parallel()
-        .run(|| {
-            let re = Arc::clone(&re);
-            let root = Arc::clone(&root);
-            let output = Arc::clone(&output);
-            let match_count = Arc::clone(&match_count);
-            let file_count = Arc::clone(&file_count);
-            let truncated = Arc::clone(&truncated);
-
-            Box::new(move |result| {
-                use ignore::WalkState;
-
-                if truncated.load(Ordering::Relaxed)
-                    || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
-                    || Instant::now() >= deadline
-                {
-                    return WalkState::Quit;
-                }
-
-                let entry = match result {
-                    Ok(e) => e,
-                    Err(_) => return WalkState::Continue,
-                };
-
-                // 只处理普通文件
-                if !entry.file_type().map_or(false, |ft| ft.is_file()) {
-                    return WalkState::Continue;
-                }
-
-                // 跳过超大文件
-                if entry.metadata().map_or(false, |m| m.len() > MAX_FILE_BYTES) {
-                    return WalkState::Continue;
-                }
-
-                // 跳过 UE5 特有的大目录（.gitignore 未覆盖时的保底）
-                if should_skip_entry(entry.path(), &root) {
-                    return WalkState::Continue;
-                }
-
-                let text = match read_text(entry.path()) {
-                    Some(t) => t,
-                    None => return WalkState::Continue,
-                };
-
-                let rel = entry
-                    .path()
-                    .strip_prefix(root.as_ref())
-                    .unwrap_or(entry.path());
-                let rel_str = rel.to_string_lossy().replace(path::MAIN_SEPARATOR, "/");
-
-                let mut local_lines = String::new();
-                let mut local_matches = 0usize;
-                let mut file_had_match = false;
-
-                for (lineno, line) in text.lines().enumerate() {
-                    if !re.is_match(line) {
-                        continue;
-                    }
-                    file_had_match = true;
-                    local_matches += 1;
-
-                    let line_display = if line.chars().count() > MAX_LINE_CHARS {
-                        let cut = line
-                            .char_indices()
-                            .nth(MAX_LINE_CHARS)
-                            .map(|(i, _)| i)
-                            .unwrap_or(line.len());
-                        format!("{}…", &line[..cut])
-                    } else {
-                        line.to_string()
-                    };
-                    local_lines.push_str(&format!(
-                        "{}:{}: {}\n",
-                        rel_str,
-                        lineno + 1,
-                        line_display
-                    ));
-                }
-
-                if !file_had_match {
-                    return WalkState::Continue;
-                }
-
-                file_count.fetch_add(1, Ordering::Relaxed);
-                let total = match_count.fetch_add(local_matches, Ordering::Relaxed) + local_matches;
-
-                {
-                    let mut out = output.lock().unwrap();
-                    out.push_str(&local_lines);
-                    if total >= MAX_MATCHES || out.len() >= MAX_OUTPUT_CHARS {
-                        truncated.store(true, Ordering::Relaxed);
-                        return WalkState::Quit;
-                    }
-                }
-
-                WalkState::Continue
-            })
-        });
-
-    let mut output = Arc::try_unwrap(output).unwrap().into_inner().unwrap();
-    let match_count = match_count.load(Ordering::Relaxed);
-    let file_count = file_count.load(Ordering::Relaxed);
-    let truncated = truncated.load(Ordering::Relaxed);
-
-    if truncated {
-        output.push_str("... (results truncated)\n");
+/// 每个线程复用有界缓冲区。先检查完整内容，避免二进制文件前半段的伪命中进入结果。
+fn read_text<'a>(entry: &DirEntry, buffer: &'a mut Vec<u8>) -> Option<Cow<'a, str>> {
+    // 显式指定的大文件仍查前 512 KiB，递归扫描则跳过大文件。
+    if entry.depth() > 0 && entry.metadata().is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
+        return None;
     }
-    if output.is_empty() {
-        output = "(no matches found)".to_string();
+    buffer.clear();
+    File::open(entry.path())
+        .ok()?
+        .take(MAX_FILE_BYTES)
+        .read_to_end(buffer)
+        .ok()?;
+    if buffer.contains(&0) {
+        return None;
     }
-
-    Ok(SearchResult {
-        output,
-        match_count,
-        file_count,
+    let text = std::str::from_utf8(buffer)
+        .ok()?
+        .trim_start_matches('\u{FEFF}');
+    Some(if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
     })
 }
 
-/// 单文件搜索（search_root 本身是文件时）
-fn search_single_file(path: &Path, re: &Regex) -> SearchResult {
-    let Some(text) = read_text(path) else {
-        return SearchResult {
-            output: "(no matches found)".to_string(),
-            match_count: 0,
-            file_count: 0,
-        };
-    };
+#[cfg(test)]
+mod tests {
+    use std::{fs, sync::atomic::AtomicBool};
 
-    let name = path
-        .file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| path.to_path_buf());
-    let rel_str = name.to_string_lossy().replace(path::MAIN_SEPARATOR, "/");
-    let mut output = String::new();
-    let mut match_count = 0usize;
-    let mut file_had_match = false;
+    use super::*;
 
-    for (lineno, line) in text.lines().enumerate() {
-        if !re.is_match(line) {
-            continue;
+    #[test]
+    fn counts_matching_lines_and_files_with_normalized_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::create_dir(root.join("src"))?;
+        let file = root.join("src/角色.h");
+        fs::write(&file, "\u{feff}目标1\r\n跳过\r\n目标2 目标3")?;
+        fs::write(root.join("test.txt"), "目标4\n")?;
+        let pattern = r"^目标\d.*$";
+        let hits = search_files(pattern, FileWalk::new(root, None)?)?;
+        assert_eq!((hits.match_count, hits.file_count), (3, 2));
+        assert!(hits.output.contains("src/角色.h:1: 目标1\n"));
+        assert!(hits.output.contains("src/角色.h:3: 目标2 目标3\n"));
+        assert!(hits.output.contains("test.txt:1: 目标4\n"));
+        let hits = search_files(pattern, FileWalk::new(&file, None)?)?;
+        assert_eq!((hits.match_count, hits.file_count), (2, 1));
+        assert_eq!(hits.output, "角色.h:1: 目标1\n角色.h:3: 目标2 目标3\n");
+        let hits = search_files(r"目标1\n跳过|目标3", FileWalk::new(&file, None)?)?;
+        assert_eq!(hits.output, "角色.h:3: 目标2 目标3\n");
+        Ok(())
+    }
+
+    #[test]
+    fn skips_binary_invalid_and_oversize_files_in_tree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("binary"), b"needle\n\x00")?;
+        fs::write(root.join("invalid"), b"needle\n\xff")?;
+        let large = root.join("big");
+        fs::write(
+            &large,
+            format!("needle\n{}", "a".repeat(MAX_FILE_BYTES as usize)),
+        )?;
+        let hits = search_files("needle", FileWalk::new(root, None)?)?;
+        assert_eq!((hits.match_count, hits.file_count), (0, 0));
+        assert_eq!(hits.output, "(no matches found)");
+        let hits = search_files("needle", FileWalk::new(&large, None)?)?;
+        assert_eq!(hits.output, "big:1: needle\n");
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_results_obey_global_limits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for i in 0..8 {
+            fs::write(root.join(i.to_string()), "x\n".repeat(MAX_MATCHES + 1))?;
         }
-        file_had_match = true;
-        match_count += 1;
-        let line_display = if line.len() > MAX_LINE_CHARS {
-            format!("{}…", &line[..line.floor_char_boundary(MAX_LINE_CHARS)])
-        } else {
-            line.to_string()
-        };
-        output.push_str(&format!("{}:{}: {}\n", rel_str, lineno + 1, line_display));
-        if output.len() >= MAX_OUTPUT_CHARS || match_count >= MAX_MATCHES {
-            output.push_str("... (results truncated)\n");
-            break;
-        }
+        let hits = search_files("x", FileWalk::new(root, None)?)?;
+        assert_eq!(hits.match_count, MAX_MATCHES);
+        assert_eq!(hits.output.lines().count(), MAX_MATCHES + 1);
+        assert!(hits.output.ends_with(TRUNCATED));
+        let file = root.join("long");
+        fs::write(&file, format!("{}\n", "字".repeat(250)).repeat(100))?;
+        let hits = search_files("字", FileWalk::new(&file, None)?)?;
+        assert!(
+            hits.output
+                .starts_with(&format!("long:1: {}…\n", "字".repeat(MAX_LINE_CHARS)))
+        );
+        assert!(hits.output.len() <= MAX_OUTPUT_BYTES);
+        assert!(hits.output.ends_with(TRUNCATED));
+        Ok(())
     }
 
-    if output.is_empty() {
-        output = "(no matches found)".to_string();
+    #[test]
+    fn invalid_pattern_and_cancellation_are_not_empty_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("test");
+        fs::write(&file, "needle")?;
+        assert!(search_files("(", FileWalk::new(&file, None)?).is_err());
+        let cancel = AtomicBool::new(true);
+        let result = FileWalk::new(&file, Some(&cancel)).and_then(|w| search_files("needle", w));
+        assert!(result.is_err());
+        Ok(())
     }
-
-    SearchResult {
-        output,
-        match_count,
-        file_count: if file_had_match { 1 } else { 0 },
-    }
-}
-
-/// 对 ignore crate 未能过滤的 UE5/大型项目目录做额外保底跳过
-fn should_skip_entry(path: &Path, root: &Path) -> bool {
-    let rel = match path.strip_prefix(root) {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    let first = rel.iter().next().and_then(|s| s.to_str()).unwrap_or("");
-    matches!(
-        first,
-        "Binaries" | "Saved" | "Intermediate" | "DerivedDataCache" | "target" | "node_modules"
-    )
-}
-
-/// 读取文本文件；二进制文件返回 None。去除 UTF-8 BOM，统一换行为 LF。
-fn read_text(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.by_ref()
-        .take(MAX_FILE_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.contains(&0u8) {
-        return None;
-    }
-    let s = String::from_utf8(buf).ok()?;
-    let s = s.trim_start_matches('\u{FEFF}');
-    Some(s.replace("\r\n", "\n"))
 }

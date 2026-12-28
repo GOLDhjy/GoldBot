@@ -513,8 +513,10 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
                 AgentAction::Send { agent_id, .. } => format!("向子任务 #{agent_id} 发送消息"),
                 AgentAction::Resume { agent_id, .. } => format!("继续子任务 #{agent_id}"),
                 AgentAction::List => "查看子任务状态".into(),
-                AgentAction::Wait { agent_id: Some(id) } => format!("等待子任务 #{id}"),
-                AgentAction::Wait { agent_id: None } => "等待任一子任务".into(),
+                AgentAction::Wait {
+                    agent_id: Some(id), ..
+                } => format!("等待子任务 #{id}"),
+                AgentAction::Wait { agent_id: None, .. } => "等待任一子任务".into(),
                 AgentAction::Cancel { agent_id } => format!("取消子任务 #{agent_id}"),
             };
             call(ToolCategory::Other, title)

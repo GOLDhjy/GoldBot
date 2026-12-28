@@ -923,19 +923,20 @@ fn finish_local(
 
 fn execute_read(app: &mut AgentState, out: &mut dyn EventSink, read: Read, call: AgentEvent) {
     app.task_event(out, call);
-    let workspace = app.workspace.clone();
-    let directories = app.additional_directories.clone();
-    let scope = app.file_scope();
-    let settings = app.session.subscribe();
-    let reader = app.file_edits.reader();
-    let cancel = app.turn_cancel.clone();
+    let context = dispatch::ReadContext {
+        workspace: app.workspace.clone(),
+        directories: app.additional_directories.clone(),
+        scope: app.file_scope(),
+        settings: app.session.subscribe(),
+        reader: app.file_edits.reader(),
+        cancel: app.turn_cancel.clone(),
+        on_scan: None,
+    };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     app.shell_exec_rx = Some(rx);
     app.shell_task_running = true;
     tokio::spawn(async move {
-        let result = read
-            .run(workspace, directories, settings, scope, reader, cancel)
-            .await;
+        let result = read.run(context).await;
         let _ = tx.send(ShellExecResult::Read(result));
     });
 }
@@ -1002,8 +1003,10 @@ fn delegate(app: &mut AgentState, out: &mut dyn EventSink, action: LlmAction) ->
             AgentAction::Send { agent_id, .. } => format!("发送补充指令 · #{agent_id}"),
             AgentAction::Resume { agent_id, .. } => format!("恢复子代理 · #{agent_id}"),
             AgentAction::List => "查看子代理".into(),
-            AgentAction::Wait { agent_id: Some(id) } => format!("等待子代理 · #{id}"),
-            AgentAction::Wait { agent_id: None } => "等待任一子代理".into(),
+            AgentAction::Wait {
+                agent_id: Some(id), ..
+            } => format!("等待子代理 · #{id}"),
+            AgentAction::Wait { agent_id: None, .. } => "等待任一子代理".into(),
             AgentAction::Cancel { agent_id } => format!("取消子代理 · #{agent_id}"),
         },
         _ => unreachable!(),
@@ -1018,7 +1021,7 @@ fn delegate(app: &mut AgentState, out: &mut dyn EventSink, action: LlmAction) ->
     let result = match action {
         _ if app.http_client.is_none() => Err(anyhow::anyhow!("子代理 HTTP 客户端未初始化")),
         LlmAction::SubAgent { graph } => app.subagents.graph(graph).map(|()| None),
-        LlmAction::Agent(action) => app.subagents.manage(action),
+        LlmAction::Agent(action) => app.subagents.manage(action, &mut app.batch),
         _ => unreachable!(),
     };
     let (failed, output) = match result {
@@ -1441,7 +1444,7 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
 // ── 轮询/生命周期辅助（从 main.rs 迁入）─────────────────────────────────────────
 
 pub(crate) fn poll_subagents(app: &mut AgentState, out: &mut dyn EventSink) {
-    let reply = app.subagents.poll();
+    let reply = app.subagents.poll(&mut app.batch);
     for event in app.subagents.manager.transitions() {
         app.record_activity(out, event);
     }
@@ -1726,7 +1729,11 @@ mod tests {
         }
         assert_eq!(app.engine.steps, 1);
         assert!(app.needs_agent_executor && !app.subagents.blocking());
-        let list = app.subagents.manage(AgentAction::List).unwrap().unwrap();
+        let list = app
+            .subagents
+            .manage(AgentAction::List, &mut app.batch)
+            .unwrap()
+            .unwrap();
         let workers: Vec<serde_json::Value> = serde_json::from_str(&list).unwrap();
         assert_eq!(workers.len(), 10);
         assert!(workers[..8].iter().all(|a| a["status"] == "运行中"));
@@ -1751,16 +1758,25 @@ mod tests {
         app.shell_task_running = false;
 
         app.subagents
-            .manage(AgentAction::Spawn {
-                description: "检查".into(),
-                prompt: "示例".into(),
-                identity: Default::default(),
-            })
+            .manage(
+                AgentAction::Spawn {
+                    description: "检查".into(),
+                    prompt: "示例".into(),
+                    identity: Default::default(),
+                },
+                &mut app.batch,
+            )
             .unwrap();
         assert!(!app.subagents.blocking());
         assert!(!can_update_context(&app));
         app.subagents
-            .manage(AgentAction::Wait { agent_id: None })
+            .manage(
+                AgentAction::Wait {
+                    agent_id: None,
+                    timeout_ms: None,
+                },
+                &mut app.batch,
+            )
             .unwrap();
         assert!(app.subagents.blocking());
         assert!(!can_update_context(&app));

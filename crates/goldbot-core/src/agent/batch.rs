@@ -1,19 +1,25 @@
 //! 主、子代理共用的待执行操作。每次只取一个，当前调用回执后再取下一项。
 
+use std::time::Duration;
+
+use tokio::time::Instant;
+
 use super::{provider::Message, react::reply_to_tool};
-use crate::types::LlmAction;
+use crate::types::{AgentAction, LlmAction};
 
 #[derive(Default)]
 pub(super) struct ToolBatch {
     actions: std::vec::IntoIter<LlmAction>,
     edit_failed: bool,
+    wait_deadline: Option<Instant>,
+    wait_incomplete: bool,
 }
 
 impl ToolBatch {
     pub fn new(actions: Vec<LlmAction>) -> Self {
         Self {
             actions: actions.into_iter(),
-            edit_failed: false,
+            ..Self::default()
         }
     }
 
@@ -25,9 +31,35 @@ impl ToolBatch {
         self.edit_failed = true;
     }
 
-    /// 失败后后续编辑的行号可能已失效。到达对应位置时才补回执，避免占用中间工具的调用 ID。
+    // 同一回复可能依次等待多个子任务。后续等待只能缩短截止时间，不能重新计时。
+    pub fn wait_until(&mut self, timeout_ms: u64) -> Instant {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let until = self.wait_deadline.map_or(deadline, |old| old.min(deadline));
+        self.wait_deadline = Some(until);
+        until
+    }
+
+    pub fn interrupt_wait(&mut self) -> Instant {
+        self.wait_incomplete = true;
+        self.wait_until(0)
+    }
+
+    /// 到达对应位置时才补回执，避免占用中间工具的调用 ID。
     pub fn next(&mut self, messages: &mut Vec<Message>) -> Option<LlmAction> {
         for action in self.actions.by_ref() {
+            // 后续操作可能依赖尚未完成的子任务，先让主模型重新决策。
+            if self.wait_incomplete
+                && !matches!(
+                    action,
+                    LlmAction::Agent(AgentAction::Wait { .. } | AgentAction::List)
+                )
+            {
+                reply_to_tool(
+                    messages,
+                    "Tool result (exit=-1):\n子任务等待提前结束，本操作已跳过。请复核进度后按需重新发起。",
+                );
+                continue;
+            }
             if !self.edit_failed || !action.is_file_edit() {
                 return Some(action);
             }

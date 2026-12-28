@@ -212,3 +212,5 @@ goldbot --session SESSION_ID -p "继续上次的分析"
 | Skills | 在数据目录的 `skills/<名称>/SKILL.md` 定义技能，用 `/skills` 查看。 |
 | MCP | 桌面「设置 → MCP 服务器」可管理项目内的 `mcp_servers.json`，也可搜索当前会话的服务器和工具。终端可在 `~/.goldbot/mcp_servers.json` 配置本地或远程服务，用 `/mcp` 查看。ACP 仅连接客户端传入的 stdio 和 Streamable HTTP 服务。 |
 | 子代理 | 独立任务用 `spawn_agent` 并行委派，有依赖的任务用 `sub_agent` 按 DAG 调度。`GOLDBOT_MAX_PARALLEL_AGENTS` 默认值为 8，范围为 1–32。 |
+| 子任务等待 | 同批 `wait_agent` 默认共享 60 秒。超时或收到插话后，主代理可根据进度继续等待、补充指令或单独取消任务。 |
+| 文件搜索 | `glob` 查文件名，`search` 查文本。单次默认限时 30 秒，可用 `GOLDBOT_SEARCH_TIMEOUT` 调整。默认跳过常见生成目录和 Unreal Engine 资源目录。需要搜索这些目录时，直接把 `path` 指向目标目录。 |

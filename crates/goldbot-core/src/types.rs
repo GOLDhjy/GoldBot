@@ -345,6 +345,8 @@ pub enum AgentAction {
     Wait {
         /// 未指定时领取任意一个尚未领取的结果。
         agent_id: Option<u64>,
+        /// 等待回执的毫秒上限，到期只返回进度，不取消子代理。
+        timeout_ms: Option<u64>,
     },
     Cancel {
         agent_id: u64,

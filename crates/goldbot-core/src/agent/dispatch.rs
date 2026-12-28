@@ -13,6 +13,7 @@ use crate::tools::{
     safety::{RiskLevel, assess_command_in},
     shell::{CommandResult, render_unified_diff, run_for_session},
     skills::{Skill, skill_tool_result},
+    walk::FileWalk,
 };
 use crate::types::{AssistMode, LlmAction, SessionSettings};
 
@@ -252,17 +253,28 @@ pub(crate) enum ReadOutput {
     Text(String),
 }
 
+pub(super) struct ReadContext {
+    pub workspace: PathBuf,
+    pub directories: AdditionalDirectories,
+    pub settings: watch::Receiver<SessionSettings>,
+    pub scope: Scope,
+    pub reader: Option<TextFileReader>,
+    pub cancel: TurnCancel,
+    pub on_scan: Option<Box<dyn Fn(usize) + Send + Sync>>,
+}
+
 impl Read {
     /// 每次只处理一个工具。等待编辑器缓冲区期间允许取消，返回后重新核对路径。
-    pub async fn run(
-        self,
-        workspace: PathBuf,
-        directories: AdditionalDirectories,
-        settings: watch::Receiver<SessionSettings>,
-        scope: Scope,
-        reader: Option<TextFileReader>,
-        cancel: TurnCancel,
-    ) -> Result<ReadOutput> {
+    pub async fn run(self, context: ReadContext) -> Result<ReadOutput> {
+        let ReadContext {
+            workspace,
+            directories,
+            settings,
+            scope,
+            reader,
+            cancel,
+            on_scan,
+        } = context;
         let source = match (&self, reader) {
             (Self::File { target, .. }, Some(reader)) => {
                 ensure!(!cancel.is_cancelled(), "读取已取消");
@@ -289,7 +301,8 @@ impl Read {
                     "读取期间目标路径已变化或超出工作区，请重新 read"
                 );
             }
-            let flag = Some(cancel.flag());
+            let walk =
+                |target| FileWalk::new(target, Some(cancel.flag())).map(|w| w.on_scan(on_scan));
             match self {
                 Self::File {
                     target,
@@ -304,12 +317,9 @@ impl Read {
                     Ok(ReadOutput::File(file.context("读取失败")?))
                 }
                 Self::Search { pattern, target } => {
-                    let r = crate::tools::search::search_files(
-                        &pattern,
-                        &target.to_string_lossy(),
-                        flag,
-                    )
-                    .context("search failed")?;
+                    let r = walk(&target)
+                        .and_then(|w| crate::tools::search::search_files(&pattern, w))
+                        .context("search failed")?;
                     Ok(ReadOutput::Text(format!(
                         "{} match{} in {} file{}\n{}",
                         r.match_count,
@@ -320,9 +330,9 @@ impl Read {
                     )))
                 }
                 Self::Glob { pattern, target } => {
-                    let r =
-                        crate::tools::glob::glob_files(&pattern, &target.to_string_lossy(), flag)
-                            .context("glob failed")?;
+                    let r = walk(&target)
+                        .and_then(|w| crate::tools::glob::glob_files(&pattern, w))
+                        .context("glob failed")?;
                     Ok(ReadOutput::Text(format!(
                         "{} file{} matched\n{}",
                         r.match_count,
@@ -433,14 +443,15 @@ mod tests {
             limit: None,
         };
         let error = read
-            .run(
-                PathBuf::new(),
-                Default::default(),
-                watch::channel(SessionSettings::defaults()).1,
-                Scope::Workspace,
-                Some(reader),
+            .run(ReadContext {
+                workspace: PathBuf::new(),
+                directories: Default::default(),
+                settings: watch::channel(SessionSettings::defaults()).1,
+                scope: Scope::Workspace,
+                reader: Some(reader),
                 cancel,
-            )
+                on_scan: None,
+            })
             .await
             .unwrap_err();
         assert!(error.to_string().contains("取消"));
@@ -483,14 +494,15 @@ mod tests {
         settings.send_modify(|s| s.mode = AssistMode::Plan);
         for read in reads {
             let error = read
-                .run(
-                    cwd.clone(),
-                    dirs.clone(),
-                    current.clone(),
-                    Scope::Main,
-                    None,
-                    TurnCancel::default(),
-                )
+                .run(ReadContext {
+                    workspace: cwd.clone(),
+                    directories: dirs.clone(),
+                    settings: current.clone(),
+                    scope: Scope::Main,
+                    reader: None,
+                    cancel: TurnCancel::default(),
+                    on_scan: Some(Box::new(|_| panic!("路径校验前不能开始扫描"))),
+                })
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("工作区"));

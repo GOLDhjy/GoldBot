@@ -3,13 +3,20 @@
 mod manager;
 mod worker;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 use super::{
+    batch::ToolBatch,
     dag::{DagRun, TaskGraph},
     provider::Message,
 };
@@ -19,6 +26,8 @@ use crate::types::{AgentAction, AgentIdentity, LlmAction};
 
 pub(super) use manager::Manager;
 pub(super) use worker::WorkerConfig;
+
+pub(super) const MAX_WAIT_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentView {
@@ -72,6 +81,7 @@ pub(super) enum Activity {
     Review(Box<WorkerReview>),
     Thinking,
     Tool(&'static str, Option<String>),
+    Scan(usize),
     Message,
 }
 
@@ -152,9 +162,9 @@ pub(super) struct Job {
 
 /// 只有需要把结果交给当前调用的操作才挂起主模型。
 enum Pending {
-    Wait(Option<u64>),
+    Wait(Option<u64>, Instant),
     Graph(Box<DagRun>),
-    Collect,
+    Collect(Instant),
 }
 
 #[derive(Default)]
@@ -194,8 +204,31 @@ impl SubAgents {
         self.pending.is_some()
     }
 
+    pub(super) fn waiting_for_result(&self) -> bool {
+        matches!(self.pending, Some(Pending::Wait(..) | Pending::Collect(_)))
+    }
+
+    /// 插话只提前结束本批等待，仍按原调用顺序补齐回执，子任务继续运行。
+    pub(super) fn wake_for_input(&mut self, batch: &mut ToolBatch) {
+        if let Some(Pending::Wait(_, until) | Pending::Collect(until)) = &mut self.pending {
+            *until = batch.interrupt_wait();
+        }
+    }
+
     pub(super) fn collect_before_finish(&mut self) {
-        self.pending = Some(Pending::Collect);
+        self.pending = Some(Pending::Collect(
+            Instant::now() + Duration::from_millis(MAX_WAIT_MS),
+        ));
+    }
+
+    /// 即使子代理没有新事件，也要让主模型有机会检查、调整或取消任务。
+    pub(super) async fn wait_next(&mut self) {
+        match &self.pending {
+            Some(Pending::Wait(_, until) | Pending::Collect(until)) => {
+                let _ = tokio::time::timeout_at(*until, self.manager.wait_next()).await;
+            }
+            _ => self.manager.wait_next().await,
+        }
     }
 
     pub(super) fn graph(&mut self, graph: TaskGraph) -> Result<()> {
@@ -204,7 +237,11 @@ impl SubAgents {
         Ok(())
     }
 
-    pub(super) fn manage(&mut self, action: AgentAction) -> Result<Option<String>> {
+    pub(super) fn manage(
+        &mut self,
+        action: AgentAction,
+        batch: &mut ToolBatch,
+    ) -> Result<Option<String>> {
         let manager = &mut self.manager;
         let id = match action {
             AgentAction::Spawn {
@@ -223,13 +260,17 @@ impl SubAgents {
                 );
                 id
             }
-            AgentAction::Wait { agent_id } => {
+            AgentAction::Wait {
+                agent_id,
+                timeout_ms,
+            } => {
                 if let Some(id) = agent_id {
                     manager.check_dynamic(id)?;
                 } else {
                     ensure!(manager.has_unclaimed(), "没有待领取的子代理结果");
                 }
-                self.pending = Some(Pending::Wait(agent_id));
+                let until = batch.wait_until(timeout_ms.unwrap_or(MAX_WAIT_MS));
+                self.pending = Some(Pending::Wait(agent_id, until));
                 return Ok(None);
             }
             AgentAction::Send { agent_id, message } => {
@@ -240,7 +281,7 @@ impl SubAgents {
                 manager.resume(agent_id, message)?;
                 agent_id
             }
-            AgentAction::List => return Ok(Some(manager.list())),
+            AgentAction::List => return Ok(Some(manager.list().to_string())),
             AgentAction::Cancel { agent_id } => {
                 manager.cancel_one(agent_id)?;
                 return Ok(Some(
@@ -251,21 +292,35 @@ impl SubAgents {
         Ok(Some(json!({"agent_id":id}).to_string()))
     }
 
-    pub(super) fn poll(&mut self) -> Option<Reply> {
+    pub(super) fn poll(&mut self, batch: &mut ToolBatch) -> Option<Reply> {
         let finished = self.manager.poll();
         let manager = &mut self.manager;
         let mut automatic = false;
         let (failed, output) = match self.pending.as_mut()? {
             Pending::Graph(graph) => graph.advance(&finished, manager)?,
-            Pending::Wait(id) => manager.collect((*id).or_else(|| manager.next_completed())?)?,
-            Pending::Collect => {
-                if manager.busy() {
+            Pending::Wait(id, until) => {
+                // 同时到达时优先领取真实结果。等待到期只结束工具调用，不改子代理终态。
+                let ready = (*id).or_else(|| manager.next_completed());
+                match ready.and_then(|id| manager.collect(id)) {
+                    Some(result) => result,
+                    None if Instant::now() >= *until => {
+                        batch.interrupt_wait();
+                        (false, manager.waiting())
+                    }
+                    None => return None,
+                }
+            }
+            Pending::Collect(until) => {
+                if manager.busy() && Instant::now() < *until {
                     return None;
                 }
                 automatic = true;
                 let mut results = Vec::new();
                 while let Some(id) = manager.next_completed() {
                     results.push(manager.collect(id)?.1);
+                }
+                if manager.busy() {
+                    results.push(manager.waiting());
                 }
                 (false, results.join("\n"))
             }
@@ -290,6 +345,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_expired_batch_still_collects_ready_workers_and_resets_on_the_next_batch() {
+        let mut agents = SubAgents::default();
+        let slow = agents.manager.reserve("慢任务".into(), true);
+        let done = agents.manager.reserve("快任务".into(), true);
+        agents.manager.finish(
+            done,
+            SubAgentResult::stopped(SubAgentStatus::Completed, "结果"),
+        );
+        let mut batch = ToolBatch::default();
+        batch.wait_until(0);
+        let wait = |id| AgentAction::Wait {
+            agent_id: id,
+            timeout_ms: None,
+        };
+        agents.manage(wait(Some(slow)), &mut batch).unwrap();
+        let reply = agents.poll(&mut batch).unwrap();
+        assert!(!reply.failed && reply.output.contains("waiting"));
+        agents.manage(wait(None), &mut batch).unwrap();
+        let reply = agents.poll(&mut batch).unwrap();
+        assert!(!reply.failed && reply.output.contains("结果"));
+        assert!(agents.manager.has_unclaimed());
+        let mut next = ToolBatch::default();
+        agents.manage(wait(None), &mut next).unwrap();
+        assert!(agents.poll(&mut next).is_none());
+    }
+
+    #[test]
+    fn automatic_collection_returns_completed_results_and_pending_status_at_deadline() {
+        let mut agents = SubAgents::default();
+        let queued = agents.manager.reserve("排队".into(), true);
+        agents.manager.queue(queued, Job::default());
+        let done = agents.manager.reserve("完成".into(), true);
+        agents.manager.finish(
+            done,
+            SubAgentResult::stopped(SubAgentStatus::Completed, "结果"),
+        );
+        agents.collect_before_finish();
+        let mut batch = ToolBatch::default();
+        assert!(agents.poll(&mut batch).is_none());
+        agents.pending = Some(Pending::Collect(Instant::now()));
+        let reply = agents.poll(&mut batch).unwrap();
+        assert!(reply.automatic && !reply.failed);
+        assert!(reply.output.contains("结果") && reply.output.contains("waiting"));
+        assert!(!agents.blocking() && agents.manager.busy() && agents.manager.has_unclaimed());
+        assert!(agents.manager.next_completed().is_none());
+    }
+
+    #[test]
     fn worker_titles_include_the_name_and_description_without_instructions() {
         let mut agents = SubAgents::default();
         let identity = AgentIdentity {
@@ -298,11 +401,14 @@ mod tests {
             template: None,
         };
         agents
-            .manage(AgentAction::Spawn {
-                description: "检查单元测试".into(),
-                prompt: "单测".into(),
-                identity,
-            })
+            .manage(
+                AgentAction::Spawn {
+                    description: "检查单元测试".into(),
+                    prompt: "单测".into(),
+                    identity,
+                },
+                &mut ToolBatch::default(),
+            )
             .unwrap();
         let views = agents.manager.snapshot().unwrap();
         assert_eq!(views[0].title, "回归测试 · 检查单元测试");

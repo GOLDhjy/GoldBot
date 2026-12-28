@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::{
     Client, function_call,
-    session::{batch_replies, reply_batch, terminal_done, terminal_output},
+    session::{agent_receipt, batch_replies, reply_batch, terminal_done, terminal_output},
     tool_schema,
 };
 
@@ -452,6 +452,84 @@ fn terminal_and_acp_share_the_same_read_and_final_answer() {
         assert_eq!(result["toolCallId"], replay[1]["toolCallId"]);
         assert_eq!(result["content"], live["content"]);
         assert_eq!(replay.last().unwrap()["content"]["text"], "done");
+    }
+}
+
+#[test]
+fn terminal_and_acp_return_a_timed_wait_batch_before_either_worker_finishes() {
+    let mut c = Client::new();
+    let cwd = c.root.join("bounded-wait");
+    fs::create_dir(&cwd).unwrap();
+    let waits = [
+        function_call("wait_agent", json!({"agent_id":1,"timeout_ms":25})),
+        function_call("write", json!({"path":"pending.txt","content":"premature"})),
+        function_call("wait_agent", json!({"agent_id":2})),
+    ];
+    let supervise = |c: &Client| {
+        let [parent, first, second] = c.spawn_pair();
+        // 两个子请求都不回复。同批第二次等待不能再阻塞主模型一个默认超时周期。
+        reply_batch(parent, &waits);
+        let messages = c.tool("cancel_agent", json!({"agent_id":1}));
+        let replies = batch_replies(&messages, &waits);
+        assert!(replies[1]["content"].as_str().unwrap().contains("已跳过"));
+        assert!(!cwd.join("pending.txt").exists());
+        for (index, reply) in replies.iter().step_by(2).enumerate() {
+            let body = agent_receipt(reply);
+            assert_eq!(body["status"], "waiting");
+            let agent = body["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|agent| agent["agent_id"] == index + 1)
+                .unwrap();
+            assert_eq!(agent["status"], "运行中");
+            assert_eq!(agent["collected"], false);
+            assert!(agent["elapsed_ms"].as_u64().unwrap() >= agent["idle_ms"].as_u64().unwrap());
+        }
+
+        // 等待到期不领取或取消子任务。主模型仍能单独停止第一个，并领取第二个的正常结果。
+        c.tool("wait_agent", json!({"agent_id":1}));
+        let cancelled = c.tool("wait_agent", json!({}));
+        let body = &cancelled.as_array().unwrap().last().unwrap()["content"];
+        assert!(body.as_str().unwrap().contains("已取消"));
+        drop(first);
+        Client::reply(second, "second result");
+        let messages = c.answer("reviewed");
+        let result = agent_receipt(messages.as_array().unwrap().last().unwrap());
+        assert_eq!(result["agent_id"], 2);
+        assert_eq!(result["output"], "second result");
+    };
+
+    let terminal = c.terminal(&cwd).args(["-p", "supervise"]).spawn().unwrap();
+    supervise(&c);
+    terminal_done(terminal, "reviewed");
+    let local_id = only_session(&mut c, &cwd);
+
+    let id = c.session("bounded-wait");
+    c.prompt(3, &id, "supervise");
+    supervise(&c);
+    loop {
+        let msg = c.recv();
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+        assert_eq!(msg["method"], "session/update");
+    }
+    for session in [&local_id, &id] {
+        assert_eq!(c.history(session)["history"][0]["status"], "completed");
+        let (_, replay) = c.reload(session, &cwd);
+        let mut waits = replay.iter().filter(|e| e["name"] == "wait_agent");
+        for status in ["completed", "completed", "failed", "completed"] {
+            let call = waits.next().unwrap();
+            let end = replay.iter().find(|e| {
+                e["toolCallId"] == call["toolCallId"]
+                    && matches!(e["status"].as_str(), Some("failed" | "completed"))
+            });
+            assert_eq!(end.unwrap()["status"], status);
+        }
+        assert!(waits.next().is_none());
+        assert_eq!(replay.last().unwrap()["content"]["text"], "reviewed");
     }
 }
 

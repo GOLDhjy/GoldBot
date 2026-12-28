@@ -510,6 +510,16 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
     server.join().unwrap();
 }
 
+// 未打断请求时服务端和前台会互相等待，限制整个非 Tokio 前台任务的等待时间。
+fn drive_interjection(future: impl Future<Output = ()>) {
+    let mut test = Box::pin(future);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    block_on_non_tokio(std::future::poll_fn(|cx| {
+        assert!(std::time::Instant::now() < deadline, "插话后未能继续本轮");
+        test.as_mut().poll(cx)
+    }));
+}
+
 #[test]
 fn interjection_replaces_an_unfinished_stream_in_the_same_turn() {
     let model = MockModel::start();
@@ -547,7 +557,7 @@ fn interjection_replaces_an_unfinished_stream_in_the_same_turn() {
         MockModel::reply_text(second, "测试通过");
     });
 
-    let mut test = Box::pin(async {
+    drive_interjection(async {
         let mut opened = engine
             .create_session(env.desktop_request(AssistMode::Yolo))
             .await
@@ -621,12 +631,81 @@ fn interjection_replaces_an_unfinished_stream_in_the_same_turn() {
             assert_eq!(answer, "测试通过");
         }
     });
-    // 未打断请求时服务端和前台会互相等待，限制整个非 Tokio 前台任务的等待时间。
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    block_on_non_tokio(std::future::poll_fn(|cx| {
-        assert!(std::time::Instant::now() < deadline, "插话后未能继续本轮");
-        test.as_mut().poll(cx)
-    }));
+    server.join().unwrap();
+}
+
+#[test]
+fn interjection_ends_the_wait_and_lets_the_parent_cancel_a_silent_worker() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let server = thread::spawn(move || {
+        MockModel::reply_tool(
+            model.accept().0,
+            "spawn_agent",
+            json!({"description":"检查","prompt":"检查源码"}),
+        );
+        // 父模型已收到启动回执。保持子模型请求未答复，直到主模型主动停止子任务。
+        let mut calls = [model.accept(), model.accept()];
+        calls.sort_by_key(|(_, req)| {
+            req["messages"].as_array().unwrap().last().unwrap()["role"] != "tool"
+        });
+        let [(parent, _), (_worker, _)] = calls;
+        MockModel::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
+
+        let (parent, req) = model.accept();
+        let [.., wait, result, input] = req["messages"].as_array().unwrap().as_slice() else {
+            panic!("缺少等待回执或插话");
+        };
+        assert_eq!(wait["tool_calls"][0]["function"]["name"], "wait_agent");
+        assert_eq!(result["tool_call_id"], wait["tool_calls"][0]["id"]);
+        let body = result["content"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Tool result (exit=0):\n")
+            .unwrap();
+        let progress: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(progress["status"], "waiting");
+        assert_eq!(progress["agents"][0]["collected"], false);
+        assert_eq!(input["role"], "user");
+        assert_eq!(input["content"], "停止子任务");
+        MockModel::reply_tool(parent, "cancel_agent", json!({"agent_id":1}));
+        MockModel::reply_tool(model.accept().0, "wait_agent", json!({}));
+        let (parent, req) = model.accept();
+        let result = req["messages"].as_array().unwrap().last().unwrap();
+        assert!(result["content"].as_str().unwrap().contains("已取消"));
+        MockModel::reply_text(parent, "已停止");
+    });
+
+    drive_interjection(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        opened.handle.submit_text("派发检查").await.unwrap();
+        let mut first_wait = None;
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::HistoryAppended(HistoryItem::ToolCall(call))
+                    if first_wait.is_none() && call.name.as_deref() == Some("wait_agent") =>
+                {
+                    first_wait = Some(call.id);
+                }
+                CoreEvent::HistoryAppended(HistoryItem::ToolUpdate(update))
+                    if first_wait.as_ref() == Some(&update.id)
+                        && update.status == Some(ToolStatus::InProgress) =>
+                {
+                    opened.handle.interject("停止子任务").await.unwrap();
+                }
+                CoreEvent::TurnFinished { status, .. } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        opened.handle.close().await.unwrap();
+    });
     server.join().unwrap();
 }
 
