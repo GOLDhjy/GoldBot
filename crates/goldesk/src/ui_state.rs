@@ -10,6 +10,9 @@ pub(crate) struct UiState {
     pub review_drag: Option<Pixels>,
     pub search: Entity<InputState>,
     pub searching: bool,
+    pub activity: bool,
+    pub foreground: bool,
+    pub notifications: crate::notifications::Notifications,
     pub project_popup: Option<projects::Popup>,
     pub image_preview: Option<image_preview::ImagePreview>,
     pub notice: Option<String>,
@@ -26,6 +29,9 @@ impl UiState {
             review_drag: None,
             search,
             searching: false,
+            activity: false,
+            foreground: true,
+            notifications: Default::default(),
             project_popup: None,
             image_preview: None,
             notice: None,
@@ -53,6 +59,7 @@ impl UiState {
 
     /// 切换活动会话时清理仅属于上一视图的瞬时提示、预览与菜单。
     pub(crate) fn clear_for_chat_switch(&mut self) {
+        self.activity = false;
         self.image_preview = None;
         self.suggestions = Default::default();
         self.clear_notice();

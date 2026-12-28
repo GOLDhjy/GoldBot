@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod activity;
 mod archive;
 mod attachments;
 mod automations;
@@ -11,6 +12,7 @@ mod image_preview;
 mod interaction;
 mod mermaid;
 mod navigation;
+mod notifications;
 mod preferences;
 mod projects;
 mod pty;
@@ -78,7 +80,7 @@ struct Chat {
     trees: Option<Result<std::sync::Arc<goldbot_core::git::Worktrees>, String>>,
     planned_tree: Option<worktree::Plan>,
     checking_git: bool,
-    unread: bool,
+    activity: activity::Activity,
     progress_tick: Option<Task<()>>,
     _events: Task<()>,
 }
@@ -194,6 +196,7 @@ impl Goldesk {
             #[cfg(all(windows, target_arch = "x86_64"))]
             update: update::Status::Idle,
         };
+        desk.observe_activity(window, cx);
         desk.start_scheduler(cx);
         desk.refresh(cx);
         if let Some(path) = launch
@@ -285,6 +288,7 @@ impl Render for Goldesk {
                 .text_color(p.text)
                 .child("正在重启 Goldesk…");
         }
+        self.update_activity(window, cx);
         let show_rail = !self.workspace.prefs.hide_sidebar;
         let mut root = col()
             .track_focus(&self.ui.focus)
@@ -363,6 +367,8 @@ impl Render for Goldesk {
         }
         main = if let Some(settings) = &self.ui.settings {
             main.child(self.plugins_page(settings, window, p, cx))
+        } else if self.ui.activity {
+            main.child(self.activity_page(window, p, cx))
         } else if self.automations.visible {
             main.child(self.automation_page(p, cx))
         } else {
@@ -396,6 +402,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = CoreEngine::start(CoreConfig::default())?;
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
+        #[cfg(windows)]
+        cx.set_app_identity("com.goldbot.goldesk", "Goldesk");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1260.), px(820.)), cx)),
             window_min_size: Some(size(px(620.), px(500.))),

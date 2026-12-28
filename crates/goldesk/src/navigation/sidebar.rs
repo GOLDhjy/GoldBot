@@ -35,7 +35,7 @@ pub(super) fn title_bar(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -
         .child(
             button("back", "arrow-left", "后退", p)
                 .when(
-                    desk.workspace.back.is_empty() && !desk.showing_plugins(),
+                    desk.workspace.back.is_empty() && !desk.showing_plugins() && !desk.ui.activity,
                     |b| b.opacity(0.35),
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.travel(false, w, cx)))
@@ -73,12 +73,14 @@ fn thread_row(
     p: Palette,
     cx: &mut Context<Goldesk>,
 ) -> Stateful<Div> {
-    let selected =
-        !desk.showing_plugins() && !desk.automations.visible && desk.active.as_ref() == Some(&id);
+    let selected = !desk.showing_plugins()
+        && !desk.ui.activity
+        && !desk.automations.visible
+        && desk.active.as_ref() == Some(&id);
     let live = desk.chats.get(&id);
     let busy = live.is_some_and(Chat::busy);
-    let unread = live.is_some_and(|c| c.unread);
-    let pending = live.is_some_and(|c| c.history.needs_attention());
+    let unread = live.is_some_and(|c| c.activity.unread);
+    let pending = live.is_some_and(|c| c.pending_count() > 0);
     let pinned = desk.workspace.prefs.pinned.contains(&id);
     let worktree = desk.workspace.prefs.project_root(&path) != path;
     let actions = when.is_some() && !desk.workspace.loading;
@@ -226,6 +228,7 @@ pub(super) fn rail(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> Div
         );
     let (plugins_page, plugins_icon, plugins_label) = crate::settings::PLUGINS_ENTRY;
     rail = rail
+        .child(desk.activity_button(p, cx))
         .child(
             control("automations", p)
                 .h(px(34.))

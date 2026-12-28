@@ -3,7 +3,10 @@ mod question;
 
 pub(crate) use question::AnswerForm;
 
-use goldbot_core::{ApprovalDecision, ApprovalId, ApprovalKind, McpConsentId, QuestionId};
+use goldbot_core::{
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, McpConsentId, McpConsentRequest,
+    QuestionId,
+};
 use gpui_kit::*;
 
 use crate::{Chat, Goldesk, conversation::outputs, style::*};
@@ -24,12 +27,13 @@ fn describe(kind: &ApprovalKind) -> String {
 
 impl Chat {
     pub(crate) fn respond_approval(&mut self, id: ApprovalId, choice: ApprovalDecision) -> bool {
-        if !self.history.approvals.iter().any(|r| r.id == id) {
+        if self.stale || !self.history.approvals.iter().any(|r| r.id == id) {
             return false;
         }
         if let Err(e) = self.handle.respond_approval(id, choice) {
             self.history.notice = Some(e.to_string());
         }
+        self.activity.touch();
         self.history.approvals.retain(|r| r.id != id);
         true
     }
@@ -48,27 +52,55 @@ impl Goldesk {
         question::question_field(id, field, cx)
     }
 
-    fn approve(&mut self, id: ApprovalId, choice: ApprovalDecision, cx: &mut Context<Self>) {
-        if let Some(chat) = self.active_chat_mut()
+    fn approve(
+        &mut self,
+        key: &str,
+        id: ApprovalId,
+        choice: ApprovalDecision,
+        cx: &mut Context<Self>,
+    ) {
+        if self.can_interact(key)
+            && let Some(chat) = self.chats.get_mut(key)
             && chat.respond_approval(id, choice)
         {
             cx.notify();
         }
     }
 
-    fn consent(&mut self, id: McpConsentId, allow: bool, remember: bool, cx: &mut Context<Self>) {
-        if self.workspace.loading {
+    fn can_interact(&self, key: &str) -> bool {
+        !self.workspace.loading
+            && self.ui.settings.is_none()
+            && !self.automations.visible
+            && self.ui.project_popup.is_none()
+            && self.ui.image_preview.is_none()
+            && (self.ui.activity || self.active.as_deref() == Some(key))
+            && self.chats.get(key).is_some_and(|chat| !chat.stale)
+    }
+
+    fn consent(
+        &mut self,
+        key: &str,
+        id: McpConsentId,
+        allow: bool,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.loading || !self.can_interact(key) {
             return;
         }
-        let Some(chat) = self.active_chat_mut() else {
+        let Some(chat) = self.chats.get_mut(key) else {
             return;
         };
-        if chat.changing || chat.stale || !chat.history.consent.as_ref().is_some_and(|r| r.id == id)
+        if chat.changing
+            || chat.history.submitting
+            || chat.stale
+            || !chat.history.consent.as_ref().is_some_and(|r| r.id == id)
         {
             return;
         }
         chat.history.consent = None;
-        self.request(cx, move |h| async move {
+        chat.activity.touch();
+        self.request_for(key, cx, move |h| async move {
             h.respond_mcp_consent(id, allow, remember).await?;
             Ok(None)
         });
@@ -76,8 +108,47 @@ impl Goldesk {
 
     pub fn interaction(&self, w: &Window, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let chat = self.chat()?;
-        let history = &chat.history;
-        let card = col()
+        self.interaction_cards(chat, w, p, cx)
+            .into_iter()
+            .next()
+            .map(|(_, card)| card)
+    }
+
+    pub(crate) fn interaction_cards(
+        &self,
+        chat: &Chat,
+        w: &Window,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<(uuid::Uuid, Div)> {
+        let mut cards = Vec::new();
+        let key = chat.handle.id();
+        for req in &chat.history.approvals {
+            cards.push((req.id.0, Self::approval_card(key, req, p, cx)));
+            if !self.ui.activity {
+                return cards;
+            }
+        }
+        if let (Some(request), Some(form)) = (
+            chat.history
+                .question
+                .as_ref()
+                .or(chat.activity.saved.as_ref()),
+            &chat.answer,
+        ) {
+            cards.push((
+                request.id.0,
+                question::render_card(self, request, form, Self::card(p), w, p, cx),
+            ));
+        }
+        if let Some(req) = &chat.history.consent {
+            cards.push((req.id.0, Self::consent_card(key, req, p, cx)));
+        }
+        cards
+    }
+
+    fn card(p: Palette) -> Div {
+        col()
             .w_full()
             .max_w(px(748.))
             .bg(p.field)
@@ -87,122 +158,112 @@ impl Goldesk {
             .text_size(px(13.))
             .border_1()
             .border_color(p.line)
-            .shadow_sm();
-        if let Some(req) = history.approvals.first() {
-            let id = req.id;
-            let mut actions = row().gap_1().flex_wrap().justify_end();
-            let scope = describe(&req.kind);
-            let preview = outputs(&req.tool_call.outputs);
-            // 文件差异的首行通常已经是完整路径，路径不同时仍须显示实际授权范围。
-            let detail = if preview.is_empty() {
-                scope
-            } else if preview.lines().next() == Some(scope.as_str()) {
-                preview
+            .shadow_sm()
+    }
+
+    fn approval_card(key: &str, req: &ApprovalRequest, p: Palette, cx: &mut Context<Self>) -> Div {
+        let id = req.id;
+        let mut actions = row().gap_1().flex_wrap().justify_end();
+        let scope = describe(&req.kind);
+        let preview = outputs(&req.tool_call.outputs);
+        // 文件差异的首行通常已经是完整路径，路径不同时仍须显示实际授权范围。
+        let detail = if preview.is_empty() {
+            scope
+        } else if preview.lines().next() == Some(scope.as_str()) {
+            preview
+        } else {
+            format!("{scope}\n{preview}")
+        };
+        for (idx, (choice, title)) in [
+            (ApprovalDecision::RejectSession, "本会话拒绝相同操作"),
+            (ApprovalDecision::AllowSession, "本会话允许相同操作"),
+            (ApprovalDecision::RejectOnce, "拒绝"),
+            (ApprovalDecision::AllowOnce, "允许一次"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let el = if choice == ApprovalDecision::AllowOnce {
+                primary(("decision", idx), title, p)
             } else {
-                format!("{scope}\n{preview}")
+                control(("decision", idx), p).child(title)
             };
-            for (idx, (choice, title)) in [
-                (ApprovalDecision::RejectSession, "本会话拒绝相同操作"),
-                (ApprovalDecision::AllowSession, "本会话允许相同操作"),
-                (ApprovalDecision::RejectOnce, "拒绝"),
-                (ApprovalDecision::AllowOnce, "允许一次"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let el = if choice == ApprovalDecision::AllowOnce {
-                    primary(("decision", idx), title, p)
-                } else {
-                    control(("decision", idx), p).child(title)
-                };
-                actions = actions.child(
-                    el.on_click(
-                        cx.listener(move |this, _, _, cx| this.approve(id, choice.clone(), cx)),
-                    )
-                    .test_support(),
-                );
-            }
-            return Some(
-                card.child(
-                    row()
-                        .gap_2()
-                        .child(icon("shield-question-mark", 17.).text_color(p.warn))
-                        .child(if req.worker_id.is_some() {
-                            "子任务申请权限"
-                        } else {
-                            "需要你的批准"
-                        })
-                        .child(
-                            div()
-                                .text_color(p.muted)
-                                .child(req.kind.session_scope_label()),
-                        ),
+            let key = key.to_owned();
+            actions = actions.child(
+                el.on_click(
+                    cx.listener(move |this, _, _, cx| this.approve(&key, id, choice.clone(), cx)),
                 )
-                .child(
-                    div()
-                        .id("approval-detail")
-                        .bg(p.rail)
-                        .rounded_md()
-                        .px_3()
-                        .py_2()
-                        .overflow_y_scroll()
-                        .max_h(px(138.))
-                        .child(req.tool_call.title.clone())
-                        .child(div().child(detail)),
-                )
-                .child(actions),
+                .test_support(),
             );
         }
-        if let (Some(request), Some(form)) = (&history.question, &chat.answer) {
-            return Some(question::render_card(self, request, form, card, w, p, cx));
-        }
-        if let Some(req) = &history.consent {
-            let id = req.id;
-            let paths = req
-                .config_paths
-                .iter()
-                .map(|f| goldbot_core::paths::display_path(f).display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Some(
-                card.child(format!(
-                    "允许启动项目内的 MCP 服务吗？  {}",
-                    req.servers.join("、")
-                ))
-                .child(
-                    div()
-                        .id("mcp-paths")
-                        .max_h(px(80.))
-                        .overflow_y_scroll()
-                        .text_color(p.muted)
-                        .child(paths),
-                )
-                .child(
-                    row()
-                        .gap_1()
-                        .justify_end()
-                        .child(control("deny-mcp", p).child("不启动").on_click(
-                            cx.listener(move |this, _, _, cx| this.consent(id, false, false, cx)),
-                        ))
-                        .child(control("once-mcp", p).child("仅本次").on_click(
-                            cx.listener(move |this, _, _, cx| this.consent(id, true, false, cx)),
-                        ))
-                        .child(primary("trust-mcp", "信任此配置", p).on_click(
-                            cx.listener(move |this, _, _, cx| this.consent(id, true, true, cx)),
-                        )),
-                ),
-            );
-        }
-        if let Some((question, mut options)) = chat.handle.snapshot().pending_question {
-            options.retain(|option| option != "<user_input>");
-            return Some(card.child(question).child(div().text_color(p.muted).child(
-                if options.is_empty() {
-                    "请在下方输入回答".to_string()
-                } else {
-                    options.join("  ·  ")
-                },
-            )));
-        }
-        None
+        Self::card(p)
+            .child(
+                row()
+                    .gap_2()
+                    .child(icon("shield-question-mark", 17.).text_color(p.warn))
+                    .child(if req.worker_id.is_some() {
+                        "子任务申请权限"
+                    } else {
+                        "需要你的批准"
+                    })
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .child(req.kind.session_scope_label()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("approval-detail")
+                    .bg(p.rail)
+                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .overflow_y_scroll()
+                    .max_h(px(138.))
+                    .child(req.tool_call.title.clone())
+                    .child(div().child(detail)),
+            )
+            .child(actions)
+    }
+
+    fn consent_card(key: &str, req: &McpConsentRequest, p: Palette, cx: &mut Context<Self>) -> Div {
+        let [deny, once, trust] = std::array::from_fn(|_| key.to_owned());
+        let id = req.id;
+        let paths = req
+            .config_paths
+            .iter()
+            .map(|f| goldbot_core::paths::display_path(f).display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self::card(p)
+            .child(format!(
+                "允许启动项目内的 MCP 服务吗？  {}",
+                req.servers.join("、")
+            ))
+            .child(
+                div()
+                    .id("mcp-paths")
+                    .max_h(px(80.))
+                    .overflow_y_scroll()
+                    .text_color(p.muted)
+                    .child(paths),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .justify_end()
+                    .child(control("deny-mcp", p).child("不启动").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.consent(&deny, id, false, false, cx)
+                        }),
+                    ))
+                    .child(control("once-mcp", p).child("仅本次").on_click(
+                        cx.listener(move |this, _, _, cx| this.consent(&once, id, true, false, cx)),
+                    ))
+                    .child(primary("trust-mcp", "信任此配置", p).on_click(
+                        cx.listener(move |this, _, _, cx| this.consent(&trust, id, true, true, cx)),
+                    )),
+            )
     }
 }

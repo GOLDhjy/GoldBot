@@ -236,13 +236,24 @@ impl Goldesk {
             self.prepare_worktree(id, plan, text, events, window, cx);
             return;
         }
+        let cwd = chat.handle.cwd().to_owned();
+        let validated = self.validate_events(&cwd, events, cx);
+        self.send_prepared(id, text, validated, window, cx);
+    }
+
+    pub(crate) fn validate_events(
+        &self,
+        cwd: &std::path::Path,
+        events: Vec<HistoryEvent>,
+        cx: &App,
+    ) -> Task<SessionResult<TurnInput>> {
         let checkout = self
             .workspace
             .prefs
             .worktree_projects
-            .get(chat.handle.cwd())
-            .map(|home| (chat.handle.cwd().to_owned(), home.clone()));
-        let validated = cx.background_spawn(async move {
+            .get(cwd)
+            .map(|home| (cwd.to_owned(), home.clone()));
+        cx.background_spawn(async move {
             let input = TurnInput::new(events)?;
             if let Some((cwd, home)) = checkout
                 && crate::worktree::inspect(&cwd, Some(&home)).is_err()
@@ -252,8 +263,7 @@ impl Goldesk {
                 ));
             }
             Ok(input)
-        });
-        self.send_prepared(id, text, validated, window, cx);
+        })
     }
 
     pub(crate) fn send_prepared(
@@ -341,10 +351,20 @@ impl Goldesk {
         Fut: Future<Output = SessionResult<Option<String>>> + 'static,
     {
         self.ui.menu = None;
+        if let Some(id) = self.active.clone() {
+            self.request_for(&id, cx, work);
+        }
+    }
+
+    pub(crate) fn request_for<F, Fut>(&mut self, id: &str, cx: &mut Context<Self>, work: F)
+    where
+        F: FnOnce(SessionHandle) -> Fut + 'static,
+        Fut: Future<Output = SessionResult<Option<String>>> + 'static,
+    {
         if self.workspace.loading {
             return;
         }
-        let Some(chat) = self.active_chat_mut() else {
+        let Some(chat) = self.chats.get_mut(id) else {
             return;
         };
         if chat.changing || chat.stale || chat.history.submitting {

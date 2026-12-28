@@ -26,6 +26,7 @@ pub enum Page {
     Servers,
     Skills,
     Keys,
+    Notifications,
 }
 
 // 两处侧栏使用同一个入口，MCP 与技能只在插件页内切换。
@@ -37,6 +38,7 @@ const PAGES: &[(Page, &str, &str)] = &[
     (Page::Memory, "brain", "项目记忆"),
     PLUGINS_ENTRY,
     (Page::Keys, "keyboard", "快捷键"),
+    (Page::Notifications, "bell", "通知"),
 ];
 
 pub struct Settings {
@@ -100,7 +102,15 @@ fn entry(label: &'static str, description: impl Into<SharedString>, p: Palette) 
 impl Settings {
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn blocks_update(&self) -> bool {
-        self.busy || !matches!(self.page, Page::General | Page::Keys)
+        self.busy || !matches!(self.page, Page::General | Page::Keys | Page::Notifications)
+    }
+
+    pub fn blocks_navigation(&self, cx: &App) -> bool {
+        self.busy
+            || self.confirm.is_some()
+            || !self.mcp.browsing()
+            || self.page == Page::Models
+            || (self.page == Page::Memory && !self.name.read(cx).value().is_empty())
     }
 
     pub fn busy(&self) -> bool {
@@ -139,6 +149,7 @@ impl Goldesk {
         }
         let plugins = matches!(page, Page::Skills | Page::Servers);
         if plugins {
+            self.ui.activity = false;
             self.automations.visible = false;
         }
         self.ui.dismiss_menu();
@@ -347,6 +358,7 @@ impl Goldesk {
                 Page::General => self.general(p, cx),
                 Page::Models => s.models(p, cx),
                 Page::Keys => self.keys(p, cx),
+                Page::Notifications => self.notification_settings(p, cx),
                 Page::Memory => self.memory_form(s, p, cx),
                 Page::Servers | Page::Skills => unreachable!(),
             });
@@ -430,6 +442,98 @@ impl Goldesk {
                             .test_support(),
                     ),
             )
+    }
+
+    fn notification_settings(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        use crate::notifications::Preferences;
+        if !cfg!(any(windows, test)) {
+            return card(p).child("桌面通知").child(hint(
+                "此平台暂不支持桌面通知，可在 Activity 查看任务进展。",
+                p,
+            ));
+        }
+        let prefs = &self.workspace.prefs.notifications;
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      value: bool,
+                      field: fn(&mut Preferences) -> &mut bool,
+                      cx: &mut Context<Self>| {
+            hit(id)
+                .role(Role::Switch)
+                .aria_label(label)
+                .aria_toggled(if value { Toggled::True } else { Toggled::False })
+                .child(switch_track(value, p))
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    let enabled = field(&mut desk.workspace.prefs.notifications);
+                    *enabled = !*enabled;
+                    desk.save_preferences();
+                    cx.notify();
+                }))
+                .test_support()
+        };
+        let mut section = card(p).child(
+            entry("桌面通知", "窗口失焦或最小化时提醒，仅显示事件类型。", p).child(toggle(
+                "notifications",
+                "桌面通知",
+                prefs.enabled,
+                |s| &mut s.enabled,
+                cx,
+            )),
+        );
+        if prefs.enabled {
+            for (label, button) in [
+                (
+                    "待审批",
+                    toggle(
+                        "notify-approvals",
+                        "待审批",
+                        prefs.approvals,
+                        |s| &mut s.approvals,
+                        cx,
+                    ),
+                ),
+                (
+                    "待回答",
+                    toggle(
+                        "notify-questions",
+                        "待回答",
+                        prefs.questions,
+                        |s| &mut s.questions,
+                        cx,
+                    ),
+                ),
+                (
+                    "任务完成",
+                    toggle(
+                        "notify-completed",
+                        "任务完成",
+                        prefs.completed,
+                        |s| &mut s.completed,
+                        cx,
+                    ),
+                ),
+                (
+                    "任务失败",
+                    toggle(
+                        "notify-failed",
+                        "任务失败",
+                        prefs.failed,
+                        |s| &mut s.failed,
+                        cx,
+                    ),
+                ),
+            ] {
+                section = section.child(
+                    row()
+                        .pl_4()
+                        .text_size(px(13.))
+                        .child(label)
+                        .child(div().flex_1())
+                        .child(button),
+                );
+            }
+        }
+        section
     }
 
     fn general(&self, p: Palette, cx: &mut Context<Self>) -> Div {
