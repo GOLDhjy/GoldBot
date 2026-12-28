@@ -551,31 +551,21 @@ fn opening_long_tool_history_keeps_the_clicked_row_in_place(cx: &mut TestAppCont
         w.render_frame(cx);
         let group = ("tool-group", 1usize);
         let top = w.find(group).bounds().top();
+        let scroll = host.view.read(cx).chat().unwrap().scroll.clone();
+        assert_eq!(scroll.max_offset_for_scrollbar().y, px(0.));
         w.click(group, cx);
         assert_eq!(w.find(group).bounds().top(), top);
-        assert!(
-            !host
-                .view
-                .read(cx)
-                .chat()
-                .unwrap()
-                .scroll
-                .is_following_tail()
-        );
+        assert!(scroll.max_offset_for_scrollbar().y > px(0.));
+        assert!(!scroll.is_following_tail());
         let first = w.find("tool-step-1-0").bounds().top();
         w.click("tool-step-1-0", cx);
         assert_eq!(w.find("tool-step-1-0").bounds().top(), first);
         assert!(w.find("tool-output-1-0").visible());
         w.click(group, cx);
         w.render_frame(cx);
-        assert!(
-            host.view
-                .read(cx)
-                .chat()
-                .unwrap()
-                .scroll
-                .is_following_tail()
-        );
+        assert_eq!(scroll.max_offset_for_scrollbar().y, px(0.));
+        assert!(scroll.is_following_tail());
+        assert!(w.try_find("to-end").is_none());
     });
     host.close(cx);
 }

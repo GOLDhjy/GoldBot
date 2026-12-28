@@ -1,3 +1,4 @@
+mod scrollbar;
 mod tools;
 
 use std::time::Duration;
@@ -715,23 +716,7 @@ impl Goldesk {
             .min_h_0()
             .items_center()
             .child(items)
-            .when(!scroll.is_following_tail(), |el| {
-                el.child(
-                    div().absolute().bottom_2().child(
-                        button("to-end", "arrow-down", "跳到最新消息", p)
-                            .rounded_full()
-                            .shadow_sm()
-                            .bg(p.field)
-                            .border_1()
-                            .border_color(p.line)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                scroll.set_follow_mode(FollowMode::Tail);
-                                cx.notify();
-                            }))
-                            .test_support(),
-                    ),
-                )
-            })
+            .child(scrollbar::render(scroll, p))
     }
 
     pub fn body(&self, w: &Window, p: Palette, cx: &mut Context<Self>) -> Div {

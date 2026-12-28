@@ -3,6 +3,7 @@ mod archive;
 mod composer;
 mod mermaid;
 mod project_editor;
+mod scrollbar;
 mod servers;
 mod splitter;
 mod todo;
