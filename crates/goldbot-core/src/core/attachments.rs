@@ -127,7 +127,8 @@ pub fn validate_attachments<'a>(
                 limits.account(image).map_err(|e| e.to_string())?;
             }
             HistoryEvent::EmbeddedResource { resource, .. } => {
-                text_bytes += resource.text().len();
+                // 与 TurnInput 一致，避免刚好到上限的草稿在发送时才因文件名和 MIME 超额。
+                text_bytes += resource.byte_len();
             }
             _ => {}
         }
@@ -228,6 +229,22 @@ mod tests {
             panic!("BMP 应转换为 PNG 图片事件");
         };
         assert_eq!(image.mime_type(), "image/png");
+    }
+
+    #[test]
+    fn draft_and_turn_count_the_same_embedded_bytes() {
+        let name = "说明 文档.txt";
+        let mime = "text/plain";
+        let limit = MAX_TEXT_ATTACHMENT_BYTES - name.len() - mime.len();
+        for size in [limit, limit + 1] {
+            let event = HistoryEvent::embedded_resource(EmbeddedText::new(
+                name,
+                "a".repeat(size),
+                Some(mime.into()),
+            ));
+            assert_eq!(validate_attachments([&event], false).is_ok(), size == limit);
+            assert_eq!(crate::TurnInput::new(vec![event]).is_ok(), size == limit);
+        }
     }
 
     #[test]
