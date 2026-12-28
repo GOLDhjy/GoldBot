@@ -94,7 +94,13 @@ impl Chat {
         if self.busy() || !self.history.approvals.is_empty() || self.history.question.is_some() {
             return Some("请先停止或等待会话中的任务完成。");
         }
-        if !self.input.read(cx).value().is_empty() || !self.files.is_empty() || self.attaching {
+        if !self.input.read(cx).value().is_empty()
+            || !self.files.is_empty()
+            || self.attaching
+            || self
+                .custom_answer()
+                .is_some_and(|s| !s.read(cx).value().is_empty())
+        {
             return Some("请先处理会话中未发送的草稿或附件。");
         }
         if self
@@ -113,7 +119,11 @@ impl Chat {
         }
         None
     }
-    pub fn apply_event_batch(&mut self, batch: Vec<CoreEvent>, is_active: bool) -> (bool, bool) {
+    pub fn apply_event_batch(
+        &mut self,
+        batch: Vec<CoreEvent>,
+    ) -> (bool, bool, Vec<crate::activity::Signal>) {
+        let mut alerts = Vec::new();
         let mut refresh = false;
         let had_workers = !self.history.worker_rows.is_empty();
         let previous = self.history.rows.len();
@@ -131,15 +141,8 @@ impl Chat {
             if matches!(event, CoreEvent::TurnStarted { .. }) {
                 self.scroll.set_follow_mode(FollowMode::Tail);
             }
-            if !is_active
-                && matches!(
-                    event,
-                    CoreEvent::TurnFinished { .. }
-                        | CoreEvent::QuestionRequested(_)
-                        | CoreEvent::ApprovalRequested(_)
-                )
-            {
-                self.unread = true;
+            if !self.activity.record(&event, &self.history, &mut alerts) {
+                continue;
             }
             if let Some(i) = self.history.updated_row(&event)
                 && self.history.expanded.contains(&i)
@@ -157,17 +160,25 @@ impl Chat {
         self.scroll
             .remeasure_items(unchanged.saturating_sub(1)..count + 1);
         let first_worker = !had_workers && self.history.active_workers() > 0;
-        (refresh, first_worker)
+        (refresh, first_worker, alerts)
     }
 }
 
 impl Goldesk {
     pub fn receive(&mut self, id: &str, batch: Vec<CoreEvent>, cx: &mut Context<Self>) {
-        let is_active = self.active.as_deref() == Some(id);
         let Some(chat) = self.chats.get_mut(id) else {
             return;
         };
-        let (refresh, first_worker) = chat.apply_event_batch(batch, is_active);
+        let (refresh, first_worker, alerts) = chat.apply_event_batch(batch);
+        for signal in alerts {
+            self.ui.notifications.show(
+                chat,
+                signal,
+                self.ui.foreground,
+                &self.workspace.prefs.notifications,
+                cx,
+            );
+        }
         // 即使系统启用了减少动态效果，等待模型期间也每秒更新一次耗时。
         // 计时任务跟随会话，结束轮次或关闭会话时立即释放。
         if chat.history.started.is_none() {
@@ -206,6 +217,7 @@ impl Goldesk {
         if refresh {
             self.refresh(cx);
         }
+        self.dismiss_expired(cx);
         cx.notify();
     }
 
@@ -226,9 +238,6 @@ impl Goldesk {
                 .back
                 .retain(|key| Some(key) != self.active.as_ref());
             self.ui.suggestions = Default::default();
-            if let Some(chat) = self.active_chat_mut() {
-                chat.unread = false;
-            }
         }
     }
 

@@ -32,6 +32,7 @@ pub(super) fn show_automations(desk: &mut Goldesk, w: &mut Window, cx: &mut Cont
     if desk.workspace.loading || desk.ui.settings.is_some() {
         return;
     }
+    desk.ui.activity = false;
     desk.automations.visible = true;
     w.focus(&desk.ui.focus, cx);
     desk.automations.unread = false;

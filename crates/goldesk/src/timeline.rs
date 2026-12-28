@@ -332,6 +332,13 @@ impl Timeline {
         history
     }
 
+    pub fn last_failed(&self) -> bool {
+        matches!(
+            self.last_status,
+            Some(TurnStatus::Failed | TurnStatus::LimitReached)
+        )
+    }
+
     pub fn waiting(&self) -> Option<&'static str> {
         if !self.approvals.is_empty() {
             Some("等待你的批准")

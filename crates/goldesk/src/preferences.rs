@@ -33,6 +33,7 @@ pub struct Preferences {
     pub disabled_mcp_servers: std::collections::BTreeSet<String>,
     pub pinned: std::collections::HashSet<String>,
     pub dark: Option<bool>,
+    pub notifications: crate::notifications::Preferences,
     pub hide_sidebar: bool,
     pub disable_update_checks: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

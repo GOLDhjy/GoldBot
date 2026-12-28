@@ -100,6 +100,7 @@ impl Goldesk {
                         Ok(mut latest) => {
                             latest.consent = chat.history.consent.take();
                             chat.history = latest;
+                            chat.activity.reset();
                             chat.scroll.reset(chat.history.rows.len() + 1);
                             chat.scroll.set_follow_mode(FollowMode::Tail);
                         }
@@ -110,6 +111,7 @@ impl Goldesk {
                     }
                     chat.changing = false;
                 }
+                desk.sync_question(&id, w, cx);
                 desk.sync_followup_placeholder(&id, w, cx);
                 desk.refresh(cx);
                 cx.notify();

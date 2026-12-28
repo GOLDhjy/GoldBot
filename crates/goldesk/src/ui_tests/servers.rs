@@ -30,7 +30,8 @@ fn settings_and_sidebar_share_one_plugins_page(cx: &mut TestAppContext) {
             if from_settings {
                 w.click("settings", cx);
                 assert!(w.find(("setting", 4usize)).visible());
-                assert!(w.try_find(("setting", 5usize)).is_none());
+                assert!(w.find(("setting", 5usize)).visible());
+                assert!(w.try_find(("setting", 6usize)).is_none());
                 w.click(("setting", 3usize), cx);
             } else {
                 w.click("plugins-link", cx);

@@ -100,7 +100,6 @@ impl Goldesk {
             return;
         };
         let cwd = chat.handle.cwd().to_owned();
-        chat.unread = false;
         chat.focus_composer(window, cx);
         self.automations.visible = false;
         let previous = self.active.take();
@@ -116,6 +115,10 @@ impl Goldesk {
         }
         if self.showing_plugins() {
             self.hide_settings(window, cx);
+            return;
+        }
+        if self.ui.activity {
+            self.hide_activity(window, cx);
             return;
         }
         let current = self.active.clone();
@@ -481,6 +484,7 @@ impl Goldesk {
                 }
                 if this
                     .update_in(cx, |desk, w, cx| {
+                        desk.ui.foreground = crate::activity::foreground(w);
                         desk.receive(&event_key, batch, cx);
                         desk.sync_question(&event_key, w, cx);
                         desk.sync_followup_placeholder(&event_key, w, cx);
@@ -502,6 +506,13 @@ impl Goldesk {
                 let _ = view.update(cx, |_, cx| cx.notify());
             }
         });
+        let updated = desk
+            .workspace
+            .sessions
+            .iter()
+            .find(|s| s.id == key)
+            .map(|s| s.updated_at.as_str());
+        let activity = crate::activity::Activity::restored(&history, updated);
         let mut next = Chat {
             handle: opened.handle,
             input,
@@ -524,7 +535,7 @@ impl Goldesk {
             planned_tree: None,
             checking_git: false,
             scroll,
-            unread: false,
+            activity,
             progress_tick: None,
             _events: receiver,
         };
@@ -539,6 +550,7 @@ impl Goldesk {
             desk.refresh(cx);
         }
         desk.chats.insert(key.clone(), next);
+        desk.sync_question(&key, window, cx);
         desk.query_worktrees(key.clone(), cx);
         key
     }
@@ -560,6 +572,7 @@ impl Goldesk {
 
     pub fn focus_content(&self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(chat) = self.chat()
+            && !self.ui.activity
             && !self.automations.visible
             && !chat.show_review
         {
@@ -609,6 +622,11 @@ impl Goldesk {
                 return;
             }
         }
+        if self.ui.activity && ev.keystroke.key == "escape" {
+            self.hide_activity(w, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.automations.visible && ev.keystroke.key == "escape" {
             self.automations.visible = false;
             self.focus_content(w, cx);
@@ -622,8 +640,10 @@ impl Goldesk {
                 "n" => self.new_thread(w, cx),
                 "o" => self.pick_project(w, cx),
                 "b" => self.toggle_rail(cx),
-                "j" if !self.automations.visible => self.toggle_review(w, cx),
-                "`" if !self.automations.visible => self.toggle_terminal(w, cx),
+                "j" if !self.ui.activity && !self.automations.visible => self.toggle_review(w, cx),
+                "`" if !self.ui.activity && !self.automations.visible => {
+                    self.toggle_terminal(w, cx)
+                }
                 "k" => self.search_threads(w, cx),
                 _ => return,
             }

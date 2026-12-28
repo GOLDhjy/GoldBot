@@ -1,4 +1,5 @@
 //! GPUI Kit 的内存窗口走正式渲染、键盘和鼠标路径，不需要桌面会话或远程模型。
+mod activity;
 mod archive;
 mod attachments;
 mod composer;
