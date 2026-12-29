@@ -2544,7 +2544,6 @@ dependencies = [
  "goldbot-core",
  "goldbot-updater",
  "image",
- "reqwest",
  "serde_json",
  "tokio",
  "unicode-width 0.1.14",

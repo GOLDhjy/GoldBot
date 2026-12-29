@@ -629,10 +629,24 @@ impl LlmBackend {
         (label, base)
     }
 
+    /// 返回当前服务端点的展示主机名（含非默认端口），忽略 URL 中的凭据、路径与查询参数。
+    pub fn display_host(&self) -> Option<String> {
+        extract_display_host(&self.base_url())
+    }
+
     /// 当前后端所需密钥的环境变量名。
     pub fn required_key_name(&self) -> &'static str {
         self.provider.spec().key_env
     }
+}
+
+fn extract_display_host(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let mut host = parsed.host_str()?.to_owned();
+    if let Some(port) = parsed.port() {
+        host.push_str(&format!(":{port}"));
+    }
+    Some(host)
 }
 
 fn env_u32(name: &str) -> Option<u32> {
@@ -1146,5 +1160,40 @@ mod tests {
         decoder.finish(&mut out);
         assert!(decoder.invalid);
         assert_eq!(out, "\u{FFFD}");
+    }
+
+    #[test]
+    fn display_host_extracts_host_and_port_without_credentials_or_query() {
+        assert_eq!(
+            super::extract_display_host("https://api.example.com/v1"),
+            Some("api.example.com".into())
+        );
+        assert_eq!(
+            super::extract_display_host("http://127.0.0.1:8080/v1/chat"),
+            Some("127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            super::extract_display_host(
+                "https://user:secret@gateway.example.com:8443/v1?token=abc#frag"
+            ),
+            Some("gateway.example.com:8443".into())
+        );
+        assert_eq!(super::extract_display_host("not a url"), None);
+        assert_eq!(super::extract_display_host("file:///tmp/local"), None);
+
+        let provider = crate::agent::provider::spec::CustomProviderDecl {
+            base_url: "http://127.0.0.1:9090/v1".into(),
+            api_key_env: "LOCAL_GW_KEY".into(),
+            models: vec!["demo".into()],
+            context_window_tokens: 1000,
+            default_model: None,
+            thinking: None,
+        };
+        let custom = crate::agent::provider::spec::prepare_custom_providers(
+            [("local-gw".to_owned(), provider)].into_iter().collect(),
+        )
+        .unwrap();
+        let backend = LlmBackend::new(Provider::Custom(custom[0].clone()), "demo".into());
+        assert_eq!(backend.display_host().as_deref(), Some("127.0.0.1:9090"));
     }
 }

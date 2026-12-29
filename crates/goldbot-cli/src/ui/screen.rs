@@ -1116,8 +1116,8 @@ fn startup_subtitle_lines(
     cwd: &std::path::Path,
 ) -> Vec<String> {
     let version = env!("CARGO_PKG_VERSION");
-    let (model, base_url) = backend.display_info();
-    let provider = extract_host_from_url(&base_url).unwrap_or_else(|| "本地配置".into());
+    let (model, _) = backend.display_info();
+    let provider = backend.display_host().unwrap_or_else(|| "本地配置".into());
     let cwd = goldbot_core::paths::display_path(cwd)
         .to_string_lossy()
         .replace('\\', "/");
@@ -1127,16 +1127,6 @@ fn startup_subtitle_lines(
         format!("{model} · {provider}"),
         cwd,
     ]
-}
-
-fn extract_host_from_url(url: &str) -> Option<String> {
-    // 只呈现主机和端口，忽略私有网关 URL 携带的登录信息和查询参数。
-    let url = reqwest::Url::parse(url).ok()?;
-    let mut host = url.host_str()?.to_owned();
-    if let Some(port) = url.port() {
-        host.push_str(&format!(":{port}"));
-    }
-    Some(host)
 }
 
 pub(crate) fn strip_ansi(s: &str) -> String {
@@ -1418,8 +1408,8 @@ pub(crate) fn format_mcp_status_line(ok: &[(String, usize)], failed: &[String]) 
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentView, Screen, TodoItem, TodoStatus, extract_host_from_url, render_title_banner_lines,
-        startup_subtitle_lines, strip_ansi,
+        AgentView, Screen, TodoItem, TodoStatus, render_title_banner_lines, startup_subtitle_lines,
+        strip_ansi,
     };
 
     #[test]
@@ -1488,15 +1478,14 @@ mod tests {
         backend.set_thought_level("max");
         let dir = std::env::temp_dir();
         let lines = startup_subtitle_lines(&backend, &dir);
-        assert!(lines[1].starts_with("deepseek-v4-pro · max · "));
+        let host = backend.display_host().unwrap_or_else(|| "本地配置".into());
+        assert_eq!(lines[1], format!("deepseek-v4-pro · max · {host}"));
         assert_eq!(
             lines[2],
             goldbot_core::paths::display_path(&dir)
                 .to_string_lossy()
                 .replace('\\', "/")
         );
-        let host = extract_host_from_url("https://name:secret@example.test:8443/v1?key=private");
-        assert_eq!(host.as_deref(), Some("example.test:8443"));
     }
 
     #[test]
