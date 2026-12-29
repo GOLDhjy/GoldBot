@@ -61,7 +61,7 @@ impl Goldesk {
                 desk.workspace.loading = false;
                 match result {
                     Ok(()) => {
-                        desk.forget_saved_chat(handle.id());
+                        desk.forget_saved_chat(handle.id(), cx);
                         desk.dismiss_project_popup(w, cx);
                         desk.open(handle.cwd().to_path_buf(), None, w, cx);
                     }
@@ -78,8 +78,8 @@ impl Goldesk {
         .detach();
     }
 
-    fn forget_saved_chat(&mut self, id: &str) {
-        self.forget_chat(id);
+    fn forget_saved_chat(&mut self, id: &str, cx: &App) {
+        self.forget_chat(id, cx);
         self.workspace.forget_session(id, true);
     }
 
@@ -171,7 +171,7 @@ impl Goldesk {
                         "会话已恢复到原项目。".into()
                     });
                 } else {
-                    desk.forget_saved_chat(&id);
+                    desk.forget_saved_chat(&id, cx);
                     desk.ui.notice = Some("已归档会话，可在侧栏「已归档」中恢复。".into());
                 }
                 desk.dismiss_project_popup(w, cx);

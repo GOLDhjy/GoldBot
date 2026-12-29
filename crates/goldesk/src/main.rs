@@ -295,7 +295,6 @@ impl Render for Goldesk {
                 .text_color(p.text)
                 .child("正在重启 Goldesk…");
         }
-        self.update_activity(window, cx);
         let show_rail = !self.workspace.prefs.hide_sidebar;
         let mut root = col()
             .track_focus(&self.ui.focus)

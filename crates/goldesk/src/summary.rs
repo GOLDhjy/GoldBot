@@ -150,6 +150,7 @@ impl Goldesk {
         } else {
             chat.input.update(cx, |s, cx| s.focus(w, cx));
         }
+        self.sync_activity(w, cx);
         cx.notify();
     }
 

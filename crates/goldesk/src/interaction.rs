@@ -63,6 +63,7 @@ impl Goldesk {
             && let Some(chat) = self.chats.get_mut(key)
             && chat.respond_approval(id, choice)
         {
+            self.dismiss_expired(cx);
             cx.notify();
         }
     }
@@ -100,6 +101,7 @@ impl Goldesk {
         }
         chat.history.consent = None;
         chat.activity.touch();
+        self.dismiss_expired(cx);
         self.request_for(key, cx, move |h| async move {
             h.respond_mcp_consent(id, allow, remember).await?;
             Ok(None)

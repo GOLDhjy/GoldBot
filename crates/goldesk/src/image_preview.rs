@@ -50,6 +50,7 @@ pub(crate) fn close(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk
         if let Some(focus) = preview.previous_focus {
             w.focus(&focus, cx);
         }
+        desk.sync_activity(w, cx);
         cx.notify();
     }
 }

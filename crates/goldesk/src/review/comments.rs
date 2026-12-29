@@ -85,6 +85,9 @@ impl Goldesk {
             input.insert(text, w, cx);
             input.focus(w, cx);
         });
+        if compact {
+            self.sync_activity(w, cx);
+        }
         cx.notify();
     }
 }

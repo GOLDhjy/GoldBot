@@ -211,7 +211,7 @@ pub(super) fn automation_page(desk: &Goldesk, p: Palette, cx: &mut Context<Golde
     let mut list=col().w_full().max_w(px(748.)).flex_shrink_0().gap_4().pt_6().pb_8()
             .child(row().child(div().text_size(px(24.)).line_height(px(34.)).font_weight(FontWeight::MEDIUM).child("自动化")).child(div().flex_1())
                 .child(button("close-automations","x","返回对话",p).on_click(cx.listener(|this,_,w,cx|{
-                    this.automations.visible=false;this.focus_content(w,cx);cx.notify();
+                    this.automations.visible=false;this.focus_content(w,cx);this.sync_activity(w,cx);cx.notify();
                 }))))
             .child(div().text_color(p.muted).child("Goldesk 打开期间按间隔运行，每次使用默认模型新建只读计划会话，关闭期间不补跑。不执行 Shell、文件写入或 MCP。"));
     if let Some(note) = &a.notice {

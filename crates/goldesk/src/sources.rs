@@ -119,6 +119,9 @@ pub(crate) fn render_summary(
                     } else {
                         chat.input.update(cx, |s, cx| s.focus(w, cx));
                     }
+                    if compact {
+                        this.sync_activity(w, cx);
+                    }
                     cx.notify();
                 }
             }))

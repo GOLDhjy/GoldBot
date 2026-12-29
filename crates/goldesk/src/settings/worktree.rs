@@ -56,7 +56,9 @@ pub(super) fn render_location(desk: &Goldesk, p: Palette, cx: &mut Context<Golde
                         .child("更改目录")
                         .when(busy, |el| el.opacity(0.45).cursor_default())
                         .when(!busy, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| choose_worktree_dir(this, cx)))
+                            el.on_click(
+                                cx.listener(|this, _, w, cx| choose_worktree_dir(this, w, cx)),
+                            )
                         })
                         .test_support(),
                 )
@@ -79,7 +81,7 @@ pub(super) fn render_location(desk: &Goldesk, p: Palette, cx: &mut Context<Golde
         )
 }
 
-fn choose_worktree_dir(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
+fn choose_worktree_dir(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>) {
     let Some(s) = &mut desk.ui.settings else {
         return;
     };
@@ -99,7 +101,7 @@ fn choose_worktree_dir(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
         prompt: Some("选择工作树存储目录".into()),
     });
     cx.notify();
-    cx.spawn(async move |this, cx| {
+    cx.spawn_in(w, async move |this, cx| {
         let result = match paths.await {
             Ok(Ok(Some(paths))) => {
                 cx.background_spawn(async move {
@@ -123,7 +125,7 @@ fn choose_worktree_dir(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
             Ok(Ok(None)) => Ok(None),
             _ => Err("无法打开目录选择器。".to_owned()),
         };
-        let _ = this.update(cx, |desk, cx| {
+        let _ = this.update_in(cx, |desk, w, cx| {
             let Some(s) = &mut desk.ui.settings else {
                 return;
             };
@@ -136,6 +138,7 @@ fn choose_worktree_dir(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
                 Ok(None) => {}
                 Err(message) => s.notice = Some(message),
             }
+            desk.follow_notification(w, cx);
             cx.notify();
         });
     })

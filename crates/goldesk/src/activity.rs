@@ -19,6 +19,53 @@ pub(crate) enum Signal {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Observation {
+    TurnStarted,
+    ApprovalRequested(ApprovalId),
+    McpConsentRequested(McpConsentId),
+    QuestionRequested(QuestionId),
+    TurnFinished {
+        status: TurnStatus,
+        active_question: Option<QuestionId>,
+    },
+    InteractionCancelled,
+    Progress,
+}
+
+impl Observation {
+    pub(crate) fn from_event(
+        event: &CoreEvent,
+        was_running: bool,
+        active_question: Option<QuestionId>,
+    ) -> Option<Self> {
+        match event {
+            CoreEvent::TurnStarted { .. } => Some(Self::TurnStarted),
+            CoreEvent::ApprovalRequested(req) if was_running => {
+                Some(Self::ApprovalRequested(req.id))
+            }
+            CoreEvent::McpConsentRequested(req) => Some(Self::McpConsentRequested(req.id)),
+            CoreEvent::QuestionRequested(req) if was_running => {
+                Some(Self::QuestionRequested(req.id))
+            }
+            CoreEvent::TurnFinished { status, .. } if was_running => Some(Self::TurnFinished {
+                status: *status,
+                active_question,
+            }),
+            CoreEvent::ApprovalCancelled { .. } | CoreEvent::QuestionCancelled { .. } => {
+                Some(Self::InteractionCancelled)
+            }
+            CoreEvent::ModelStarted
+            | CoreEvent::HistoryAppended(goldbot_core::HistoryItem::ToolCall(_))
+                if was_running =>
+            {
+                Some(Self::Progress)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Activity {
     at: Option<DateTime<Local>>,
@@ -47,63 +94,41 @@ impl Activity {
         self.seen.retain(|s| matches!(s, Signal::Consent(_)));
     }
 
-    // 先按请求去重，再交给 Timeline，防止旧事件把已处理的卡片重新插入列表。
-    pub fn record(
-        &mut self,
-        event: &CoreEvent,
-        history: &crate::timeline::Timeline,
-        alerts: &mut Vec<Signal>,
-    ) -> bool {
+    /// 纯观察者：仅更新活动时间戳、未读标记与去重提醒，绝不拦截或改写主时间线事件流。
+    pub fn observe(&mut self, event: Observation, alerts: &mut Vec<Signal>) {
         use Signal::*;
-        let running = history.started.is_some();
         let signal = match event {
-            CoreEvent::TurnStarted { .. } => {
+            Observation::TurnStarted => {
                 self.reset();
                 alerts.retain(|s| matches!(s, Consent(_)));
                 None
             }
-            CoreEvent::ApprovalRequested(_) | CoreEvent::QuestionRequested(_) if !running => {
-                return false;
-            }
-            CoreEvent::ApprovalRequested(req) => Some(Approval(req.id)),
-            CoreEvent::McpConsentRequested(req) => Some(Consent(req.id)),
-            CoreEvent::QuestionRequested(req) => Some(Question(req.id)),
-            CoreEvent::TurnFinished { status, .. } => {
-                if !running {
-                    return false;
-                }
+            Observation::ApprovalRequested(id) => Some(Approval(id)),
+            Observation::McpConsentRequested(id) => Some(Consent(id)),
+            Observation::QuestionRequested(id) => Some(Question(id)),
+            Observation::TurnFinished {
+                status,
+                active_question,
+            } => {
                 self.result = match status {
                     TurnStatus::Completed => Some(Completed),
                     TurnStatus::Failed | TurnStatus::LimitReached => Some(Failed),
                     // 在线问题转为跨轮待答，保留原通知路由，不能重复提醒。
-                    TurnStatus::WaitingForAnswer => Some(
-                        history
-                            .question
-                            .as_ref()
-                            .map_or(Waiting, |q| Question(q.id)),
-                    ),
+                    TurnStatus::WaitingForAnswer => Some(active_question.map_or(Waiting, Question)),
                     TurnStatus::Cancelled | TurnStatus::ContextCleared => None,
                 };
                 self.unread = matches!(self.result, Some(Completed | Failed));
                 self.result.filter(|s| !matches!(s, Question(_)))
             }
-            CoreEvent::ApprovalCancelled { .. } | CoreEvent::QuestionCancelled { .. } => None,
-            CoreEvent::ModelStarted
-            | CoreEvent::HistoryAppended(goldbot_core::HistoryItem::ToolCall(_))
-                if running =>
-            {
-                None
-            }
-            _ => return true,
+            Observation::InteractionCancelled | Observation::Progress => None,
         };
         if let Some(signal) = signal {
             if !self.seen.insert(signal) {
-                return false;
+                return;
             }
             alerts.push(signal);
         }
         self.touch();
-        true
     }
 
     pub fn touch(&mut self) {
@@ -147,19 +172,29 @@ impl Goldesk {
     pub(crate) fn observe_activity(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ui.foreground = foreground(w);
         cx.observe_window_activation(w, |desk, w, cx| {
-            desk.ui.foreground = foreground(w);
+            desk.sync_activity(w, cx);
             cx.notify();
         })
         .detach();
         cx.observe_window_visibility(w, |desk, _, w, cx| {
-            desk.ui.foreground = foreground(w);
+            desk.sync_activity(w, cx);
             cx.notify();
+        })
+        .detach();
+        cx.observe_window_bounds(w, |desk, w, cx| {
+            let had_unread = desk.chat().is_some_and(|c| c.activity.unread);
+            desk.sync_activity(w, cx);
+            if had_unread && desk.chat().is_some_and(|c| !c.activity.unread) {
+                cx.notify();
+            }
         })
         .detach();
         self.listen_for_notifications(w, cx);
     }
 
-    pub(crate) fn update_activity(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// 在显式事件边界同步前台状态、待路由通知、可见会话未读与过期系统通知。
+    /// 严禁在 `Render::render()` 中调用。
+    pub(crate) fn sync_activity(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ui.foreground = foreground(w);
         self.follow_notification(w, cx);
         if self.ui.foreground
@@ -201,6 +236,7 @@ impl Goldesk {
     pub(crate) fn hide_activity(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.ui.activity = false;
         self.focus_content(w, cx);
+        self.sync_activity(w, cx);
         cx.notify();
     }
 
@@ -214,5 +250,41 @@ impl Goldesk {
         {
             chat.show_review = false;
         }
+        self.sync_activity(w, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goldbot_core::{ApprovalId, QuestionId, TurnStatus};
+
+    use super::{Activity, Observation, Signal};
+
+    #[test]
+    fn activity_observer_deduplicates_alerts_without_gating_events() {
+        let mut activity = Activity::default();
+        let mut alerts = Vec::new();
+        let approval_id = ApprovalId(uuid::Uuid::new_v4());
+
+        activity.observe(Observation::TurnStarted, &mut alerts);
+        activity.observe(Observation::ApprovalRequested(approval_id), &mut alerts);
+        activity.observe(Observation::ApprovalRequested(approval_id), &mut alerts);
+        assert_eq!(alerts, [Signal::Approval(approval_id)]);
+
+        let question_id = QuestionId(uuid::Uuid::new_v4());
+        activity.observe(Observation::QuestionRequested(question_id), &mut alerts);
+        activity.observe(
+            Observation::TurnFinished {
+                status: TurnStatus::WaitingForAnswer,
+                active_question: Some(question_id),
+            },
+            &mut alerts,
+        );
+        assert_eq!(
+            alerts,
+            [Signal::Approval(approval_id), Signal::Question(question_id)]
+        );
+        assert!(!activity.unread);
+        assert_eq!(activity.result, Some(Signal::Question(question_id)));
     }
 }

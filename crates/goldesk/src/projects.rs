@@ -92,6 +92,7 @@ impl Goldesk {
         } else if self.ui.settings.is_none() {
             self.focus_content(w, cx);
         }
+        self.sync_activity(w, cx);
         cx.notify();
     }
 

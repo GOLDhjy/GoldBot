@@ -229,6 +229,7 @@ impl Goldesk {
         s.clear(w, cx);
         s.notice = None;
         w.focus(&self.ui.focus, cx);
+        self.follow_notification(w, cx);
         cx.notify();
         true
     }

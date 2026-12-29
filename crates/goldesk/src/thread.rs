@@ -142,6 +142,7 @@ impl Goldesk {
                 }
                 desk.sync_question(&id, w, cx);
                 desk.sync_followup_placeholder(&id, w, cx);
+                desk.sync_activity(w, cx);
                 desk.refresh(cx);
                 cx.notify();
             });

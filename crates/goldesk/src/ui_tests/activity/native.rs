@@ -40,6 +40,7 @@ fn run_demo(
     {
         desk.receive(&keys[i], events, cx);
         desk.sync_question(&keys[i], w, cx);
+        desk.sync_activity(w, cx);
     }
     let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/activity-evidence");
     fs::create_dir_all(&shots).unwrap();
@@ -100,6 +101,7 @@ fn run_demo(
                             );
                             desk.sync_question(&keys[0], w, cx);
                         }
+                        desk.sync_activity(w, cx);
                     }
                     "click" => {
                         if simulate && let Some(tag) = desk.ui.notifications.test_tag(target) {

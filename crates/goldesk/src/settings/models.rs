@@ -314,6 +314,7 @@ pub(super) fn save_provider(
                 }
                 s.notice = Some(result.unwrap_or_else(|e| e));
             }
+            desk.follow_notification(w, cx);
             cx.notify();
         });
     })

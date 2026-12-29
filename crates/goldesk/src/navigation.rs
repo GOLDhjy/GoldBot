@@ -60,12 +60,17 @@ impl Goldesk {
                         // 其他窗口可能已归档或删除会话。保留本地草稿，旧句柄须重新加载。
                         let disappeared =
                             desk.workspace.apply_sessions(engine.data_dir(), sessions);
+                        let mut staled = false;
                         for id in disappeared {
                             if let Some(chat) = desk.chats.get_mut(&id)
                                 && !chat.busy()
                             {
                                 chat.stale = true;
+                                staled = true;
                             }
+                        }
+                        if staled {
+                            desk.dismiss_expired(cx);
                         }
                     }
                     Err(e) => desk.ui.notice = Some(e.to_string()),
@@ -109,6 +114,7 @@ impl Goldesk {
         self.workspace.record_selection(&cwd, previous, &id, record);
         self.active = Some(id);
         self.ui.clear_for_chat_switch();
+        self.sync_activity(window, cx);
         cx.notify();
     }
 
@@ -300,6 +306,7 @@ impl Goldesk {
                             ),
                             Err(e) => desk.ui.notice = Some(e),
                         }
+                        desk.sync_activity(w, cx);
                         cx.notify();
                     });
                     return;
@@ -382,7 +389,7 @@ impl Goldesk {
             let _ = this.update_in(cx, |desk, window, cx| {
                 desk.workspace.loading = false;
                 for id in closed {
-                    desk.forget_chat(&id);
+                    desk.forget_chat(&id, cx);
                 }
                 let (opened, history) = match loaded {
                     Ok(ready) => ready,
@@ -399,6 +406,7 @@ impl Goldesk {
                         } else {
                             desk.ui.notice = Some(e.to_string());
                         }
+                        desk.sync_activity(window, cx);
                         cx.notify();
                         return;
                     }
@@ -490,6 +498,7 @@ impl Goldesk {
                         desk.receive(&event_key, batch, cx);
                         desk.sync_question(&event_key, w, cx);
                         desk.sync_followup_placeholder(&event_key, w, cx);
+                        desk.sync_activity(w, cx);
                     })
                     .is_err()
                 {
@@ -554,13 +563,15 @@ impl Goldesk {
             desk.refresh(cx);
         }
         desk.chats.insert(key.clone(), next);
+        desk.dismiss_expired(cx);
         desk.sync_question(&key, window, cx);
         desk.query_worktrees(key.clone(), cx);
         key
     }
 
-    fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+    fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.toggle_sidebar();
+        self.sync_activity(window, cx);
         cx.notify();
     }
 
@@ -616,6 +627,7 @@ impl Goldesk {
                     .as_mut()
                     .is_some_and(|s| s.cancel_confirmation())
                 {
+                    self.follow_notification(w, cx);
                     cx.notify();
                 } else if !self.cancel_server_view(w, cx) && !self.cancel_skill_view(w, cx) {
                     self.hide_settings(w, cx);
@@ -637,6 +649,7 @@ impl Goldesk {
         if self.automations.visible && ev.keystroke.key == "escape" {
             self.automations.visible = false;
             self.focus_content(w, cx);
+            self.sync_activity(w, cx);
             cx.notify();
             cx.stop_propagation();
             return;
@@ -646,7 +659,7 @@ impl Goldesk {
                 "," => self.show_settings(Page::General, w, cx),
                 "n" => self.new_thread(w, cx),
                 "o" => self.pick_project(w, cx),
-                "b" => self.toggle_rail(cx),
+                "b" => self.toggle_rail(w, cx),
                 "j" if !self.ui.activity && !self.automations.visible => self.toggle_review(w, cx),
                 "`" if !self.ui.activity && !self.automations.visible => {
                     self.toggle_terminal(w, cx)

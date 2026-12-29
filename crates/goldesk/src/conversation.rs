@@ -149,9 +149,10 @@ impl Chat {
             {
                 self.scroll.set_follow_mode(FollowMode::Tail);
             }
-            if !self.activity.record(&event, &self.history, &mut alerts) {
-                continue;
-            }
+            let was_running = self.history.started.is_some();
+            let active_question = self.history.question.as_ref().map(|q| q.id);
+            let observation =
+                crate::activity::Observation::from_event(&event, was_running, active_question);
             let updated = self.history.updated_row(&event);
             if self.find.is_some() {
                 changes.record(&event, updated, &self.history, &self.scroll);
@@ -164,6 +165,9 @@ impl Chat {
                 self.scroll.remeasure_items(row..row + 1);
             }
             self.history.apply(event);
+            if let Some(observation) = observation {
+                self.activity.observe(observation, &mut alerts);
+            }
         }
         let count = self.history.rows.len();
         if count != previous {
@@ -236,7 +240,7 @@ impl Goldesk {
         cx.notify();
     }
 
-    pub fn forget_chat(&mut self, id: &str) {
+    pub fn forget_chat(&mut self, id: &str, cx: &App) {
         self.chats.remove(id);
         self.git.end_write(id);
         self.workspace.forget_session(id, false);
@@ -254,6 +258,7 @@ impl Goldesk {
                 .retain(|key| Some(key) != self.active.as_ref());
             self.ui.suggestions = Default::default();
         }
+        self.dismiss_expired(cx);
     }
 
     pub fn close_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -279,10 +284,11 @@ impl Goldesk {
                     if let Err(e) = result {
                         desk.ui.notice = Some(e.to_string())
                     } else {
-                        desk.forget_chat(&id);
+                        desk.forget_chat(&id, cx);
                         desk.focus_content(w, cx);
                         desk.refresh(cx);
                     }
+                    desk.sync_activity(w, cx);
                     cx.notify();
                 });
             })

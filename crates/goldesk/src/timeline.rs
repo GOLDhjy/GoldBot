@@ -8,9 +8,9 @@ use std::{
 use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 
 use goldbot_core::{
-    ActivityState, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, LlmError,
-    McpConsentRequest, NoticeKind, QuestionRequest, ToolCallRecord, ToolStatus, TurnHistory,
-    TurnStatus, WorkerEvent,
+    ActivityState, ApprovalId, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, LlmError,
+    McpConsentId, McpConsentRequest, NoticeKind, QuestionId, QuestionRequest, ToolCallRecord,
+    ToolStatus, TurnHistory, TurnStatus, WorkerEvent,
     types::{TodoItem, TodoStatus},
 };
 
@@ -276,6 +276,9 @@ pub struct Timeline {
     pub approvals: Vec<ApprovalRequest>,
     pub question: Option<QuestionRequest>,
     pub consent: Option<McpConsentRequest>,
+    seen_approvals: HashSet<ApprovalId>,
+    seen_questions: HashSet<QuestionId>,
+    seen_consents: HashSet<McpConsentId>,
     pub notice: Option<String>,
     pub notice_kind: NoticeKind,
     /// 当前会话最新一轮完成时顺带预测的下一步追问建议，仅保留在内存中。
@@ -413,6 +416,8 @@ impl Timeline {
     fn start_turn(&mut self) {
         self.turn_start = self.lines.len();
         self.calls.clear();
+        self.seen_approvals.clear();
+        self.seen_questions.clear();
         self.stop_workers(TurnStatus::Cancelled);
         self.summary.clear();
         self.notice = None;
@@ -510,6 +515,8 @@ impl Timeline {
         self.started = None;
         self.approvals.clear();
         self.question = None;
+        self.seen_approvals.clear();
+        self.seen_questions.clear();
         self.summary.clear();
         self.last_status = Some(status);
         if status == TurnStatus::ContextCleared {
@@ -724,7 +731,13 @@ impl Timeline {
             CoreEvent::TurnFinished {
                 status,
                 duration_ms,
-            } => self.finish(status, duration_ms),
+            } => {
+                if self.started.is_some() || status == TurnStatus::ContextCleared {
+                    self.finish(status, duration_ms);
+                } else {
+                    self.summary.clear();
+                }
+            }
             CoreEvent::FollowUpSuggestion(text) => self.followup = text,
             CoreEvent::TodosChanged(items) => self.set_todos(items),
             CoreEvent::ThoughtSummary(text) | CoreEvent::WorkerProgress(text) => {
@@ -757,15 +770,27 @@ impl Timeline {
                 self.notice_kind = kind;
                 self.notice = Some(message);
             }
-            CoreEvent::ApprovalRequested(req) => self.approvals.push(req),
+            CoreEvent::ApprovalRequested(req) => {
+                if self.started.is_some() && self.seen_approvals.insert(req.id) {
+                    self.approvals.push(req);
+                }
+            }
             CoreEvent::ApprovalCancelled { id } => self.approvals.retain(|r| r.id != id),
-            CoreEvent::QuestionRequested(req) => self.question = Some(req),
+            CoreEvent::QuestionRequested(req) => {
+                if self.started.is_some() && self.seen_questions.insert(req.id) {
+                    self.question = Some(req);
+                }
+            }
             CoreEvent::QuestionCancelled { id } => {
                 if self.question.as_ref().is_some_and(|q| q.id == id) {
                     self.question = None;
                 }
             }
-            CoreEvent::McpConsentRequested(req) => self.consent = Some(req),
+            CoreEvent::McpConsentRequested(req) => {
+                if self.seen_consents.insert(req.id) {
+                    self.consent = Some(req);
+                }
+            }
             // 队列从快照展示，退回的草稿由所属 Chat 接收，不写入时间线。
             CoreEvent::QueuedMessagesReturned(_) | CoreEvent::QueueChanged(_) => {}
             // 设置、模型用量、实时状态与 MCP 状态以核心快照为准。
@@ -1389,5 +1414,87 @@ mod tests {
         assert!(replayed.todo_expanded);
         assert_eq!(replayed.todos[0].status, TodoStatus::Done);
         assert_eq!(replayed.todos[1].status, TodoStatus::Pending);
+    }
+
+    #[test]
+    fn duplicate_requests_and_spurious_finish_are_idempotent_in_timeline() {
+        use goldbot_core::{ApprovalKind, Question};
+
+        let approval = ApprovalRequest {
+            id: ApprovalId(uuid::Uuid::new_v4()),
+            kind: ApprovalKind::ShellCommand("cargo test".into()),
+            worker_id: None,
+            tool_call: ToolCallRecord {
+                id: "call-1".into(),
+                name: Some("shell".into()),
+                title: "执行命令".into(),
+                status: ToolStatus::InProgress,
+                category: None,
+                origin: ToolOrigin::Builtin,
+                input: None,
+                locations: vec![],
+                outputs: vec![],
+            },
+        };
+        let first_q = QuestionRequest {
+            id: QuestionId(uuid::Uuid::new_v4()),
+            question: Question {
+                text: "问题 1".into(),
+                options: vec!["甲".into()],
+                allow_custom: false,
+                recommended: false,
+            },
+        };
+        let second_q = QuestionRequest {
+            id: QuestionId(uuid::Uuid::new_v4()),
+            question: Question {
+                text: "问题 2".into(),
+                options: vec!["乙".into()],
+                allow_custom: false,
+                recommended: false,
+            },
+        };
+        let consent = McpConsentRequest {
+            id: McpConsentId(uuid::Uuid::new_v4()),
+            workspace: std::path::PathBuf::from("."),
+            servers: vec!["demo".into()],
+            config_paths: vec![],
+        };
+
+        let mut log = Timeline::default();
+        // 轮次外忽略审批与提问，但保留会话级 MCP 授权请求且按 ID 去重。
+        log.apply(CoreEvent::ApprovalRequested(approval.clone()));
+        log.apply(CoreEvent::QuestionRequested(first_q.clone()));
+        log.apply(CoreEvent::McpConsentRequested(consent.clone()));
+        assert!(log.approvals.is_empty());
+        assert!(log.question.is_none());
+        assert_eq!(log.consent.as_ref().map(|c| c.id), Some(consent.id));
+        log.consent = None;
+        log.apply(CoreEvent::McpConsentRequested(consent));
+        assert!(log.consent.is_none());
+
+        log.apply(CoreEvent::TurnStarted { input: vec![] });
+        log.apply(CoreEvent::ApprovalRequested(approval.clone()));
+        log.apply(CoreEvent::ApprovalRequested(approval.clone()));
+        assert_eq!(log.approvals.len(), 1);
+        log.apply(CoreEvent::ApprovalCancelled { id: approval.id });
+        log.apply(CoreEvent::ApprovalRequested(approval));
+        assert!(log.approvals.is_empty());
+
+        log.apply(CoreEvent::QuestionRequested(first_q.clone()));
+        log.apply(CoreEvent::QuestionCancelled { id: first_q.id });
+        log.apply(CoreEvent::QuestionRequested(second_q.clone()));
+        log.apply(CoreEvent::QuestionRequested(first_q));
+        assert_eq!(log.question.as_ref().map(|q| q.id), Some(second_q.id));
+
+        log.apply(CoreEvent::TurnFinished {
+            status: TurnStatus::Failed,
+            duration_ms: None,
+        });
+        log.apply(CoreEvent::TurnFinished {
+            status: TurnStatus::Failed,
+            duration_ms: None,
+        });
+        assert_eq!(log.lines.len(), 1);
     }
 }

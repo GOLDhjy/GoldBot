@@ -208,6 +208,7 @@ impl Goldesk {
         if matches!(page, Page::Memory | Page::Servers | Page::Skills) {
             self.project_job(project::Job::Load, w, cx);
         }
+        self.follow_notification(w, cx);
         cx.notify();
     }
 
@@ -217,6 +218,7 @@ impl Goldesk {
         }
         self.ui.settings = None;
         self.focus_content(w, cx);
+        self.sync_activity(w, cx);
         cx.notify();
     }
 
@@ -411,10 +413,11 @@ impl Goldesk {
                     .child(
                         control("cancel-setting", p)
                             .child("取消")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, w, cx| {
                                 if let Some(s) = &mut this.ui.settings {
                                     s.confirm = None;
                                 }
+                                this.follow_notification(w, cx);
                                 cx.notify();
                             })),
                     )
@@ -467,6 +470,7 @@ impl Goldesk {
                     let enabled = field(&mut desk.workspace.prefs.notifications);
                     *enabled = !*enabled;
                     desk.save_preferences();
+                    desk.dismiss_expired(cx);
                     cx.notify();
                 }))
                 .test_support()

@@ -127,6 +127,7 @@ impl Goldesk {
                         Err(e) => s.notice = Some(e),
                     }
                 }
+                desk.follow_notification(w, cx);
                 cx.notify();
             });
         })

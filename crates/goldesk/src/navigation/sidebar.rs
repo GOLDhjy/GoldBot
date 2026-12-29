@@ -29,7 +29,7 @@ pub(super) fn title_bar(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -
         .text_color(p.muted)
         .child(
             button("toggle", "panel-left", "切换侧边栏  Ctrl+B", p)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx)))
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_rail(w, cx)))
                 .test_support(),
         )
         .child(

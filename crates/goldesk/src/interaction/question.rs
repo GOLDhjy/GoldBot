@@ -273,6 +273,7 @@ fn answer(
         });
     } else if chat.respond_question(id, reply) {
         sync_question(desk, key, w, cx);
+        desk.dismiss_expired(cx);
     }
     cx.notify();
 }

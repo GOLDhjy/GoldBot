@@ -67,6 +67,7 @@ fn emit(host: &Fixture, cx: &mut TestAppContext, id: &str, batch: Vec<CoreEvent>
         host.view.update(cx, |desk, cx| {
             desk.receive(id, batch, cx);
             desk.sync_question(id, w, cx);
+            desk.sync_activity(w, cx);
         });
         w.render_frame(cx);
     });
@@ -401,7 +402,7 @@ fn focus_changes_replay_and_expired_targets_never_reissue_a_notification(cx: &mu
     );
     host.window(cx, |w, cx| {
         host.view.update(cx, |desk, cx| {
-            desk.forget_chat(&id);
+            desk.forget_chat(&id, cx);
             cx.notify();
         });
         w.render_frame(cx);
@@ -549,4 +550,112 @@ fn saved_question_keeps_one_alert_and_can_be_answered_after_reload(cx: &mut Test
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[1].to_string().contains("[回答]: 乙"));
+}
+
+#[gpui_kit::test]
+fn render_is_pure_and_event_boundaries_clear_unread_and_route_notifications(
+    cx: &mut TestAppContext,
+) {
+    let host = Fixture::start(cx);
+    cx.update(|cx| cx.set_app_identity("test.goldesk", "Goldesk"));
+    let first = cx.read(|cx| host.view.read(cx).active.clone().unwrap());
+    let second = second_project(&host, cx);
+    host.window(cx, |w, _| w.activate_window());
+    cx.run_until_parked();
+
+    // 隐藏窗口时在非活动会话完成任务：产生未读与系统通知，渲染帧本身不改写未读或撤回通知。
+    cx.simulate_window_visibility_change(host.handle.into(), WindowVisibility::Hidden);
+    cx.run_until_parked();
+    emit(
+        &host,
+        cx,
+        &first,
+        vec![start(), finish(TurnStatus::Completed)],
+    );
+    assert_eq!(cx.shown_system_notifications().len(), 1);
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    assert!(cx.read(|cx| host.view.read(cx).chats[&first].activity.unread));
+
+    // 打开项目弹窗阻塞导航时点击通知：通知进入 pending；仅渲染帧不会切走会话。
+    let tag = cx.shown_system_notifications()[0].tag.clone();
+    host.window(cx, |w, cx| {
+        host.view.update(cx, |desk, cx| {
+            desk.show_project_popup(crate::projects::Popup::Archived(Some(vec![])), w, cx);
+        });
+    });
+    cx.simulate_window_visibility_change(host.handle.into(), WindowVisibility::Visible);
+    cx.run_until_parked();
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag,
+        action_id: None,
+    });
+    cx.run_until_parked();
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        let desk = host.view.read(cx);
+        assert_eq!(desk.active.as_ref(), Some(&second));
+        assert!(desk.chats[&first].activity.unread);
+        // 关闭弹窗这一显式事件边界立即完成通知路由并清除未读，无需依赖下一次 render()。
+        host.view
+            .update(cx, |desk, cx| desk.dismiss_project_popup(w, cx));
+        let desk = host.view.read(cx);
+        assert_eq!(desk.active.as_ref(), Some(&first));
+        assert!(!desk.chats[&first].activity.unread);
+    });
+    assert!(cx.delivered_system_notifications().is_empty());
+
+    // 隐藏窗口时当前活动会话完成任务，再恢复窗口可见：在任何 render_frame 之前即清除未读并撤回通知。
+    cx.simulate_window_visibility_change(host.handle.into(), WindowVisibility::Hidden);
+    cx.run_until_parked();
+    emit(
+        &host,
+        cx,
+        &first,
+        vec![start(), finish(TurnStatus::Completed)],
+    );
+    assert!(cx.read(|cx| host.view.read(cx).chats[&first].activity.unread));
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    cx.simulate_window_visibility_change(host.handle.into(), WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| host.view.read(cx).chats[&first].activity.unread));
+    assert!(cx.delivered_system_notifications().is_empty());
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn activity_never_swallows_events_entering_timeline(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let id = cx.read(|cx| host.view.read(cx).active.clone().unwrap());
+    let req = approval();
+    // 即便 Activity 已观察过同一批请求，后续正文、失败与取消事件仍全部直达 Timeline。
+    emit(
+        &host,
+        cx,
+        &id,
+        vec![
+            start(),
+            CoreEvent::ApprovalRequested(req.clone()),
+            CoreEvent::ApprovalRequested(req.clone()),
+            CoreEvent::HistoryAppended(goldbot_core::HistoryItem::AssistantText {
+                text: "正文直达时间线".into(),
+            }),
+            CoreEvent::ApprovalCancelled { id: req.id },
+            CoreEvent::Failed {
+                message: "网络失败".into(),
+                llm_error: None,
+            },
+            finish(TurnStatus::Failed),
+        ],
+    );
+    cx.read(|cx| {
+        let chat = &host.view.read(cx).chats[&id];
+        assert!(chat.history.approvals.is_empty());
+        assert!(chat.history.lines.iter().any(|line| {
+            matches!(line, crate::timeline::Line::Assistant(text) if text == "正文直达时间线")
+        }));
+        assert!(chat.history.lines.iter().any(|line| {
+            matches!(line, crate::timeline::Line::Error(err) if err.message == "网络失败")
+        }));
+    });
+    host.close(cx);
 }

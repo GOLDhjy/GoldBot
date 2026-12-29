@@ -28,6 +28,7 @@ fn plugin_tab(desk: &mut Goldesk, page: Page, w: &mut Window, cx: &mut Context<G
     s.page = page;
     s.notice = None;
     w.focus(&desk.ui.focus, cx);
+    desk.follow_notification(w, cx);
     cx.notify();
 }
 
