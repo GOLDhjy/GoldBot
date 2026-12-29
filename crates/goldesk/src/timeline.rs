@@ -14,6 +14,8 @@ use goldbot_core::{
     types::{TodoItem, TodoStatus},
 };
 
+pub use goldbot_core::FailureSeverity as FailureLevel;
+
 // 核心保存压缩图片。只有进入可见范围的附件才需要解码，重复渲染复用同一个句柄。
 pub struct Picture {
     source: ImageInput,
@@ -39,13 +41,6 @@ impl Picture {
     }
 }
 
-/// 模型或轮次失败的提示级别：区分"重试无用 / 需用户处理"与"瞬时 / 可重试"。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FailureLevel {
-    ActionRequired,
-    Transient,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureDisplay {
     pub level: FailureLevel,
@@ -64,88 +59,12 @@ impl FailureDisplay {
                 request_id: None,
             };
         };
-        let level = match &err {
-            LlmError::MissingCredential { .. }
-            | LlmError::InvalidCredential { .. }
-            | LlmError::QuotaExhausted { .. }
-            | LlmError::ContextWindowExceeded { .. }
-            | LlmError::UnknownModel { .. } => FailureLevel::ActionRequired,
-            LlmError::RateLimited { .. }
-            | LlmError::Transport { .. }
-            | LlmError::StreamRead { .. }
-            | LlmError::EmptyResponse { .. }
-            | LlmError::Incomplete(_) => FailureLevel::Transient,
-            LlmError::Http { .. } if err.is_retryable() => FailureLevel::Transient,
-            LlmError::Http { .. } => FailureLevel::ActionRequired,
-        };
-        let retry_after_secs = err.retry_after().map(|d| d.as_secs());
-        let request_id = err.request_id().map(str::to_owned);
-        let detail_suffix = |detail: &str| {
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!("：{detail}")
-            }
-        };
-        let text = match &err {
-            LlmError::MissingCredential { provider, env_var } => {
-                format!("需要配置凭据：{provider} 的 {env_var} 未配置或仍是占位符")
-            }
-            LlmError::InvalidCredential { provider, detail } => {
-                format!(
-                    "鉴权失败：{provider} 拒绝了当前密钥，请检查或更新凭据{}",
-                    detail_suffix(detail)
-                )
-            }
-            LlmError::QuotaExhausted { detail } => {
-                format!(
-                    "账户额度已耗尽，重试无法恢复，请检查余额或配额{}",
-                    detail_suffix(detail)
-                )
-            }
-            LlmError::ContextWindowExceeded { detail } => {
-                format!(
-                    "上下文超出模型窗口上限，请压缩上下文、新建会话或更换模型{}",
-                    detail_suffix(detail)
-                )
-            }
-            LlmError::UnknownModel {
-                provider,
-                model,
-                detail,
-            } => {
-                format!(
-                    "模型不可用：{provider} 服务端不认识模型 {model}，请切换或核对模型 ID{}",
-                    detail_suffix(detail)
-                )
-            }
-            LlmError::RateLimited { detail, .. } => {
-                format!("请求被限流，可稍后重试{}", detail_suffix(detail))
-            }
-            LlmError::Transport { kind, message } => {
-                format!("{}（{message}），可稍后重试", kind.as_str())
-            }
-            LlmError::Http { status, detail, .. } if err.is_retryable() => {
-                format!(
-                    "服务端瞬时异常（HTTP {status}），可稍后重试{}",
-                    detail_suffix(detail)
-                )
-            }
-            LlmError::Http { status, detail, .. } => {
-                format!("服务端拒绝请求（HTTP {status}）{}", detail_suffix(detail))
-            }
-            LlmError::StreamRead { message } => {
-                format!("流式响应中断（{message}），可稍后重试")
-            }
-            LlmError::EmptyResponse { reason } | LlmError::Incomplete(reason) => {
-                format!("模型回复不完整（{reason}），可稍后重试")
-            }
-        };
+        let text = err.user_message();
         Self {
-            level,
+            level: err.severity(),
             message: if text.is_empty() { message } else { text },
-            retry_after_secs,
-            request_id,
+            retry_after_secs: err.retry_after().map(|d| d.as_secs()),
+            request_id: err.request_id().map(str::to_owned),
         }
     }
 

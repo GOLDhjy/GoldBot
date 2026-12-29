@@ -396,7 +396,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
         }
         CoreEvent::Failed { message, llm_error } => {
             let reason = match llm_error {
-                Some(err) => format!("模型请求失败：{err}"),
+                Some(err) => err.diagnostic(),
                 None => message,
             };
             if app.headless {
@@ -736,5 +736,29 @@ mod tests {
         assert_eq!(app.final_summary.as_deref(), Some("分析完成"));
         assert!(screen.task_collapsed);
         assert!(screen.status.contains("[Ctrl+d] full details"));
+    }
+
+    #[tokio::test]
+    async fn failed_event_with_llm_error_uses_core_authoritative_diagnostic() {
+        let mut app = App::new().await;
+        app.headless = true;
+        let mut screen = Screen::new_headless().unwrap();
+        let err = goldbot_core::LlmError::RateLimited {
+            retry_after: Some(std::time::Duration::from_secs(12)),
+            request_id: Some("req-tui-1".into()),
+            detail: "too busy".into(),
+        };
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::Failed {
+                message: "fallback".into(),
+                llm_error: Some(err.clone()),
+            },
+        );
+        assert_eq!(
+            screen.task_error.as_deref(),
+            Some(err.diagnostic().as_str())
+        );
     }
 }

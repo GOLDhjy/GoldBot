@@ -22,7 +22,7 @@ use agent_client_protocol::{
 use tokio::sync::{Mutex, watch};
 
 use goldbot_core::{
-    AdditionalDirectories, CoreConfig, CoreEngine, SessionError, SessionHandle,
+    AdditionalDirectories, CoreConfig, CoreEngine, ModelCatalog, SessionError, SessionHandle,
     SessionSettings as Settings, workspace,
 };
 
@@ -160,17 +160,17 @@ enum RestoreReply {
 }
 
 impl RestoreReply {
-    fn respond(self, result: Result<Settings>) -> Result<()> {
+    fn respond(self, result: Result<Settings>, catalog: &ModelCatalog) -> Result<()> {
         match self {
             Self::Load(reply) => reply.respond_with_result(result.map(|settings| {
                 LoadSessionResponse::new()
                     .modes(settings.modes())
-                    .config_options(settings.options())
+                    .config_options(settings.options(catalog))
             })),
             Self::Resume(reply) => reply.respond_with_result(result.map(|settings| {
                 ResumeSessionResponse::new()
                     .modes(settings.modes())
-                    .config_options(settings.options())
+                    .config_options(settings.options(catalog))
             })),
         }
     }
@@ -251,9 +251,10 @@ impl Sessions {
         if let Some(previous) = previous {
             let _ = previous.handle.close().await;
         }
+        let catalog = self.engine.catalog();
         let response = NewSessionResponse::new(id)
             .modes(settings.modes())
-            .config_options(settings.options());
+            .config_options(settings.options(&catalog));
         Ok((response, ready))
     }
 
@@ -264,17 +265,18 @@ impl Sessions {
         reply: RestoreReply,
         cx: &Connection,
     ) -> Result<()> {
+        let catalog = self.engine.catalog();
         let client = match self.handshake.client(cx) {
             Ok(client) => client,
-            Err(error) => return reply.respond(Err(error)),
+            Err(error) => return reply.respond(Err(error), &catalog),
         };
         if let Err(error) = self.handshake.require_root(&id) {
-            return reply.respond(Err(error));
+            return reply.respond(Err(error), &catalog);
         }
         // 在启动任何 MCP 进程前占用会话，确保后到的 close 可以取消并等待本次加载。
         let (token, cancel) = match self.lock_routes().reserve(&id) {
             Ok(reserved) => reserved,
-            Err(error) => return reply.respond(Err(error)),
+            Err(error) => return reply.respond(Err(error), &catalog),
         };
         let guard = LoadingGuard::new(self.clone(), id.clone(), token);
         let sessions = self.clone();
@@ -285,12 +287,14 @@ impl Sessions {
                 .await
             {
                 Ok((settings, ready)) => {
-                    if reply.respond(Ok(settings)).is_ok() {
+                    let catalog = sessions.engine.catalog();
+                    if reply.respond(Ok(settings), &catalog).is_ok() {
                         let _ = ready.send(&client, &id);
                     }
                 }
                 Err(error) => {
-                    let _ = reply.respond(Err(error));
+                    let catalog = sessions.engine.catalog();
+                    let _ = reply.respond(Err(error), &catalog);
                 }
             }
             Ok(())
@@ -479,9 +483,10 @@ impl Sessions {
             }
             None => Settings::defaults(),
         };
+        let catalog = self.engine.catalog();
         Ok(SessionOptionsResponse::new()
             .modes(settings.modes())
-            .config_options(settings.options()))
+            .config_options(settings.options(&catalog)))
     }
 
     async fn change_option(
@@ -495,7 +500,10 @@ impl Sessions {
         let settings = self
             .change(&req.session_id, &req.config_id.0, &value.0)
             .await?;
-        Ok(SetSessionConfigOptionResponse::new(settings.options()))
+        let catalog = self.engine.catalog();
+        Ok(SetSessionConfigOptionResponse::new(
+            settings.options(&catalog),
+        ))
     }
 
     async fn change_mode(
@@ -526,7 +534,8 @@ pub(super) async fn serve() -> Result<()> {
         .name("goldbot")
         .on_receive_request(
             async |req: InitializeRequest, reply, _| {
-                reply.respond_with_result(sessions.handshake.initialize(req))
+                let catalog = sessions.engine.catalog();
+                reply.respond_with_result(sessions.handshake.initialize(req, &catalog))
             },
             on_receive_request!(),
         )

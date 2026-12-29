@@ -16,7 +16,7 @@ use super::invalid;
 
 pub(super) trait SessionSettingsExt {
     fn modes(&self) -> SessionModeState;
-    fn options(&self) -> Vec<SessionConfigOption>;
+    fn options(&self, catalog: &ModelCatalog) -> Vec<SessionConfigOption>;
     fn apply_initial(&mut self, initial: &[InitialSessionConfigOption]) -> Result<()>;
 }
 
@@ -34,7 +34,7 @@ impl SessionSettingsExt for SessionSettings {
         )
     }
 
-    fn options(&self) -> Vec<SessionConfigOption> {
+    fn options(&self, catalog: &ModelCatalog) -> Vec<SessionConfigOption> {
         let modes = self.modes();
         let modes = modes
             .available_modes
@@ -42,11 +42,17 @@ impl SessionSettingsExt for SessionSettings {
             .map(|m| Choice::new(m.id.0.to_string(), m.name).description(m.description))
             .collect::<Vec<_>>();
         let current = self.model_id();
-        let mut models = ModelCatalog::current()
+        let mut models = catalog
             .models
-            .into_iter()
+            .iter()
             .filter(|m| m.configured)
-            .map(|m| Choice::new(m.id, format!("{} / {}", m.provider, m.model)))
+            .map(|m| {
+                let mut label = format!("{} / {}", m.provider, m.model);
+                if m.is_deprecated() {
+                    label.push_str(" (已废弃)");
+                }
+                Choice::new(m.id.clone(), label)
+            })
             .collect::<Vec<_>>();
         if !models
             .iter()
@@ -105,5 +111,60 @@ impl SessionSettingsExt for SessionSettings {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goldbot_core::{ModelCatalog, ModelEntry, SessionSettings};
+
+    use super::SessionSettingsExt;
+
+    #[test]
+    fn model_options_mark_deprecated_entries_without_hiding_them() {
+        let catalog = ModelCatalog {
+            models: vec![
+                ModelEntry {
+                    id: "minimax/MiniMax-M2.5".into(),
+                    provider: "MiniMax",
+                    model: "MiniMax-M2.5".into(),
+                    required_key_name: "MINIMAX_API_KEY",
+                    thought_levels: &[],
+                    default_thought_level: None,
+                    supports_images: false,
+                    configured: true,
+                    deprecated: true,
+                },
+                ModelEntry {
+                    id: "minimax/MiniMax-M2.7".into(),
+                    provider: "MiniMax",
+                    model: "MiniMax-M2.7".into(),
+                    required_key_name: "MINIMAX_API_KEY",
+                    thought_levels: &[],
+                    default_thought_level: None,
+                    supports_images: false,
+                    configured: true,
+                    deprecated: false,
+                },
+            ],
+        };
+        let options = serde_json::to_value(SessionSettings::defaults().options(&catalog)).unwrap();
+        let model_opt = options
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|opt| opt["id"] == "model")
+            .expect("model config option");
+        let choices = model_opt["options"].as_array().unwrap();
+        let deprecated = choices
+            .iter()
+            .find(|c| c["value"] == "minimax/MiniMax-M2.5")
+            .expect("deprecated model kept");
+        assert_eq!(deprecated["name"], "MiniMax / MiniMax-M2.5 (已废弃)");
+        let active = choices
+            .iter()
+            .find(|c| c["value"] == "minimax/MiniMax-M2.7")
+            .expect("active model kept");
+        assert_eq!(active["name"], "MiniMax / MiniMax-M2.7");
     }
 }

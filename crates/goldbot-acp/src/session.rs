@@ -276,8 +276,9 @@ impl Conversation {
                         task.abort();
                     }
                 }
-                CoreEvent::Failed { message, .. } => {
-                    failure_reason.get_or_insert(message);
+                CoreEvent::Failed { message, llm_error } => {
+                    let reason = llm_error.map(|err| err.diagnostic()).unwrap_or(message);
+                    failure_reason.get_or_insert(reason);
                 }
                 CoreEvent::TurnFinished { status, .. } => break status,
                 other => {

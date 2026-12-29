@@ -36,6 +36,13 @@ impl TransportKind {
     }
 }
 
+/// 模型或请求失败的处理级别：区分需要用户介入修复的错误与可稍后重试的瞬时故障。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureSeverity {
+    ActionRequired,
+    Transient,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmError {
     /// 当前后端所需的密钥未配置或仍是占位符。
@@ -127,6 +134,119 @@ impl LlmError {
             self,
             Self::MissingCredential { .. } | Self::InvalidCredential { .. }
         )
+    }
+
+    /// 权威错误分级：区分需用户介入（配置/额度/上下文/模型/非瞬时 HTTP）与可重试瞬时故障。
+    pub fn severity(&self) -> FailureSeverity {
+        match self {
+            Self::MissingCredential { .. }
+            | Self::InvalidCredential { .. }
+            | Self::QuotaExhausted { .. }
+            | Self::ContextWindowExceeded { .. }
+            | Self::UnknownModel { .. } => FailureSeverity::ActionRequired,
+            Self::RateLimited { .. }
+            | Self::Transport { .. }
+            | Self::StreamRead { .. }
+            | Self::EmptyResponse { .. }
+            | Self::Incomplete(_) => FailureSeverity::Transient,
+            Self::Http { .. } if self.is_retryable() => FailureSeverity::Transient,
+            Self::Http { .. } => FailureSeverity::ActionRequired,
+        }
+    }
+
+    /// 是否需要用户介入处理，而非等待后重试即可恢复。
+    pub fn is_action_required(&self) -> bool {
+        self.severity() == FailureSeverity::ActionRequired
+    }
+
+    /// 面向各端一致展示的用户友好中文诊断文案（已脱敏，不含 `retry_after`/`request_id` 元数据）。
+    pub fn user_message(&self) -> String {
+        let detail_suffix = |detail: &str| {
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!("：{detail}")
+            }
+        };
+        match self {
+            Self::MissingCredential { provider, env_var } => {
+                format!("需要配置凭据：{provider} 的 {env_var} 未配置或仍是占位符")
+            }
+            Self::InvalidCredential { provider, detail } => {
+                format!(
+                    "鉴权失败：{provider} 拒绝了当前密钥，请检查或更新凭据{}",
+                    detail_suffix(detail)
+                )
+            }
+            Self::QuotaExhausted { detail } => {
+                format!(
+                    "账户额度已耗尽，重试无法恢复，请检查余额或配额{}",
+                    detail_suffix(detail)
+                )
+            }
+            Self::ContextWindowExceeded { detail } => {
+                format!(
+                    "上下文超出模型窗口上限，请压缩上下文、新建会话或更换模型{}",
+                    detail_suffix(detail)
+                )
+            }
+            Self::UnknownModel {
+                provider,
+                model,
+                detail,
+            } => {
+                format!(
+                    "模型不可用：{provider} 服务端不认识模型 {model}，请切换或核对模型 ID{}",
+                    detail_suffix(detail)
+                )
+            }
+            Self::RateLimited { detail, .. } => {
+                format!("请求被限流，可稍后重试{}", detail_suffix(detail))
+            }
+            Self::Transport { kind, message } => {
+                format!("{}（{message}），可稍后重试", kind.as_str())
+            }
+            Self::Http { status, detail, .. } if self.is_retryable() => {
+                format!(
+                    "服务端瞬时异常（HTTP {status}），可稍后重试{}",
+                    detail_suffix(detail)
+                )
+            }
+            Self::Http { status, detail, .. } => {
+                format!("服务端拒绝请求（HTTP {status}）{}", detail_suffix(detail))
+            }
+            Self::StreamRead { message } => {
+                format!("流式响应中断（{message}），可稍后重试")
+            }
+            Self::EmptyResponse { reason } | Self::Incomplete(reason) => {
+                format!("模型回复不完整（{reason}），可稍后重试")
+            }
+        }
+    }
+
+    /// 结构化诊断元数据摘要（`retry_after` 与 `request_id`），供单行或副行展示复用。
+    pub fn metadata_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(duration) = self.retry_after() {
+            let secs = duration.as_secs();
+            if secs == 0 {
+                parts.push("服务端建议可立即重试".to_owned());
+            } else {
+                parts.push(format!("建议 {secs} 秒后重试"));
+            }
+        }
+        if let Some(id) = self.request_id() {
+            parts.push(format!("request_id: {id}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// 供终端、ACP 等单行错误入口直接展示的完整用户诊断文案。
+    pub fn diagnostic(&self) -> String {
+        match self.metadata_summary() {
+            Some(meta) => format!("{}（{meta}）", self.user_message()),
+            None => self.user_message(),
+        }
     }
 }
 
@@ -777,5 +897,77 @@ mod tests {
             "GLM 的 BIGMODEL_API_KEY 未配置或仍是占位符"
         );
         assert_eq!(missing.incomplete_reason(), None);
+    }
+
+    #[test]
+    fn severity_and_user_diagnostic_cover_all_variants() {
+        let action_required = [
+            LlmError::MissingCredential {
+                provider: "GLM".into(),
+                env_var: "BIGMODEL_API_KEY".into(),
+            },
+            LlmError::InvalidCredential {
+                provider: "Kimi".into(),
+                detail: "bad key".into(),
+            },
+            LlmError::QuotaExhausted {
+                detail: "no credit".into(),
+            },
+            LlmError::ContextWindowExceeded {
+                detail: "too long".into(),
+            },
+            LlmError::UnknownModel {
+                provider: "GLM".into(),
+                model: "glm-99".into(),
+                detail: "not found".into(),
+            },
+            LlmError::Http {
+                status: 400,
+                detail: "bad request".into(),
+                request_id: Some("req-400".into()),
+            },
+        ];
+        for err in action_required {
+            assert_eq!(err.severity(), FailureSeverity::ActionRequired);
+            assert!(err.is_action_required());
+            assert!(!err.user_message().is_empty());
+        }
+
+        let transient = [
+            LlmError::RateLimited {
+                retry_after: Some(Duration::from_secs(15)),
+                request_id: Some("req-429".into()),
+                detail: "slow down".into(),
+            },
+            LlmError::Transport {
+                kind: TransportKind::Timeout,
+                message: "timed out".into(),
+            },
+            LlmError::Http {
+                status: 503,
+                detail: "busy".into(),
+                request_id: Some("req-503".into()),
+            },
+            LlmError::StreamRead {
+                message: "reset".into(),
+            },
+            LlmError::EmptyResponse {
+                reason: "无内容"
+            },
+            LlmError::Incomplete("中断"),
+        ];
+        for err in transient {
+            assert_eq!(err.severity(), FailureSeverity::Transient);
+            assert!(!err.is_action_required());
+            assert!(!err.user_message().is_empty());
+        }
+
+        let limited = LlmError::RateLimited {
+            retry_after: Some(Duration::from_secs(20)),
+            request_id: Some("req-abc".into()),
+            detail: "too many requests".into(),
+        };
+        let diag = limited.diagnostic();
+        assert!(diag.contains("请求被限流") && diag.contains("20 秒") && diag.contains("req-abc"));
     }
 }

@@ -127,6 +127,7 @@ pub struct ModelEntry {
     /// 该模型所属后端所需的 API Key 环境变量名（可直接传给 `CoreEngine::update_api_key`）。
     pub required_key_name: &'static str,
     pub thought_levels: &'static [&'static str],
+    pub default_thought_level: Option<&'static str>,
     pub supports_images: bool,
     pub configured: bool,
     pub deprecated: bool,
@@ -159,6 +160,7 @@ impl ModelCatalog {
                 model: backend.model_name().to_owned(),
                 required_key_name: backend.required_key_name(),
                 thought_levels: backend.thought_levels(),
+                default_thought_level: backend.thought_level(),
                 supports_images: backend.supports_images(),
                 configured: configured(&backend),
                 deprecated: backend.is_deprecated(),

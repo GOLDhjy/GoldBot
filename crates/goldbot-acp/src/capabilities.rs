@@ -19,6 +19,8 @@ use agent_client_protocol::{
     },
 };
 
+use goldbot_core::ModelCatalog;
+
 use super::{Connection, invalid};
 
 #[derive(Default)]
@@ -28,11 +30,15 @@ pub(super) struct Handshake {
 }
 
 impl Handshake {
-    pub fn initialize(&self, req: InitializeRequest) -> Result<InitializeResponse> {
+    pub fn initialize(
+        &self,
+        req: InitializeRequest,
+        catalog: &ModelCatalog,
+    ) -> Result<InitializeResponse> {
         self.capabilities
             .set(Arc::new(req.client_capabilities))
             .map_err(|_| Error::new(-32600, "此连接已初始化"))?;
-        let images = goldbot_core::ModelCatalog::current()
+        let images = catalog
             .models
             .iter()
             .any(|model| model.configured && model.supports_images);
@@ -197,17 +203,18 @@ mod tests {
             }
         }))
         .unwrap();
+        let empty_catalog = ModelCatalog { models: Vec::new() };
         let expected = request.client_capabilities.clone();
-        first.initialize(request).unwrap();
+        first.initialize(request, &empty_catalog).unwrap();
         assert!(
             first
-                .initialize(InitializeRequest::new(ProtocolVersion::V1))
+                .initialize(InitializeRequest::new(ProtocolVersion::V1), &empty_catalog)
                 .is_err()
         );
         assert_eq!(first.ready().unwrap().as_ref(), &expected);
         let second = Handshake::default();
         second
-            .initialize(InitializeRequest::new(ProtocolVersion::V1))
+            .initialize(InitializeRequest::new(ProtocolVersion::V1), &empty_catalog)
             .unwrap();
         assert_eq!(
             second.ready().unwrap().as_ref(),

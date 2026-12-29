@@ -1,10 +1,10 @@
 use crossterm::style::Stylize;
 use goldbot_core::{
-    LlmBackend, ModelEntry, SessionError, SessionResult,
+    ModelEntry, SessionError, SessionResult,
     command::{
         BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
     },
-    normalize_api_key_value,
+    normalize_api_key_value, refresh_failure_notice,
 };
 use tokio::sync::oneshot;
 
@@ -609,6 +609,13 @@ fn start_model_refresh(app: &mut App, screen: &mut Screen) {
     screen.refresh();
 }
 
+fn format_refresh_failure_line(backend: &str, error: &anyhow::Error) -> String {
+    match refresh_failure_notice(error) {
+        Some((_, detail)) => format!("  刷新 {backend} 模型目录失败（内置目录仍可用）：{detail}"),
+        None => format!("  刷新 {backend} 模型失败，{error:#}"),
+    }
+}
+
 pub(super) fn poll_model_refresh(app: &mut App, screen: &mut Screen) {
     let Some(rx) = app.model_refresh.as_mut() else {
         return;
@@ -621,7 +628,7 @@ pub(super) fn poll_model_refresh(app: &mut App, screen: &mut Screen) {
     app.model_refresh = None;
     let note = match result {
         Ok((backend, Ok(count))) => format!("  {backend} 模型列表已刷新，发现 {count} 个模型。"),
-        Ok((backend, Err(error))) => format!("  刷新 {backend} 模型列表失败，{error}"),
+        Ok((backend, Err(error))) => format_refresh_failure_line(&backend, &error),
         Err(()) => "  刷新模型列表的任务意外中止。".into(),
     };
     if app.model_picker.stage == ModelPickerStage::Backend && !app.model_picker.labels.is_empty() {
@@ -653,7 +660,7 @@ fn enter_effort_stage(app: &mut App, screen: &mut Screen, entry: &ModelEntry) {
     {
         app.snapshot.settings.backend.thought_level()
     } else {
-        LlmBackend::from_label(entry.provider, &entry.model).and_then(|b| b.thought_level())
+        entry.default_thought_level
     };
     let levels = entry.thought_levels;
     app.model_picker.stage = ModelPickerStage::Effort;
@@ -1003,5 +1010,23 @@ context_window_tokens = 32000
 
         app.at_file_search = None;
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refresh_failure_uses_core_structured_notice_and_preserves_error_chain() {
+        let typed = anyhow::Error::new(goldbot_core::ModelRefreshError::Status(503))
+            .context("请求上游目录超时");
+        let line = super::format_refresh_failure_line("GLM", &typed);
+        assert!(line.contains("内置目录仍可用"), "{line}");
+        assert!(line.contains("请求上游目录超时"), "{line}");
+        assert!(line.contains("503"), "{line}");
+
+        let generic = anyhow::anyhow!("未注册供应商").context("配置检查失败");
+        let line = super::format_refresh_failure_line("Demo", &generic);
+        assert!(!line.contains("内置目录仍可用"), "{line}");
+        assert!(
+            line.contains("配置检查失败") && line.contains("未注册供应商"),
+            "{line}"
+        );
     }
 }

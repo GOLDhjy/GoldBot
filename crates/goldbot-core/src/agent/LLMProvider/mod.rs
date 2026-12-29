@@ -17,7 +17,7 @@ mod vision;
 
 use catalog::{ModelProfile, ThinkingMode};
 pub use catalog::{ModelRefreshError, can_refresh_models, load_model_cache, refresh_models};
-pub use error::{LlmError, TransportKind};
+pub use error::{FailureSeverity, LlmError, TransportKind};
 use models_dev::DiscoveredModel;
 use request::ApiRequest;
 pub(super) use request::ChatOptions;

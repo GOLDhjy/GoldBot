@@ -8,10 +8,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use goldbot_core::{
-    OpenSessionRequest, SessionAutoApproval, SessionError, SessionHandle, types::AssistMode,
-    workspace,
-};
+use goldbot_core::{OpenSessionRequest, SessionError, SessionHandle, types::AssistMode, workspace};
 use gpui_kit::{
     component::{
         TitleBar,
@@ -338,13 +335,13 @@ impl Goldesk {
                     .with_additional_directories(sources.clone());
                 req.policy.mcp = mcp;
                 if let Some(id) = id.clone() {
-                    let base = engine.data_dir().to_owned();
+                    let engine = engine.clone();
                     let root = cwd.clone();
                     let dirs = sources.clone();
                     // 核心在后台读完最新版本才调用覆盖函数。不能覆盖其他入口后来设置的只读模式。
                     req = req.with_settings_override(Arc::new(move |settings| {
                         if settings.mode == AssistMode::Off
-                            && SessionAutoApproval::matches(&base, &id, &root, &dirs)
+                            && engine.matches_session_auto_approval(&id, &root, &dirs)
                         {
                             settings.mode = AssistMode::Yolo;
                         }

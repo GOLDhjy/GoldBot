@@ -1,6 +1,6 @@
 use goldbot_core::{
-    HistoryEvent, SessionAutoApproval, SessionHandle, SessionResult, TurnInput,
-    command::match_builtin, types::AssistMode,
+    HistoryEvent, SessionHandle, SessionResult, TurnInput, command::match_builtin,
+    types::AssistMode,
 };
 use gpui_kit::{
     component::{input::Textarea, tooltip::Tooltip},
@@ -336,7 +336,7 @@ impl Goldesk {
     }
 
     pub(crate) fn choose_mode(&mut self, mode: AssistMode, cx: &mut Context<Self>) {
-        let base = self.engine.data_dir().to_owned();
+        let engine = self.engine.clone();
         let executor = cx.background_executor().clone();
         self.request(cx, move |handle| async move {
             handle.set_mode(mode).await?;
@@ -344,7 +344,7 @@ impl Goldesk {
             let result = executor
                 .spawn(async move {
                     let dirs = handle.snapshot().additional_directories;
-                    SessionAutoApproval::save(&base, handle.id(), mode, handle.cwd(), &dirs)
+                    engine.save_session_auto_approval(handle.id(), mode, handle.cwd(), &dirs)
                 })
                 .await;
             Ok(result

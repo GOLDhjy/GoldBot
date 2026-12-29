@@ -323,6 +323,7 @@ mod tests {
             model: model.into(),
             required_key_name: "DEMO_API_KEY",
             thought_levels: &[],
+            default_thought_level: None,
             supports_images: false,
             configured: true,
             deprecated,
