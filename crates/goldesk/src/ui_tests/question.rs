@@ -120,7 +120,7 @@ fn question_stop_discards_input_before_the_next_request(cx: &mut TestAppContext)
         w.click("theme", cx);
         w.click("answer-input", cx);
         w.input("未提交的草稿", cx);
-        w.click("send", cx);
+        w.click("stop", cx);
     });
     host.until(cx, |d| !d.chat().unwrap().busy());
     host.window(cx, |w, cx| {

@@ -231,6 +231,7 @@ impl Chat {
             return true;
         }
         if self.handle.snapshot().running || self.history.submitting {
+            self.drafts.cancelled = true;
             self.handle.cancel_turn();
         }
         false

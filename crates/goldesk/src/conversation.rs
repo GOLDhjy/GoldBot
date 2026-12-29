@@ -91,11 +91,17 @@ pub fn outputs(parts: &[ToolOutputPart]) -> String {
 
 impl Chat {
     pub fn close_blocker(&self, cx: &App) -> Option<&'static str> {
-        if self.busy() || !self.history.approvals.is_empty() || self.history.question.is_some() {
+        // 核心可能已空闲，但退回队列和轮次结束事件还在等待界面消费。
+        if self.busy()
+            || self.history.started.is_some()
+            || !self.history.approvals.is_empty()
+            || self.history.question.is_some()
+        {
             return Some("请先停止或等待会话中的任务完成。");
         }
         if !self.input.read(cx).value().is_empty()
             || !self.files.is_empty()
+            || !self.drafts.returned.is_empty()
             || self.attaching
             || self
                 .custom_answer()
@@ -129,6 +135,10 @@ impl Chat {
         let previous = self.history.rows.len();
         let mut unchanged = previous;
         for event in batch {
+            if let CoreEvent::QueuedMessagesReturned(messages) = event {
+                self.drafts.return_messages(messages);
+                continue;
+            }
             if matches!(event, CoreEvent::TurnFinished { .. }) {
                 unchanged = unchanged.min(self.history.turn_row());
             }
@@ -887,10 +897,6 @@ impl Goldesk {
             .flex_shrink_0()
             .pt_2()
             .gap_2();
-        lower = lower
-            .children(self.todo_panel(p, cx))
-            .children(self.interaction(w, p, cx))
-            .child(self.composer(p, cx));
         let available_width = crate::splitter::work_width(&self.workspace.prefs, w);
         let body_width = if chat.show_review && available_width >= px(890.) {
             available_width
@@ -899,6 +905,10 @@ impl Goldesk {
         } else {
             available_width
         };
+        lower = lower
+            .children(self.todo_panel(p, cx))
+            .children(self.interaction(w, p, cx))
+            .child(self.composer(body_width, p, cx));
         let in_worktree = self
             .workspace
             .prefs

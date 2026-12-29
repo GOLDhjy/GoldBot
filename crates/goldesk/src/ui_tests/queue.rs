@@ -1,0 +1,397 @@
+//! 除明确注入事件的边界测试外，消息都通过正式会话句柄和回环模型。
+#[cfg(windows)]
+mod native;
+
+use goldbot_core::types::QuestionReply;
+use gpui_kit::{ElementInputHandler, test::TestInput};
+
+use super::{project_and_tools::awaiting_write, *};
+use crate::timeline::Line;
+
+fn question() -> Value {
+    tool(
+        "question",
+        json!({"text":"使用哪个方案？","options":["方案甲","方案乙"],"allow_custom":true}),
+    )
+}
+
+fn waiting(cx: &mut TestAppContext, model: &TestModel) -> Fixture {
+    let host = Fixture::open(cx, Some(model));
+    host.window(cx, |w, cx| {
+        w.input("先确认方案", cx);
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| {
+        let chat = d.chat().unwrap();
+        chat.history.question.is_some() && !chat.history.submitting
+    });
+    host
+}
+
+fn queue_two(host: &Fixture, cx: &mut TestAppContext) {
+    host.window(cx, |w, cx| {
+        w.input("核对修改", cx);
+        w.press("shift-enter", cx);
+        w.input("列出风险", cx);
+        w.click("enqueue", cx);
+        let input = host.view.read(cx).chat().unwrap().input.clone();
+        assert!(input.read(cx).value().is_empty());
+        w.input("补充测试", cx);
+        w.press("alt-enter", cx);
+        assert!(input.read(cx).value().is_empty());
+        w.render_frame(cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(
+            chat.handle.snapshot().queued_messages,
+            ["核对修改\n列出风险", "补充测试"]
+        );
+        assert!(!chat.history.submitting);
+        assert!(
+            w.find(("queued", 0usize)).bounds().bottom()
+                <= w.find(("queued", 1usize)).bounds().top()
+        );
+        assert!(
+            w.find(("queued", 1usize)).bounds().bottom() < w.find("composer-input").bounds().top()
+        );
+        assert!(
+            !chat
+                .history
+                .lines
+                .iter()
+                .any(|line| matches!(line, Line::User(s) if s == "补充测试"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn switching_sessions_and_answering_runs_each_followup_once_in_order(cx: &mut TestAppContext) {
+    let done = json!({"role":"assistant","content":"完成"});
+    let model = TestModel::new(vec![question(), done.clone(), done.clone(), done]);
+    let host = waiting(cx, &model);
+    queue_two(&host, cx);
+    let handle = host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.history.question.is_some());
+        let handle = chat.handle.clone();
+        w.click("new", cx);
+        handle
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        assert_ne!(host.view.read(cx).active.as_deref(), Some(handle.id()));
+        assert!(w.try_find(("queued", 0usize)).is_none());
+        assert!(w.try_find("enqueue").is_none() && w.try_find("stop").is_none());
+        w.input("新会话草稿", cx);
+        w.click("back", cx);
+        assert_eq!(host.view.read(cx).active.as_deref(), Some(handle.id()));
+        assert!(w.find(("queued", 1usize)).visible());
+        w.click("answer-input", cx);
+        w.input("独立回答", cx);
+        w.press("enter", cx);
+    });
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        !chat.busy() && chat.history.started.is_none()
+    });
+    host.window(cx, |w, cx| {
+        let desk = host.view.read(cx);
+        assert!(w.try_find(("queued", 0usize)).is_none());
+        assert!(
+            desk.chats
+                .values()
+                .any(|chat| chat.input.read(cx).value().as_str() == "新会话草稿")
+        );
+        assert!(desk.chat().unwrap().drafts.returned.is_empty());
+    });
+    let turns = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(handle.history())
+        .unwrap();
+    assert_eq!(turns.len(), 3);
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.status == TurnStatus::Completed)
+    );
+    for (turn, text) in turns[1..].iter().zip(["核对修改\n列出风险", "补充测试"]) {
+        assert!(matches!(&turn.items[0], HistoryItem::UserText { text: sent } if sent == text));
+    }
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[1].to_string().contains("核对修改"));
+    assert!(!requests[2].to_string().contains("补充测试"));
+    for (req, text) in
+        requests[1..]
+            .iter()
+            .zip(["[回答]: 独立回答", "核对修改\n列出风险", "补充测试"])
+    {
+        let last = req["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"], text);
+    }
+}
+
+#[gpui_kit::test]
+fn stop_with_a_draft_returns_each_message_without_overwriting(cx: &mut TestAppContext) {
+    let (host, model, handle) = awaiting_write(cx, None);
+    queue_two(&host, cx);
+    let draft = "新草稿\n下一行\n保留内容\n四\n五\n六\n七\n八";
+    cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
+    host.window(cx, |w, cx| w.input(draft, cx));
+    cx.run_until_parked();
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        let stop = w.find("stop").bounds();
+        assert!(
+            stop.bottom() <= px(500.) && stop.right() <= px(620.),
+            "{stop:?}"
+        );
+        assert!(w.find("stop").visible());
+        w.click("stop", cx);
+    });
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        !chat.busy() && chat.history.started.is_none() && chat.drafts.returned.len() == 2
+    });
+    host.window(cx, |w, cx| {
+        assert!(handle.snapshot().queued_messages.is_empty());
+        assert!(w.try_find(("queued", 0usize)).is_none());
+        w.click(("take-back", 0usize), cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        let input = chat.input.clone();
+        assert_eq!(input.read(cx).value().as_str(), draft);
+        assert_eq!(chat.drafts.returned.len(), 2);
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .close_blocker(cx)
+                .is_some()
+        );
+        w.click(("take-back", 1usize), cx);
+        assert_eq!(input.read(cx).value().as_str(), "补充测试");
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+        w.press("alt-up", cx);
+        assert_eq!(input.read(cx).value().as_str(), "核对修改\n列出风险");
+        assert_eq!(input.read(cx).cursor(), input.read(cx).value().len());
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .drafts
+                .returned
+                .is_empty()
+        );
+    });
+    assert!(!handle.cwd().join("pending.txt").exists());
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn failed_model_returns_the_queue_without_a_followup_request(cx: &mut TestAppContext) {
+    // 模型连续返回缺少消息的响应，耗尽核心的两次纠错重试。
+    let model = TestModel::new(vec![question(), Value::Null, Value::Null, Value::Null]);
+    let host = waiting(cx, &model);
+    queue_two(&host, cx);
+    host.window(cx, |w, cx| w.click(("answer", 0usize), cx));
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        chat.history.last_failed() && chat.drafts.returned.len() == 2
+    });
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.handle.snapshot().queued_messages.is_empty());
+        assert!(w.find(("take-back", 1usize)).visible());
+    });
+    host.close(cx);
+    assert!(
+        model
+            .requests()
+            .iter()
+            .all(|req| !req.to_string().contains("核对修改"))
+    );
+}
+
+#[gpui_kit::test]
+fn deferred_answer_keeps_returned_messages_after_reload(cx: &mut TestAppContext) {
+    let model = TestModel::new(vec![question()]);
+    let host = waiting(cx, &model);
+    queue_two(&host, cx);
+    let source = host.window(cx, |w, cx| {
+        let key = host.view.read(cx).active.clone().unwrap();
+        w.click("new", cx);
+        key
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        w.input("另一个会话", cx);
+        let chat = &host.view.read(cx).chats[&source];
+        let id = chat.history.question.as_ref().unwrap().id;
+        chat.handle
+            .respond_question(id, QuestionReply::AwaitText)
+            .unwrap();
+    });
+    host.until(cx, |d| {
+        let chat = &d.chats[&source];
+        !chat.busy() && chat.activity.saved.is_some() && chat.drafts.returned.len() == 2
+    });
+    host.window(cx, |w, cx| {
+        assert!(w.try_find(("take-back", 0usize)).is_none());
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "另一个会话");
+        w.click("back", cx);
+        assert_eq!(host.view.read(cx).active.as_ref(), Some(&source));
+        host.view.update(cx, |desk, cx| desk.reload_chat(w, cx));
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        assert!(w.try_find("enqueue").is_none());
+        assert!(w.find(("take-back", 1usize)).visible());
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.activity.saved.is_some());
+        assert_eq!(chat.drafts.returned[0].text, "核对修改\n列出风险");
+    });
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn ime_and_attachment_cannot_enqueue_but_configured_guidance_still_works(cx: &mut TestAppContext) {
+    let (host, model, handle) =
+        awaiting_write(cx, Some(json!({"role":"assistant","content":"收到"})));
+    let image = paste_bitmap(&host, cx);
+    host.window(cx, |w, cx| {
+        let input = host.view.read(cx).chat().unwrap().input.clone();
+        host.view.update(cx, |desk, cx| {
+            desk.workspace.prefs.ctrl_enter = true;
+            input.update(cx, |state, cx| state.set_submit_on_enter(false, cx));
+        });
+        let bounds = w.find("composer-input").bounds();
+        TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).compose_text(
+            None,
+            "kan",
+            Some(3..3),
+            cx,
+        );
+        w.press("alt-enter", cx);
+        w.click("enqueue", cx);
+        w.click("send", cx);
+        assert!(input.read(cx).is_composing());
+        assert!(!host.view.read(cx).chat().unwrap().history.submitting);
+        TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).commit_text("看", cx);
+        w.press("enter", cx);
+        w.input("这张截图", cx);
+        w.click("enqueue", cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.files.len(), 1);
+        assert_eq!(input.read(cx).value().as_str(), "看\n这张截图");
+        assert!(chat.history.notice.as_deref().unwrap().contains("纯文本"));
+        assert!(handle.snapshot().queued_messages.is_empty());
+        w.press("secondary-enter", cx);
+    });
+    host.until(cx, |d| d.chat().unwrap().history.submitting);
+    host.window(cx, |w, cx| {
+        // 即便新草稿恰好与已提交文字相同，回执也不能把它清掉。
+        w.input("看\n这张截图", cx);
+        w.click(("decision", 2usize), cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().busy());
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "看\n这张截图");
+        assert!(chat.files.is_empty() && chat.drafts.returned.is_empty());
+    });
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let message = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(message["content"][0]["image_url"]["url"], image);
+    assert_eq!(message["content"][1]["text"], "看\n这张截图");
+}
+
+#[gpui_kit::test]
+fn stopped_guidance_recovers_the_original_attachment_separately(cx: &mut TestAppContext) {
+    let (host, model, _) = awaiting_write(cx, None);
+    paste_bitmap(&host, cx);
+    host.window(cx, |w, cx| {
+        w.input("未受理的指导", cx);
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| d.chat().unwrap().history.submitting);
+    host.window(cx, |w, cx| {
+        w.input("正在编辑", cx);
+        w.click("stop", cx);
+    });
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && !d.chat().unwrap().drafts.returned.is_empty()
+    });
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "正在编辑");
+        assert!(chat.files.is_empty());
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+        w.click(("take-back", 0usize), cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "未受理的指导");
+        assert_eq!(chat.files.len(), 1);
+        assert!(chat.files[0].preview.is_some());
+    });
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn late_enqueue_is_rejected_and_limit_event_preserves_duplicate_returns(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        // 注入滞后的一帧。实际句柄空闲，排队应在核心被拒绝，不得降级为直接发送。
+        let id = host.view.read(cx).active.clone().unwrap();
+        host.view.update(cx, |desk, cx| {
+            desk.receive(&id, vec![CoreEvent::TurnStarted { input: vec![] }], cx)
+        });
+        w.render_frame(cx);
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .close_blocker(cx)
+                .is_some()
+        );
+        w.input("迟到的消息", cx);
+        w.click("enqueue", cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "迟到的消息");
+        assert!(chat.history.notice.is_some() && !chat.busy());
+        assert!(chat.handle.snapshot().queued_messages.is_empty());
+        host.view.update(cx, |desk, cx| {
+            desk.receive(
+                &id,
+                vec![
+                    CoreEvent::QueuedMessagesReturned(vec!["相同".into(), "相同".into()]),
+                    CoreEvent::QueueChanged(vec![]),
+                    CoreEvent::TurnFinished {
+                        status: TurnStatus::LimitReached,
+                        duration_ms: None,
+                    },
+                ],
+                cx,
+            );
+        });
+        w.render_frame(cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.drafts.returned.len(), 2);
+        assert!(w.find(("take-back", 1usize)).visible());
+        assert_eq!(chat.input.read(cx).value().as_str(), "迟到的消息");
+    });
+    host.close(cx);
+}
