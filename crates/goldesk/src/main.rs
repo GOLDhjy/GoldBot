@@ -65,6 +65,7 @@ struct Chat {
     recall: Option<composer::Recall>,
     scroll: ListState,
     history: timeline::Timeline,
+    find: Option<conversation::find::Find>,
     files: Vec<attachments::Attachment>,
     attaching: bool,
     answer: Option<interaction::AnswerForm>,

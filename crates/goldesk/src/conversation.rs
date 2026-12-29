@@ -1,3 +1,4 @@
+pub(crate) mod find;
 mod scrollbar;
 mod tools;
 
@@ -51,17 +52,11 @@ pub fn copy_button(id: impl Into<ElementId>, text: String, p: Palette) -> Statef
 }
 
 pub fn markdown(id: SharedString, text: String, p: Palette) -> TextView {
-    markdown_view(id, text, p, None)
+    markdown_view(TextView::markdown(id, text), p, None)
 }
 
-fn markdown_view(
-    id: SharedString,
-    text: String,
-    p: Palette,
-    desk: Option<WeakEntity<Goldesk>>,
-) -> TextView {
-    TextView::markdown(id, text)
-        .selectable(true)
+fn markdown_view(view: TextView, p: Palette, desk: Option<WeakEntity<Goldesk>>) -> TextView {
+    view.selectable(true)
         .scrollable(false)
         .stream_fade(true)
         .markdown_extensions(crate::mermaid::markdown_extensions(desk))
@@ -128,6 +123,7 @@ impl Chat {
         let had_workers = !self.history.worker_rows.is_empty();
         let previous = self.history.rows.len();
         let mut unchanged = previous;
+        let mut changes = find::Changes::default();
         for event in batch {
             if matches!(event, CoreEvent::TurnFinished { .. }) {
                 unchanged = unchanged.min(self.history.turn_row());
@@ -138,13 +134,19 @@ impl Chat {
             ) {
                 refresh = true;
             }
-            if matches!(event, CoreEvent::TurnStarted { .. }) {
+            if matches!(event, CoreEvent::TurnStarted { .. })
+                && !self.find.as_ref().is_some_and(find::Find::has_hits)
+            {
                 self.scroll.set_follow_mode(FollowMode::Tail);
             }
             if !self.activity.record(&event, &self.history, &mut alerts) {
                 continue;
             }
-            if let Some(i) = self.history.updated_row(&event)
+            let updated = self.history.updated_row(&event);
+            if self.find.is_some() {
+                changes.record(&event, updated, &self.history, &self.scroll);
+            }
+            if let Some(i) = updated
                 && self.history.expanded.contains(&i)
                 && let Some(row) = self.history.row_for_line(i)
                 && row + 1 < unchanged
@@ -159,6 +161,9 @@ impl Chat {
         }
         self.scroll
             .remeasure_items(unchanged.saturating_sub(1)..count + 1);
+        if let Some(find) = &mut self.find {
+            find.refresh(&mut self.history, &self.scroll, changes);
+        }
         let first_worker = !had_workers && self.history.active_workers() > 0;
         (refresh, first_worker, alerts)
     }
@@ -552,6 +557,13 @@ impl Goldesk {
         cx: &mut Context<Self>,
     ) -> Div {
         let line = &history.lines[i];
+        let marks = self
+            .chats
+            .get(id)
+            .filter(|chat| std::ptr::eq(&chat.history, history))
+            .and_then(|chat| chat.find.as_ref())
+            .map(|find| find.marks(i))
+            .unwrap_or_default();
         let expanded = history.expanded.contains(&i);
         let mut block = col().flex_shrink_0().w_full().gap(px(5.));
         let disclosure = |name: &'static str, title: String, color: Hsla| {
@@ -601,14 +613,17 @@ impl Goldesk {
                         .px_4()
                         .py(px(10.))
                         .max_w(relative(0.84))
-                        .child(
+                        .child(if marks.is_empty() {
                             Label::new(text.clone())
                                 .id(("user-text", i))
                                 .line_height(px(self.workspace.prefs.font() + 10.))
                                 .text_color(p.text)
                                 .cursor_text()
-                                .selectable(true),
-                        ),
+                                .selectable(true)
+                                .into_any_element()
+                        } else {
+                            marks.plain(text, 0, p)
+                        }),
                 )
                 .when(matches!(line, Line::User(_)), |block| {
                     block.child(copy_button(("copy-user", i), text.clone(), p).test_support())
@@ -617,15 +632,15 @@ impl Goldesk {
                 crate::mermaid::sync_theme(gpui_kit::component::Theme::global(cx).is_dark());
                 block
                     .py_2()
-                    .child(markdown_view(
+                    .child(marks.markdown(
                         format!("md-{id}-{i}").into(),
                         text.clone(),
                         p,
-                        Some(cx.weak_entity()),
+                        cx.weak_entity(),
                     ))
                     .child(row().child(copy_button(("copy", i), text.clone(), p).test_support()))
             }
-            Line::Tools(steps) => tools::tool_group(id, history, i, steps, p, cx),
+            Line::Tools(steps) => tools::tool_group(id, history, i, steps, marks, p, cx),
             Line::Worker {
                 title,
                 state,
@@ -657,16 +672,21 @@ impl Goldesk {
                 .py_2()
                 .text_color(p.muted)
                 .text_size(px(13.))
-                .child(message.clone()),
+                .child(marks.plain(message, 0, p)),
             Line::Error(failure) => {
                 let (color, bg, glyph) = match failure.level {
                     FailureLevel::ActionRequired => (p.bad, p.bad.opacity(0.08), "circle-alert"),
                     FailureLevel::Transient => (p.warn, p.warn.opacity(0.08), "triangle-alert"),
                 };
-                let mut content = col()
-                    .flex_1()
-                    .gap_1()
-                    .child(div().text_color(color).child(failure.message.clone()));
+                let mut content =
+                    col()
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_color(color)
+                                .child(marks.plain(&failure.message, 0, p)),
+                        );
                 if let Some(meta) = failure.metadata_line() {
                     content =
                         content.child(div().text_size(px(12.)).text_color(p.muted).child(meta));
@@ -831,6 +851,7 @@ impl Goldesk {
         } else {
             center
         };
+        let frame = frame.children(self.find_bar(p, cx));
         let center = col().relative().w_full().flex_1().items_center();
         let mut center = if fresh {
             center.child(

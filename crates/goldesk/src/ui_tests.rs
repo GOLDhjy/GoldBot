@@ -3,6 +3,7 @@ mod activity;
 mod archive;
 mod attachments;
 mod composer;
+mod find;
 mod mermaid;
 mod project_editor;
 mod scrollbar;

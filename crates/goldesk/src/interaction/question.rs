@@ -95,6 +95,9 @@ impl Chat {
                     self.history.push(Line::Note(text));
                     self.history.push(Line::User(answer));
                     self.scroll.splice(row..row, 2);
+                    if let Some(find) = &mut self.find {
+                        find.refresh(&mut self.history, &self.scroll, Default::default());
+                    }
                 }
             }
             Err(e) => self.history.notice = Some(e.to_string()),

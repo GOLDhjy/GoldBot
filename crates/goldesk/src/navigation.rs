@@ -101,6 +101,9 @@ impl Goldesk {
         };
         let cwd = chat.handle.cwd().to_owned();
         chat.focus_composer(window, cx);
+        if let Some(previous) = self.active_chat_mut() {
+            previous.dismiss_find();
+        }
         self.automations.visible = false;
         let previous = self.active.take();
         self.workspace.record_selection(&cwd, previous, &id, record);
@@ -127,7 +130,6 @@ impl Goldesk {
             .workspace
             .pop_travel(forward, current.as_deref(), |id| chats.contains_key(id))
         {
-            self.active = None;
             self.select(id, false, window, cx);
         }
     }
@@ -531,6 +533,7 @@ impl Goldesk {
             attaching: false,
             files: vec![],
             history,
+            find: None,
             trees: None,
             planned_tree: None,
             checking_git: false,
@@ -645,6 +648,7 @@ impl Goldesk {
                     self.toggle_terminal(w, cx)
                 }
                 "k" => self.search_threads(w, cx),
+                "f" if !m.alt && !m.shift && self.can_find(w, cx) => self.open_find(w, cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -656,6 +660,8 @@ impl Goldesk {
                 cx.notify();
             } else if self.ui.searching {
                 self.search_threads(w, cx);
+            } else if self.chat().is_some_and(|chat| chat.find.is_some()) {
+                self.close_find(w, cx);
             } else {
                 self.stop_sending(cx);
             }
