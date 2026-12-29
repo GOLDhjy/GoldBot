@@ -1,6 +1,7 @@
 //! 面向 GPUI / 桌面端 / 独立宿主的顶层引擎入口。
 //! `CoreEngine` 内部持有独立的 Tokio 运行时句柄，外部前端无需处于 Tokio 上下文中即可安全调用。
 
+mod actor;
 mod attachments;
 pub mod automation;
 mod configuration;
@@ -217,7 +218,7 @@ struct CoreInner {
     manager: SessionManager,
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
-    sessions: Arc<Mutex<HashMap<String, handle::ActorRef>>>,
+    sessions: Arc<Mutex<HashMap<String, actor::ActorRef>>>,
     _owned: Option<OwnedRuntime>,
 }
 
@@ -354,7 +355,7 @@ impl CoreEngine {
     /// 优雅关闭全部活动会话：并行取消运行中轮次、等待子代理与工具回收并释放全部 `.lock` 文件锁。
     /// 适合桌面端退出窗口前调用，不要求调用线程处于 Tokio 上下文。
     pub async fn shutdown(&self) {
-        let actors: Vec<handle::ActorRef> = {
+        let actors: Vec<actor::ActorRef> = {
             let mut map = self
                 .inner
                 .sessions
@@ -373,7 +374,7 @@ impl CoreEngine {
         }
     }
 
-    fn active_actor(&self, id: &str) -> Option<handle::ActorRef> {
+    fn active_actor(&self, id: &str) -> Option<actor::ActorRef> {
         let mut map = self
             .inner
             .sessions
@@ -623,7 +624,7 @@ impl CoreEngine {
         }
 
         let (handle, snapshot, events, actor_ref) =
-            handle::spawn_session_actor(handle::ActorConfig {
+            actor::spawn_session_actor(actor::ActorConfig {
                 runtime,
                 state,
                 http,
