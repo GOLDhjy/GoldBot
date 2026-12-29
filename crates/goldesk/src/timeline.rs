@@ -295,11 +295,21 @@ impl Timeline {
         self.lines.push(line);
     }
 
-    pub fn row_for_line(&self, index: usize) -> Option<usize> {
-        let row = self.rows.partition_point(|row| match *row {
+    fn row_position(&self, index: usize) -> usize {
+        self.rows.partition_point(|row| match *row {
             Row::Process { start, .. } => start <= index,
             Row::Line(i) | Row::Step(i) => i < index,
-        });
+        })
+    }
+
+    pub fn collapsed_process(&self, index: usize) -> Option<usize> {
+        let row = self.row_position(index).checked_sub(1)?;
+        matches!(self.rows[row], Row::Process { end, open: false, .. } if index < end)
+            .then_some(row)
+    }
+
+    pub fn row_for_line(&self, index: usize) -> Option<usize> {
+        let row = self.row_position(index);
         matches!(self.rows.get(row), Some(Row::Line(i) | Row::Step(i)) if *i == index)
             .then_some(row)
     }

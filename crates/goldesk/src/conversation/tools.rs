@@ -9,7 +9,7 @@ use gpui_kit::{
     *,
 };
 
-use super::{copy_button, outputs};
+use super::{copy_button, find::Marks, outputs};
 use crate::{
     Chat, Goldesk,
     style::*,
@@ -216,9 +216,19 @@ fn tool_detail(part: &ToolOutputPart, cx: &mut App) -> ToolDetail {
     }
 }
 
-fn detail_block(detail: &ToolDetail, show_path: bool, p: Palette) -> Div {
+fn detail_block(
+    detail: &ToolDetail,
+    show_path: bool,
+    marks: Marks<'_>,
+    offset: &mut usize,
+    p: Palette,
+) -> Div {
     match detail {
-        ToolDetail::Text(text) => div().p_2().child(text.clone()),
+        ToolDetail::Text(text) => {
+            let content = marks.plain(text, *offset, p);
+            *offset += text.len() + 1;
+            div().p_2().child(content)
+        }
         ToolDetail::Edit {
             path,
             patch,
@@ -254,7 +264,7 @@ fn detail_block(detail: &ToolDetail, show_path: bool, p: Palette) -> Div {
     }
 }
 
-fn step_output(step: &ToolStep, key: &str, p: Palette, cx: &mut App) -> Div {
+fn step_output(step: &ToolStep, key: &str, marks: Marks<'_>, p: Palette, cx: &mut App) -> Div {
     let parts = &step.call.outputs;
     let details = step.details.get_or_init(|| {
         if parts
@@ -288,7 +298,7 @@ fn step_output(step: &ToolStep, key: &str, p: Palette, cx: &mut App) -> Div {
     lines.extend(tail.into_iter().flatten());
     let text = lines.join("\n");
     let copy_id = SharedString::from(format!("tool-copy-{key}"));
-    let body = div()
+    let mut body = div()
         .id(SharedString::from(format!("tool-output-{key}")))
         .min_w_0()
         .max_h(px(300.))
@@ -297,6 +307,9 @@ fn step_output(step: &ToolStep, key: &str, p: Palette, cx: &mut App) -> Div {
         .text_size(px(12.))
         .line_height(px(19.))
         .test_support();
+    if let Some(scroll) = marks.scroll() {
+        body = body.track_scroll(scroll);
+    }
     if details.is_empty() {
         return row()
             .items_start()
@@ -306,14 +319,15 @@ fn step_output(step: &ToolStep, key: &str, p: Palette, cx: &mut App) -> Div {
             .gap_1()
             .rounded_lg()
             .bg(p.rail)
-            .child(body.p_2().flex_1().child(text.clone()))
+            .child(body.p_2().flex_1().child(marks.plain(&text, 0, p)))
             .child(copy_button(copy_id, text, p));
     }
 
     let title = match details.as_slice() {
-        [ToolDetail::Edit { path, .. }] => path,
+        [ToolDetail::Edit { path, .. }] if marks.is_empty() => path,
         _ => &step.call.title,
     };
+    let mut offset = step.call.title.len() + 1;
     col()
         .w_full()
         .rounded_lg()
@@ -327,15 +341,21 @@ fn step_output(step: &ToolStep, key: &str, p: Palette, cx: &mut App) -> Div {
                 .bg(p.rail)
                 .text_size(px(13.))
                 .text_color(p.muted)
-                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(marks.plain(title, 0, p)),
+                )
                 .child(copy_button(copy_id, text, p).test_support()),
         )
         .child(
             body.w_full()
                 .children(
-                    details
-                        .iter()
-                        .map(|detail| detail_block(detail, details.len() > 1, p)),
+                    details.iter().map(|detail| {
+                        detail_block(detail, details.len() > 1, marks, &mut offset, p)
+                    }),
                 )
                 .children(
                     tail.into_iter()
@@ -409,6 +429,7 @@ pub(super) fn tool_group(
     history: &Timeline,
     row_index: usize,
     steps: &[ToolStep],
+    marks: Marks<'_>,
     p: Palette,
     cx: &mut Context<Goldesk>,
 ) -> Div {
@@ -539,7 +560,13 @@ pub(super) fn tool_group(
         }
         details = details.child(line.child(icon(arrow(step.expanded), 12.)).test_support());
         if step.expanded {
-            details = details.child(step_output(step, &format!("{row_index}-{i}"), p, cx));
+            details = details.child(step_output(
+                step,
+                &format!("{row_index}-{i}"),
+                marks.step(i),
+                p,
+                cx,
+            ));
         }
     }
     block.child(div().w_full().pl(px(12.)).mt_1().child(details))

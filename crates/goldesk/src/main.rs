@@ -66,6 +66,7 @@ struct Chat {
     drafts: composer::Drafts,
     scroll: ListState,
     history: timeline::Timeline,
+    find: Option<conversation::find::Find>,
     files: Vec<attachments::Attachment>,
     attaching: bool,
     answer: Option<interaction::AnswerForm>,
