@@ -63,6 +63,7 @@ struct Chat {
     input: Entity<TextareaState>,
     placeholder: SharedString,
     recall: Option<composer::Recall>,
+    drafts: composer::Drafts,
     scroll: ListState,
     history: timeline::Timeline,
     files: Vec<attachments::Attachment>,
@@ -114,6 +115,7 @@ impl Chat {
             && !self.stale
             && self.planned_tree.is_none()
             && self.history.lines.is_empty()
+            && self.drafts.returned.is_empty()
             && self.files.is_empty()
             && !self.attaching
             && !self.busy()

@@ -13,8 +13,10 @@ use crate::{Chat, Goldesk, style::*, timeline::Line};
 pub(crate) mod commands;
 mod menus;
 mod picker;
+mod queue;
 pub use menus::Menu;
 pub use picker::Picker;
+pub(crate) use queue::Drafts;
 
 pub(crate) const DEFAULT_COMPOSER_PLACEHOLDER: &str =
     "向 Goldesk 提问，输入 @ 添加内容、/ 使用命令、$ 选择技能";
@@ -179,6 +181,10 @@ impl Goldesk {
     }
 
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_draft(false, window, cx);
+    }
+
+    fn submit_draft(&mut self, queue: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active.clone() else {
             return;
         };
@@ -196,12 +202,21 @@ impl Goldesk {
         if self.workspace.loading
             || chat.stale
             || chat.attaching
+            || chat.input.read(cx).is_composing()
             || !chat.has_input(cx)
             || chat.updating()
         {
             return;
         }
         let text = chat.input.read(cx).value().to_string();
+        if queue {
+            if chat.history.started.is_some() {
+                self.ui.dismiss_menu();
+                chat.enqueue(text, window, cx);
+                cx.notify();
+            }
+            return;
+        }
         if chat.history.started.is_none() {
             if chat.handle.snapshot().running {
                 return;
@@ -278,47 +293,40 @@ impl Goldesk {
             return;
         };
         let handle = chat.handle.clone();
-        // 发给当前轮次时立即腾出输入框，拒收或取消时归还原会话的草稿和附件。
-        let pending = chat.history.started.map(|_| {
-            chat.input.update(cx, |s, cx| s.set_value("", window, cx));
-            std::mem::take(&mut chat.files)
-        });
+        let guidance = chat.history.started.is_some();
+        let turn = chat.activity.turn;
+        chat.drafts.cancelled = false;
+        // 指导可能要等工具或审批结束。保留并选中原文，继续打字即可另写草稿。
+        if guidance {
+            chat.input
+                .update(cx, |input, cx| input.set_selected_range(0..text.len(), cx));
+        }
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = match validated.await {
-                Ok(input) if pending.is_some() => handle.interject_input(input).await,
+            // 等同一帧已输入的 Change 事件处理完，再记下待发送稿件的版本。
+            let Ok(Some(revision)) = this.update(cx, |desk, _| {
+                desk.chats.get(&id).map(|chat| chat.drafts.revision)
+            }) else {
+                return;
+            };
+            let input = validated.await;
+            // 校验期间可能已经停止，或核心已开始处理下一条追问。
+            let current = this.update(cx, |desk, _| {
+                desk.chats.get(&id).is_some_and(|chat| {
+                    !chat.drafts.cancelled && (!guidance || chat.activity.turn == turn)
+                })
+            });
+            let result = match input {
+                Ok(_) if !matches!(current, Ok(true)) => Err(goldbot_core::SessionError::Invalid(
+                    "任务已停止或轮次已结束，消息未发送。",
+                )),
+                Ok(input) if guidance => handle.interject_input(input).await,
                 Ok(input) => handle.submit_turn(input).await,
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |desk, w, cx| {
                 if let Some(chat) = desk.chats.get_mut(&id) {
-                    chat.history.submitting = false;
-                    match result {
-                        Ok(()) if pending.is_some() => {}
-                        Ok(()) => {
-                            chat.files.clear();
-                            if chat.input.read(cx).value().as_ref() == text.as_str() {
-                                chat.input
-                                    .update(cx, |state, cx| state.set_value("", w, cx));
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(files) = pending {
-                                chat.files = files;
-                                // 等待工具回执时，用户可能已经开始写下一条消息。
-                                let draft = chat.input.read(cx).value();
-                                if !text.is_empty() && draft.as_str() != text {
-                                    let restored = if draft.is_empty() {
-                                        text
-                                    } else {
-                                        format!("{text}\n{draft}")
-                                    };
-                                    chat.input.update(cx, |s, cx| s.set_value(restored, w, cx));
-                                }
-                            }
-                            chat.report(err);
-                        }
-                    }
+                    chat.finish_submission(text, revision, result, w, cx);
                     desk.sync_followup_placeholder(&id, w, cx);
                     cx.notify();
                 }
@@ -390,12 +398,12 @@ impl Goldesk {
         cx.notify();
     }
 
-    pub fn composer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub fn composer(&self, width: Pixels, p: Palette, cx: &mut Context<Self>) -> Div {
         let chat = self.chat().unwrap();
         let snapshot = chat.handle.snapshot();
         let backend = &snapshot.settings.backend;
         let has_input = chat.has_input(cx);
-        let stop = (snapshot.running || chat.history.submitting) && !has_input;
+        let running = chat.history.started.is_some() && !snapshot.compacting;
         let (mode_icon, mode_label, _) = picker::mode_info(snapshot.settings.mode);
         let mode_color = if snapshot.settings.mode == AssistMode::Yolo {
             p.warn
@@ -406,6 +414,7 @@ impl Goldesk {
             && !chat.stale
             && !chat.attaching
             && !chat.updating()
+            && !chat.input.read(cx).is_composing()
             && has_input;
         let mut panel = col()
             .gap(px(8.))
@@ -496,6 +505,7 @@ impl Goldesk {
                     )),
             );
         }
+        panel = panel.children(self.queue_panel(&snapshot.queued_messages, p, cx));
         let mut toolbar = row()
             .gap(px(2.))
             .w_full()
@@ -561,38 +571,37 @@ impl Goldesk {
                 ),
             );
         }
-        let button_color = if ready { p.accent } else { p.text };
-        toolbar = toolbar.child(
-            hit("send")
-                .size(px(32.))
-                .rounded_full()
-                .p_0()
-                .justify_center()
-                .bg(button_color)
-                .text_color(p.bg)
-                .when(!stop && !ready, |el| {
-                    el.bg(p.text.opacity(0.31)).cursor_default()
-                })
-                .when(stop || ready, |el| {
-                    el.hover(move |el| el.bg(button_color.opacity(0.86)).text_color(p.bg))
-                })
-                .when(stop, |el| {
-                    el.child(div().size(px(11.)).rounded(px(2.)).bg(p.bg))
-                })
-                .when(!stop, |el| el.child(icon("arrow-up", 20.)))
-                .tooltip(move |w, cx| {
-                    Tooltip::new(if stop { "停止任务" } else { "发送消息" }).build(w, cx)
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    // 输入变动后，旧帧的停止按钮不能取消用户正准备发送的消息。
-                    if stop && this.chat().is_some_and(|chat| !chat.has_input(cx)) {
-                        this.stop_sending(cx);
-                    } else {
-                        this.submit(window, cx)
-                    }
-                }))
-                .test_support(),
-        );
+        if running {
+            let actions = self.turn_actions(ready, p, cx);
+            toolbar = if width < px(540.) {
+                col()
+                    .gap_1()
+                    .child(toolbar)
+                    .child(row().justify_end().child(actions))
+            } else {
+                toolbar.child(actions)
+            };
+        } else if snapshot.running || chat.history.submitting {
+            toolbar = toolbar.child(self.stop_button(p, cx));
+        } else {
+            toolbar = toolbar.child(
+                hit("send")
+                    .size(px(32.))
+                    .rounded_full()
+                    .p_0()
+                    .justify_center()
+                    .bg(p.accent)
+                    .text_color(p.bg)
+                    .when(!ready, |el| el.bg(p.text.opacity(0.31)).cursor_default())
+                    .when(ready, |el| {
+                        el.hover(move |el| el.bg(p.accent.opacity(0.86)))
+                    })
+                    .child(icon("arrow-up", 20.))
+                    .tooltip(|w, cx| Tooltip::new("发送消息").build(w, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                    .test_support(),
+            );
+        }
         let show_tab_hint = self.can_accept_followup(cx).is_some();
         panel.child(
             col()
@@ -611,6 +620,7 @@ impl Goldesk {
                 .children(self.suggestions_popup(p, cx))
                 .child(
                     self.composer_field(cx)
+                        .capture_key_down(cx.listener(Self::queue_key))
                         .id("composer-input")
                         .test_support()
                         .child(

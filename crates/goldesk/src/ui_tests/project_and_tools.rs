@@ -570,7 +570,7 @@ fn opening_long_tool_history_keeps_the_clicked_row_in_place(cx: &mut TestAppCont
     host.close(cx);
 }
 
-fn awaiting_write(
+pub(super) fn awaiting_write(
     cx: &mut TestAppContext,
     reply: Option<Value>,
 ) -> (Fixture, TestModel, goldbot_core::SessionHandle) {
@@ -601,25 +601,26 @@ fn awaiting_write(
 }
 
 #[gpui_kit::test]
-fn send_button_switches_from_stop_to_send_during_a_turn(cx: &mut TestAppContext) {
+fn guiding_a_turn_keeps_stop_visible_and_waits_for_acceptance(cx: &mut TestAppContext) {
     let reply = json!({"role":"assistant","content":"已改为只读分析"});
     let (host, model, handle) = awaiting_write(cx, Some(reply));
     let draft = "只分析，不写文件";
     cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
     host.window(cx, |w, cx| {
         w.render_frame(cx);
-        let stop = w.find("send").bounds();
+        let stop = w.find("stop").bounds();
         assert!(stop.right() <= px(620.) && stop.bottom() <= px(500.));
         w.input(draft, cx);
         w.render_frame(cx);
-        assert_eq!(w.find("send").bounds(), stop);
-        assert!(w.try_find("interject").is_none());
+        assert_eq!(w.find("stop").bounds(), stop);
+        assert!(w.find("enqueue").bounds().right() <= w.find("send").bounds().left());
+        assert!(w.find("send").bounds().right() <= stop.left());
         w.click("send", cx);
     });
     host.until(cx, |d| d.chat().unwrap().history.submitting);
     host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
-        assert!(chat.input.read(cx).value().is_empty());
+        assert_eq!(chat.input.read(cx).value().as_str(), draft);
         assert_eq!(chat.history.approvals.len(), 1);
         w.click(("decision", 2usize), cx);
     });
@@ -669,7 +670,8 @@ fn sending_a_screenshot_and_text_during_a_turn_keeps_the_next_draft(cx: &mut Tes
     host.until(cx, |desk| desk.chat().unwrap().history.submitting);
     host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
-        assert!(chat.files.is_empty() && chat.input.read(cx).value().is_empty());
+        assert_eq!(chat.files.len(), 1);
+        assert_eq!(chat.input.read(cx).value().as_str(), "看这张截图");
         w.input("下一条草稿", cx);
         w.click(("decision", 2usize), cx);
     });
@@ -702,7 +704,7 @@ fn stopping_before_an_enter_interjection_is_received_preserves_the_draft(cx: &mu
     });
     host.until(cx, |d| d.chat().unwrap().history.submitting);
     host.window(cx, |w, cx| {
-        assert!(
+        assert_eq!(
             host.view
                 .read(cx)
                 .chat()
@@ -710,9 +712,10 @@ fn stopping_before_an_enter_interjection_is_received_preserves_the_draft(cx: &mu
                 .input
                 .read(cx)
                 .value()
-                .is_empty()
+                .as_str(),
+            draft
         );
-        w.click("send", cx);
+        w.click("stop", cx);
     });
     host.until(cx, |d| {
         let chat = d.chat().unwrap();
@@ -769,10 +772,8 @@ fn skipping_a_question_with_an_interjection_does_not_resume_the_batch(cx: &mut T
     host.until(cx, |d| !d.chat().unwrap().busy());
     cx.read(|cx| {
         let chat = host.view.read(cx).chat().unwrap();
-        assert_eq!(
-            chat.input.read(cx).value().as_str(),
-            "/clear\n还没发的新草稿"
-        );
+        assert_eq!(chat.input.read(cx).value().as_str(), "还没发的新草稿");
+        assert_eq!(chat.drafts.returned[0].text, "/clear");
         assert!(!chat.handle.cwd().join("skipped.txt").exists());
     });
     host.close(cx);
@@ -809,7 +810,7 @@ fn cancelling_a_folded_approval_stops_activity_and_unblocks_project_removal(
                 .value()
                 .is_empty()
         );
-        w.click("send", cx);
+        w.click("stop", cx);
     });
     host.until(cx, |d| {
         let chat = d.chat().unwrap();

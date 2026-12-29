@@ -37,6 +37,7 @@ use crate::{Goldesk, Launch};
 
 mod project_and_tools;
 mod question;
+mod queue;
 
 const MOVE_TO_END: &str = if cfg!(target_os = "macos") {
     "cmd-down"

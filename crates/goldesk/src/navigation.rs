@@ -176,7 +176,11 @@ impl Goldesk {
             return;
         }
         let Some(chat) = self.chat() else { return };
-        if chat.busy() || chat.attaching || chat.history.lines.is_empty() {
+        if chat.busy()
+            || chat.history.started.is_some()
+            || chat.attaching
+            || chat.history.lines.is_empty()
+        {
             return;
         }
         let handle = chat.handle.clone();
@@ -432,6 +436,11 @@ impl Goldesk {
             });
             let input_key = key.clone();
             cx.subscribe_in(&input, window, move |desk, _, ev: &InputEvent, w, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(chat) = desk.chats.get_mut(&input_key)
+                {
+                    chat.drafts.revision += 1;
+                }
                 if desk.active.as_ref() != Some(&input_key) {
                     return;
                 }
@@ -518,6 +527,7 @@ impl Goldesk {
             input,
             placeholder: SharedString::from(crate::composer::DEFAULT_COMPOSER_PLACEHOLDER),
             recall: None,
+            drafts: Default::default(),
             answer: None,
             rename,
             undo_files: vec![],
@@ -542,6 +552,7 @@ impl Goldesk {
         if let Some(old) = desk.chats.remove(&key) {
             // 保留本窗口的编辑框、附件和人工开启的终端。授权和撤销只属于原句柄。
             next.files = old.files;
+            next.drafts = old.drafts;
             next.terminal = old.terminal;
             next.show_terminal = old.show_terminal;
             next.review = old.review;

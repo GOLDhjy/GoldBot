@@ -756,9 +756,8 @@ impl Timeline {
                 }
             }
             CoreEvent::McpConsentRequested(req) => self.consent = Some(req),
-            CoreEvent::QueuedMessagesReturned(messages) => {
-                self.notice = Some(format!("未发送的内容\n{}", messages.join("\n")))
-            }
+            // 队列从快照展示，退回的草稿由所属 Chat 接收，不写入时间线。
+            CoreEvent::QueuedMessagesReturned(_) | CoreEvent::QueueChanged(_) => {}
             // 设置、模型用量、实时状态与 MCP 状态以核心快照为准。
             CoreEvent::ModelStarted
             | CoreEvent::ModelProgress(_)
@@ -767,8 +766,7 @@ impl Timeline {
             | CoreEvent::SettingsChanged(_)
             | CoreEvent::TitleChanged(_)
             | CoreEvent::ContextUsage(_)
-            | CoreEvent::McpStatusChanged(_)
-            | CoreEvent::QueueChanged(_) => {}
+            | CoreEvent::McpStatusChanged(_) => {}
         }
     }
 }
