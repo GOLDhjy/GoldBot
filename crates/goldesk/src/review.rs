@@ -1,4 +1,6 @@
 //! 审查区只响应本地用户的操作，变更范围是项目目录，不按会话过滤。
+mod comments;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,8 +20,10 @@ use crate::{
     summary::Tab,
 };
 
+const COMPACT_WIDTH: Pixels = px(890.);
+
 enum Detail {
-    Diff(Arc<Preview>),
+    Diff(comments::Diff),
     File(String, String),
 }
 
@@ -52,7 +56,7 @@ fn perform(cwd: &Path, job: Job) -> Result<Loaded, String> {
             .map_err(|e| e.to_string()),
         Job::Select(status, file) => status
             .preview(&file)
-            .map(|s| Loaded::Detail(Detail::Diff(Arc::new(s))))
+            .map(|s| Loaded::Detail(Detail::Diff(comments::Diff::new(s))))
             .map_err(|e| e.to_string()),
         Job::Apply(preview, op) => preview
             .apply(op)
@@ -143,6 +147,9 @@ impl Review {
             self.detail = None;
             self.limit = 200;
             self.query.update(cx, |s, cx| s.set_value("", w, cx));
+        } else if matches!(job, Job::Select(..)) {
+            // 新文件读取失败时不能留下上一份可操作的差异。
+            self.detail = None;
         }
         let task = cx.background_spawn(async move { perform(&cwd, job) });
         cx.spawn_in(w, async move |this, cx| {
@@ -208,15 +215,18 @@ impl Review {
                 rows.push(
                     control(("change", i), p)
                         .w_full()
+                        .tab_index(0)
+                        .focus(move |el| el.bg(p.selected).text_color(p.accent))
                         .child(div().w(px(14.)).text_color(color).child(c.kind.to_string()))
                         .child(div().flex_1().truncate().child(c.path.clone()))
                         .when(
-                            matches!(self.detail,Some(Detail::Diff(ref d)) if d.file==*c),
+                            matches!(self.detail,Some(Detail::Diff(ref d)) if d.preview.file==*c),
                             |el| el.bg(p.selected),
                         )
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.run(Job::Select(st.clone(), file.clone()), w, cx)
-                        })),
+                        }))
+                        .test_support(),
                 );
             }
             if size > 0 {
@@ -340,10 +350,10 @@ impl Review {
         list
     }
 
-    fn detail(&self, d: &Detail, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn detail(&self, d: &Detail, p: Palette, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let (path, text) = match d {
             Detail::File(f, s) => (f, s),
-            Detail::Diff(d) => (&d.file.path, &d.diff),
+            Detail::Diff(d) => (&d.preview.file.path, &d.preview.diff),
         };
         let mut head = row()
             .w_full()
@@ -355,8 +365,9 @@ impl Review {
             .child(div().min_w_0().flex_1().truncate().child(path.clone()))
             .child(copy_button("copy-file", text.clone(), p));
         if let Detail::Diff(d) = d
-            && d.file.kind != 'U'
+            && d.preview.file.kind != 'U'
         {
+            let d = &d.preview;
             let staged = d.file.staged;
             if !staged && matches!(d.file.kind, 'M' | 'D') {
                 let preview = d.clone();
@@ -405,40 +416,7 @@ impl Review {
             .track_scroll(&self.scroll)
             .pb_3();
         match d {
-            Detail::Diff(_) => {
-                let mut diff = col()
-                    .flex_shrink_0()
-                    .font_family(mono())
-                    .text_size(px(12.))
-                    .line_height(px(19.));
-                if text.is_empty() {
-                    diff = diff.child(div().p_3().child("没有可显示的文本差异"));
-                }
-                for (i, line) in text.lines().enumerate() {
-                    if i >= 600 {
-                        diff = diff.child(div().p_3().child("仅显示前 600 行，复制可获取完整差异"));
-                        break;
-                    }
-                    let color = match line.as_bytes().first() {
-                        Some(b'+') => p.good,
-                        Some(b'-') => p.bad,
-                        Some(b'@') => p.accent,
-                        _ => p.muted,
-                    };
-                    diff = diff.child(
-                        div()
-                            .px_3()
-                            .when(color != p.muted, |el| el.bg(color.opacity(0.10)))
-                            .text_color(color)
-                            .child(if line.is_empty() {
-                                " ".into()
-                            } else {
-                                line.chars().take(1200).collect::<String>()
-                            }),
-                    );
-                }
-                body = body.child(diff);
-            }
+            Detail::Diff(diff) => body = self.diff_body(body, diff, p, w, cx),
             Detail::File(_, _) => {
                 let slice = &text[..text.floor_char_boundary(text.len().min(48 * 1024))];
                 body = body.child(div().px_2().flex_shrink_0().child(markdown(
@@ -515,7 +493,7 @@ impl Review {
 }
 
 impl Render for Review {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::get(cx);
         let mut area = col()
             .size_full()
@@ -534,7 +512,8 @@ impl Render for Review {
                     )
                     .child(
                         button("refresh-review", "refresh-cw", "刷新", p)
-                            .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
+                            .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx)))
+                            .test_support(),
                     ),
             );
         if self.busy {
@@ -550,7 +529,7 @@ impl Render for Review {
             area = area.child(self.files(files, p, cx));
         }
         if let Some(d) = &self.detail {
-            area = area.child(self.detail(d, p, cx));
+            area = area.child(self.detail(d, p, w, cx));
         }
         if let Some(action) = &self.confirm {
             area = area.child(self.confirm_bar(action, p, cx));
@@ -577,7 +556,12 @@ fn fenced(path: &str, text: &str) -> String {
 }
 
 impl Chat {
-    pub(crate) fn open_review_tab(&mut self, mut tab: Tab, w: &mut Window, cx: &mut App) -> Tab {
+    pub(crate) fn open_review_tab(
+        &mut self,
+        mut tab: Tab,
+        w: &mut Window,
+        cx: &mut Context<Goldesk>,
+    ) -> Tab {
         if matches!(tab, Tab::Review | Tab::Files)
             && let Some(review) = &self.review
         {
@@ -607,7 +591,10 @@ impl Chat {
                 });
             } else {
                 let cwd = self.handle.cwd().to_owned();
-                self.review = Some(cx.new(|cx| Review::new(cwd, job, w, cx)));
+                let review = cx.new(|cx| Review::new(cwd, job, w, cx));
+                cx.subscribe_in(&review, w, Goldesk::comment_on_diff)
+                    .detach();
+                self.review = Some(review);
             }
         }
         tab
@@ -637,7 +624,7 @@ pub(crate) fn render_work_area(
 ) -> Div {
     let mut area = row().flex_1().min_h_0().items_stretch();
     let available = crate::splitter::work_width(&desk.workspace.prefs, w);
-    let compact = available < px(890.);
+    let compact = available < COMPACT_WIDTH;
     let review = desk
         .chat()
         .filter(|c| c.show_review && !(compact && c.summary.automatic));
