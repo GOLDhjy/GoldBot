@@ -33,31 +33,28 @@ fn preview_format(mime_type: &str) -> Option<ImageFormat> {
 }
 
 fn load_source(files: &[Attachment], source: Source, images: bool) -> Result<Attachment, String> {
-    let (input, path, original) = match source {
-        Source::File(path) => {
-            let key = path.canonicalize().map_err(|_| "文件不存在或无法访问")?;
-            if files.iter().any(|file| file.path.as_ref() == Some(&key)) {
-                return Err("已添加此文件".into());
-            }
-            if key.is_dir() {
-                return Err("不支持文件夹，请选择其中的文件".into());
-            }
-            (AttachmentInput::File(path), Some(key), None)
-        }
+    let (input, original) = match source {
+        Source::File(path) => (AttachmentInput::File(path), None),
         Source::Clipboard(image) => {
             let input = AttachmentInput::ImageBytes {
                 name: "剪贴板图片".into(),
                 mime_type: image.format.mime_type().to_owned(),
                 bytes: image.bytes.clone(),
             };
-            (input, None, Some(image))
+            (input, Some(image))
         }
     };
-    let loaded = load_attachment(input)?;
+    let loaded = load_attachment(input).map_err(|e| e.to_string())?;
+    if let Some(key) = &loaded.canonical_path
+        && files.iter().any(|file| file.path.as_ref() == Some(key))
+    {
+        return Err("已添加此文件".into());
+    }
     validate_attachments(
         files.iter().map(|file| &file.event).chain([&loaded.event]),
         images,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     let preview = match &loaded.event {
         HistoryEvent::Image { image, .. } => {
             if let Some(existing) = original
@@ -77,7 +74,7 @@ fn load_source(files: &[Attachment], source: Source, images: bool) -> Result<Att
         name: loaded.name,
         event: loaded.event,
         preview,
-        path,
+        path: loaded.canonical_path,
     })
 }
 
@@ -108,12 +105,7 @@ fn extend_files(
             Err(reason) => {
                 skipped += 1;
                 if errors.len() < MAX_ATTACHMENTS {
-                    // 核心的读取和大小错误已经包含文件名。
-                    errors.push(if reason.starts_with(&name) {
-                        reason
-                    } else {
-                        format!("{name}：{reason}")
-                    });
+                    errors.push(format!("{name}：{reason}"));
                 }
             }
         }

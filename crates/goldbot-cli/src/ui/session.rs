@@ -305,6 +305,9 @@ fn display(event: HistoryEvent) -> Option<AgentEvent> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         }),
+        HistoryEvent::ContextCleared => Some(AgentEvent::PhaseSummary {
+            text: "会话上下文已清空".into(),
+        }),
         _ => None,
     }
 }

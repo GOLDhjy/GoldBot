@@ -5,9 +5,9 @@ mod attachments;
 pub mod automation;
 mod configuration;
 pub use attachments::{
-    AttachmentInput, LoadedAttachment, MAX_ATTACHMENTS, MAX_IMAGE_ATTACHMENT_BYTES,
-    MAX_TEXT_ATTACHMENT_BYTES, load_and_validate_attachments, load_attachment,
-    validate_attachments,
+    AttachmentError, AttachmentInput, LoadedAttachment, MAX_ATTACHMENTS,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, load_and_validate_attachments,
+    load_attachment, validate_attachments,
 };
 pub use configuration::{ProviderSettings, refresh_failure_notice};
 mod events;

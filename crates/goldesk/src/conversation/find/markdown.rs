@@ -73,7 +73,26 @@ fn push_block(block: &BlockNode, text: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{AppContext, TestAppContext, component::text::TextViewState};
+    use gpui_kit::{
+        AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
+        VisualTestContext, Window,
+        component::text::{MarkdownExtensions, TextView, TextViewState},
+        div, px,
+    };
+
+    struct MermaidMarkdownHost {
+        state: Entity<TextViewState>,
+        extensions: MarkdownExtensions,
+    }
+
+    impl Render for MermaidMarkdownHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(640.))
+                .h(px(600.))
+                .child(TextView::new(&self.state).markdown_extensions(self.extensions.clone()))
+        }
+    }
 
     #[gpui_kit::test]
     fn offscreen_offsets_match_rendered_markdown(cx: &mut TestAppContext) {
@@ -87,6 +106,66 @@ mod tests {
             let view = cx.new(|cx| TextViewState::markdown(source, cx));
             let rendered = cx.read(|cx| view.read(cx).rendered_text());
             assert_eq!(super::visible(source), rendered.as_str());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn mermaid_placeholder_offsets_align_with_rendered_mermaid_extension(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let source = concat!(
+            "段前中文锚点 ALPHA\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "    A[开始节点] --> B[结束节点]\n",
+            "```\n\n",
+            "两图之间锚点 BETA\n\n",
+            "```MERMAID\n",
+            "sequenceDiagram\n",
+            "    Alice->>Bob: 你好\n",
+            "```\n\n",
+            "```rs\n",
+            "let regular_code = 42;\n",
+            "```\n\n",
+            "```mermaid\n",
+            "not valid mermaid syntax !!!\n",
+            "```\n\n",
+            "段后最终锚点 GAMMA"
+        );
+        let (root, vcx): (Entity<MermaidMarkdownHost>, &mut VisualTestContext) = cx
+            .add_window_view(|_, cx| MermaidMarkdownHost {
+                state: cx.new(|cx| TextViewState::markdown(source, cx)),
+                extensions: crate::mermaid::markdown_extensions(None),
+            });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let rendered = vcx.read(|cx| root.read(cx).state.read(cx).rendered_text());
+        let projected = super::visible(source);
+
+        assert_eq!(projected.len(), rendered.as_str().len());
+        assert!(!projected.contains("flowchart"));
+        assert!(!projected.contains("开始节点"));
+        assert!(!projected.contains("sequenceDiagram"));
+
+        for marker in [
+            "段前中文锚点 ALPHA",
+            "两图之间锚点 BETA",
+            "let regular_code = 42;",
+            "段后最终锚点 GAMMA",
+        ] {
+            let projected_offset = projected
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing marker in projected text: {marker}"));
+            let rendered_offset = rendered
+                .as_str()
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing marker in rendered text: {marker}"));
+            assert_eq!(
+                projected_offset, rendered_offset,
+                "byte offset mismatch for {marker}"
+            );
         }
     }
 }

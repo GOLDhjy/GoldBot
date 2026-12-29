@@ -207,6 +207,7 @@ pub struct Timeline {
     pub todo_expanded: bool,
     todo_toggled: bool,
     last_status: Option<TurnStatus>,
+    turn_context_cleared: bool,
     pub submitting: bool,
     pub started: Option<Instant>,
 }
@@ -334,6 +335,7 @@ impl Timeline {
 
     fn start_turn(&mut self) {
         self.turn_start = self.lines.len();
+        self.turn_context_cleared = false;
         self.calls.clear();
         self.seen_approvals.clear();
         self.seen_questions.clear();
@@ -462,12 +464,11 @@ impl Timeline {
             self.followup = None;
             if let Some(message) = status.interruption() {
                 self.push(Line::Note(message.into()));
-            } else if status == TurnStatus::ContextCleared
-                && !matches!(self.lines.last(),Some(Line::Assistant(t)) if t.contains("上下文已清空"))
-            {
+            } else if status == TurnStatus::ContextCleared && !self.turn_context_cleared {
                 self.push(Line::Note("上下文已清空".into()));
             }
         }
+        self.turn_context_cleared = false;
         self.turn_start = self.lines.len();
     }
 
@@ -622,6 +623,10 @@ impl Timeline {
                     ActivityState::Failed => "压缩失败".into(),
                 };
                 self.push(Line::Compaction(label));
+            }
+            HistoryItem::ContextCleared => {
+                self.turn_context_cleared = true;
+                self.push(Line::Note("上下文已清空".into()));
             }
         }
     }
@@ -1415,5 +1420,40 @@ mod tests {
             duration_ms: None,
         });
         assert_eq!(log.lines.len(), 1);
+    }
+
+    #[test]
+    fn context_cleared_uses_structured_item_without_duplicate_note() {
+        let structured = Timeline::replay(vec![TurnHistory {
+            status: TurnStatus::ContextCleared,
+            duration_ms: None,
+            items: vec![HistoryItem::ContextCleared],
+        }]);
+        assert_eq!(structured.lines.len(), 1);
+        assert!(matches!(&structured.lines[0], Line::Note(text) if text == "上下文已清空"));
+
+        let bare = Timeline::replay(vec![TurnHistory {
+            status: TurnStatus::ContextCleared,
+            duration_ms: None,
+            items: vec![],
+        }]);
+        assert_eq!(bare.lines.len(), 1);
+        assert!(matches!(&bare.lines[0], Line::Note(text) if text == "上下文已清空"));
+
+        let mut live = Timeline::default();
+        live.apply(CoreEvent::HistoryAppended(HistoryItem::ContextCleared));
+        live.apply(CoreEvent::TurnFinished {
+            status: TurnStatus::ContextCleared,
+            duration_ms: None,
+        });
+        assert_eq!(live.lines.len(), 1);
+        assert!(matches!(&live.lines[0], Line::Note(text) if text == "上下文已清空"));
+
+        live.apply(CoreEvent::TurnFinished {
+            status: TurnStatus::ContextCleared,
+            duration_ms: None,
+        });
+        assert_eq!(live.lines.len(), 2);
+        assert!(matches!(&live.lines[1], Line::Note(text) if text == "上下文已清空"));
     }
 }

@@ -755,7 +755,7 @@ impl Session {
     }
 
     pub fn clear_context(&self) -> Result<()> {
-        self.begin_edit(vec![HistoryEvent::assistant("[会话上下文已清空]")])?;
+        self.begin_edit(vec![HistoryEvent::ContextCleared])?;
         self.finish(TurnStatus::ContextCleared, SessionContext::default())
     }
 

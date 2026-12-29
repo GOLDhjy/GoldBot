@@ -1,7 +1,7 @@
 //! 统一的附件加载与配额校验（文本与图片文件、剪贴板位图/图片字节）。
 //! 所有业务限制（单条数量上限、文本总大小上限、单图上限与模型多模态约束）均收口在核心。
 
-use std::{fs::File, io::Read, path::PathBuf};
+use std::{fmt, fs::File, io::Read, path::PathBuf};
 
 use crate::{
     agent::provider::{ImageInput, ImageLimits},
@@ -11,6 +11,48 @@ use crate::{
 pub const MAX_ATTACHMENTS: usize = 12;
 pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 256 * 1024;
 pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// 结构化附件加载与校验错误。展示文案均不含文件名，由宿主按需拼接展示名称。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentError {
+    MissingFileName,
+    NotFoundOrInaccessible,
+    DirectoryUnsupported,
+    NotRegularFile,
+    ReadFailed,
+    TooLarge { max_bytes: usize },
+    UnsupportedFormat,
+    InvalidImage(String),
+    TooManyAttachments { max: usize },
+    ImagesNotSupported,
+    TextBudgetExceeded { max_bytes: usize },
+}
+
+impl fmt::Display for AttachmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingFileName => f.write_str("无法确定文件名"),
+            Self::NotFoundOrInaccessible => f.write_str("文件不存在或无法访问"),
+            Self::DirectoryUnsupported => f.write_str("不支持文件夹，请选择其中的文件"),
+            Self::NotRegularFile => f.write_str("请选择普通文件"),
+            Self::ReadFailed => f.write_str("无法读取"),
+            Self::TooLarge { max_bytes } => {
+                write!(f, "超过大小限制（{} KiB）", max_bytes / 1024)
+            }
+            Self::UnsupportedFormat => f.write_str("仅支持 UTF-8 文本、PNG、JPEG 和 WebP 文件"),
+            Self::InvalidImage(reason) => f.write_str(reason),
+            Self::TooManyAttachments { max } => {
+                write!(f, "每条消息最多选择 {max} 个附件")
+            }
+            Self::ImagesNotSupported => f.write_str("当前模型不支持图片，请切换视觉模型"),
+            Self::TextBudgetExceeded { max_bytes } => {
+                write!(f, "文本附件合计不能超过 {} KiB", max_bytes / 1024)
+            }
+        }
+    }
+}
+
+impl std::error::Error for AttachmentError {}
 
 /// 待加载的附件来源（本地文件或内存中的图片/位图字节）。
 #[derive(Debug, Clone)]
@@ -28,6 +70,8 @@ pub enum AttachmentInput {
 pub struct LoadedAttachment {
     pub name: String,
     pub event: HistoryEvent,
+    /// 文件来源经 `canonicalize` 规范化后的绝对路径（仅用于宿主草稿去重，不进入历史）。
+    pub canonical_path: Option<PathBuf>,
 }
 
 fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
@@ -45,8 +89,8 @@ fn image_mime_for_path(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-/// 加载单个文件或图片字节附件，完成 MIME 识别、位图转码、UTF-8/NUL 检查与单文件大小校验。
-pub fn load_attachment(input: AttachmentInput) -> Result<LoadedAttachment, String> {
+/// 加载单个文件或图片字节附件，完成存在性/目录检查、MIME 识别、位图转码、UTF-8/NUL 检查与单文件大小校验。
+pub fn load_attachment(input: AttachmentInput) -> Result<LoadedAttachment, AttachmentError> {
     match input {
         AttachmentInput::ImageBytes {
             name,
@@ -55,52 +99,65 @@ pub fn load_attachment(input: AttachmentInput) -> Result<LoadedAttachment, Strin
         } => {
             let mime = mime_type.trim().to_ascii_lowercase();
             let image = if mime == "image/bmp" || mime == "image/x-ms-bmp" {
-                ImageInput::from_bitmap(&bytes).map_err(|e| e.to_string())?
+                ImageInput::from_bitmap(&bytes)
+                    .map_err(|e| AttachmentError::InvalidImage(e.to_string()))?
             } else {
-                ImageInput::from_bytes(mime, &bytes).map_err(|e| e.to_string())?
+                ImageInput::from_bytes(mime, &bytes)
+                    .map_err(|e| AttachmentError::InvalidImage(e.to_string()))?
             };
             Ok(LoadedAttachment {
                 name,
                 event: HistoryEvent::image(image),
+                canonical_path: None,
             })
         }
         AttachmentInput::File(path) => {
+            let canonical = path
+                .canonicalize()
+                .map_err(|_| AttachmentError::NotFoundOrInaccessible)?;
+            if canonical.is_dir() {
+                return Err(AttachmentError::DirectoryUnsupported);
+            }
+            if !canonical.is_file() {
+                return Err(AttachmentError::NotRegularFile);
+            }
             let name = path
                 .file_name()
-                .ok_or("无法确定文件名")?
+                .or_else(|| canonical.file_name())
+                .ok_or(AttachmentError::MissingFileName)?
                 .to_string_lossy()
                 .into_owned();
-            let image_mime = image_mime_for_path(&path);
+            let image_mime = image_mime_for_path(&canonical);
             let max = if image_mime.is_some() {
                 MAX_IMAGE_ATTACHMENT_BYTES
             } else {
                 MAX_TEXT_ATTACHMENT_BYTES
             };
-            if !path.is_file() {
-                return Err("请选择普通文件".into());
-            }
             let mut bytes = Vec::new();
-            File::open(&path)
+            File::open(&canonical)
                 .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
-                .map_err(|_| format!("{name} 无法读取"))?;
+                .map_err(|_| AttachmentError::ReadFailed)?;
             if bytes.len() > max {
-                return Err(format!("{name} 超过大小限制（{} KiB）", max / 1024));
+                return Err(AttachmentError::TooLarge { max_bytes: max });
             }
             if let Some(mime) = image_mime {
-                let image = ImageInput::from_bytes(mime, &bytes).map_err(|e| e.to_string())?;
+                let image = ImageInput::from_bytes(mime, &bytes)
+                    .map_err(|e| AttachmentError::InvalidImage(e.to_string()))?;
                 return Ok(LoadedAttachment {
                     name,
                     event: HistoryEvent::image(image),
+                    canonical_path: Some(canonical),
                 });
             }
             let text = String::from_utf8(bytes)
                 .ok()
                 .filter(|s| !s.contains('\0'))
-                .ok_or("仅支持 UTF-8 文本、PNG、JPEG 和 WebP 文件")?;
+                .ok_or(AttachmentError::UnsupportedFormat)?;
             let embedded = EmbeddedText::new(name.clone(), text, Some("text/plain".into()));
             Ok(LoadedAttachment {
                 name,
                 event: HistoryEvent::embedded_resource(embedded),
+                canonical_path: Some(canonical),
             })
         }
     }
@@ -110,21 +167,25 @@ pub fn load_attachment(input: AttachmentInput) -> Result<LoadedAttachment, Strin
 pub fn validate_attachments<'a>(
     events: impl IntoIterator<Item = &'a HistoryEvent>,
     supports_images: bool,
-) -> Result<(), String> {
+) -> Result<(), AttachmentError> {
     let mut count = 0usize;
     let mut limits = ImageLimits::default();
     let mut text_bytes = 0usize;
     for event in events {
         count += 1;
         if count > MAX_ATTACHMENTS {
-            return Err(format!("每条消息最多选择 {MAX_ATTACHMENTS} 个附件"));
+            return Err(AttachmentError::TooManyAttachments {
+                max: MAX_ATTACHMENTS,
+            });
         }
         match event {
             HistoryEvent::Image { image, .. } => {
                 if !supports_images {
-                    return Err("当前模型不支持图片，请切换视觉模型".into());
+                    return Err(AttachmentError::ImagesNotSupported);
                 }
-                limits.account(image).map_err(|e| e.to_string())?;
+                limits
+                    .account(image)
+                    .map_err(|e| AttachmentError::InvalidImage(e.to_string()))?;
             }
             HistoryEvent::EmbeddedResource { resource, .. } => {
                 // 与 TurnInput 一致，避免刚好到上限的草稿在发送时才因文件名和 MIME 超额。
@@ -134,10 +195,9 @@ pub fn validate_attachments<'a>(
         }
     }
     if text_bytes > MAX_TEXT_ATTACHMENT_BYTES {
-        return Err(format!(
-            "文本附件合计不能超过 {} KiB",
-            MAX_TEXT_ATTACHMENT_BYTES / 1024
-        ));
+        return Err(AttachmentError::TextBudgetExceeded {
+            max_bytes: MAX_TEXT_ATTACHMENT_BYTES,
+        });
     }
     Ok(())
 }
@@ -147,9 +207,11 @@ pub fn load_and_validate_attachments(
     existing: &[HistoryEvent],
     inputs: Vec<AttachmentInput>,
     supports_images: bool,
-) -> Result<Vec<LoadedAttachment>, String> {
+) -> Result<Vec<LoadedAttachment>, AttachmentError> {
     if existing.len() + inputs.len() > MAX_ATTACHMENTS {
-        return Err(format!("每条消息最多选择 {MAX_ATTACHMENTS} 个附件"));
+        return Err(AttachmentError::TooManyAttachments {
+            max: MAX_ATTACHMENTS,
+        });
     }
     let mut loaded = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -291,5 +353,29 @@ mod tests {
         );
         let five: Vec<_> = (0..5).map(|_| make_img()).collect();
         assert!(load_and_validate_attachments(&[], five, true).is_err());
+    }
+
+    #[test]
+    fn structured_attachment_errors_distinguish_directory_missing_and_size_without_filename_prefix()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_attachment(AttachmentInput::File(dir.path().to_path_buf())).unwrap_err(),
+            AttachmentError::DirectoryUnsupported
+        );
+        assert_eq!(
+            load_attachment(AttachmentInput::File(dir.path().join("missing.txt"))).unwrap_err(),
+            AttachmentError::NotFoundOrInaccessible
+        );
+        let big = dir.path().join("oversize.txt");
+        std::fs::write(&big, vec![b'a'; MAX_TEXT_ATTACHMENT_BYTES + 1]).unwrap();
+        let err = load_attachment(AttachmentInput::File(big)).unwrap_err();
+        assert_eq!(
+            err,
+            AttachmentError::TooLarge {
+                max_bytes: MAX_TEXT_ATTACHMENT_BYTES
+            }
+        );
+        assert!(!err.to_string().contains("oversize.txt"));
     }
 }

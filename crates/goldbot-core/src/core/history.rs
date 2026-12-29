@@ -145,7 +145,10 @@ pub enum HistoryItem {
         id: String,
         detail: WorkerEvent,
     },
+    ContextCleared,
 }
+
+const LEGACY_CONTEXT_CLEARED_TEXT: &str = "[会话上下文已清空]";
 
 #[derive(Debug, Clone)]
 pub struct TurnHistory {
@@ -156,10 +159,19 @@ pub struct TurnHistory {
 
 impl From<&Turn> for TurnHistory {
     fn from(turn: &Turn) -> Self {
+        let items = if turn.status == TurnStatus::ContextCleared
+            && matches!(
+                turn.events.as_slice(),
+                [HistoryEvent::Assistant { text }] if text == LEGACY_CONTEXT_CLEARED_TEXT
+            ) {
+            vec![HistoryItem::ContextCleared]
+        } else {
+            turn.events.iter().map(HistoryItem::from_event).collect()
+        };
         Self {
             status: turn.status,
             duration_ms: turn.duration_ms,
-            items: turn.events.iter().map(HistoryItem::from_event).collect(),
+            items,
         }
     }
 }
@@ -202,6 +214,7 @@ impl HistoryItem {
                 id: id.clone(),
                 detail: detail.clone(),
             },
+            HistoryEvent::ContextCleared => Self::ContextCleared,
         }
     }
 }
@@ -393,6 +406,7 @@ impl HistoryItem {
                 id: id.clone(),
                 detail: detail.clone(),
             },
+            Self::ContextCleared => HistoryEvent::ContextCleared,
         }
     }
 }
@@ -431,5 +445,46 @@ fn parse_category(raw: &str) -> Option<ToolCategory> {
         "fetch" => Some(ToolCategory::Fetch),
         "other" => Some(ToolCategory::Other),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_cleared_turn_uses_structured_item_and_normalizes_legacy_snapshot() {
+        let structured = Turn {
+            status: TurnStatus::ContextCleared,
+            duration_ms: None,
+            events: vec![HistoryEvent::ContextCleared],
+        };
+        let encoded = serde_json::to_string(&structured).unwrap();
+        assert!(
+            encoded.contains(r#""event":"context_cleared""#),
+            "{encoded}"
+        );
+        let decoded: Turn = serde_json::from_str(&encoded).unwrap();
+        let history = TurnHistory::from(&decoded);
+        assert_eq!(history.status, TurnStatus::ContextCleared);
+        assert!(matches!(
+            history.items.as_slice(),
+            [HistoryItem::ContextCleared]
+        ));
+        assert!(matches!(
+            history.items[0].to_history_event(),
+            HistoryEvent::ContextCleared
+        ));
+
+        let legacy = Turn {
+            status: TurnStatus::ContextCleared,
+            duration_ms: None,
+            events: vec![HistoryEvent::assistant(LEGACY_CONTEXT_CLEARED_TEXT)],
+        };
+        let legacy_history = TurnHistory::from(&legacy);
+        assert!(matches!(
+            legacy_history.items.as_slice(),
+            [HistoryItem::ContextCleared]
+        ));
     }
 }

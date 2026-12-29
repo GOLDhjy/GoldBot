@@ -514,7 +514,8 @@ fn handle_history_item(app: &mut App, screen: &mut Screen, item: HistoryItem) {
         HistoryItem::UserImage { .. }
         | HistoryItem::UserResource { .. }
         | HistoryItem::UserEmbeddedResource { .. }
-        | HistoryItem::WorkerDetail { .. } => {}
+        | HistoryItem::WorkerDetail { .. }
+        | HistoryItem::ContextCleared => {}
     }
 }
 

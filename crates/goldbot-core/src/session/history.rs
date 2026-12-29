@@ -152,6 +152,7 @@ pub enum HistoryEvent {
         title: String,
         state: ActivityState,
     },
+    ContextCleared,
 }
 
 /// 兼容旧会话快照中以 ACP `plan` 结构保存的待办记录，反序列化时统一转换为 `HistoryEvent::Todo`。
@@ -214,6 +215,7 @@ enum HistoryEventWire {
         title: String,
         state: ActivityState,
     },
+    ContextCleared,
 }
 
 impl<'de> Deserialize<'de> for HistoryEvent {
@@ -238,6 +240,7 @@ impl<'de> Deserialize<'de> for HistoryEvent {
             }
             HistoryEventWire::WorkerDetail { id, detail } => Self::WorkerDetail { id, detail },
             HistoryEventWire::Worker { id, title, state } => Self::Worker { id, title, state },
+            HistoryEventWire::ContextCleared => Self::ContextCleared,
         })
     }
 }

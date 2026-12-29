@@ -172,6 +172,11 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
                 json!({"sessionUpdate":"usage_update","used":used,"size":size})
             }
         },
+        HistoryEvent::ContextCleared => {
+            return Ok(SessionUpdate::AgentMessageChunk(content(
+                "[会话上下文已清空]".into(),
+            )));
+        }
         HistoryEvent::Worker { id, title, state } => {
             let idle = |why| StateUpdate::Idle(IdleStateUpdate::new().stop_reason(why));
             let state = match state {
