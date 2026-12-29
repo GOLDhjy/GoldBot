@@ -12,7 +12,12 @@ use goldbot_core::{
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
 use crate::{
-    Chat, Goldesk, composer::Menu, projects::Popup, settings::Page, style::*, timeline::Timeline,
+    Chat, Goldesk,
+    composer::Menu,
+    overlay::{self, Overlay},
+    settings::Page,
+    style::*,
+    timeline::Timeline,
 };
 
 // 已注销或被替换的目录可能仍然能读到上级仓库。共享同一份归属检查。
@@ -268,7 +273,8 @@ impl Goldesk {
         let messages = list(
             view.scroll.clone(),
             cx.processor(move |desk, i, _, cx| {
-                let Some(Popup::WorktreeHistory(view)) = &desk.ui.project_popup else {
+                let Some(view) = desk.ui.overlay.as_ref().and_then(Overlay::worktree_history)
+                else {
                     return div().into_any_element();
                 };
                 desk.playback_line(&view.id, &view.history, i, p, cx)
@@ -302,9 +308,8 @@ impl Goldesk {
                             .child(title),
                     )
                     .child(
-                        button("dismiss-history", "x", "关闭", p).on_click(
-                            cx.listener(|desk, _, w, cx| desk.dismiss_project_popup(w, cx)),
-                        ),
+                        button("dismiss-history", "x", "关闭", p)
+                            .on_click(cx.listener(|desk, _, w, cx| overlay::dismiss(desk, w, cx))),
                     ),
             )
             .child(
@@ -322,7 +327,7 @@ impl Goldesk {
                         p,
                     )
                     .on_click(cx.listener(move |desk, _, w, cx| {
-                        desk.dismiss_project_popup(w, cx);
+                        overlay::dismiss(desk, w, cx);
                         desk.open(home.clone(), None, w, cx);
                     }))
                     .test_support(),

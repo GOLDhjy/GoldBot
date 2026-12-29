@@ -12,7 +12,7 @@ fn wait_for_title(host: &Fixture, id: &str, title: &str, cx: &mut TestAppContext
         !d.workspace.loading
             && !d.workspace.refreshing
             && d.chats.get(id).is_none_or(|chat| !chat.busy())
-            && d.ui.project_popup.is_none()
+            && d.ui.overlay.is_none()
             && d.workspace
                 .sessions
                 .iter()

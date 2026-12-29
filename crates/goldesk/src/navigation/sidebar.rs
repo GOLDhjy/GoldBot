@@ -12,7 +12,12 @@ use gpui_kit::{
 };
 
 use super::elapsed;
-use crate::{Chat, Goldesk, projects::Popup, settings::Page, style::*};
+use crate::{
+    Chat, Goldesk,
+    overlay::{self, Overlay, ThreadOverlay},
+    settings::Page,
+    style::*,
+};
 
 pub(super) fn title_bar(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> TitleBar {
     let dark = Theme::global(cx).is_dark();
@@ -130,8 +135,9 @@ fn thread_row(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                 if !this.workspace.loading {
-                    this.show_project_popup(
-                        Popup::ThreadActions(target.clone(), ev.position),
+                    overlay::show(
+                        this,
+                        Overlay::Thread(ThreadOverlay::Actions(target.clone(), ev.position)),
                         w,
                         cx,
                     );

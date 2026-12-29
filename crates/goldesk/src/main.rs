@@ -13,6 +13,7 @@ mod interaction;
 mod mermaid;
 mod navigation;
 mod notifications;
+mod overlay;
 mod preferences;
 mod projects;
 mod pty;
@@ -388,7 +389,7 @@ impl Render for Goldesk {
         root = root
             .relative()
             .child(content.child(main))
-            .children(self.project_overlay(window, p, cx))
+            .children(overlay::render(self, window, p, cx))
             .children(image_preview::render_overlay(self, p, cx));
         root
     }

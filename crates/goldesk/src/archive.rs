@@ -2,12 +2,22 @@
 use goldbot_core::{SessionError, SessionInfo, paths::display_path};
 use gpui_kit::{component::tooltip::Tooltip, *};
 
-use crate::{Chat, Goldesk, navigation::elapsed, projects::Popup, style::*};
+use crate::{
+    Chat, Goldesk,
+    navigation::elapsed,
+    overlay::{self, Overlay, ThreadOverlay},
+    style::*,
+};
 
 impl Goldesk {
     pub fn prompt_archive(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace.loading {
-            self.show_project_popup(Popup::Archive(id.to_owned()), w, cx);
+            overlay::show(
+                self,
+                Overlay::Thread(ThreadOverlay::Archive(id.to_owned())),
+                w,
+                cx,
+            );
         }
     }
 
@@ -30,7 +40,12 @@ impl Goldesk {
         match self.deletable_chat(id, cx) {
             Ok(chat) => {
                 let handle = chat.handle.clone();
-                self.show_project_popup(Popup::DeleteSession(handle), w, cx);
+                overlay::show(
+                    self,
+                    Overlay::Thread(ThreadOverlay::DeleteSession(handle)),
+                    w,
+                    cx,
+                );
             }
             Err(reason) => {
                 self.ui.notice = Some(reason.into());
@@ -40,14 +55,14 @@ impl Goldesk {
     }
 
     fn confirm_delete_session(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Popup::DeleteSession(handle)) = &self.ui.project_popup else {
+        let Some(Overlay::Thread(ThreadOverlay::DeleteSession(handle))) = &self.ui.overlay else {
             return;
         };
         if self.workspace.loading || handle.id() != id {
             return;
         }
         if let Err(reason) = self.deletable_chat(id, cx) {
-            self.dismiss_project_popup(w, cx);
+            overlay::dismiss(self, w, cx);
             self.ui.notice = Some(reason.into());
             return;
         }
@@ -62,14 +77,14 @@ impl Goldesk {
                 match result {
                     Ok(()) => {
                         desk.forget_saved_chat(handle.id(), cx);
-                        desk.dismiss_project_popup(w, cx);
+                        overlay::dismiss(desk, w, cx);
                         desk.open(handle.cwd().to_path_buf(), None, w, cx);
                     }
                     Err(err) => {
                         if let Some(chat) = desk.chats.get_mut(handle.id()) {
                             chat.report(err);
                         }
-                        desk.dismiss_project_popup(w, cx);
+                        overlay::dismiss(desk, w, cx);
                     }
                 }
                 desk.refresh(cx);
@@ -87,18 +102,24 @@ impl Goldesk {
         if self.workspace.loading {
             return;
         }
-        self.show_project_popup(Popup::Archived(None), w, cx);
+        overlay::show(self, Overlay::Thread(ThreadOverlay::Archived(None)), w, cx);
         let engine = self.engine.clone();
         cx.spawn_in(w, async move |this, cx| {
             let result = engine.list_archived_sessions().await;
             let _ = this.update_in(cx, |desk, w, cx| {
-                if !matches!(desk.ui.project_popup, Some(Popup::Archived(None))) {
+                if !matches!(
+                    desk.ui.overlay,
+                    Some(Overlay::Thread(ThreadOverlay::Archived(None)))
+                ) {
                     return;
                 }
                 match result {
-                    Ok(sessions) => desk.ui.project_popup = Some(Popup::Archived(Some(sessions))),
+                    Ok(sessions) => {
+                        desk.ui.overlay =
+                            Some(Overlay::Thread(ThreadOverlay::Archived(Some(sessions))))
+                    }
                     Err(err) => {
-                        desk.dismiss_project_popup(w, cx);
+                        overlay::dismiss(desk, w, cx);
                         desk.ui.notice = Some(err.to_string());
                     }
                 }
@@ -123,16 +144,16 @@ impl Goldesk {
         if self.workspace.loading {
             return;
         }
-        let restore = match &self.ui.project_popup {
-            Some(Popup::Archive(target)) if target == id => {
+        let restore = match &self.ui.overlay {
+            Some(Overlay::Thread(ThreadOverlay::Archive(target))) if target == id => {
                 if let Some(reason) = self.archive_blocker(id, cx) {
-                    self.dismiss_project_popup(w, cx);
+                    overlay::dismiss(self, w, cx);
                     self.ui.notice = Some(reason.into());
                     return;
                 }
                 None
             }
-            Some(Popup::Archived(Some(list))) => {
+            Some(Overlay::Thread(ThreadOverlay::Archived(Some(list)))) => {
                 let Some(item) = list.iter().find(|item| item.id == id) else {
                     return;
                 };
@@ -174,54 +195,11 @@ impl Goldesk {
                     desk.forget_saved_chat(&id, cx);
                     desk.ui.notice = Some("已归档会话，可在侧栏「已归档」中恢复。".into());
                 }
-                desk.dismiss_project_popup(w, cx);
+                overlay::dismiss(desk, w, cx);
                 desk.refresh(cx);
             });
         })
         .detach();
-    }
-
-    pub(crate) fn session_card(
-        &self,
-        title: &'static str,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let (id, symbol) = match self.ui.project_popup {
-            Some(Popup::DeleteSession(_)) => ("delete-session-dialog", "trash"),
-            Some(Popup::Rename(_)) => ("rename-dialog", "pencil"),
-            _ => ("archive-dialog", "archive"),
-        };
-        col()
-            .id(id)
-            .w(px(462.))
-            .p_4()
-            .gap_3()
-            .bg(p.field)
-            .border_1()
-            .border_color(p.line)
-            .rounded(px(17.))
-            .shadow_lg()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                row()
-                    .gap_2()
-                    .child(icon(symbol, 17.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        button("dismiss-archive", "x", "关闭", p)
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)),
-                            )
-                            .test_support(),
-                    ),
-            )
     }
 
     fn session_target(&self, id: &str, p: Palette) -> Div {
@@ -257,7 +235,7 @@ impl Goldesk {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let card = self.session_card("删除当前会话？", p, cx)
+        let card = overlay::dialog_card("delete-session-dialog", "trash", "删除当前会话？", p, cx)
             .child(self.session_target(id, p))
             .child(div().text_color(p.muted).child(
                 "删除后将新建对话。所有入口都将无法继续此会话，也无法从「已归档」恢复。项目文件会保留。",
@@ -273,7 +251,7 @@ impl Goldesk {
                 .child(
                     control("cancel-delete-session", p)
                         .child("取消")
-                        .on_click(cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)))
+                        .on_click(cx.listener(|this, _, w, cx| overlay::dismiss(this, w, cx)))
                         .test_support(),
                 )
                 .child(
@@ -291,16 +269,13 @@ impl Goldesk {
         let target = self.session_target(id, p);
         let mut actions = row().justify_end().gap_2();
         if let Some(reason) = self.archive_blocker(id, cx) {
-            return self
-                .session_card("暂时无法归档", p, cx)
+            return overlay::dialog_card("archive-dialog", "archive", "暂时无法归档", p, cx)
                 .child(target)
                 .child(div().text_color(p.muted).child(reason))
                 .child(
                     actions.child(
                         primary("confirm-operation", "知道了", p)
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)),
-                            )
+                            .on_click(cx.listener(|this, _, w, cx| overlay::dismiss(this, w, cx)))
                             .test_support(),
                     ),
                 );
@@ -313,7 +288,7 @@ impl Goldesk {
                 .child(
                     control("cancel-archive", p)
                         .child("取消")
-                        .on_click(cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)))
+                        .on_click(cx.listener(|this, _, w, cx| overlay::dismiss(this, w, cx)))
                         .test_support(),
                 )
                 .child(
@@ -324,7 +299,7 @@ impl Goldesk {
                         .test_support(),
                 );
         }
-        self.session_card("归档会话？", p, cx)
+        overlay::dialog_card("archive-dialog", "archive", "归档会话？", p, cx)
             .child(target)
             .child(div().text_color(p.muted).child(
                 "桌面、终端和编辑器将隐藏这条对话。历史和项目文件会保留，可从「已归档」恢复。",
@@ -338,7 +313,7 @@ impl Goldesk {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let card = self.session_card("已归档的会话", p, cx);
+        let card = overlay::dialog_card("archive-dialog", "archive", "已归档的会话", p, cx);
         if self.workspace.loading {
             return card.child(div().text_color(p.muted).child("正在恢复…"));
         }

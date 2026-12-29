@@ -50,7 +50,7 @@ fn create_one_project_from_multiple_picks_and_reopen_its_history(cx: &mut TestAp
     host.ready(cx);
     let id = host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
-        assert!(desk.ui.project_popup.is_none(), "{:?}", desk.ui.notice);
+        assert!(desk.ui.overlay.is_none(), "{:?}", desk.ui.notice);
         assert_eq!(desk.visible_projects().len(), 2);
         assert_eq!(desk.workspace.prefs.project_name(&root), "游戏开发");
         let chat = desk.chat().unwrap();
@@ -214,7 +214,7 @@ fn cancel_or_invalid_folder_keeps_the_current_project_and_draft(cx: &mut TestApp
         assert!(w.find("confirm-project").bounds().bottom() <= px(500.));
         assert!(w.find("project-name").bounds().top() >= px(0.));
         w.press("escape", cx);
-        assert!(host.view.read(cx).ui.project_popup.is_none());
+        assert!(host.view.read(cx).ui.overlay.is_none());
         w.click(("project-options", 0usize), cx);
         w.click("edit-project", cx);
     });

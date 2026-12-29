@@ -109,7 +109,7 @@ fn project_removal_checks_all_drafts_and_disambiguates_workspaces(cx: &mut TestA
         start_removal(w, cx, 1);
         assert!(w.try_find("confirm-remove").is_none());
         w.press("escape", cx);
-        assert!(host.view.read(cx).ui.project_popup.is_none());
+        assert!(host.view.read(cx).ui.overlay.is_none());
         start_removal(w, cx, 0);
         w.click("confirm-remove", cx);
     });

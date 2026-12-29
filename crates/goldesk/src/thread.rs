@@ -1,10 +1,16 @@
 //! 侧栏操作绑定目标会话 ID，撤销和清空通过当前句柄执行。
-mod rename;
+pub(crate) mod rename;
 
 use goldbot_core::{SessionError, SessionHandle};
 use gpui_kit::{prelude::FluentBuilder, *};
 
-use crate::{Goldesk, composer::Menu, projects::Popup, style::*, timeline::Timeline};
+use crate::{
+    Goldesk,
+    composer::Menu,
+    overlay::{self, Overlay, ThreadOverlay},
+    style::*,
+    timeline::Timeline,
+};
 pub(crate) use rename::Rename;
 
 impl Goldesk {
@@ -22,8 +28,11 @@ impl Goldesk {
             .child(icon(if pinned { "pin-off" } else { "pin" }, 14.))
             .child(if pinned { "取消置顶" } else { "置顶" })
             .on_click(cx.listener(move |this, _, w, cx| {
-                if matches!(this.ui.project_popup, Some(Popup::ThreadActions(..))) {
-                    this.dismiss_project_popup(w, cx);
+                if matches!(
+                    this.ui.overlay,
+                    Some(Overlay::Thread(ThreadOverlay::Actions(..)))
+                ) {
+                    overlay::dismiss(this, w, cx);
                 }
                 this.toggle_pin(&id, cx)
             }))
@@ -45,7 +54,7 @@ impl Goldesk {
             .w(px(168.))
             .p(px(5.))
             .gap(px(1.))
-            .child(Self::rename_action(id, p, cx))
+            .child(rename::action(id, p, cx))
             .when(saved, |menu| {
                 menu.child(self.pin_action(id, p, cx))
                     .child(Self::archive_action(id, p, cx))
@@ -175,7 +184,7 @@ impl Goldesk {
         if menu == Menu::Thread {
             let id = chat.handle.id();
             let mut actions = col().gap(px(1.)).when(!chat.busy() && !chat.stale, |el| {
-                el.child(Self::rename_action(id, p, cx))
+                el.child(rename::action(id, p, cx))
             });
             if committed {
                 actions = actions.child(self.pin_action(id, p, cx));

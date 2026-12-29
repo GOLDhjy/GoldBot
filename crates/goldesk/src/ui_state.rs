@@ -3,7 +3,7 @@
 
 use gpui_kit::{component::input::InputState, *};
 
-use crate::{composer, image_preview, projects, settings, suggestions};
+use crate::{composer, image_preview, overlay, settings, suggestions};
 
 pub(crate) struct UiState {
     pub focus: FocusHandle,
@@ -13,7 +13,7 @@ pub(crate) struct UiState {
     pub activity: bool,
     pub foreground: bool,
     pub notifications: crate::notifications::Notifications,
-    pub project_popup: Option<projects::Popup>,
+    pub overlay: Option<overlay::Overlay>,
     pub image_preview: Option<image_preview::ImagePreview>,
     pub notice: Option<String>,
     pub menu: Option<composer::Menu>,
@@ -32,7 +32,7 @@ impl UiState {
             activity: false,
             foreground: true,
             notifications: Default::default(),
-            project_popup: None,
+            overlay: None,
             image_preview: None,
             notice: None,
             menu: None,
@@ -44,7 +44,7 @@ impl UiState {
 
     /// 是否存在任意模态层或弹出菜单，避免键盘快捷键误触发底层输入框行为。
     pub(crate) fn has_modal(&self) -> bool {
-        self.menu.is_some() || self.project_popup.is_some() || self.image_preview.is_some()
+        self.menu.is_some() || self.overlay.is_some() || self.image_preview.is_some()
     }
 
     /// 关闭当前底部菜单及其联想补全。

@@ -154,7 +154,7 @@ impl Goldesk {
     /// 常驻释放目标，保证进入后立即松手也能接收。提示由 GPUI 根据拖动类型和命中区域绘制。
     pub fn attachment_drop_target(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let chat = self.chat()?;
-        if self.ui.project_popup.is_some() || self.ui.image_preview.is_some() {
+        if self.ui.overlay.is_some() || self.ui.image_preview.is_some() {
             return None;
         }
         let busy = self.workspace.loading || chat.attaching || chat.history.submitting;

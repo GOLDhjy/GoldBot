@@ -580,7 +580,14 @@ fn render_is_pure_and_event_boundaries_clear_unread_and_route_notifications(
     let tag = cx.shown_system_notifications()[0].tag.clone();
     host.window(cx, |w, cx| {
         host.view.update(cx, |desk, cx| {
-            desk.show_project_popup(crate::projects::Popup::Archived(Some(vec![])), w, cx);
+            crate::overlay::show(
+                desk,
+                crate::overlay::Overlay::Thread(crate::overlay::ThreadOverlay::Archived(Some(
+                    vec![],
+                ))),
+                w,
+                cx,
+            );
         });
     });
     cx.simulate_window_visibility_change(host.handle.into(), WindowVisibility::Visible);
@@ -597,7 +604,7 @@ fn render_is_pure_and_event_boundaries_clear_unread_and_route_notifications(
         assert!(desk.chats[&first].activity.unread);
         // 关闭弹窗这一显式事件边界立即完成通知路由并清除未读，无需依赖下一次 render()。
         host.view
-            .update(cx, |desk, cx| desk.dismiss_project_popup(w, cx));
+            .update(cx, |desk, cx| crate::overlay::dismiss(desk, w, cx));
         let desk = host.view.read(cx);
         assert_eq!(desk.active.as_ref(), Some(&first));
         assert!(!desk.chats[&first].activity.unread);

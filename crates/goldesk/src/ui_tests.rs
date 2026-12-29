@@ -961,7 +961,11 @@ fn paste_bitmap_previews_and_sends_png(cx: &mut TestAppContext) {
 fn image_preview_keeps_the_history_dialog_open(cx: &mut TestAppContext) {
     use goldbot_core::{ImageInput, TurnHistory};
 
-    use crate::{projects::Popup, timeline::Timeline, worktree::WorktreeHistory};
+    use crate::{
+        overlay::{self, Overlay},
+        timeline::Timeline,
+        worktree::WorktreeHistory,
+    };
 
     let host = Fixture::start(cx);
     let history = Timeline::replay(vec![TurnHistory {
@@ -974,7 +978,7 @@ fn image_preview_keeps_the_history_dialog_open(cx: &mut TestAppContext) {
     let view = WorktreeHistory::new("saved".into(), history, host.root.clone());
     host.window(cx, |w, cx| {
         host.view.update(cx, |desk, cx| {
-            desk.show_project_popup(Popup::WorktreeHistory(Box::new(view)), w, cx);
+            overlay::show(desk, Overlay::WorktreeHistory(Box::new(view)), w, cx);
         });
         w.render_frame(cx);
         w.click(("sent-image", 0usize), cx);

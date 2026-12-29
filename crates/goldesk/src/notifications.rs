@@ -183,7 +183,7 @@ impl Goldesk {
                 .as_ref()
                 .is_some_and(|s| s.blocks_navigation(cx))
             || self.editing_skill()
-            || self.ui.project_popup.is_some()
+            || self.ui.overlay.is_some()
         {
             return;
         }

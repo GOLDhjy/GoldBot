@@ -14,9 +14,10 @@ use gpui_kit::{
     *,
 };
 
-use super::{Popup, display};
+use super::{ProjectOverlay, display};
 use crate::{
     Goldesk,
+    overlay::{self, Overlay},
     preferences::{Preferences, Project},
     style::*,
 };
@@ -95,12 +96,17 @@ pub(super) fn open_editor(
         _ => {}
     })
     .detach();
-    desk.show_project_popup(Popup::Editor(form), w, cx);
+    overlay::show(desk, Overlay::Project(ProjectOverlay::Editor(form)), w, cx);
     name.update(cx, |s, cx| s.focus(w, cx));
 }
 
 fn add_folders(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>) {
-    let Some(Popup::Editor(form)) = &mut desk.ui.project_popup else {
+    let Some(form) = desk
+        .ui
+        .overlay
+        .as_mut()
+        .and_then(Overlay::project_editor_mut)
+    else {
         return;
     };
     if form.picking || desk.workspace.loading {
@@ -141,7 +147,12 @@ fn add_folders(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>) {
             _ => Err("无法打开目录选择器。".to_owned()),
         };
         let _ = this.update_in(cx, |desk, w, cx| {
-            let Some(Popup::Editor(form)) = &mut desk.ui.project_popup else {
+            let Some(form) = desk
+                .ui
+                .overlay
+                .as_mut()
+                .and_then(Overlay::project_editor_mut)
+            else {
                 return;
             };
             // 原弹窗已取消时，迟到的选择结果不能写到下一次创建中。
@@ -172,7 +183,12 @@ fn change_folder(
     w: &mut Window,
     cx: &mut Context<Goldesk>,
 ) {
-    let Some(Popup::Editor(form)) = &mut desk.ui.project_popup else {
+    let Some(form) = desk
+        .ui
+        .overlay
+        .as_mut()
+        .and_then(Overlay::project_editor_mut)
+    else {
         return;
     };
     if desk.workspace.loading
@@ -196,7 +212,7 @@ fn change_folder(
 }
 
 fn confirm_project(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>) {
-    let Some(Popup::Editor(form)) = &desk.ui.project_popup else {
+    let Some(Overlay::Project(ProjectOverlay::Editor(form))) = &desk.ui.overlay else {
         return;
     };
     if desk.workspace.loading || form.picking {
@@ -218,7 +234,12 @@ fn confirm_project(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>
     };
     let changed = extra != desk.workspace.prefs.additional_directories(&root);
     if changed && let Some(reason) = desk.project_close_blocker(&root, cx) {
-        if let Some(Popup::Editor(form)) = &mut desk.ui.project_popup {
+        if let Some(form) = desk
+            .ui
+            .overlay
+            .as_mut()
+            .and_then(Overlay::project_editor_mut)
+        {
             form.error = Some(reason.into());
         }
         cx.notify();
@@ -227,7 +248,7 @@ fn confirm_project(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>
     if form.editing && !changed {
         desk.workspace.prefs.project_settings.insert(root, project);
         desk.save_preferences();
-        desk.dismiss_project_popup(w, cx);
+        overlay::dismiss(desk, w, cx);
         return;
     }
     if desk.showing_plugins() {
@@ -239,7 +260,7 @@ fn confirm_project(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>
     desk.open_project(root, project, w, cx);
 }
 
-pub(super) fn render_dialog(
+pub(crate) fn render_dialog(
     desk: &Goldesk,
     form: &ProjectEditor,
     w: &Window,
@@ -367,7 +388,7 @@ pub(super) fn render_dialog(
                 .child(
                     button("close-project-dialog", "x", "关闭", p)
                         .text_color(p.muted)
-                        .on_click(cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)))
+                        .on_click(cx.listener(|this, _, w, cx| overlay::dismiss(this, w, cx)))
                         .test_support(),
                 ),
         )
@@ -426,7 +447,7 @@ pub(super) fn render_dialog(
                     .px_3()
                     .text_color(p.muted)
                     .child("取消")
-                    .on_click(cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)))
+                    .on_click(cx.listener(|this, _, w, cx| overlay::dismiss(this, w, cx)))
                     .test_support(),
             )
             .child(

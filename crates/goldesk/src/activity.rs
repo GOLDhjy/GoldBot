@@ -201,7 +201,7 @@ impl Goldesk {
             && !self.ui.activity
             && !self.automations.visible
             && self.ui.settings.is_none()
-            && self.ui.project_popup.is_none()
+            && self.ui.overlay.is_none()
             && self.ui.image_preview.is_none()
             && self.conversation_visible(w)
             && let Some(chat) = self.active_chat_mut()

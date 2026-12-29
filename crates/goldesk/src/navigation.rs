@@ -17,7 +17,13 @@ use gpui_kit::{
     *,
 };
 
-use crate::{Chat, Goldesk, preferences::Project, projects::Popup, settings::Page, style::*};
+use crate::{
+    Chat, Goldesk,
+    overlay::{self, Overlay},
+    preferences::Project,
+    settings::Page,
+    style::*,
+};
 
 enum Target {
     Conversation(Option<String>),
@@ -171,7 +177,7 @@ impl Goldesk {
 
     fn remember_project(&mut self, path: &Path, project: Option<Project>) {
         if project.is_some() {
-            self.ui.project_popup = None;
+            self.ui.overlay = None;
         }
         self.workspace.remember_project(path, project);
     }
@@ -296,11 +302,9 @@ impl Goldesk {
                     let _ = this.update_in(cx, |desk, w, cx| {
                         desk.workspace.loading = false;
                         match preview {
-                            Ok(view) => desk.show_project_popup(
-                                Popup::WorktreeHistory(Box::new(view)),
-                                w,
-                                cx,
-                            ),
+                            Ok(view) => {
+                                overlay::show(desk, Overlay::WorktreeHistory(Box::new(view)), w, cx)
+                            }
                             Err(e) => desk.ui.notice = Some(e),
                         }
                         desk.sync_activity(w, cx);
@@ -392,7 +396,11 @@ impl Goldesk {
                     Ok(ready) => ready,
                     Err(e) => {
                         if project.is_some()
-                            && let Some(Popup::Editor(form)) = &mut desk.ui.project_popup
+                            && let Some(form) = desk
+                                .ui
+                                .overlay
+                                .as_mut()
+                                .and_then(Overlay::project_editor_mut)
                         {
                             form.error = Some(format!("项目打开失败，请检查源文件夹。{e}"));
                         } else if let Some(previous) = &replace
@@ -603,16 +611,7 @@ impl Goldesk {
             cx.stop_propagation();
             return;
         }
-        if self.ui.project_popup.is_some() {
-            if ev.keystroke.key == "escape" {
-                self.dismiss_project_popup(w, cx);
-                cx.stop_propagation();
-            } else if !matches!(
-                self.ui.project_popup,
-                Some(Popup::Editor(_) | Popup::Rename(_))
-            ) {
-                cx.stop_propagation();
-            }
+        if overlay::handle_key(self, ev, w, cx) {
             return;
         }
         let m = ev.keystroke.modifiers;

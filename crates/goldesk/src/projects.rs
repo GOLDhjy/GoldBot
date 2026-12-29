@@ -6,25 +6,26 @@ use std::{
     rc::Rc,
 };
 
-use goldbot_core::{SessionHandle, SessionInfo, paths::display_path};
+use goldbot_core::paths::display_path;
 use gpui_kit::{base::ElementExt, component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
-use crate::{Goldesk, style::*};
+use crate::{
+    Goldesk,
+    overlay::{self, Overlay},
+    style::*,
+};
 
 mod editor;
 
-pub enum Popup {
+pub(crate) use editor::{ProjectEditor, render_dialog as render_editor_dialog};
+
+/// 项目域浮层：创建/编辑项目、项目操作菜单、移除确认与已移除项目恢复列表。
+pub(crate) enum ProjectOverlay {
     Editor(editor::ProjectEditor),
     Actions(PathBuf, Point<Pixels>),
-    ThreadActions(String, Point<Pixels>),
-    Rename(crate::thread::Rename),
     Confirm(PathBuf),
     Removing(PathBuf),
     Restore(Point<Pixels>),
-    Archive(String),
-    DeleteSession(SessionHandle),
-    Archived(Option<Vec<SessionInfo>>),
-    WorktreeHistory(Box<crate::worktree::WorktreeHistory>),
 }
 
 fn display(path: &Path) -> String {
@@ -61,39 +62,6 @@ impl Render for ProjectPreview {
 impl Goldesk {
     pub fn pick_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         editor::open_editor(self, None, w, cx);
-    }
-
-    pub fn show_project_popup(&mut self, popup: Popup, w: &mut Window, cx: &mut Context<Self>) {
-        self.ui.menu = None;
-        self.ui.project_popup = Some(popup);
-        w.focus(&self.ui.focus, cx);
-        cx.notify();
-    }
-
-    pub fn dismiss_project_popup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.ui.project_popup, Some(Popup::Removing(_)))
-            || (self.workspace.loading
-                && matches!(
-                    self.ui.project_popup,
-                    Some(
-                        Popup::Archive(_)
-                            | Popup::Rename(_)
-                            | Popup::DeleteSession(_)
-                            | Popup::Archived(_)
-                            | Popup::Editor(_)
-                    )
-                ))
-        {
-            return;
-        }
-        self.ui.project_popup = None;
-        if self.ui.searching {
-            self.ui.search.update(cx, |s, cx| s.focus(w, cx));
-        } else if self.ui.settings.is_none() {
-            self.focus_content(w, cx);
-        }
-        self.sync_activity(w, cx);
-        cx.notify();
     }
 
     pub fn project_group(
@@ -141,8 +109,9 @@ impl Goldesk {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
-                    this.show_project_popup(
-                        Popup::Actions(right_click.clone(), ev.position),
+                    overlay::show(
+                        this,
+                        Overlay::Project(ProjectOverlay::Actions(right_click.clone(), ev.position)),
                         w,
                         cx,
                     );
@@ -187,7 +156,12 @@ impl Goldesk {
                 button(("project-options", i), "ellipsis", "项目选项", p)
                     .text_color(p.muted)
                     .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
-                        this.show_project_popup(Popup::Actions(menu.clone(), ev.position()), w, cx);
+                        overlay::show(
+                            this,
+                            Overlay::Project(ProjectOverlay::Actions(menu.clone(), ev.position())),
+                            w,
+                            cx,
+                        );
                     }))
                     .test_support(),
             )
@@ -240,7 +214,12 @@ impl Goldesk {
                 anchor.set(point(bounds.left(), bounds.bottom() + px(5.)));
             })
             .on_click(cx.listener(move |this, _, w, cx| {
-                this.show_project_popup(Popup::Restore(origin.get()), w, cx);
+                overlay::show(
+                    this,
+                    Overlay::Project(ProjectOverlay::Restore(origin.get())),
+                    w,
+                    cx,
+                );
             }))
             .test_support()
     }
@@ -248,7 +227,7 @@ impl Goldesk {
     fn restore_project(&mut self, path: &Path, w: &mut Window, cx: &mut Context<Self>) {
         self.workspace.remember_project(path, None);
         self.ui.searching = false;
-        self.dismiss_project_popup(w, cx);
+        overlay::dismiss(self, w, cx);
         self.refresh(cx);
     }
 
@@ -284,7 +263,7 @@ impl Goldesk {
     }
 
     fn remove_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Popup::Confirm(path)) = &self.ui.project_popup else {
+        let Some(Overlay::Project(ProjectOverlay::Confirm(path))) = &self.ui.overlay else {
             return;
         };
         if self.removal_blocker(path, cx).is_some() {
@@ -297,7 +276,7 @@ impl Goldesk {
             .filter(|c| self.workspace.prefs.project_root(c.handle.cwd()) == path)
             .map(|c| c.handle.clone())
             .collect();
-        self.ui.project_popup = Some(Popup::Removing(path.clone()));
+        self.ui.overlay = Some(Overlay::Project(ProjectOverlay::Removing(path.clone())));
         self.workspace.loading = true;
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
@@ -313,7 +292,7 @@ impl Goldesk {
             }
             let _ = this.update_in(cx, |desk, w, cx| {
                 desk.workspace.loading = false;
-                desk.ui.project_popup = None;
+                desk.ui.overlay = None;
                 desk.chats.retain(|id, _| !closed.contains(id));
                 for id in &closed {
                     desk.git.end_write(id);
@@ -345,14 +324,14 @@ impl Goldesk {
                     desk.workspace.shown.remove(&path);
                     desk.save_preferences();
                 }
-                desk.dismiss_project_popup(w, cx);
+                overlay::dismiss(desk, w, cx);
                 desk.refresh(cx);
             });
         })
         .detach();
     }
 
-    fn project_actions(&self, path: &Path, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn project_actions(&self, path: &Path, p: Palette, cx: &mut Context<Self>) -> Div {
         let copy = display(path);
         let edit = path.to_owned();
         let reveal = path.to_owned();
@@ -384,7 +363,7 @@ impl Goldesk {
                     .child(icon("folder-open", 15.))
                     .child("打开项目文件夹")
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.dismiss_project_popup(w, cx);
+                        overlay::dismiss(this, w, cx);
                         cx.open_with_system(&reveal);
                     })),
             )
@@ -393,7 +372,7 @@ impl Goldesk {
                     .child(icon("copy", 15.))
                     .child("复制项目路径")
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.dismiss_project_popup(w, cx);
+                        overlay::dismiss(this, w, cx);
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                     }))
                     .test_support(),
@@ -406,13 +385,18 @@ impl Goldesk {
                     .child(icon("folder-minus", 15.))
                     .child("从侧栏移除项目")
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.show_project_popup(Popup::Confirm(remove.clone()), w, cx)
+                        overlay::show(
+                            this,
+                            Overlay::Project(ProjectOverlay::Confirm(remove.clone())),
+                            w,
+                            cx,
+                        )
                     }))
                     .test_support(),
             )
     }
 
-    fn removed_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn removed_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let mut list = col().id("removed-list").overflow_y_scroll().max_h(px(280.));
         for (i, path) in self.workspace.prefs.removed_projects.iter().enumerate() {
             let restore = path.clone();
@@ -458,7 +442,7 @@ impl Goldesk {
             .child(list)
     }
 
-    fn removal_prompt(
+    pub(crate) fn removal_prompt(
         &self,
         path: &Path,
         removing: bool,
@@ -507,7 +491,7 @@ impl Goldesk {
                 control("cancel-remove", p)
                     .px_3()
                     .child("取消")
-                    .on_click(cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)))
+                    .on_click(cx.listener(|this, _, w, cx| overlay::dismiss(this, w, cx)))
                     .test_support(),
             );
             if let Some(reason) = blocker {
@@ -521,70 +505,5 @@ impl Goldesk {
             }
         }
         card.child(buttons)
-    }
-
-    pub fn project_overlay(
-        &self,
-        w: &Window,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let popup = self.ui.project_popup.as_ref()?;
-        let layer = div()
-            .id("project-overlay")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_click(cx.listener(|this, _, w, cx| this.dismiss_project_popup(w, cx)));
-        let dialog = |card: Stateful<Div>| {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(black().opacity(0.23))
-                .child(card.test_support())
-        };
-        let layer = match popup {
-            Popup::Editor(form) => layer.child(dialog(editor::render_dialog(self, form, w, p, cx))),
-            Popup::Actions(_, point) | Popup::ThreadActions(_, point) | Popup::Restore(point) => {
-                let panel = match popup {
-                    Popup::Actions(path, _) => self.project_actions(path, p, cx),
-                    Popup::ThreadActions(id, _) => self.sidebar_thread_menu(id, p, cx),
-                    _ => self.removed_list(p, cx),
-                };
-                layer.child(
-                    anchored()
-                        .position(*point)
-                        .snap_to_window_with_margin(px(8.))
-                        .child(
-                            panel
-                                .id("project-actions")
-                                .occlude()
-                                .rounded(px(13.))
-                                .bg(p.field)
-                                .border_1()
-                                .border_color(p.line)
-                                .shadow_md()
-                                .text_size(px(13.))
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .test_support(),
-                        ),
-                )
-            }
-            Popup::Confirm(path) | Popup::Removing(path) => layer.child(dialog(
-                self.removal_prompt(path, matches!(popup, Popup::Removing(_)), p, cx),
-            )),
-            Popup::Rename(form) => layer.child(dialog(self.rename_prompt(form, p, cx))),
-            Popup::Archive(id) => layer.child(dialog(self.archive_prompt(id, p, cx))),
-            Popup::DeleteSession(handle) => {
-                layer.child(dialog(self.delete_session_prompt(handle.id(), p, cx)))
-            }
-            Popup::Archived(sessions) => {
-                layer.child(dialog(self.archived_list(sessions.as_deref(), p, cx)))
-            }
-            Popup::WorktreeHistory(view) => layer.child(dialog(self.worktree_history(view, p, cx))),
-        };
-        Some(deferred(layer).with_priority(5))
     }
 }

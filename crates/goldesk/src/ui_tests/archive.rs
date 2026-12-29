@@ -1,5 +1,8 @@
 use super::*;
-use crate::{projects::Popup, timeline::Line};
+use crate::{
+    overlay::{Overlay, ThreadOverlay},
+    timeline::Line,
+};
 
 #[gpui_kit::test]
 fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppContext) {
@@ -10,7 +13,7 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
     host.window(cx, |w, cx| {
         w.press("enter", cx);
         let desk = host.view.read(cx);
-        assert!(desk.ui.project_popup.is_none());
+        assert!(desk.ui.overlay.is_none());
         assert_eq!(desk.active.as_ref(), Some(&id));
         assert!(desk.chat().unwrap().input.read(cx).value().is_empty());
         w.input("保存这条会话", cx);
@@ -29,7 +32,7 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
         assert!(w.find("delete-session-dialog").visible());
         w.press("escape", cx);
         let desk = host.view.read(cx);
-        assert!(desk.ui.project_popup.is_none() && desk.workspace.prefs.pinned.contains(&id));
+        assert!(desk.ui.overlay.is_none() && desk.workspace.prefs.pinned.contains(&id));
         let chat = desk.chat().unwrap();
         let cwd = chat.handle.cwd().to_owned();
         let input = chat.input.clone();
@@ -39,7 +42,7 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
         input.update(cx, |s, cx| s.set_value("保留这条草稿", w, cx));
         w.click("confirm-operation", cx);
         assert_eq!(input.read(cx).value().as_str(), "保留这条草稿");
-        assert!(host.view.read(cx).ui.project_popup.is_none());
+        assert!(host.view.read(cx).ui.overlay.is_none());
         assert!(!host.view.read(cx).workspace.loading);
         input.update(cx, |s, cx| s.set_value("", w, cx));
         cwd
@@ -52,7 +55,7 @@ fn delete_session_requires_confirmation_and_rechecks_drafts(cx: &mut TestAppCont
     host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     cx.read(|cx| {
         let desk = host.view.read(cx);
-        assert!(desk.ui.project_popup.is_none() && desk.workspace.sessions.is_empty());
+        assert!(desk.ui.overlay.is_none() && desk.workspace.sessions.is_empty());
         assert!(!desk.chats.contains_key(&id) && !desk.workspace.prefs.pinned.contains(&id));
         let chat = desk.chat().unwrap();
         assert_ne!(chat.handle.id(), id);
@@ -139,7 +142,10 @@ fn archive_from_another_window_hides_saved_rows_and_protects_local_edits(cx: &mu
         w.click("archived-sessions", cx);
     });
     host.until(cx, |d| {
-        matches!(d.ui.project_popup, Some(Popup::Archived(Some(_))))
+        matches!(
+            d.ui.overlay,
+            Some(Overlay::Thread(ThreadOverlay::Archived(Some(_))))
+        )
     });
     host.window(cx, |w, cx| w.click(("restore-session", 0usize), cx));
     host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
@@ -204,7 +210,7 @@ fn sidebar_archive_keeps_the_active_draft_and_restores_history(cx: &mut TestAppC
         assert!(w.find("archive-dialog").visible());
         assert_eq!(host.view.read(cx).active.as_ref(), Some(&draft));
         w.press("escape", cx);
-        assert!(host.view.read(cx).ui.project_popup.is_none());
+        assert!(host.view.read(cx).ui.overlay.is_none());
         assert!(host.view.read(cx).chats.contains_key(&id));
         w.hover(row.clone(), cx);
         w.click(archive.clone(), cx);
@@ -223,7 +229,7 @@ fn sidebar_archive_keeps_the_active_draft_and_restores_history(cx: &mut TestAppC
         assert!(w.try_find(row.clone()).is_none());
         w.click("archived-sessions", cx);
     });
-    host.until(cx, |d| matches!(&d.ui.project_popup, Some(Popup::Archived(Some(items))) if items.len() == 1 && items[0].id == id));
+    host.until(cx, |d| matches!(&d.ui.overlay, Some(Overlay::Thread(ThreadOverlay::Archived(Some(items)))) if items.len() == 1 && items[0].id == id));
     host.window(cx, |w, cx| w.click(("restore-session", 0usize), cx));
     host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
     host.window(cx, |w, cx| {

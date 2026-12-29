@@ -72,7 +72,7 @@ impl Goldesk {
         !self.workspace.loading
             && self.ui.settings.is_none()
             && !self.automations.visible
-            && self.ui.project_popup.is_none()
+            && self.ui.overlay.is_none()
             && self.ui.image_preview.is_none()
             && (self.ui.activity || self.active.as_deref() == Some(key))
             && self.chats.get(key).is_some_and(|chat| !chat.stale)

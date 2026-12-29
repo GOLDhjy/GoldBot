@@ -556,7 +556,12 @@ fn deleted_worktree_reopens_as_read_only_history_without_recreating_it(cx: &mut 
     host.window(cx, |w, cx| {
         let desk = host.view.read(cx);
         assert!(w.find("worktree-history").visible());
-        let Some(crate::projects::Popup::WorktreeHistory(view)) = &desk.ui.project_popup else {
+        let Some(view) = desk
+            .ui
+            .overlay
+            .as_ref()
+            .and_then(crate::overlay::Overlay::worktree_history)
+        else {
             panic!("没有打开历史回放");
         };
         assert_eq!(view.id, id);
@@ -567,7 +572,7 @@ fn deleted_worktree_reopens_as_read_only_history_without_recreating_it(cx: &mut 
     host.ready(cx);
     cx.read(|cx| {
         let desk = host.view.read(cx);
-        assert!(desk.ui.project_popup.is_none());
+        assert!(desk.ui.overlay.is_none());
         assert_eq!(desk.chat().unwrap().handle.cwd(), root);
         assert_ne!(desk.chat().unwrap().handle.id(), id);
     });

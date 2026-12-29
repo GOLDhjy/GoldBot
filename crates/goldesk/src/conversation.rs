@@ -16,7 +16,7 @@ use gpui_kit::{
 use crate::{
     Chat, Goldesk,
     composer::Menu,
-    projects::Popup,
+    overlay::Overlay,
     style::*,
     timeline::{FailureLevel, Line, Row, Timeline},
 };
@@ -299,7 +299,12 @@ impl Goldesk {
 
     // 回放窗口与底下的会话各自保留展开状态和滚动位置。
     fn playback_mut(&mut self, id: &str) -> Option<(&mut Timeline, &ListState)> {
-        if let Some(Popup::WorktreeHistory(view)) = &mut self.ui.project_popup {
+        if let Some(view) = self
+            .ui
+            .overlay
+            .as_mut()
+            .and_then(Overlay::worktree_history_mut)
+        {
             return (view.id == id).then_some((&mut view.history, &view.scroll));
         }
         let chat = self.chats.get_mut(id)?;

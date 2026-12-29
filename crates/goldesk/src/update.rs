@@ -147,7 +147,7 @@ impl Goldesk {
         if self.workspace.loading || self.updating_automation() {
             return Some("请等待项目加载或自动化任务完成。");
         }
-        if self.ui.project_popup.is_some()
+        if self.ui.overlay.is_some()
             || self
                 .ui
                 .settings
