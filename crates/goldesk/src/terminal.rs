@@ -288,7 +288,12 @@ impl Chat {
     pub(crate) fn stop_terminal(&mut self, w: &mut Window, cx: &mut App) {
         if let Some(terminal) = self.terminal.take() {
             terminal.update(cx, |t, _| {
-                t.shell.stop();
+                let _worker = t.shell.stop();
+                // 测试会立即删除临时工作区，Windows 必须先释放子进程的当前目录。
+                #[cfg(test)]
+                if let Some(worker) = _worker {
+                    worker.join().unwrap();
+                }
             });
         }
         self.show_terminal = false;

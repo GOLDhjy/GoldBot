@@ -432,6 +432,10 @@ fn shortcuts_and_session_isolation(cx: &mut TestAppContext) {
         assert!(host.view.read(cx).chat().unwrap().find.is_none());
         w.press("ctrl-`", cx);
         assert!(!host.view.read(cx).chat().unwrap().show_terminal);
+        // 隐藏终端仍会保留 Shell，会话切换前显式回收该测试进程。
+        host.view.update(cx, |desk, cx| {
+            desk.active_chat_mut().unwrap().stop_terminal(w, cx);
+        });
     });
     query(&host, cx, "旧会话");
     let first = host.window(cx, |w, cx| {
@@ -453,6 +457,9 @@ fn shortcuts_and_session_isolation(cx: &mut TestAppContext) {
             .update(cx, |desk, cx| desk.select(first, true, w, cx));
         w.render_frame(cx);
         assert!(w.try_find("chat-find").is_none());
+    });
+    host.until(cx, |desk| {
+        desk.chats.values().all(|chat| !chat.checking_git)
     });
     host.close(cx);
 }
