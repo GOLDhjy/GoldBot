@@ -241,7 +241,7 @@ fn deferred_answer_keeps_returned_messages_after_reload(cx: &mut TestAppContext)
     });
     host.until(cx, |d| {
         let chat = &d.chats[&source];
-        !chat.busy() && chat.activity.saved.is_some() && chat.drafts.returned.len() == 2
+        !chat.busy() && chat.saved_pending_question().is_some() && chat.drafts.returned.len() == 2
     });
     host.window(cx, |w, cx| {
         assert!(w.try_find(("take-back", 0usize)).is_none());
@@ -256,7 +256,7 @@ fn deferred_answer_keeps_returned_messages_after_reload(cx: &mut TestAppContext)
         assert!(w.try_find("enqueue").is_none());
         assert!(w.find(("take-back", 1usize)).visible());
         let chat = host.view.read(cx).chat().unwrap();
-        assert!(chat.activity.saved.is_some());
+        assert!(chat.saved_pending_question().is_some());
         assert_eq!(chat.drafts.returned[0].text, "核对修改\n列出风险");
     });
     host.close(cx);

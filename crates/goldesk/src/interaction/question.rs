@@ -1,6 +1,6 @@
 //! 问题的草稿、键盘位置和校验提示只属于本次请求。
 use goldbot_core::{
-    HistoryEvent, QuestionId, QuestionRequest,
+    HistoryEvent, QuestionId,
     types::{Question, QuestionReply},
 };
 use gpui_kit::{
@@ -12,14 +12,38 @@ use gpui_kit::{
 
 use crate::{Chat, Goldesk, style::*, timeline::Line};
 
+#[derive(Clone, PartialEq, Eq)]
+enum QuestionSource {
+    Live(QuestionId),
+    Saved(Question),
+}
+
 pub(crate) struct AnswerForm {
     id: QuestionId,
+    source: QuestionSource,
     owner: String,
-    saved: bool,
     input: Option<Entity<InputState>>,
     cursor: usize,
     scroll: ScrollHandle,
     invalid: bool,
+}
+
+impl AnswerForm {
+    pub(crate) fn id(&self) -> QuestionId {
+        self.id
+    }
+
+    pub(crate) fn matches_live(&self, id: QuestionId) -> bool {
+        self.id == id && self.source == QuestionSource::Live(id)
+    }
+
+    pub(crate) fn matches_saved(&self, question: &Question) -> bool {
+        matches!(&self.source, QuestionSource::Saved(saved) if saved == question)
+    }
+
+    fn is_saved(&self) -> bool {
+        matches!(self.source, QuestionSource::Saved(_))
+    }
 }
 
 fn valid_answer(question: &Question, text: &str) -> bool {
@@ -27,18 +51,17 @@ fn valid_answer(question: &Question, text: &str) -> bool {
         && (question.allow_custom || question.options.iter().any(|option| option == text))
 }
 
-fn saved_question((text, mut options): (String, Vec<String>)) -> Question {
-    let custom = options.iter().any(|o| o == "<user_input>");
-    options.retain(|o| o != "<user_input>");
-    Question {
-        text,
-        allow_custom: custom || options.is_empty(),
-        options,
-        recommended: false,
-    }
-}
-
 impl Chat {
+    /// 返回仅存在于已提交快照中的跨轮待答问题（无在线回执通道）。
+    pub(crate) fn saved_pending_question(&self) -> Option<Question> {
+        (self.history.started.is_none() && self.history.question.is_none())
+            .then(|| self.handle.snapshot().pending_question)
+            .flatten()
+    }
+
+    pub(crate) fn has_pending_question(&self) -> bool {
+        self.history.question.is_some() || self.saved_pending_question().is_some()
+    }
     pub(crate) fn custom_answer(&self) -> Option<&Entity<InputState>> {
         self.answer.as_ref()?.input.as_ref()
     }
@@ -118,23 +141,23 @@ pub(super) fn sync_question(
     let Some(chat) = desk.chats.get_mut(key) else {
         return;
     };
-    // 重新打开的待答问题没有在线回执通道。为本次挂载分配表单身份，只经 submit_turn 补答。
-    if chat.history.started.is_none()
-        && chat.history.question.is_none()
-        && chat.activity.saved.is_none()
-        && let Some(snapshot) = chat.handle.snapshot().pending_question
-    {
-        chat.activity.saved = Some(QuestionRequest {
-            id: QuestionId(uuid::Uuid::new_v4()),
-            question: saved_question(snapshot),
-        });
-    }
-    let request = chat
-        .history
-        .question
-        .as_ref()
-        .or(chat.activity.saved.as_ref());
-    if request.map(|q| q.id) == chat.answer.as_ref().map(|a| a.id) {
+    let target = if let Some(request) = &chat.history.question {
+        Some((
+            QuestionSource::Live(request.id),
+            request.id,
+            request.question.allow_custom,
+        ))
+    } else if let Some(saved) = chat.saved_pending_question() {
+        let allow_custom = saved.allow_custom || saved.options.is_empty();
+        Some((
+            QuestionSource::Saved(saved),
+            QuestionId(uuid::Uuid::new_v4()),
+            allow_custom,
+        ))
+    } else {
+        None
+    };
+    if target.as_ref().map(|(source, _, _)| source) == chat.answer.as_ref().map(|a| &a.source) {
         return;
     }
     if let Some(input) = chat.answer.take().and_then(|a| a.input)
@@ -146,9 +169,10 @@ pub(super) fn sync_question(
             w.focus(&desk.ui.focus, cx);
         }
     }
-    let Some(request) = request else { return };
-    let id = request.id;
-    let input = request.question.allow_custom.then(|| {
+    let Some((source, id, allow_custom)) = target else {
+        return;
+    };
+    let input = allow_custom.then(|| {
         let input = cx.new(|cx| InputState::new(w, cx).placeholder("自定义回答"));
         let owner = key.to_owned();
         cx.subscribe_in(
@@ -178,8 +202,8 @@ pub(super) fn sync_question(
     });
     chat.answer = Some(AnswerForm {
         id,
+        source,
         owner: key.to_owned(),
-        saved: chat.history.question.is_none(),
         input,
         cursor: 0,
         scroll: ScrollHandle::new(),
@@ -220,11 +244,11 @@ fn answer(
     let Some(form) = chat.answer.as_mut().filter(|form| form.id == id) else {
         return;
     };
-    if let Some(saved) = chat.activity.saved.as_ref().filter(|q| q.id == id) {
+    if let QuestionSource::Saved(expected) = form.source.clone() {
         let QuestionReply::Answer(text) = reply else {
             return;
         };
-        if !valid_answer(&saved.question, &text) {
+        if !valid_answer(&expected, &text) {
             form.invalid = true;
             cx.notify();
             return;
@@ -232,7 +256,6 @@ fn answer(
         if chat.busy() || desk.workspace.loading {
             return;
         }
-        let expected = saved.question.clone();
         let cwd = chat.handle.cwd().to_owned();
         if desk.git_writing(&cwd) {
             desk.ui.notice = Some("此工作树正在执行 Git 操作，请稍后再回答。".into());
@@ -242,16 +265,7 @@ fn answer(
         let validated = desk.validate_events(&cwd, vec![HistoryEvent::user(text)], cx);
         desk.request_for(key, cx, move |handle| async move {
             let input = validated.await?;
-            if !handle
-                .snapshot()
-                .pending_question
-                .map(saved_question)
-                .is_some_and(|q| {
-                    q.text == expected.text
-                        && q.options == expected.options
-                        && q.allow_custom == expected.allow_custom
-                })
-            {
+            if handle.snapshot().pending_question.as_ref() != Some(&expected) {
                 return Err(goldbot_core::SessionError::Stale);
             }
             handle.submit_turn(input).await?;
@@ -333,14 +347,14 @@ fn question_key(
 
 pub(super) fn render_card(
     desk: &Goldesk,
-    request: &QuestionRequest,
+    question: &Question,
     form: &AnswerForm,
     card: Div,
     w: &Window,
     p: Palette,
     cx: &mut Context<Goldesk>,
 ) -> Div {
-    let id = request.id;
+    let id = form.id;
     let focused = question_keys(desk, cx) == Some(id)
         && desk
             .chat()
@@ -350,9 +364,9 @@ pub(super) fn render_card(
         .track_scroll(&form.scroll)
         .overflow_y_scroll()
         .max_h(px(144.));
-    for (i, value) in request.question.options.iter().enumerate() {
+    for (i, value) in question.options.iter().enumerate() {
         let selected = focused && form.cursor == i;
-        let recommended = request.question.is_recommended(i);
+        let recommended = question.is_recommended(i);
         let value = value.clone();
         let owner = form.owner.clone();
         choices = choices.child(
@@ -401,7 +415,7 @@ pub(super) fn render_card(
         );
     }
     let owner = form.owner.clone();
-    let mut footer = row().gap_2().when(!form.saved, |el| {
+    let mut footer = row().gap_2().when(!form.is_saved(), |el| {
         el.child(
             control("decline", p)
                 .text_color(p.muted)
@@ -457,7 +471,7 @@ pub(super) fn render_card(
                         .flex_1()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(14.))
-                        .child(request.question.text.clone()),
+                        .child(question.text.clone()),
                 )
                 .when(focused && w.viewport_size().width > px(860.), |el| {
                     el.child(div().text_size(px(12.)).text_color(p.muted).child(hint))

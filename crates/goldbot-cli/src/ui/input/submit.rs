@@ -444,7 +444,12 @@ mod tests {
     async fn question_input_is_literal_and_dismissing_options_keeps_only_local_commands() {
         let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
-        app.snapshot.pending_question = Some(("问题".into(), Vec::new()));
+        app.snapshot.pending_question = Some(goldbot_core::Question {
+            text: "问题".into(),
+            options: Vec::new(),
+            allow_custom: true,
+            recommended: false,
+        });
         screen.confirm_selected = Some(0);
         handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE).await;
         assert!(app.answering_question);

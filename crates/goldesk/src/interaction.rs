@@ -129,17 +129,22 @@ impl Goldesk {
                 return cards;
             }
         }
-        if let (Some(request), Some(form)) = (
-            chat.history
-                .question
-                .as_ref()
-                .or(chat.activity.saved.as_ref()),
-            &chat.answer,
-        ) {
-            cards.push((
-                request.id.0,
-                question::render_card(self, request, form, Self::card(p), w, p, cx),
-            ));
+        if let Some(form) = &chat.answer {
+            if let Some(request) = &chat.history.question
+                && form.matches_live(request.id)
+            {
+                cards.push((
+                    request.id.0,
+                    question::render_card(self, &request.question, form, Self::card(p), w, p, cx),
+                ));
+            } else if let Some(saved) = chat.saved_pending_question()
+                && form.matches_saved(&saved)
+            {
+                cards.push((
+                    form.id().0,
+                    question::render_card(self, &saved, form, Self::card(p), w, p, cx),
+                ));
+            }
         }
         if let Some(req) = &chat.history.consent {
             cards.push((req.id.0, Self::consent_card(key, req, p, cx)));

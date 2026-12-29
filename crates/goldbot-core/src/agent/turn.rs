@@ -36,25 +36,15 @@ impl AgentState {
     }
 
     fn question_body(&mut self, question: Question) -> String {
-        let Question {
-            text,
-            mut options,
-            allow_custom,
-            recommended,
-        } = question;
-        let mut body = text.clone();
-        for (i, option) in options.iter().enumerate() {
-            if recommended && i == 0 {
+        let mut body = question.text.clone();
+        for (i, option) in question.options.iter().enumerate() {
+            if question.is_recommended(i) {
                 body.push_str(&format!("\n- {option}（推荐）"));
             } else {
                 body.push_str(&format!("\n- {option}"));
             }
         }
-        // 兼容已有的待答问题快照和终端菜单。协议与模型只接触真实选项。
-        if allow_custom {
-            options.push("<user_input>".into());
-        }
-        self.pending_question = Some((text, options));
+        self.pending_question = Some(question);
         self.running = false;
         body
     }

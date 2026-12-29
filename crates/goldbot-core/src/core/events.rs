@@ -233,7 +233,7 @@ pub struct SessionSnapshot {
     pub verification_failed: bool,
     pub verification_label: Option<String>,
     pub use_memory: bool,
-    pub pending_question: Option<(String, Vec<String>)>,
+    pub pending_question: Option<Question>,
     pub todos: Vec<TodoItem>,
     pub queued_messages: Vec<String>,
     pub context_usage: Option<ContextUsage>,

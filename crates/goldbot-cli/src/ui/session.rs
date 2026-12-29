@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Local};
 use goldbot_core::{
-    ActivityState, AgentEvent, AgentView, HistoryEvent, PageRequest, SessionFilter, SessionInfo,
-    SessionResult as Result, TodoStatus, ToolResult,
+    ActivityState, AgentEvent, AgentView, HistoryEvent, PageRequest, Question, SessionFilter,
+    SessionInfo, SessionResult as Result, TodoStatus, ToolResult,
 };
 
 use super::{
@@ -203,8 +203,8 @@ pub(crate) async fn replay(app: &App, screen: &mut Screen) -> Result<()> {
     if let Some(agents) = agents {
         screen.set_agents(agents);
     }
-    if let Some((_, options)) = &app.snapshot.pending_question {
-        screen.question_labels = question_labels(options, false);
+    if let Some(question) = &app.snapshot.pending_question {
+        screen.question_labels = question_labels(question);
         screen.confirm_selected = Some(0);
         screen.input_focused = false;
     }
@@ -217,23 +217,23 @@ pub(crate) async fn replay(app: &App, screen: &mut Screen) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn question_labels(options: &[String], recommended: bool) -> Vec<String> {
-    if options.is_empty() {
-        return vec!["自定义输入".into()];
-    }
-    options
+pub(crate) fn question_labels(question: &Question) -> Vec<String> {
+    let mut labels: Vec<String> = question
+        .options
         .iter()
         .enumerate()
         .map(|(i, option)| {
-            if option == "<user_input>" {
-                "自定义输入".into()
-            } else if recommended && i == 0 {
+            if question.is_recommended(i) {
                 format!("{}（推荐）", safe_text(option))
             } else {
                 safe_text(option)
             }
         })
-        .collect()
+        .collect();
+    if question.allow_custom || labels.is_empty() {
+        labels.push("自定义输入".into());
+    }
+    labels
 }
 
 fn display(event: HistoryEvent) -> Option<AgentEvent> {
@@ -619,15 +619,45 @@ mod tests {
 
     #[test]
     fn question_labels_mark_only_the_first_option_when_recommended() {
-        let options = vec!["方案 A".into(), "方案 B".into(), "<user_input>".into()];
+        let recommended = Question {
+            text: "选择".into(),
+            options: vec!["方案 A".into(), "方案 B".into()],
+            allow_custom: true,
+            recommended: true,
+        };
         assert_eq!(
-            question_labels(&options, true),
+            question_labels(&recommended),
             ["方案 A（推荐）", "方案 B", "自定义输入"]
         );
+        let plain = Question {
+            recommended: false,
+            ..recommended
+        };
+        assert_eq!(question_labels(&plain), ["方案 A", "方案 B", "自定义输入"]);
+        let fixed = Question {
+            allow_custom: false,
+            recommended: true,
+            ..plain
+        };
+        assert_eq!(question_labels(&fixed), ["方案 A（推荐）", "方案 B"]);
+    }
+
+    #[tokio::test]
+    async fn replay_restores_pending_question_recommended_and_custom_option() {
+        let mut t = Terminal::new().await;
+        t.app.snapshot.pending_question = Some(Question {
+            text: "导出格式？".into(),
+            options: vec!["Markdown".into(), "纯文本".into()],
+            allow_custom: true,
+            recommended: true,
+        });
+        replay(&t.app, &mut t.screen).await.unwrap();
         assert_eq!(
-            question_labels(&options, false),
-            ["方案 A", "方案 B", "自定义输入"]
+            t.screen.question_labels,
+            ["Markdown（推荐）", "纯文本", "自定义输入"]
         );
+        assert_eq!(t.screen.confirm_selected, Some(0));
+        assert!(!t.screen.input_focused);
     }
 
     #[tokio::test]

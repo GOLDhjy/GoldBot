@@ -484,7 +484,7 @@ fn saved_question_keeps_one_alert_and_can_be_answered_after_reload(cx: &mut Test
     let model = TestModel::new(vec![
         tool(
             "question",
-            json!({"text":"选择方案","options":["甲","乙"],"allow_custom":true}),
+            json!({"text":"选择方案","options":["甲","乙"],"allow_custom":true,"recommended":true}),
         ),
         json!({"role":"assistant","content":"收到"}),
     ]);
@@ -505,7 +505,7 @@ fn saved_question_keeps_one_alert_and_can_be_answered_after_reload(cx: &mut Test
     });
     host.until(cx, |d| {
         let chat = d.chat().unwrap();
-        !chat.busy() && chat.activity.saved.is_some()
+        !chat.busy() && chat.saved_pending_question().is_some() && chat.answer.is_some()
     });
     assert_eq!(cx.shown_system_notifications().len(), 1);
     assert_eq!(cx.delivered_system_notifications().len(), 1);
@@ -515,11 +515,10 @@ fn saved_question_keeps_one_alert_and_can_be_answered_after_reload(cx: &mut Test
             .read(cx)
             .chat()
             .unwrap()
-            .activity
-            .saved
+            .answer
             .as_ref()
             .unwrap()
-            .id;
+            .id();
         host.view.update(cx, |desk, cx| desk.reload_chat(w, cx));
         old
     });
@@ -530,10 +529,14 @@ fn saved_question_keeps_one_alert_and_can_be_answered_after_reload(cx: &mut Test
     cx.run_until_parked();
     host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
-        assert_ne!(chat.activity.saved.as_ref().unwrap().id, old);
+        let saved = chat.saved_pending_question().unwrap();
+        assert!(saved.recommended && saved.allow_custom);
+        assert_ne!(chat.answer.as_ref().unwrap().id(), old);
         assert_eq!(chat.pending_count(), 1);
+        assert!(w.find(("answer-recommended", 0usize)).visible());
         w.input("另外的草稿", cx);
         w.click("activity", cx);
+        assert!(w.find(("answer-recommended", 0usize)).visible());
         w.click(("answer", 1usize), cx);
     });
     host.until(cx, |d| d.chat().unwrap().activity.unread);

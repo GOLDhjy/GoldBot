@@ -30,7 +30,6 @@ fn ask(c: &mut Client, session: &str, custom: bool) -> Value {
     if !custom {
         assert_eq!(schema["required"], json!(["answer"]));
     }
-    assert!(!params.to_string().contains("<user_input>"));
     req["id"].clone()
 }
 

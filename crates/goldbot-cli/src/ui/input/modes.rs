@@ -149,30 +149,21 @@ pub(super) async fn handle_confirm_mode(
                 screen.refresh();
             }
             KeyCode::Enter => {
-                let raw_opt = if let Some(req) = &app.pending_live_question {
-                    let mut opts = req.question.options.clone();
-                    if req.question.allow_custom && !opts.iter().any(|o| o == "<user_input>") {
-                        opts.push("<user_input>".into());
-                    }
-                    opts.get(sel)
-                        .cloned()
-                        .unwrap_or_else(|| "<user_input>".into())
-                } else {
-                    app.snapshot
-                        .pending_question
-                        .as_ref()
-                        .and_then(|(_, options)| options.get(sel).cloned())
-                        .unwrap_or_else(|| "<user_input>".into())
-                };
+                let selected_option = app
+                    .pending_live_question
+                    .as_ref()
+                    .map(|req| &req.question)
+                    .or(app.snapshot.pending_question.as_ref())
+                    .and_then(|question| question.options.get(sel).cloned());
                 screen.confirm_selected = None;
                 screen.question_labels.clear();
                 screen.input_focused = true;
-                if raw_opt == "<user_input>" {
+                if let Some(option) = selected_option {
+                    submit_question_answer(app, screen, option).await;
+                } else {
                     app.answering_question = true;
                     screen.status = "✍ 请输入你的答案后按 Enter".dark_yellow().to_string();
                     screen.refresh();
-                } else {
-                    submit_question_answer(app, screen, raw_opt).await;
                 }
             }
             KeyCode::Char(c) if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT => {

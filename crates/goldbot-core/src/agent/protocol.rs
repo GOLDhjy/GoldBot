@@ -1195,7 +1195,7 @@ mod tests {
             .is_err()
         );
         assert!(call("question", json!({"text":"Q","options":[]})).is_err());
-        for invalid in ["<user_input>", "bad\x1b", &"x".repeat(8193)] {
+        for invalid in ["", "   ", "bad\x1b", &"x".repeat(8193)] {
             assert!(call("question", json!({"text":"Q","options":[invalid]})).is_err());
         }
         let todo = call(

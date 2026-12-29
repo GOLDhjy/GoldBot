@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     agent::provider::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits, Message, Role},
-    types::{SessionSettings, TodoItem, TodoStatus},
+    types::{Question, SessionSettings, TodoItem, TodoStatus},
 };
 
 pub(super) const FORMAT_VERSION: u32 = 1;
@@ -486,11 +486,71 @@ pub struct Turn {
     pub events: Vec<HistoryEvent>,
 }
 
+const LEGACY_CUSTOM_OPTION: &str = "<user_input>";
+
+/// 兼容旧版磁盘快照中的元组格式或带 `<user_input>` 哨兵项的选项列表。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum QuestionWire {
+    Structured {
+        text: String,
+        options: Vec<String>,
+        #[serde(default)]
+        allow_custom: bool,
+        #[serde(default)]
+        recommended: bool,
+    },
+    LegacyTuple(String, Vec<String>),
+}
+
+impl From<QuestionWire> for Question {
+    fn from(wire: QuestionWire) -> Self {
+        match wire {
+            QuestionWire::Structured {
+                text,
+                mut options,
+                allow_custom,
+                recommended,
+            } => {
+                let has_legacy_custom = options.iter().any(|o| o == LEGACY_CUSTOM_OPTION);
+                options.retain(|o| o != LEGACY_CUSTOM_OPTION);
+                Self {
+                    text,
+                    allow_custom: allow_custom || has_legacy_custom,
+                    options,
+                    recommended,
+                }
+            }
+            QuestionWire::LegacyTuple(text, mut options) => {
+                let has_legacy_custom = options.iter().any(|o| o == LEGACY_CUSTOM_OPTION);
+                options.retain(|o| o != LEGACY_CUSTOM_OPTION);
+                Self {
+                    text,
+                    allow_custom: has_legacy_custom || options.is_empty(),
+                    options,
+                    recommended: false,
+                }
+            }
+        }
+    }
+}
+
+fn deserialize_optional_question<'de, D>(deserializer: D) -> Result<Option<Question>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<QuestionWire>::deserialize(deserializer)?.map(Question::from))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionContext {
     pub messages: Vec<Message>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question: Option<(String, Vec<String>)>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_question"
+    )]
+    pub question: Option<Question>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task: String,
 }
@@ -552,11 +612,7 @@ impl SessionContext {
         Ok(())
     }
 
-    pub fn capture(
-        messages: &[Message],
-        question: Option<(String, Vec<String>)>,
-        task: &str,
-    ) -> Self {
+    pub fn capture(messages: &[Message], question: Option<Question>, task: &str) -> Self {
         // 系统提示、工具注册和权限由当前入口重新构建。仅保存可用于续聊的消息。
         let messages = messages
             .iter()

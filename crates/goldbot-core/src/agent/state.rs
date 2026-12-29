@@ -19,7 +19,7 @@ use crate::{
         command::{Command as UserCommand, discover_commands},
         skills::{Skill, discover_skills_in, skills_system_prompt},
     },
-    types::{AgentEvent, AssistMode, SessionSettings},
+    types::{AgentEvent, AssistMode, Question, SessionSettings},
 };
 
 pub struct AgentState {
@@ -76,8 +76,8 @@ pub struct AgentState {
     /// 本轮最终答复末尾顺带预测的下一条用户输入，仅保存在当前活动会话内存中。
     pub followup_suggestion: Option<String>,
     pub show_thinking: bool,
-    /// 待回答的问题及其选项。
-    pub pending_question: Option<(String, Vec<String>)>,
+    /// 待回答的问题。
+    pub pending_question: Option<Question>,
     pub(super) message_queue: VecDeque<String>,
     pub pending_manual_compact: bool,
     pub mcp_registry: crate::tools::mcp::McpRegistry,

@@ -47,7 +47,7 @@ pub use tokio::runtime::Handle as RuntimeHandle;
 pub use crate::agent::profile::{ApprovalPolicy, ProjectScope};
 pub use crate::agent::provider::ModelRefreshError;
 pub use crate::tools::mcp::CodexServerInfo;
-pub use crate::types::ToolOrigin;
+pub use crate::types::{Question, ToolOrigin};
 use crate::{
     agent::{
         provider::{LlmBackend, build_http_client},

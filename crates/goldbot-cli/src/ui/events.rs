@@ -185,8 +185,8 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                     let summary = app.turn_assistant_text.trim().to_string();
                     if app.headless {
                         app.final_summary = Some(summary);
-                    } else if let Some((_, options)) = &app.snapshot.pending_question {
-                        screen.question_labels = super::session::question_labels(options, false);
+                    } else if let Some(question) = &app.snapshot.pending_question {
+                        screen.question_labels = super::session::question_labels(question);
                         screen.confirm_selected = Some(0);
                         screen.input_focused = false;
                     }
@@ -346,12 +346,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             };
             emit_live_event(screen, &ev);
             app.task_events.push(ev);
-            let mut options = req.question.options.clone();
-            if req.question.allow_custom && !options.iter().any(|o| o == "<user_input>") {
-                options.push("<user_input>".into());
-            }
-            screen.question_labels =
-                super::session::question_labels(&options, req.question.recommended);
+            screen.question_labels = super::session::question_labels(&req.question);
             app.pending_live_question = Some(req);
             screen.confirm_selected = Some(0);
             screen.input_focused = false;

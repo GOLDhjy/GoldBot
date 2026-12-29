@@ -252,12 +252,14 @@ pub enum CommandReply {
     Revise(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Question {
     pub text: String,
     pub options: Vec<String>,
+    #[serde(default)]
     pub allow_custom: bool,
     /// 第一项是否为模型推荐选项；回答仍使用干净选项文本，不附带推荐标签。
+    #[serde(default)]
     pub recommended: bool,
 }
 
@@ -276,7 +278,6 @@ impl Question {
 
     pub fn valid_answer(s: &str) -> bool {
         !s.trim().is_empty()
-            && s.trim() != "<user_input>"
             && s.chars().count() <= Self::MAX_ANSWER_CHARS as usize
             && !s
                 .chars()

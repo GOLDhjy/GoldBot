@@ -4,7 +4,7 @@ mod view;
 use std::collections::HashSet;
 
 use chrono::{DateTime, Local};
-use goldbot_core::{ApprovalId, CoreEvent, McpConsentId, QuestionId, QuestionRequest, TurnStatus};
+use goldbot_core::{ApprovalId, CoreEvent, McpConsentId, QuestionId, TurnStatus};
 use gpui_kit::*;
 
 use crate::{Chat, Goldesk};
@@ -27,7 +27,6 @@ pub(crate) struct Activity {
     pub turn: uuid::Uuid,
     result: Option<Signal>,
     seen: HashSet<Signal>,
-    pub saved: Option<QuestionRequest>,
 }
 
 impl Activity {
@@ -44,7 +43,6 @@ impl Activity {
     pub fn reset(&mut self) {
         self.turn = uuid::Uuid::new_v4();
         self.result = None;
-        self.saved = None;
         self.unread = false;
         self.seen.retain(|s| matches!(s, Signal::Consent(_)));
     }
@@ -120,7 +118,7 @@ impl Chat {
         }
         self.history.approvals.len()
             + usize::from(self.history.consent.is_some())
-            + usize::from(self.history.question.is_some() || self.activity.saved.is_some())
+            + usize::from(self.has_pending_question())
     }
 
     pub(crate) fn current_signal(&self, signal: Signal) -> bool {

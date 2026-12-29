@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     agent::provider::{LlmBackend, Message, Role},
     memory::project::project_key,
-    types::AssistMode,
+    types::{AssistMode, Question},
 };
 
 struct Sandbox {
@@ -249,7 +249,12 @@ fn clear_resets_question_and_context_but_preserves_id_history_and_settings() {
         .unwrap();
     let context = SessionContext::capture(
         &[Message::user("第二轮")],
-        Some(("选哪个".into(), vec!["A".into()])),
+        Some(Question {
+            text: "选哪个".into(),
+            options: vec!["A".into()],
+            allow_custom: false,
+            recommended: false,
+        }),
         "第二轮",
     );
     session
@@ -312,11 +317,13 @@ fn archive_hides_until_restored_and_preserves_the_pending_question() {
     session
         .begin_edit(vec![HistoryEvent::user("配色")])
         .unwrap();
-    let context = SessionContext::capture(
-        &[Message::user("配色")],
-        Some(("选哪个".into(), vec!["深色".into(), "浅色".into()])),
-        "配色",
-    );
+    let pending = Question {
+        text: "选哪个".into(),
+        options: vec!["深色".into(), "浅色".into()],
+        allow_custom: true,
+        recommended: true,
+    };
+    let context = SessionContext::capture(&[Message::user("配色")], Some(pending.clone()), "配色");
     session
         .finish(TurnStatus::WaitingForAnswer, context)
         .unwrap();
@@ -361,8 +368,107 @@ fn archive_hides_until_restored_and_preserves_the_pending_question() {
     );
     let context = restored.context().unwrap();
     assert_eq!(context.messages[0].content, "配色");
-    assert_eq!(context.question.unwrap().0, "选哪个");
+    assert_eq!(context.question, Some(pending));
     assert_eq!(restored.settings(), session.settings());
+}
+
+#[test]
+fn pending_question_round_trips_structured_and_reads_legacy_formats() {
+    let structured = Question {
+        text: "采用哪个方案？".into(),
+        options: vec!["方案 A".into(), "方案 B".into()],
+        allow_custom: true,
+        recommended: true,
+    };
+    let saved = SessionContext::capture(&[Message::user("比较")], Some(structured.clone()), "比较");
+    let raw = serde_json::to_value(&saved).unwrap();
+    assert!(raw["question"].is_object(), "{raw}");
+    assert_eq!(raw["question"]["allow_custom"], json!(true));
+    assert_eq!(raw["question"]["recommended"], json!(true));
+    let decoded: SessionContext = serde_json::from_value(raw).unwrap();
+    assert_eq!(decoded.question, Some(structured));
+
+    // 旧版元组含 `<user_input>` 哨兵：剔除哨兵并还原为 allow_custom=true, recommended=false。
+    let legacy_custom: SessionContext = serde_json::from_value(json!({
+        "messages": [],
+        "question": ["选哪个", ["深色", "浅色", "<user_input>"]],
+        "task": "配色"
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_custom.question,
+        Some(Question {
+            text: "选哪个".into(),
+            options: vec!["深色".into(), "浅色".into()],
+            allow_custom: true,
+            recommended: false,
+        })
+    );
+
+    // 旧版元组不含哨兵项：allow_custom=false, recommended=false。
+    let legacy_fixed: SessionContext = serde_json::from_value(json!({
+        "messages": [],
+        "question": ["选哪个", ["深色", "浅色"]],
+        "task": "配色"
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_fixed.question,
+        Some(Question {
+            text: "选哪个".into(),
+            options: vec!["深色".into(), "浅色".into()],
+            allow_custom: false,
+            recommended: false,
+        })
+    );
+
+    // 旧版空选项列表或仅含哨兵项：均允许自定义输入且选项为空。
+    for legacy_options in [json!([]), json!(["<user_input>"])] {
+        let legacy_empty: SessionContext = serde_json::from_value(json!({
+            "messages": [],
+            "question": ["补充说明", legacy_options],
+            "task": "任务"
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_empty.question,
+            Some(Question {
+                text: "补充说明".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                recommended: false,
+            })
+        );
+    }
+
+    // 兼容旧磁盘记录文件整体加载。
+    let s = Sandbox::new();
+    let session = s.create();
+    let id = session.id();
+    session
+        .begin_edit(vec![HistoryEvent::user("旧版")])
+        .unwrap();
+    session
+        .finish(
+            TurnStatus::WaitingForAnswer,
+            SessionContext::capture(&[Message::user("旧版")], None, "旧版"),
+        )
+        .unwrap();
+    let path = s.file(id);
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    record["context"]["question"] = json!(["旧问题", ["甲", "<user_input>", "乙"]]);
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let reopened = s.open(id);
+    assert_eq!(
+        reopened.context().unwrap().question,
+        Some(Question {
+            text: "旧问题".into(),
+            options: vec!["甲".into(), "乙".into()],
+            allow_custom: true,
+            recommended: false,
+        })
+    );
 }
 
 #[test]

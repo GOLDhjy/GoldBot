@@ -21,7 +21,7 @@ impl Chat {
         }
         if !self.history.approvals.is_empty() || self.history.consent.is_some() {
             Some(("shield-question-mark", "待审批", p.warn))
-        } else if self.history.question.is_some() || self.activity.saved.is_some() {
+        } else if self.has_pending_question() {
             Some(("circle-question-mark", "待回答", p.accent))
         } else if self.history.started.is_some() {
             Some(("loader-circle", "运行中", p.accent))

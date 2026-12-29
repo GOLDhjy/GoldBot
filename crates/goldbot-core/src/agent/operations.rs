@@ -173,7 +173,7 @@ mod tests {
         agent::{executor::resolve_command, profile::HostProfile},
         session::{SessionManager, workspace},
         tools::{AdditionalDirectories, file_edits::Edit},
-        types::{AssistMode, CommandReply, SessionSettings},
+        types::{AssistMode, CommandReply, Question, SessionSettings},
     };
 
     #[test]
@@ -199,7 +199,12 @@ mod tests {
             .begin_edit(vec![HistoryEvent::user("问题")])
             .unwrap();
         state.messages.push(Message::user("问题"));
-        state.pending_question = Some(("选项".into(), vec!["继续".into()]));
+        state.pending_question = Some(Question {
+            text: "选项".into(),
+            options: vec!["继续".into()],
+            allow_custom: false,
+            recommended: false,
+        });
         assert!(matches!(state.clear_context(), Err(SessionError::Busy)));
         state
             .finish_turn(&mut VecDeque::new(), TurnStatus::WaitingForAnswer)
@@ -246,7 +251,12 @@ mod tests {
             .file_edits
             .apply(&file, Edit::Write("created"))
             .unwrap();
-        state.pending_question = Some(("选项".into(), vec!["继续".into()]));
+        state.pending_question = Some(Question {
+            text: "选项".into(),
+            options: vec!["继续".into()],
+            allow_custom: false,
+            recommended: false,
+        });
         state.task = "待答任务".into();
         fs::write(&file, "external edit").unwrap();
         let error = state.undo(&mut events).unwrap_err().to_string();
