@@ -267,6 +267,8 @@ impl Goldesk {
                 control(id, p)
                     .gap_1()
                     .child(label)
+                    .tab_index(0)
+                    .focus(move |el| el.bg(p.selected).text_color(p.accent))
                     .when(tab == Tab::Workers && active > 0, |el| {
                         el.child(div().text_color(p.good).child(active.to_string()))
                     })
