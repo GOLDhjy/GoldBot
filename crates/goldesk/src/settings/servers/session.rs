@@ -113,7 +113,7 @@ fn project_actions(i: usize, server: &ServerSetting, p: Palette, cx: &mut Contex
                 p,
             )
             .on_click(cx.listener(move |this, _, w, cx| {
-                this.project_job(Job::Server(toggle.clone(), Some(!enabled)), w, cx)
+                super::project::run_job(this, Job::Server(toggle.clone(), Some(!enabled)), w, cx)
             }))
             .test_support(),
         )

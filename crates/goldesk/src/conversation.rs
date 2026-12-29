@@ -1,21 +1,20 @@
+mod chrome;
 pub(crate) mod find;
 mod scrollbar;
+mod todo;
 mod tools;
 
 use std::time::Duration;
 
-use goldbot_core::{CoreEvent, ToolOutputPart, types::TodoStatus};
+use goldbot_core::{CoreEvent, ToolOutputPart};
 use gpui_kit::{
-    component::{
-        Sizable, label::Label, progress::ProgressCircle, text::TextView, tooltip::Tooltip,
-    },
+    component::{label::Label, text::TextView},
     prelude::FluentBuilder,
     *,
 };
 
 use crate::{
     Chat, Goldesk,
-    composer::Menu,
     overlay::Overlay,
     style::*,
     timeline::{FailureLevel, Line, Row, Timeline},
@@ -366,159 +365,6 @@ impl Goldesk {
         cx.notify();
     }
 
-    fn toggle_todo(&mut self, cx: &mut Context<Self>) {
-        if let Some(chat) = self.active_chat_mut() {
-            chat.history.toggle_todo();
-            cx.notify();
-        }
-    }
-
-    fn todo_panel(&self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let chat = self.chat()?;
-        let todos = &chat.history.todos;
-        if todos.is_empty() {
-            return None;
-        }
-        let total = todos.len();
-        let done = todos
-            .iter()
-            .filter(|item| item.status == TodoStatus::Done)
-            .count();
-        let all_done = done == total;
-        let running = todos.iter().find(|item| item.status == TodoStatus::Running);
-        let accent = if all_done {
-            p.good
-        } else if running.is_some() {
-            p.accent
-        } else {
-            p.muted
-        };
-        let expanded = chat.history.todo_expanded;
-        let preview = if expanded {
-            None
-        } else if all_done {
-            Some(("已完成".to_owned(), p.good))
-        } else {
-            running
-                .or_else(|| todos.iter().find(|item| item.status == TodoStatus::Pending))
-                .map(|item| (item.label.clone(), p.muted))
-        };
-        let mut header = hit("todo-toggle")
-            .w_full()
-            .h(px(34.))
-            .px_3()
-            .gap_2()
-            .text_size(px(13.))
-            .hover(move |el| el.bg(p.hover))
-            .child(icon("list-checks", 15.).text_color(accent))
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text)
-                    .flex_shrink_0()
-                    .child("任务清单"),
-            )
-            .child(
-                div()
-                    .text_color(accent)
-                    .text_size(px(12.))
-                    .flex_shrink_0()
-                    .child(format!("{done}/{total}")),
-            );
-        if let Some((text, color)) = preview {
-            header = header
-                .child(div().text_color(p.muted).flex_shrink_0().child("·"))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(color)
-                        .child(text),
-                );
-        } else if all_done {
-            header = header
-                .child(
-                    div()
-                        .text_color(p.good)
-                        .text_size(px(12.))
-                        .flex_shrink_0()
-                        .child("已完成"),
-                )
-                .child(div().flex_1());
-        } else {
-            header = header.child(div().flex_1());
-        }
-        let header = header
-            .child(
-                icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    14.,
-                )
-                .text_color(p.muted),
-            )
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_todo(cx)))
-            .test_support();
-
-        let mut card = col()
-            .id("todo-panel")
-            .w_full()
-            .max_w(px(748.))
-            .flex_shrink_0()
-            .bg(p.field)
-            .rounded_xl()
-            .border_1()
-            .border_color(p.line)
-            .shadow_sm()
-            .overflow_hidden()
-            .child(header);
-        if expanded {
-            let mut list = col()
-                .id("todo-items")
-                .w_full()
-                .max_h(px(164.))
-                .overflow_y_scroll()
-                .border_t_1()
-                .border_color(p.line)
-                .px_3()
-                .py_2()
-                .gap(px(6.));
-            for item in todos {
-                let (glyph, icon_color, text_color, is_running) = match item.status {
-                    TodoStatus::Done => ("circle-check", p.good, p.muted, false),
-                    TodoStatus::Running => ("circle-dot", p.accent, p.text, true),
-                    TodoStatus::Pending => ("circle", p.muted, p.muted, false),
-                };
-                list = list.child(
-                    row()
-                        .w_full()
-                        .items_start()
-                        .gap_2()
-                        .text_size(px(13.))
-                        .child(
-                            div()
-                                .pt(px(2.))
-                                .child(icon(glyph, 14.).text_color(icon_color)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(text_color)
-                                .when(is_running, |el| el.font_weight(FontWeight::MEDIUM))
-                                .child(item.label.clone()),
-                        ),
-                );
-            }
-            card = card.child(list.test_support());
-        }
-        Some(card.test_support())
-    }
-
     pub(crate) fn playback_line(
         &self,
         id: &str,
@@ -770,146 +616,24 @@ impl Goldesk {
     }
 
     pub fn body(&self, w: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
-        let center = col().flex_1().w_full().items_center().overflow_hidden();
         let Some(chat) = self.chat() else {
-            return center
-                .justify_center()
-                .gap_4()
-                .child(mark(46.))
-                .child(
-                    div()
-                        .text_size(px(28.))
-                        .line_height(px(36.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("Goldesk"),
-                )
-                .child(if self.workspace.loading {
-                    div().text_color(p.muted).child("正在打开项目…")
-                } else {
-                    div().child(
-                        primary("open-project", "创建项目", p)
-                            .on_click(cx.listener(|this, _, w, cx| this.pick_project(w, cx))),
-                    )
-                });
+            return chrome::empty_project_state(self, p, cx);
         };
         let snapshot = chat.handle.snapshot();
         let fresh = chat.history.lines.is_empty() && !snapshot.running;
-        let center = center.child(
-            row()
-                .w_full()
-                .h(px(48.))
-                .flex_shrink_0()
-                .pl_5()
-                .pr_3()
-                .gap_1()
-                .when(!fresh, |el| el.border_b_1().border_color(p.line))
-                .when(!fresh, |el| {
-                    el.child(icon("folder", 15.).text_color(p.muted))
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(snapshot.title.clone().unwrap_or_else(|| "新对话".into())),
-                )
-                .child(self.menu_trigger(
-                    Menu::Thread,
-                    button("thread-settings", "ellipsis", "会话操作", p).text_color(p.muted),
-                    p,
-                    cx,
-                ))
-                .child(div().flex_1())
-                .when(
-                    self.workspace.loading
-                        || (chat.planned_tree.is_some() && chat.history.submitting),
-                    |el| {
-                        el.child(div().text_color(p.muted).child(
-                            if chat.planned_tree.is_some() && chat.history.submitting {
-                                "正在准备工作树…"
-                            } else {
-                                "正在打开…"
-                            },
-                        ))
-                    },
-                )
-                .child(
-                    self.menu_trigger(
-                        Menu::Open,
-                        control("open-in", p)
-                            .rounded_full()
-                            .text_size(px(13.))
-                            .border_1()
-                            .border_color(p.line)
-                            .gap(px(5.))
-                            .child(icon("square-code", 15.).text_color(p.accent))
-                            .child("打开")
-                            .child(icon("chevron-down", 12.).text_color(p.muted)),
-                        p,
-                        cx,
-                    ),
-                )
-                .child(
-                    button("terminal", "square-terminal", "切换终端  Ctrl+`", p)
-                        .when(chat.show_terminal, |el| el.bg(p.selected))
-                        .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
-                )
-                .child(
-                    button("review", "panel-right", "摘要、变更与子智能体  Ctrl+J", p)
-                        .when(
-                            chat.show_review
-                                && !(chat.summary.automatic
-                                    && crate::splitter::work_width(&self.workspace.prefs, w)
-                                        < px(890.)),
-                            |el| el.bg(p.selected),
-                        )
-                        .on_click(cx.listener(|this, _, w, cx| this.toggle_review(w, cx)))
-                        .test_support(),
-                ),
-        );
-        let frame = if let Some(menu) = self.ui.menu.filter(|m| m.thread()) {
-            center.child(div().w_full().px_5().child(self.thread_panel(menu, p, cx)))
-        } else {
-            center
-        };
+        let mut frame = col()
+            .flex_1()
+            .w_full()
+            .items_center()
+            .overflow_hidden()
+            .child(chrome::header(self, chat, &snapshot, fresh, w, p, cx));
+        if let Some(menu) = self.ui.menu.filter(|m| m.thread()) {
+            frame = frame.child(div().w_full().px_5().child(self.thread_panel(menu, p, cx)));
+        }
         let frame = frame.children(self.find_bar(p, cx));
-        let center = col().relative().w_full().flex_1().items_center();
-        let mut center = if fresh {
-            center.child(
-                col()
-                    .flex_1()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .px_5()
-                    .text_size(px(27.))
-                    .line_height(px(34.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(
-                        !chat.show_terminal && w.viewport_size().height >= px(550.),
-                        |el| el.child(div().mb(px(15.)).child(mark(46.))),
-                    )
-                    .child("开始构建")
-                    .child(
-                        self.menu_trigger(
-                            Menu::Project,
-                            control("pick-project", p)
-                                .min_w_0()
-                                .max_w_full()
-                                .h(px(38.))
-                                .text_color(p.muted)
-                                .child(div().min_w_0().truncate().child(
-                                    self.workspace.prefs.project_name(
-                                        self.workspace.prefs.project_root(&snapshot.cwd),
-                                    ),
-                                ))
-                                .child(icon("chevron-down", 18.)),
-                            p,
-                            cx,
-                        ),
-                    ),
-            )
+        let mut center = col().relative().w_full().flex_1().items_center();
+        center = if fresh {
+            center.child(chrome::welcome(self, chat, &snapshot, w, p, cx))
         } else {
             center.child(self.messages(chat, p, cx).test_support())
         };
@@ -919,16 +643,6 @@ impl Goldesk {
             } else {
                 px(112.)
             };
-        let mut lower = col()
-            .id("composer-area")
-            .max_h(available.max(px(164.)))
-            .overflow_y_scroll()
-            .w_full()
-            .px_6()
-            .items_center()
-            .flex_shrink_0()
-            .pt_2()
-            .gap_2();
         let available_width = crate::splitter::work_width(&self.workspace.prefs, w);
         let body_width = if chat.show_review && available_width >= px(890.) {
             available_width
@@ -937,183 +651,26 @@ impl Goldesk {
         } else {
             available_width
         };
-        lower = lower
-            .children(self.todo_panel(p, cx))
-            .children(self.interaction(w, p, cx))
-            .child(self.composer(body_width, p, cx));
-        let in_worktree = self
-            .workspace
-            .prefs
-            .worktree_projects
-            .contains_key(&snapshot.cwd);
-        let mut status = row()
+        let lower = col()
+            .id("composer-area")
+            .max_h(available.max(px(164.)))
+            .overflow_y_scroll()
             .w_full()
-            .max_w(px(740.))
-            .text_size(px(12.))
-            .text_color(p.muted)
-            .mb_3()
+            .px_6()
+            .items_center()
+            .flex_shrink_0()
+            .pt_2()
             .gap_2()
-            .child(
-                self.menu_trigger(
-                    Menu::Workspace,
-                    control("workspace", p)
-                        .px_1()
-                        .h(px(23.))
-                        .when(chat.planned_tree.is_some(), |el| el.text_color(p.accent))
-                        .child(icon(
-                            if chat.planned_tree.is_some() {
-                                "git-branch-plus"
-                            } else if in_worktree {
-                                "git-branch"
-                            } else {
-                                "monitor"
-                            },
-                            14.,
-                        ))
-                        .child(if chat.planned_tree.is_some() {
-                            "新建工作树"
-                        } else if in_worktree && matches!(chat.trees, Some(Err(_))) {
-                            "工作树不可用"
-                        } else if in_worktree {
-                            "工作树"
-                        } else {
-                            "此计算机"
-                        })
-                        .when(body_width >= px(570.), |el| {
-                            el.child(icon("folder", 14.)).child(
-                                div().max_w(px(122.)).truncate().child(
-                                    self.workspace.prefs.project_name(
-                                        self.workspace.prefs.project_root(&snapshot.cwd),
-                                    ),
-                                ),
-                            )
-                        })
-                        .child(icon("ellipsis", 14.)),
-                    p,
-                    cx,
-                ),
-            )
-            .when(!snapshot.mcp_status.failed.is_empty(), |el| {
-                let names = snapshot.mcp_status.failed.join("、");
-                el.child(
-                    hit("mcp-warning")
-                        .px_1()
-                        .h(px(23.))
-                        .text_color(p.warn)
-                        .hover(move |el| el.bg(p.hover))
-                        .child(icon("triangle-alert", 13.))
-                        .child(format!(
-                            "{} 个 MCP 未连接",
-                            snapshot.mcp_status.failed.len()
-                        ))
-                        .tooltip(move |w, cx| {
-                            Tooltip::new(format!("{names} 连接失败，查看 MCP 服务器")).build(w, cx)
-                        })
-                        .on_click(cx.listener(|this, _, w, cx| this.show_failed_servers(w, cx)))
-                        .test_support(),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(
-                chat.trees.as_ref().and_then(|res| res.as_ref().ok()),
-                |el, info| {
-                    el.child(
-                        row()
-                            .gap_1()
-                            .min_w_0()
-                            .child(icon("git-branch", 14.))
-                            .child(div().min_w_0().max_w(px(190.)).truncate().child(
-                                chat.planned_tree.as_ref().map_or_else(
-                                    || info.current.clone(),
-                                    |plan| format!("基于 {}", plan.name()),
-                                ),
-                            )),
-                    )
-                },
-            );
-        if let Some(usage) = snapshot.context_usage {
-            let pct = usage.used as f32 * 100. / usage.size.max(1) as f32;
-            let summary = format!(
-                "上下文已用 {pct:.0}%（{} / {} tokens）",
-                usage.used, usage.size
-            );
-            status = status.child(
-                row()
-                    .id("context-status")
-                    .px_1()
-                    .h(px(23.))
-                    .flex_shrink_0()
-                    .child(
-                        ProgressCircle::new("usage")
-                            .with_size(px(15.))
-                            .value(pct)
-                            .color(if usage.should_compact {
-                                p.warn
-                            } else {
-                                p.muted
-                            })
-                            .accessibility_label(summary.clone()),
-                    )
-                    .tooltip(move |w, cx| Tooltip::new(summary.clone()).build(w, cx)),
-            );
-        }
+            .children(todo::panel(self, p, cx))
+            .children(self.interaction(w, p, cx))
+            .child(self.composer(body_width, p, cx))
+            .child(chrome::status_bar(self, chat, &snapshot, body_width, p, cx));
         if fresh {
-            let mut hints = row().w_full().justify_center().gap_2().flex_shrink_0();
-            if chat.files.is_empty()
-                && chat.input.read(cx).value().is_empty()
-                && !chat.show_terminal
-                && w.viewport_size().height > px(550.)
-            {
-                for (i, (glyph, label, prompt)) in [
-                    (
-                        "book-open",
-                        "了解项目",
-                        "请梳理这个项目的架构、主要入口和本地运行方式。",
-                    ),
-                    (
-                        "git-pull-request",
-                        "审查变更",
-                        "请审查当前工作区的变更，按严重程度列出潜在问题和测试缺口。",
-                    ),
-                    (
-                        "list-checks",
-                        "制定计划",
-                        "请先阅读相关代码，给出分步开发和验收计划。目标是",
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    hints = hints.child(
-                        control(("starter", i), p)
-                            .text_size(px(13.))
-                            .text_color(p.muted)
-                            .border_1()
-                            .border_color(p.line)
-                            .rounded_full()
-                            .px_3()
-                            .gap_2()
-                            .child(icon(glyph, 14.))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if let Some(chat) = this.chat()
-                                    && chat.input.read(cx).value().is_empty()
-                                {
-                                    chat.input.update(cx, |s, cx| {
-                                        s.replace(prompt, w, cx);
-                                        s.focus(w, cx);
-                                    });
-                                }
-                            }))
-                            .test_support(),
-                    );
-                }
-            }
-            center = center.child(hints);
+            center = center.child(chrome::starter_hints(chat, w, p, cx));
         }
         frame.child(
             center
-                .child(lower.child(status))
+                .child(lower)
                 .children(self.attachment_drop_target(p, cx)),
         )
     }

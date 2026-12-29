@@ -108,191 +108,199 @@ impl Chat {
     }
 }
 
-impl Goldesk {
-    pub(super) fn queue_key(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        let m = ev.keystroke.modifiers;
-        if !m.alt || m.shift || m.control || m.platform || self.ui.has_modal() {
-            return;
-        }
-        let Some(chat) = self.chat() else { return };
-        if chat.input.read(cx).is_composing() {
-            return;
-        }
-        match ev.keystroke.key.as_str() {
-            "enter" if chat.history.started.is_some() => self.submit_draft(true, w, cx),
-            "up" if !chat.drafts.returned.is_empty() => self.take_back(0, w, cx),
-            _ => return,
-        }
-        w.prevent_default();
-        cx.stop_propagation();
+pub(super) fn key(
+    desk: &mut Goldesk,
+    ev: &KeyDownEvent,
+    w: &mut Window,
+    cx: &mut Context<Goldesk>,
+) {
+    let m = ev.keystroke.modifiers;
+    if !m.alt || m.shift || m.control || m.platform || desk.ui.has_modal() {
+        return;
     }
-
-    fn take_back(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.loading {
-            return;
-        }
-        self.ui.dismiss_menu();
-        if let Some(chat) = self.active_chat_mut() {
-            chat.restore_draft(index, w, cx);
-            cx.notify();
-        }
+    let Some(chat) = desk.chat() else { return };
+    if chat.input.read(cx).is_composing() {
+        return;
     }
-
-    pub(super) fn queue_panel(
-        &self,
-        queued: &[String],
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        let chat = self.chat()?;
-        let returned = &chat.drafts.returned;
-        if queued.is_empty() && returned.is_empty() {
-            return None;
-        }
-        let mut panel = col()
-            .id(SharedString::from(format!("queue-{}", chat.handle.id())))
-            .w_full()
-            .max_h(px(108.))
-            .overflow_y_scroll()
-            .flex_shrink_0()
-            .bg(p.field)
-            .border_1()
-            .border_color(p.line)
-            .rounded(px(14.))
-            .px_3()
-            .py_1()
-            .text_color(p.text);
-        for (i, text) in queued.iter().enumerate() {
-            panel = panel.child(
-                message_row(text)
-                    .id(("queued", i))
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .child(format!("排队中 · {}", i + 1)),
-                    )
-                    .test_support(),
-            );
-        }
-        for (i, draft) in returned.iter().enumerate() {
-            let id = chat.handle.id().to_owned();
-            let text = if draft.files.is_empty() {
-                draft.text.clone()
-            } else {
-                format!("[{} 个附件] {}", draft.files.len(), draft.text)
-            };
-            panel = panel.child(
-                message_row(&text)
-                    .child(div().text_color(p.warn).child("未发送"))
-                    .child(
-                        control(("take-back", i), p)
-                            .text_color(p.accent)
-                            .h(px(25.))
-                            .child("取回")
-                            .tooltip(|w, cx| {
-                                Tooltip::new("取回到空输入框，Alt+↑ 取回第一条").build(w, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if this.active.as_ref() == Some(&id) {
-                                    this.take_back(i, w, cx);
-                                }
-                            }))
-                            .test_support(),
-                    ),
-            );
-        }
-        Some(panel)
+    match ev.keystroke.key.as_str() {
+        "enter" if chat.history.started.is_some() => desk.submit_draft(true, w, cx),
+        "up" if !chat.drafts.returned.is_empty() => take_back(desk, 0, w, cx),
+        _ => return,
     }
+    w.prevent_default();
+    cx.stop_propagation();
+}
 
-    pub(super) fn turn_actions(&self, ready: bool, p: Palette, cx: &mut Context<Self>) -> Div {
-        let chat = self.chat().unwrap();
+fn take_back(desk: &mut Goldesk, index: usize, w: &mut Window, cx: &mut Context<Goldesk>) {
+    if desk.workspace.loading {
+        return;
+    }
+    desk.ui.dismiss_menu();
+    if let Some(chat) = desk.active_chat_mut() {
+        chat.restore_draft(index, w, cx);
+        cx.notify();
+    }
+}
+
+pub(super) fn panel(
+    desk: &Goldesk,
+    queued: &[String],
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Option<Stateful<Div>> {
+    let chat = desk.chat()?;
+    let returned = &chat.drafts.returned;
+    if queued.is_empty() && returned.is_empty() {
+        return None;
+    }
+    let mut panel = col()
+        .id(SharedString::from(format!("queue-{}", chat.handle.id())))
+        .w_full()
+        .max_h(px(108.))
+        .overflow_y_scroll()
+        .flex_shrink_0()
+        .bg(p.field)
+        .border_1()
+        .border_color(p.line)
+        .rounded(px(14.))
+        .px_3()
+        .py_1()
+        .text_color(p.text);
+    for (i, text) in queued.iter().enumerate() {
+        panel = panel.child(
+            message_row(text)
+                .id(("queued", i))
+                .child(
+                    div()
+                        .text_color(p.muted)
+                        .child(format!("排队中 · {}", i + 1)),
+                )
+                .test_support(),
+        );
+    }
+    for (i, draft) in returned.iter().enumerate() {
         let id = chat.handle.id().to_owned();
-        let turn = chat.activity.turn;
-        let queue_hint = if !chat.files.is_empty() {
-            "队列只支持纯文本，请移除附件或选择「立即指导」"
+        let text = if draft.files.is_empty() {
+            draft.text.clone()
         } else {
-            "本轮成功后按顺序发送  Alt+Enter"
+            format!("[{} 个附件] {}", draft.files.len(), draft.text)
         };
-        let guide_hint = if self.workspace.prefs.ctrl_enter {
-            if cfg!(target_os = "macos") {
-                "补充本轮任务  ⌘Enter"
-            } else {
-                "补充本轮任务  Ctrl+Enter"
-            }
-        } else {
-            "补充本轮任务  Enter"
-        };
-        let can_queue = ready && chat.files.is_empty();
-        row()
-            .gap(px(6.))
-            .flex_shrink_0()
-            .child(
-                hit("enqueue")
-                    .rounded_full()
-                    .px_3()
-                    .border_1()
-                    .border_color(p.line)
-                    .text_color(if can_queue { p.text } else { p.muted })
-                    .when(ready, |el| el.hover(move |el| el.bg(p.hover)))
-                    .when(!ready, |el| el.cursor_default())
-                    .child("加入队列")
-                    .tooltip(move |w, cx| Tooltip::new(queue_hint).build(w, cx))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if this.active.as_ref() == Some(&id) {
-                            this.submit_draft(true, w, cx);
-                        }
-                    }))
-                    .test_support(),
-            )
-            .child(
-                hit("send")
-                    .rounded_full()
-                    .px_3()
-                    .text_color(p.bg)
-                    .bg(p.accent)
-                    .when(ready, |el| {
-                        el.hover(move |el| el.bg(p.accent.opacity(0.86)))
-                    })
-                    .when(!ready, |el| {
-                        el.bg(p.hover).text_color(p.muted).cursor_default()
-                    })
-                    .child("立即指导")
-                    .tooltip(move |w, cx| Tooltip::new(guide_hint).build(w, cx))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        if this
-                            .chat()
-                            .is_some_and(|c| c.activity.turn == turn && c.history.started.is_some())
-                        {
-                            this.submit(w, cx);
-                        }
-                    }))
-                    .test_support(),
-            )
-            .child(self.stop_button(p, cx))
+        panel = panel.child(
+            message_row(&text)
+                .child(div().text_color(p.warn).child("未发送"))
+                .child(
+                    control(("take-back", i), p)
+                        .text_color(p.accent)
+                        .h(px(25.))
+                        .child("取回")
+                        .tooltip(|w, cx| {
+                            Tooltip::new("取回到空输入框，Alt+↑ 取回第一条").build(w, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if this.active.as_ref() == Some(&id) {
+                                take_back(this, i, w, cx);
+                            }
+                        }))
+                        .test_support(),
+                ),
+        );
     }
+    Some(panel)
+}
 
-    pub(super) fn stop_button(
-        &self,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let id = self.active.clone();
-        hit("stop")
-            .size(px(32.))
-            .rounded_full()
-            .p_0()
-            .justify_center()
-            .bg(p.text)
-            .child(div().size(px(11.)).rounded(px(2.)).bg(p.bg))
-            .hover(move |el| el.bg(p.text.opacity(0.86)))
-            .tooltip(|w, cx| Tooltip::new("停止任务  Esc").build(w, cx))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.active == id {
-                    this.stop_sending(cx);
-                }
-            }))
-            .test_support()
-    }
+pub(super) fn turn_actions(
+    desk: &Goldesk,
+    ready: bool,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    let chat = desk.chat().unwrap();
+    let id = chat.handle.id().to_owned();
+    let turn = chat.activity.turn;
+    let queue_hint = if !chat.files.is_empty() {
+        "队列只支持纯文本，请移除附件或选择「立即指导」"
+    } else {
+        "本轮成功后按顺序发送  Alt+Enter"
+    };
+    let guide_hint = if desk.workspace.prefs.ctrl_enter {
+        if cfg!(target_os = "macos") {
+            "补充本轮任务  ⌘Enter"
+        } else {
+            "补充本轮任务  Ctrl+Enter"
+        }
+    } else {
+        "补充本轮任务  Enter"
+    };
+    let can_queue = ready && chat.files.is_empty();
+    row()
+        .gap(px(6.))
+        .flex_shrink_0()
+        .child(
+            hit("enqueue")
+                .rounded_full()
+                .px_3()
+                .border_1()
+                .border_color(p.line)
+                .text_color(if can_queue { p.text } else { p.muted })
+                .when(ready, |el| el.hover(move |el| el.bg(p.hover)))
+                .when(!ready, |el| el.cursor_default())
+                .child("加入队列")
+                .tooltip(move |w, cx| Tooltip::new(queue_hint).build(w, cx))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if this.active.as_ref() == Some(&id) {
+                        this.submit_draft(true, w, cx);
+                    }
+                }))
+                .test_support(),
+        )
+        .child(
+            hit("send")
+                .rounded_full()
+                .px_3()
+                .text_color(p.bg)
+                .bg(p.accent)
+                .when(ready, |el| {
+                    el.hover(move |el| el.bg(p.accent.opacity(0.86)))
+                })
+                .when(!ready, |el| {
+                    el.bg(p.hover).text_color(p.muted).cursor_default()
+                })
+                .child("立即指导")
+                .tooltip(move |w, cx| Tooltip::new(guide_hint).build(w, cx))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if this
+                        .chat()
+                        .is_some_and(|c| c.activity.turn == turn && c.history.started.is_some())
+                    {
+                        this.submit(w, cx);
+                    }
+                }))
+                .test_support(),
+        )
+        .child(stop_button(desk, p, cx))
+}
+
+pub(super) fn stop_button(
+    desk: &Goldesk,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> impl IntoElement + use<> {
+    let id = desk.active.clone();
+    hit("stop")
+        .size(px(32.))
+        .rounded_full()
+        .p_0()
+        .justify_center()
+        .bg(p.text)
+        .child(div().size(px(11.)).rounded(px(2.)).bg(p.bg))
+        .hover(move |el| el.bg(p.text.opacity(0.86)))
+        .tooltip(|w, cx| Tooltip::new("停止任务  Esc").build(w, cx))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if this.active == id {
+                this.stop_sending(cx);
+            }
+        }))
+        .test_support()
 }
 
 fn message_row(text: &str) -> Div {

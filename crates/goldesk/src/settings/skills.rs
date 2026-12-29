@@ -200,7 +200,7 @@ impl Skill {
                             .and_then(|s| s.skills.get(index))
                             .cloned()
                         {
-                            this.project_job(Job::Toggle(skill), w, cx);
+                            super::project::run_job(this, Job::Toggle(skill), w, cx);
                         }
                     }))
                     .test_support(),
@@ -291,7 +291,7 @@ impl Goldesk {
             }
             source = format!("---\nname: {name}\ndescription: {description}\n---\n\n{source}\n");
         }
-        self.project_job(Job::Write(name, old, source), w, cx);
+        super::project::run_job(self, Job::Write(name, old, source), w, cx);
     }
 
     fn library_items(&self, project: &[ManagedSkill], query: &str) -> Vec<Skill> {
@@ -374,7 +374,9 @@ impl Goldesk {
                 )))
                 .child(
                     button("refresh-skills", "refresh-cw", "重新读取项目技能", p)
-                        .on_click(cx.listener(|this, _, w, cx| this.project_job(Job::Load, w, cx)))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            super::project::run_job(this, Job::Load, w, cx)
+                        }))
                         .test_support(),
                 ),
         );

@@ -505,7 +505,7 @@ impl Goldesk {
                     )),
             );
         }
-        panel = panel.children(self.queue_panel(&snapshot.queued_messages, p, cx));
+        panel = panel.children(queue::panel(self, &snapshot.queued_messages, p, cx));
         let mut toolbar = row()
             .gap(px(2.))
             .w_full()
@@ -572,7 +572,7 @@ impl Goldesk {
             );
         }
         if running {
-            let actions = self.turn_actions(ready, p, cx);
+            let actions = queue::turn_actions(self, ready, p, cx);
             toolbar = if width < px(540.) {
                 col()
                     .gap_1()
@@ -582,7 +582,7 @@ impl Goldesk {
                 toolbar.child(actions)
             };
         } else if snapshot.running || chat.history.submitting {
-            toolbar = toolbar.child(self.stop_button(p, cx));
+            toolbar = toolbar.child(queue::stop_button(self, p, cx));
         } else {
             toolbar = toolbar.child(
                 hit("send")
@@ -620,7 +620,7 @@ impl Goldesk {
                 .children(self.suggestions_popup(p, cx))
                 .child(
                     self.composer_field(cx)
-                        .capture_key_down(cx.listener(Self::queue_key))
+                        .capture_key_down(cx.listener(queue::key))
                         .id("composer-input")
                         .test_support()
                         .child(

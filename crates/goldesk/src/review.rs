@@ -592,7 +592,7 @@ impl Chat {
             } else {
                 let cwd = self.handle.cwd().to_owned();
                 let review = cx.new(|cx| Review::new(cwd, job, w, cx));
-                cx.subscribe_in(&review, w, Goldesk::comment_on_diff)
+                cx.subscribe_in(&review, w, comments::comment_on_diff)
                     .detach();
                 self.review = Some(review);
             }

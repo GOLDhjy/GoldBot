@@ -71,133 +71,136 @@ fn perform(
     Ok((data, notice))
 }
 
-impl Goldesk {
-    pub(super) fn project_job(&mut self, job: Job, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(cwd) = self.chat().map(|c| c.handle.cwd().to_owned()) else {
-            return;
-        };
-        let Some(s) = &mut self.ui.settings else {
-            return;
-        };
-        if s.busy {
-            return;
-        }
-        s.busy = true;
-        s.confirm = None;
-        s.notice = None;
-        s.mcp.error = None;
-        let page = s.page;
-        let local_mcp = matches!(self.mcp, goldbot_core::McpPolicy::Local);
-        let engine = self.engine.clone();
-        let task = cx.background_spawn(async move {
-            let config = engine
-                .project_configuration(&cwd)
-                .map_err(|e| e.to_string())?;
-            perform(&config, job, page, local_mcp)
-        });
-        cx.spawn_in(w, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |desk, w, cx| {
-                if let Some(s) = &mut desk.ui.settings {
-                    s.busy = false;
-                    match result {
-                        Ok((data, notice)) => {
-                            match data {
-                                List::Memory(v) => s.notes = v,
-                                List::Library {
-                                    servers,
-                                    codex_servers,
-                                    skills,
-                                } => {
-                                    s.codex_servers = codex_servers;
-                                    s.mcp.error = servers.as_ref().err().cloned();
-                                    s.skill_error = skills.as_ref().err().cloned();
-                                    s.servers = servers.unwrap_or_default();
-                                    s.servers.sort_by(|a, b| a.name.cmp(&b.name));
-                                    s.skills = skills.unwrap_or_default();
-                                    if s.mcp.close_editor() {
-                                        w.focus(&desk.ui.focus, cx);
-                                    }
+pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Context<Goldesk>) {
+    let Some(cwd) = desk.chat().map(|c| c.handle.cwd().to_owned()) else {
+        return;
+    };
+    let Some(s) = &mut desk.ui.settings else {
+        return;
+    };
+    if s.busy {
+        return;
+    }
+    s.busy = true;
+    s.confirm = None;
+    s.notice = None;
+    s.mcp.error = None;
+    let page = s.page;
+    let local_mcp = matches!(desk.mcp, goldbot_core::McpPolicy::Local);
+    let engine = desk.engine.clone();
+    let task = cx.background_spawn(async move {
+        let config = engine
+            .project_configuration(&cwd)
+            .map_err(|e| e.to_string())?;
+        perform(&config, job, page, local_mcp)
+    });
+    cx.spawn_in(w, async move |this, cx| {
+        let result = task.await;
+        let _ = this.update_in(cx, |desk, w, cx| {
+            if let Some(s) = &mut desk.ui.settings {
+                s.busy = false;
+                match result {
+                    Ok((data, notice)) => {
+                        match data {
+                            List::Memory(v) => s.notes = v,
+                            List::Library {
+                                servers,
+                                codex_servers,
+                                skills,
+                            } => {
+                                s.codex_servers = codex_servers;
+                                s.mcp.error = servers.as_ref().err().cloned();
+                                s.skill_error = skills.as_ref().err().cloned();
+                                s.servers = servers.unwrap_or_default();
+                                s.servers.sort_by(|a, b| a.name.cmp(&b.name));
+                                s.skills = skills.unwrap_or_default();
+                                if s.mcp.close_editor() {
+                                    w.focus(&desk.ui.focus, cx);
                                 }
                             }
-                            s.clear(w, cx);
-                            s.notice = notice;
                         }
-                        Err(e) if page == Page::Servers => s.mcp.error = Some(e),
-                        Err(e) => s.notice = Some(e),
+                        s.clear(w, cx);
+                        s.notice = notice;
                     }
+                    Err(e) if page == Page::Servers => s.mcp.error = Some(e),
+                    Err(e) => s.notice = Some(e),
                 }
-                desk.follow_notification(w, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
+            }
+            desk.follow_notification(w, cx);
+            cx.notify();
+        });
+    })
+    .detach();
+    cx.notify();
+}
 
-    pub(super) fn memory_form(&self, s: &Settings, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut form = col().gap_4();
-        let active = self.chat().unwrap().handle.snapshot().use_memory;
-        form = form.child(
-            card(p)
-                .child(
-                    entry(
-                        "在当前会话中使用记忆",
-                        "按项目共享，开启后在后续请求中按需注入。",
-                        p,
-                    )
-                    .child(
-                        control("use-memory", p)
-                            .bg(p.rail)
-                            .child(if active { "已开启" } else { "已关闭" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request(cx, move |h| async move {
-                                    h.set_use_memory(!active).await?;
-                                    Ok(None)
-                                });
-                            })),
-                    ),
+pub(super) fn memory_form(
+    desk: &Goldesk,
+    s: &Settings,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    let mut form = col().gap_4();
+    let active = desk.chat().unwrap().handle.snapshot().use_memory;
+    form = form.child(
+        card(p)
+            .child(
+                entry(
+                    "在当前会话中使用记忆",
+                    "按项目共享，开启后在后续请求中按需注入。",
+                    p,
                 )
                 .child(
-                    row()
-                        .gap_2()
-                        .child(div().min_w_0().flex_1().child(Input::new(&s.name)))
-                        .child(primary("add-memory", "添加", p).on_click(cx.listener(
-                            |this, _, w, cx| {
-                                let value = this
-                                    .ui
-                                    .settings
-                                    .as_ref()
-                                    .unwrap()
-                                    .name
-                                    .read(cx)
-                                    .value()
-                                    .to_string();
-                                this.project_job(Job::AddNote(value), w, cx);
-                            },
-                        ))),
+                    control("use-memory", p)
+                        .bg(p.rail)
+                        .child(if active { "已开启" } else { "已关闭" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request(cx, move |h| async move {
+                                h.set_use_memory(!active).await?;
+                                Ok(None)
+                            });
+                        })),
                 ),
-        );
-        let mut list = card(p).child(format!("项目记忆  ·  {}", s.notes.len()));
-        for (i, note) in s.notes.iter().enumerate() {
-            list = list.child(
+            )
+            .child(
                 row()
                     .gap_2()
-                    .child(div().min_w_0().flex_1().child(note.clone()))
-                    .child(
-                        button(("delete-note", i), "trash", "移除这条记忆", p).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(s) = &mut this.ui.settings {
-                                    s.confirm = Some(Confirmation::Memory(i));
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            );
-        }
-        form.child(list)
+                    .child(div().min_w_0().flex_1().child(Input::new(&s.name)))
+                    .child(primary("add-memory", "添加", p).on_click(cx.listener(
+                        |this, _, w, cx| {
+                            let value = this
+                                .ui
+                                .settings
+                                .as_ref()
+                                .unwrap()
+                                .name
+                                .read(cx)
+                                .value()
+                                .to_string();
+                            run_job(this, Job::AddNote(value), w, cx);
+                        },
+                    ))),
+            ),
+    );
+    let mut list = card(p).child(format!("项目记忆  ·  {}", s.notes.len()));
+    for (i, note) in s.notes.iter().enumerate() {
+        list = list.child(
+            row()
+                .gap_2()
+                .child(div().min_w_0().flex_1().child(note.clone()))
+                .child(
+                    button(("delete-note", i), "trash", "移除这条记忆", p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(s) = &mut this.ui.settings {
+                                s.confirm = Some(Confirmation::Memory(i));
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ),
+        );
     }
+    form.child(list)
 }
 
 impl Settings {

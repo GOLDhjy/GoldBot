@@ -42,7 +42,7 @@ fn update_is_bottom_left_and_checks_all_chats(cx: &mut TestAppContext) {
         assert!(w.find("send").bounds().bottom() <= area.top());
         host.view.update(cx, |desk, cx| {
             desk.update = Status::Installing(Release::test_sample(), Progress::Downloading(50));
-            desk.check_update(cx);
+            crate::update::check(desk, cx);
             cx.notify();
         });
         w.render_frame(cx);

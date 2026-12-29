@@ -1,5 +1,5 @@
 //! 只消费原会话的实时事件。回放不会制造未读、重发请求或弹出通知。
-mod view;
+pub(crate) mod view;
 
 use std::collections::HashSet;
 

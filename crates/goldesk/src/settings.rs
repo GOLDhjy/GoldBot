@@ -2,7 +2,7 @@
 mod models;
 mod plugins;
 mod project;
-mod servers;
+pub(crate) mod servers;
 mod skills;
 mod worktree;
 
@@ -206,7 +206,7 @@ impl Goldesk {
         self.ui.settings = Some(state);
         w.focus(&self.ui.focus, cx);
         if matches!(page, Page::Memory | Page::Servers | Page::Skills) {
-            self.project_job(project::Job::Load, w, cx);
+            project::run_job(self, project::Job::Load, w, cx);
         }
         self.follow_notification(w, cx);
         cx.notify();
@@ -270,7 +270,7 @@ impl Goldesk {
             .child(hint(concat!("Goldesk  ", env!("CARGO_PKG_VERSION")), p));
         #[cfg(all(windows, target_arch = "x86_64"))]
         if s.page == Page::General {
-            rail = rail.children(self.update_button(p, cx));
+            rail = rail.children(crate::update::button(self, p, cx));
         }
         let mut area = self.preferences_content(s, heading, p, cx);
         if let Some(action) = &s.confirm {
@@ -335,7 +335,7 @@ impl Goldesk {
                             .child(
                                 button("refresh-settings", "refresh-cw", "重新读取配置", p)
                                     .on_click(cx.listener(|this, _, w, cx| {
-                                        this.project_job(project::Job::Load, w, cx)
+                                        project::run_job(this, project::Job::Load, w, cx)
                                     })),
                             ),
                     );
@@ -361,7 +361,7 @@ impl Goldesk {
                 Page::Models => s.models(p, cx),
                 Page::Keys => self.keys(p, cx),
                 Page::Notifications => self.notification_settings(p, cx),
-                Page::Memory => self.memory_form(s, p, cx),
+                Page::Memory => project::memory_form(self, s, p, cx),
                 Page::Servers | Page::Skills => unreachable!(),
             });
         }
@@ -433,10 +433,20 @@ impl Goldesk {
                                     }
                                     Some(Confirmation::Memory(i)) => {
                                         let note = s.notes[i].clone();
-                                        this.project_job(project::Job::RemoveNote(note), w, cx);
+                                        project::run_job(
+                                            this,
+                                            project::Job::RemoveNote(note),
+                                            w,
+                                            cx,
+                                        );
                                     }
                                     Some(Confirmation::RemoveServer(spec)) => {
-                                        this.project_job(project::Job::Server(spec, None), w, cx);
+                                        project::run_job(
+                                            this,
+                                            project::Job::Server(spec, None),
+                                            w,
+                                            cx,
+                                        );
                                     }
                                     None => {}
                                 }
@@ -588,7 +598,8 @@ impl Goldesk {
             if self.update.busy() {
                 check = check.opacity(0.5);
             } else {
-                check = check.on_click(cx.listener(|this, _, _, cx| this.check_update(cx)));
+                check =
+                    check.on_click(cx.listener(|this, _, _, cx| crate::update::check(this, cx)));
             }
             panel = panel.child(
                 card(p)

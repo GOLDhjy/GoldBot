@@ -117,7 +117,10 @@ fn background_question_and_approval_share_real_handles_and_preserve_drafts(
     host.window(cx, |w, cx| {
         w.input("第二份草稿", cx);
         w.click("activity", cx);
-        assert_eq!(host.view.read(cx).attention_count(), 2);
+        assert_eq!(
+            crate::activity::view::attention_count(host.view.read(cx)),
+            2
+        );
         assert!(w.find(open_row(&second)).bounds().top() < w.find(open_row(&first)).bounds().top());
         assert!(!file.exists());
         w.click("answer-input", cx);
@@ -152,7 +155,7 @@ fn background_question_and_approval_share_real_handles_and_preserve_drafts(
         w.click(open_row(&first), cx);
         let d = host.view.read(cx);
         assert_eq!(d.active.as_ref(), Some(&first));
-        assert_eq!(d.attention_count(), 1);
+        assert_eq!(crate::activity::view::attention_count(d), 1);
         assert!(d.chats[&second].activity.unread);
         assert!(!d.ui.activity);
     });
@@ -267,7 +270,7 @@ fn hidden_notifications_are_private_deduplicated_and_route_only_live_requests(
         w.render_frame(cx);
         let desk = host.view.read(cx);
         assert_eq!(desk.active.as_ref(), Some(&first));
-        assert_eq!(desk.attention_count(), 1);
+        assert_eq!(crate::activity::view::attention_count(desk), 1);
         assert_eq!(desk.chats[&first].history.approvals.len(), 1);
         assert!(w.find(("decision", 3usize)).visible());
     });
@@ -308,7 +311,10 @@ fn focus_unread_completion_failure_and_settings(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let done = finish(TurnStatus::Completed);
     emit(&host, cx, &id, vec![start(), done.clone()]);
-    assert_eq!(cx.read(|cx| host.view.read(cx).attention_count()), 1);
+    assert_eq!(
+        cx.read(|cx| crate::activity::view::attention_count(host.view.read(cx))),
+        1
+    );
     assert!(cx.shown_system_notifications().is_empty());
     host.window(cx, |w, cx| {
         w.click("settings", cx);
@@ -319,9 +325,15 @@ fn focus_unread_completion_failure_and_settings(cx: &mut TestAppContext) {
         w.click("notifications", cx);
         assert!(!host.view.read(cx).workspace.prefs.notifications.completed);
         w.press("escape", cx);
-        assert_eq!(host.view.read(cx).attention_count(), 1);
+        assert_eq!(
+            crate::activity::view::attention_count(host.view.read(cx)),
+            1
+        );
         w.press("escape", cx);
-        assert_eq!(host.view.read(cx).attention_count(), 0);
+        assert_eq!(
+            crate::activity::view::attention_count(host.view.read(cx)),
+            0
+        );
     });
     cx.simulate_window_visibility_change(host.handle.into(), WindowVisibility::Hidden);
     cx.run_until_parked();
@@ -343,12 +355,18 @@ fn focus_unread_completion_failure_and_settings(cx: &mut TestAppContext) {
         ],
     );
     assert_eq!(cx.shown_system_notifications().len(), 1);
-    assert_eq!(cx.read(|cx| host.view.read(cx).attention_count()), 1);
+    assert_eq!(
+        cx.read(|cx| crate::activity::view::attention_count(host.view.read(cx))),
+        1
+    );
     cx.simulate_window_visibility_change(host.handle.into(), WindowVisibility::Visible);
     cx.run_until_parked();
     host.window(cx, |w, cx| {
         w.render_frame(cx);
-        assert_eq!(host.view.read(cx).attention_count(), 0);
+        assert_eq!(
+            crate::activity::view::attention_count(host.view.read(cx)),
+            0
+        );
         w.click("activity", cx);
         assert!(w.find(open_row(&id)).visible());
     });
@@ -475,7 +493,10 @@ fn background_question_cancellation_keeps_new_request_and_discards_old_form(
                 .is_empty()
         );
         w.press("escape", cx);
-        assert_eq!(host.view.read(cx).attention_count(), 1);
+        assert_eq!(
+            crate::activity::view::attention_count(host.view.read(cx)),
+            1
+        );
     });
     host.close(cx);
 }

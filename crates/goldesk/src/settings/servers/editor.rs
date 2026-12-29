@@ -192,7 +192,7 @@ impl Goldesk {
             }
             None => return,
         };
-        self.project_job(job, w, cx);
+        super::project::run_job(self, job, w, cx);
     }
 
     pub(super) fn server_editor(
@@ -216,7 +216,7 @@ impl Goldesk {
             .child(icon("arrow-left", 15.))
             .child("返回")
             .on_click(cx.listener(|this, _, w, cx| {
-                this.cancel_server_view(w, cx);
+                super::cancel_view(this, w, cx);
             }))
             .test_support();
         let mut form = column()

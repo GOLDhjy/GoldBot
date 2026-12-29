@@ -70,66 +70,64 @@ pub(super) struct Comment {
 
 impl EventEmitter<Comment> for Review {}
 
-impl Goldesk {
-    pub(super) fn comment_on_diff(
-        &mut self,
-        review: &Entity<Review>,
-        comment: &Comment,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let panel = review.read(cx);
-        let Some(Detail::Diff(diff)) = &panel.detail else {
-            return;
-        };
-        let compact = splitter::work_width(&self.workspace.prefs, w) < COMPACT_WIDTH;
-        let Some(chat) = self.chat() else { return };
-        // 不能用路径或行号判断预览身份，刷新后同一文件可能已有另一份差异。
-        if self.workspace.loading
-            || panel.busy
-            || panel.confirm.is_some()
-            || !Arc::ptr_eq(&diff.preview, &comment.preview)
-            || chat.review.as_ref() != Some(review)
-            || !chat.show_review
-            || chat.summary.tab != Tab::Review
-            || self.git_writing(chat.handle.cwd())
-        {
-            return;
-        }
-        if chat.input.read(cx).is_composing() {
-            self.ui.notice = Some("请先完成输入法选字，再引用变更。".into());
-            cx.notify();
-            return;
-        }
-        let quote = quote(
-            &diff.hunks[comment.index],
-            &diff.preview.file,
-            &diff.preview.diff,
-        );
-        self.ui.dismiss_menu();
-        let Some(chat) = self.active_chat_mut() else {
-            return;
-        };
-        chat.recall = None;
-        if compact {
-            chat.show_review = false;
-        }
-        chat.input.update(cx, |input, cx| {
-            let end = input.value().len();
-            let text = if end == 0 {
-                quote
-            } else {
-                format!("\n\n{quote}")
-            };
-            input.set_selected_range(end..end, cx);
-            input.insert(text, w, cx);
-            input.focus(w, cx);
-        });
-        if compact {
-            self.sync_activity(w, cx);
-        }
-        cx.notify();
+pub(super) fn comment_on_diff(
+    desk: &mut Goldesk,
+    review: &Entity<Review>,
+    comment: &Comment,
+    w: &mut Window,
+    cx: &mut Context<Goldesk>,
+) {
+    let panel = review.read(cx);
+    let Some(Detail::Diff(diff)) = &panel.detail else {
+        return;
+    };
+    let compact = splitter::work_width(&desk.workspace.prefs, w) < COMPACT_WIDTH;
+    let Some(chat) = desk.chat() else { return };
+    // 不能用路径或行号判断预览身份，刷新后同一文件可能已有另一份差异。
+    if desk.workspace.loading
+        || panel.busy
+        || panel.confirm.is_some()
+        || !Arc::ptr_eq(&diff.preview, &comment.preview)
+        || chat.review.as_ref() != Some(review)
+        || !chat.show_review
+        || chat.summary.tab != Tab::Review
+        || desk.git_writing(chat.handle.cwd())
+    {
+        return;
     }
+    if chat.input.read(cx).is_composing() {
+        desk.ui.notice = Some("请先完成输入法选字，再引用变更。".into());
+        cx.notify();
+        return;
+    }
+    let quote = quote(
+        &diff.hunks[comment.index],
+        &diff.preview.file,
+        &diff.preview.diff,
+    );
+    desk.ui.dismiss_menu();
+    let Some(chat) = desk.active_chat_mut() else {
+        return;
+    };
+    chat.recall = None;
+    if compact {
+        chat.show_review = false;
+    }
+    chat.input.update(cx, |input, cx| {
+        let end = input.value().len();
+        let text = if end == 0 {
+            quote
+        } else {
+            format!("\n\n{quote}")
+        };
+        input.set_selected_range(end..end, cx);
+        input.insert(text, w, cx);
+        input.focus(w, cx);
+    });
+    if compact {
+        desk.sync_activity(w, cx);
+    }
+    cx.notify();
 }
 
 impl Review {

@@ -249,7 +249,7 @@ pub(super) fn rail(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> Div
         );
     let (plugins_page, plugins_icon, plugins_label) = crate::settings::PLUGINS_ENTRY;
     rail = rail
-        .child(desk.activity_button(p, cx))
+        .child(crate::activity::view::button(desk, p, cx))
         .child(
             control("automations", p)
                 .h(px(34.))
@@ -449,7 +449,7 @@ pub(super) fn rail(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> Div
                 .gap_1()
                 .map(|row| {
                     #[cfg(all(windows, target_arch = "x86_64"))]
-                    let row = row.children(desk.update_button(p, cx));
+                    let row = row.children(crate::update::button(desk, p, cx));
                     row
                 })
                 .child(

@@ -1,0 +1,346 @@
+//! 会话主区外框 chrome（空项目引导、顶部工具栏、新对话欢迎区、快捷提示与底部状态栏）。
+//! 全部采用接收 `&Goldesk` 与快照引用的无状态渲染函数，避免向 `Goldesk` 扩散额外 `impl` 块。
+
+use goldbot_core::SessionSnapshot;
+use gpui_kit::{
+    component::{Sizable, progress::ProgressCircle, tooltip::Tooltip},
+    prelude::FluentBuilder,
+    *,
+};
+
+use crate::{Chat, Goldesk, composer::Menu, style::*};
+
+pub(super) fn empty_project_state(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> Div {
+    col()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .gap_4()
+        .child(mark(46.))
+        .child(
+            div()
+                .text_size(px(28.))
+                .line_height(px(36.))
+                .font_weight(FontWeight::MEDIUM)
+                .child("Goldesk"),
+        )
+        .child(if desk.workspace.loading {
+            div().text_color(p.muted).child("正在打开项目…")
+        } else {
+            div().child(
+                primary("open-project", "创建项目", p)
+                    .on_click(cx.listener(|this, _, w, cx| this.pick_project(w, cx))),
+            )
+        })
+}
+
+pub(super) fn header(
+    desk: &Goldesk,
+    chat: &Chat,
+    snapshot: &SessionSnapshot,
+    fresh: bool,
+    w: &Window,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    row()
+        .w_full()
+        .h(px(48.))
+        .flex_shrink_0()
+        .pl_5()
+        .pr_3()
+        .gap_1()
+        .when(!fresh, |el| el.border_b_1().border_color(p.line))
+        .when(!fresh, |el| {
+            el.child(icon("folder", 15.).text_color(p.muted))
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::MEDIUM)
+                .child(snapshot.title.clone().unwrap_or_else(|| "新对话".into())),
+        )
+        .child(desk.menu_trigger(
+            Menu::Thread,
+            button("thread-settings", "ellipsis", "会话操作", p).text_color(p.muted),
+            p,
+            cx,
+        ))
+        .child(div().flex_1())
+        .when(
+            desk.workspace.loading || (chat.planned_tree.is_some() && chat.history.submitting),
+            |el| {
+                el.child(div().text_color(p.muted).child(
+                    if chat.planned_tree.is_some() && chat.history.submitting {
+                        "正在准备工作树…"
+                    } else {
+                        "正在打开…"
+                    },
+                ))
+            },
+        )
+        .child(
+            desk.menu_trigger(
+                Menu::Open,
+                control("open-in", p)
+                    .rounded_full()
+                    .text_size(px(13.))
+                    .border_1()
+                    .border_color(p.line)
+                    .gap(px(5.))
+                    .child(icon("square-code", 15.).text_color(p.accent))
+                    .child("打开")
+                    .child(icon("chevron-down", 12.).text_color(p.muted)),
+                p,
+                cx,
+            ),
+        )
+        .child(
+            button("terminal", "square-terminal", "切换终端  Ctrl+`", p)
+                .when(chat.show_terminal, |el| el.bg(p.selected))
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+        )
+        .child(
+            button("review", "panel-right", "摘要、变更与子智能体  Ctrl+J", p)
+                .when(
+                    chat.show_review
+                        && !(chat.summary.automatic
+                            && crate::splitter::work_width(&desk.workspace.prefs, w) < px(890.)),
+                    |el| el.bg(p.selected),
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_review(w, cx)))
+                .test_support(),
+        )
+}
+
+pub(super) fn welcome(
+    desk: &Goldesk,
+    chat: &Chat,
+    snapshot: &SessionSnapshot,
+    w: &Window,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    col()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .px_5()
+        .text_size(px(27.))
+        .line_height(px(34.))
+        .font_weight(FontWeight::MEDIUM)
+        .when(
+            !chat.show_terminal && w.viewport_size().height >= px(550.),
+            |el| el.child(div().mb(px(15.)).child(mark(46.))),
+        )
+        .child("开始构建")
+        .child(
+            desk.menu_trigger(
+                Menu::Project,
+                control("pick-project", p)
+                    .min_w_0()
+                    .max_w_full()
+                    .h(px(38.))
+                    .text_color(p.muted)
+                    .child(
+                        div().min_w_0().truncate().child(
+                            desk.workspace
+                                .prefs
+                                .project_name(desk.workspace.prefs.project_root(&snapshot.cwd)),
+                        ),
+                    )
+                    .child(icon("chevron-down", 18.)),
+                p,
+                cx,
+            ),
+        )
+}
+
+pub(super) fn starter_hints(chat: &Chat, w: &Window, p: Palette, cx: &mut Context<Goldesk>) -> Div {
+    let mut hints = row().w_full().justify_center().gap_2().flex_shrink_0();
+    if chat.files.is_empty()
+        && chat.input.read(cx).value().is_empty()
+        && !chat.show_terminal
+        && w.viewport_size().height > px(550.)
+    {
+        for (i, (glyph, label, prompt)) in [
+            (
+                "book-open",
+                "了解项目",
+                "请梳理这个项目的架构、主要入口和本地运行方式。",
+            ),
+            (
+                "git-pull-request",
+                "审查变更",
+                "请审查当前工作区的变更，按严重程度列出潜在问题和测试缺口。",
+            ),
+            (
+                "list-checks",
+                "制定计划",
+                "请先阅读相关代码，给出分步开发和验收计划。目标是",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hints = hints.child(
+                control(("starter", i), p)
+                    .text_size(px(13.))
+                    .text_color(p.muted)
+                    .border_1()
+                    .border_color(p.line)
+                    .rounded_full()
+                    .px_3()
+                    .gap_2()
+                    .child(icon(glyph, 14.))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if let Some(chat) = this.chat()
+                            && chat.input.read(cx).value().is_empty()
+                        {
+                            chat.input.update(cx, |s, cx| {
+                                s.replace(prompt, w, cx);
+                                s.focus(w, cx);
+                            });
+                        }
+                    }))
+                    .test_support(),
+            );
+        }
+    }
+    hints
+}
+
+pub(super) fn status_bar(
+    desk: &Goldesk,
+    chat: &Chat,
+    snapshot: &SessionSnapshot,
+    body_width: Pixels,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    let in_worktree = desk
+        .workspace
+        .prefs
+        .worktree_projects
+        .contains_key(&snapshot.cwd);
+    let mut status = row()
+        .w_full()
+        .max_w(px(740.))
+        .text_size(px(12.))
+        .text_color(p.muted)
+        .mb_3()
+        .gap_2()
+        .child(
+            desk.menu_trigger(
+                Menu::Workspace,
+                control("workspace", p)
+                    .px_1()
+                    .h(px(23.))
+                    .when(chat.planned_tree.is_some(), |el| el.text_color(p.accent))
+                    .child(icon(
+                        if chat.planned_tree.is_some() {
+                            "git-branch-plus"
+                        } else if in_worktree {
+                            "git-branch"
+                        } else {
+                            "monitor"
+                        },
+                        14.,
+                    ))
+                    .child(if chat.planned_tree.is_some() {
+                        "新建工作树"
+                    } else if in_worktree && matches!(chat.trees, Some(Err(_))) {
+                        "工作树不可用"
+                    } else if in_worktree {
+                        "工作树"
+                    } else {
+                        "此计算机"
+                    })
+                    .when(body_width >= px(570.), |el| {
+                        el.child(icon("folder", 14.)).child(
+                            div().max_w(px(122.)).truncate().child(
+                                desk.workspace
+                                    .prefs
+                                    .project_name(desk.workspace.prefs.project_root(&snapshot.cwd)),
+                            ),
+                        )
+                    })
+                    .child(icon("ellipsis", 14.)),
+                p,
+                cx,
+            ),
+        )
+        .when(!snapshot.mcp_status.failed.is_empty(), |el| {
+            let names = snapshot.mcp_status.failed.join("、");
+            el.child(
+                hit("mcp-warning")
+                    .px_1()
+                    .h(px(23.))
+                    .text_color(p.warn)
+                    .hover(move |el| el.bg(p.hover))
+                    .child(icon("triangle-alert", 13.))
+                    .child(format!(
+                        "{} 个 MCP 未连接",
+                        snapshot.mcp_status.failed.len()
+                    ))
+                    .tooltip(move |w, cx| {
+                        Tooltip::new(format!("{names} 连接失败，查看 MCP 服务器")).build(w, cx)
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        crate::settings::servers::show_failed(this, w, cx)
+                    }))
+                    .test_support(),
+            )
+        })
+        .child(div().flex_1())
+        .when_some(
+            chat.trees.as_ref().and_then(|res| res.as_ref().ok()),
+            |el, info| {
+                el.child(
+                    row()
+                        .gap_1()
+                        .min_w_0()
+                        .child(icon("git-branch", 14.))
+                        .child(div().min_w_0().max_w(px(190.)).truncate().child(
+                            chat.planned_tree.as_ref().map_or_else(
+                                || info.current.clone(),
+                                |plan| format!("基于 {}", plan.name()),
+                            ),
+                        )),
+                )
+            },
+        );
+    if let Some(usage) = snapshot.context_usage {
+        let pct = usage.used as f32 * 100. / usage.size.max(1) as f32;
+        let summary = format!(
+            "上下文已用 {pct:.0}%（{} / {} tokens）",
+            usage.used, usage.size
+        );
+        status = status.child(
+            row()
+                .id("context-status")
+                .px_1()
+                .h(px(23.))
+                .flex_shrink_0()
+                .child(
+                    ProgressCircle::new("usage")
+                        .with_size(px(15.))
+                        .value(pct)
+                        .color(if usage.should_compact {
+                            p.warn
+                        } else {
+                            p.muted
+                        })
+                        .accessibility_label(summary.clone()),
+                )
+                .tooltip(move |w, cx| Tooltip::new(summary.clone()).build(w, cx)),
+        );
+    }
+    status
+}

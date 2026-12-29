@@ -162,7 +162,12 @@ fn plugin_tabs(
     let library = s.library.as_ref().unwrap();
     let mut tabs = row().gap_1().text_size(px(13.)).text_color(p.muted);
     for (id, page, label, count) in [
-        ("tab-mcp", Page::Servers, "MCP", desk.server_count(s)),
+        (
+            "tab-mcp",
+            Page::Servers,
+            "MCP",
+            super::servers::count(desk, s),
+        ),
         ("tab-skills", Page::Skills, "技能", desk.skill_count(s)),
     ] {
         tabs = tabs.child(
@@ -220,7 +225,7 @@ fn plugin_catalog(desk: &Goldesk, s: &Settings, p: Palette, cx: &mut Context<Gol
             "MCP 服务器",
             format!(
                 "{} 个服务器 · 查看当前会话、项目及本机配置",
-                desk.server_count(s)
+                super::servers::count(desk, s)
             ),
         ),
         (
@@ -287,7 +292,7 @@ pub(super) fn plugins_page(
     if s.catalog {
         area = area.child(plugin_catalog(desk, s, p, cx));
     } else if s.page == Page::Servers {
-        area = area.child(desk.servers_page(s, w, p, cx));
+        area = area.child(super::servers::page(desk, s, w, p, cx));
     } else {
         if let Some(e) = &s.skill_error {
             area = area.child(hint(e.clone(), p).text_color(p.bad).mx_6());

@@ -625,7 +625,9 @@ impl Goldesk {
                 {
                     self.follow_notification(w, cx);
                     cx.notify();
-                } else if !self.cancel_server_view(w, cx) && !self.cancel_skill_view(w, cx) {
+                } else if !crate::settings::servers::cancel_view(self, w, cx)
+                    && !self.cancel_skill_view(w, cx)
+                {
                     self.hide_settings(w, cx);
                 }
                 cx.stop_propagation();

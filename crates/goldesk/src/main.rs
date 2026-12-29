@@ -375,7 +375,7 @@ impl Render for Goldesk {
         main = if let Some(settings) = &self.ui.settings {
             main.child(self.plugins_page(settings, window, p, cx))
         } else if self.ui.activity {
-            main.child(self.activity_page(window, p, cx))
+            main.child(activity::view::page(self, window, p, cx))
         } else if self.automations.visible {
             main.child(self.automation_page(p, cx))
         } else {
@@ -383,7 +383,7 @@ impl Render for Goldesk {
                 .children(terminal::render_pane(self, window, p, cx))
         };
         #[cfg(all(windows, target_arch = "x86_64"))]
-        if !show_rail && let Some(update) = self.update_button(p, cx) {
+        if !show_rail && let Some(update) = update::button(self, p, cx) {
             main = main.child(row().flex_shrink_0().pl_2().pb_1().child(update));
         }
         root = root
@@ -449,7 +449,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cx.new(|cx| {
                 let desk = Goldesk::new(engine, launch, McpPolicy::Local, window, cx);
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                let desk = desk.start_updates(restarted, cx);
+                let desk = update::start(desk, restarted, cx);
                 desk
             })
         })
