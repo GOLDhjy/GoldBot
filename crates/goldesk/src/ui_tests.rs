@@ -6,6 +6,7 @@ mod composer;
 mod find;
 mod mermaid;
 mod project_editor;
+mod rename;
 mod scrollbar;
 mod servers;
 mod splitter;

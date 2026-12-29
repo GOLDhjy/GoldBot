@@ -55,7 +55,7 @@ use crate::{
     },
     paths,
     session::{
-        self, SessionAutoApproval, SessionError, SessionInfo, SessionManager,
+        self, SessionAutoApproval, SessionError, SessionInfo, SessionManager, TitleGuard,
         settings::{configured, model_id},
         workspace,
     },
@@ -492,15 +492,35 @@ impl CoreEngine {
     }
 
     pub async fn rename_session(&self, id: String, title: String) -> session::Result<String> {
+        self.rename(id, title, TitleGuard::Any).await
+    }
+
+    /// 仅当标题仍与开始编辑时一致才改名。None 表示原本未命名，冲突时返回 SessionError::Stale。
+    pub async fn rename_session_if_unchanged(
+        &self,
+        id: String,
+        expected_title: Option<String>,
+        title: String,
+    ) -> session::Result<String> {
+        self.rename(id, title, TitleGuard::Matches(expected_title))
+            .await
+    }
+
+    async fn rename(
+        &self,
+        id: String,
+        title: String,
+        guard: TitleGuard,
+    ) -> session::Result<String> {
         if let Some(actor) = self.active_actor(&id)
-            && let Some(result) = actor.rename(title.clone()).await
+            && let Some(result) = actor.rename(title.clone(), guard.clone()).await
         {
             return result;
         }
         let manager = self.inner.manager.clone();
         self.inner
             .runtime
-            .spawn_blocking(move || manager.set_title(&id, &title))
+            .spawn_blocking(move || manager.set_title(&id, &title, guard))
             .await
             .map_err(map_join_error)?
     }

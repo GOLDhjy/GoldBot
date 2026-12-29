@@ -181,19 +181,19 @@ impl Goldesk {
         .detach();
     }
 
-    fn session_card(
+    pub(crate) fn session_card(
         &self,
         title: &'static str,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let delete = matches!(self.ui.project_popup, Some(Popup::DeleteSession(_)));
+        let (id, symbol) = match self.ui.project_popup {
+            Some(Popup::DeleteSession(_)) => ("delete-session-dialog", "trash"),
+            Some(Popup::Rename(_)) => ("rename-dialog", "pencil"),
+            _ => ("archive-dialog", "archive"),
+        };
         col()
-            .id(if delete {
-                "delete-session-dialog"
-            } else {
-                "archive-dialog"
-            })
+            .id(id)
             .w(px(462.))
             .p_4()
             .gap_3()
@@ -206,7 +206,7 @@ impl Goldesk {
             .child(
                 row()
                     .gap_2()
-                    .child(icon(if delete { "trash" } else { "archive" }, 17.))
+                    .child(icon(symbol, 17.))
                     .child(
                         div()
                             .flex_1()

@@ -16,6 +16,8 @@ mod editor;
 pub enum Popup {
     Editor(editor::ProjectEditor),
     Actions(PathBuf, Point<Pixels>),
+    ThreadActions(String, Point<Pixels>),
+    Rename(crate::thread::Rename),
     Confirm(PathBuf),
     Removing(PathBuf),
     Restore(Point<Pixels>),
@@ -75,6 +77,7 @@ impl Goldesk {
                     self.ui.project_popup,
                     Some(
                         Popup::Archive(_)
+                            | Popup::Rename(_)
                             | Popup::DeleteSession(_)
                             | Popup::Archived(_)
                             | Popup::Editor(_)
@@ -543,9 +546,10 @@ impl Goldesk {
         };
         let layer = match popup {
             Popup::Editor(form) => layer.child(dialog(editor::render_dialog(self, form, w, p, cx))),
-            Popup::Actions(_, point) | Popup::Restore(point) => {
+            Popup::Actions(_, point) | Popup::ThreadActions(_, point) | Popup::Restore(point) => {
                 let panel = match popup {
                     Popup::Actions(path, _) => self.project_actions(path, p, cx),
+                    Popup::ThreadActions(id, _) => self.sidebar_thread_menu(id, p, cx),
                     _ => self.removed_list(p, cx),
                 };
                 layer.child(
@@ -570,6 +574,7 @@ impl Goldesk {
             Popup::Confirm(path) | Popup::Removing(path) => layer.child(dialog(
                 self.removal_prompt(path, matches!(popup, Popup::Removing(_)), p, cx),
             )),
+            Popup::Rename(form) => layer.child(dialog(self.rename_prompt(form, p, cx))),
             Popup::Archive(id) => layer.child(dialog(self.archive_prompt(id, p, cx))),
             Popup::DeleteSession(handle) => {
                 layer.child(dialog(self.delete_session_prompt(handle.id(), p, cx)))

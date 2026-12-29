@@ -138,7 +138,7 @@ fn conversation_discovery_skips_only_untitled_empty_records() {
     let s = Sandbox::new();
     let empty = s.create();
     let titled = s.create();
-    titled.set_title("手动命名").unwrap();
+    titled.set_title("手动命名", TitleGuard::Any).unwrap();
     let untitled = s.create();
     untitled
         .begin_edit(vec![HistoryEvent::tool("读取".into())])
@@ -333,7 +333,7 @@ fn archive_hides_until_restored_and_preserves_the_pending_question() {
         Err(SessionError::NotFound)
     ));
     assert!(matches!(
-        manager.set_title(id, "误改"),
+        manager.set_title(id, "误改", TitleGuard::Any),
         Err(SessionError::NotFound)
     ));
     manager.delete(id).unwrap();
@@ -488,7 +488,7 @@ fn restoring_a_local_mode_still_checks_the_lease_and_revision() {
     owner
         .finish(TurnStatus::Completed, SessionContext::default())
         .unwrap();
-    owner.set_title("更新后的标题").unwrap();
+    owner.set_title("更新后的标题", TitleGuard::Any).unwrap();
     assert!(matches!(other.activate(local), Err(SessionError::Stale)));
     assert_eq!(other.settings().mode, AssistMode::Off);
 }
@@ -516,7 +516,12 @@ fn renaming_a_listed_markdown_session_imports_it_without_modifying_the_source() 
     let s = Sandbox::new();
     let (id, path) = s.markdown("原始记录");
     let manager = s.manager.clone();
-    assert_eq!(manager.set_title(&id, "  新标题  ").unwrap(), "新标题");
+    assert_eq!(
+        manager
+            .set_title(&id, "  新标题  ", TitleGuard::Any)
+            .unwrap(),
+        "新标题"
+    );
     assert_eq!(fs::read_to_string(path).unwrap(), "原始记录");
     let list = s.manager.list(Some(&s.cwd));
     assert_eq!(list.len(), 1);
@@ -534,7 +539,7 @@ fn failed_title_change_does_not_leak_into_the_next_turn_commit() {
     session.begin_edit(vec![]).unwrap();
     fs::write(&path, "其他进程写入").unwrap();
     assert!(matches!(
-        session.set_title("过期"),
+        session.set_title("过期", TitleGuard::Any),
         Err(SessionError::Stale)
     ));
     fs::write(&path, original).unwrap();
@@ -894,7 +899,7 @@ fn metadata_sidecar_accelerates_listing_and_is_removed_on_delete() {
     let sandbox = Sandbox::new();
     let session = sandbox.create();
     let id = session.id().to_owned();
-    session.set_title("侧车测试").unwrap();
+    session.set_title("侧车测试", TitleGuard::Any).unwrap();
     let meta_path = sandbox
         .base
         .join("sessions")

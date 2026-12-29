@@ -20,7 +20,6 @@ pub enum Menu {
     Environment,
     TreeBranch,
     Thread,
-    Rename,
     Clear,
     Undo,
     Reload,
@@ -44,7 +43,7 @@ impl Menu {
     }
 
     pub fn thread(self) -> bool {
-        matches!(self, Self::Rename | Self::Clear | Self::Undo | Self::Reload)
+        matches!(self, Self::Clear | Self::Undo | Self::Reload)
     }
 }
 
@@ -316,7 +315,7 @@ fn menu_panel(desk: &Goldesk, menu: Menu, p: Palette, cx: &mut Context<Goldesk>)
                 );
             ""
         }
-        Menu::Thread | Menu::Rename | Menu::Undo | Menu::Clear | Menu::Reload => {
+        Menu::Thread | Menu::Undo | Menu::Clear | Menu::Reload => {
             return desk.thread_panel(menu, p, cx);
         }
         Menu::Commands | Menu::Files => {

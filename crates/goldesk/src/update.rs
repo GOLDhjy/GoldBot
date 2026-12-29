@@ -5,7 +5,7 @@ pub use goldbot_updater::release::{Progress, Release};
 use goldbot_updater::{install, release};
 use gpui_kit::{component::tooltip::Tooltip, *};
 
-use crate::{Goldesk, Launch, composer::Menu, settings::Settings, style::*};
+use crate::{Goldesk, Launch, settings::Settings, style::*};
 
 const USER_AGENT: &str = concat!("Goldesk/", env!("CARGO_PKG_VERSION"));
 
@@ -153,7 +153,6 @@ impl Goldesk {
                 .settings
                 .as_ref()
                 .is_some_and(Settings::blocks_update)
-            || matches!(self.ui.menu, Some(Menu::Rename))
             || self.automations.has_draft(cx)
         {
             return Some("请先处理未完成的表单或自动化草稿。");
@@ -224,7 +223,7 @@ impl Goldesk {
                 let mut launch = Launch::default();
                 if let Some(chat) = desk.chat() {
                     launch.project = Some(chat.handle.cwd().to_owned());
-                    if !chat.history.lines.is_empty() && !chat.stale {
+                    if chat.has_conversation() && !chat.stale {
                         launch.session = Some(chat.handle.id().to_owned());
                     }
                 }

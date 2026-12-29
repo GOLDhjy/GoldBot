@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use super::elapsed;
-use crate::{Chat, Goldesk, settings::Page, style::*};
+use crate::{Chat, Goldesk, projects::Popup, settings::Page, style::*};
 
 pub(super) fn title_bar(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> TitleBar {
     let dark = Theme::global(cx).is_dark();
@@ -84,6 +84,7 @@ fn thread_row(
     let pinned = desk.workspace.prefs.pinned.contains(&id);
     let worktree = desk.workspace.prefs.project_root(&path) != path;
     let actions = when.is_some() && !desk.workspace.loading;
+    let target = id.clone();
     let status = row()
         .gap_1()
         .text_size(px(11.))
@@ -124,6 +125,20 @@ fn thread_row(
                 .when(actions, |el| {
                     el.w(px(56.)).child(thread_actions(&id, pinned, p, cx))
                 }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                if !this.workspace.loading {
+                    this.show_project_popup(
+                        Popup::ThreadActions(target.clone(), ev.position),
+                        w,
+                        cx,
+                    );
+                }
+                w.prevent_default();
+                cx.stop_propagation();
+            }),
         )
         .on_click(
             cx.listener(move |this, _, w, cx| this.open(path.clone(), Some(id.clone()), w, cx)),

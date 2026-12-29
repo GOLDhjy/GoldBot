@@ -1,8 +1,11 @@
-//! 会话操作只交给所属句柄。撤销范围由核心提供和复核，与 Git 工作树视图分开。
-use goldbot_core::{SessionError, SessionHandle};
-use gpui_kit::{component::input::Input, prelude::FluentBuilder, *};
+//! 侧栏操作绑定目标会话 ID，撤销和清空通过当前句柄执行。
+mod rename;
 
-use crate::{Goldesk, composer::Menu, style::*, timeline::Timeline};
+use goldbot_core::{SessionError, SessionHandle};
+use gpui_kit::{prelude::FluentBuilder, *};
+
+use crate::{Goldesk, composer::Menu, projects::Popup, style::*, timeline::Timeline};
+pub(crate) use rename::Rename;
 
 impl Goldesk {
     pub fn toggle_pin(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -12,16 +15,41 @@ impl Goldesk {
         cx.notify();
     }
 
-    pub fn rename_chat(&mut self, cx: &mut Context<Self>) {
-        let Some(chat) = self.chat() else { return };
-        let title = chat.rename.read(cx).value().trim().to_owned();
-        if title.is_empty() {
-            return;
-        }
-        self.request(cx, move |h| async move {
-            h.set_title(title).await?;
-            Ok(None)
-        });
+    fn pin_action(&self, id: &str, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let id = id.to_owned();
+        let pinned = self.workspace.prefs.pinned.contains(&id);
+        control("pin-thread", p)
+            .child(icon(if pinned { "pin-off" } else { "pin" }, 14.))
+            .child(if pinned { "取消置顶" } else { "置顶" })
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if matches!(this.ui.project_popup, Some(Popup::ThreadActions(..))) {
+                    this.dismiss_project_popup(w, cx);
+                }
+                this.toggle_pin(&id, cx)
+            }))
+            .test_support()
+    }
+
+    fn archive_action(id: &str, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let id = id.to_owned();
+        control("archive-thread", p)
+            .child(icon("archive", 14.))
+            .child("归档")
+            .on_click(cx.listener(move |this, _, w, cx| this.prompt_archive(&id, w, cx)))
+            .test_support()
+    }
+
+    pub(crate) fn sidebar_thread_menu(&self, id: &str, p: Palette, cx: &mut Context<Self>) -> Div {
+        let saved = self.workspace.sessions.iter().any(|s| s.id == id);
+        col()
+            .w(px(168.))
+            .p(px(5.))
+            .gap(px(1.))
+            .child(Self::rename_action(id, p, cx))
+            .when(saved, |menu| {
+                menu.child(self.pin_action(id, p, cx))
+                    .child(Self::archive_action(id, p, cx))
+            })
     }
 
     pub(crate) fn preview_undo(&mut self, cx: &mut Context<Self>) {
@@ -126,7 +154,7 @@ impl Goldesk {
         let Some(chat) = self.chat() else {
             return div();
         };
-        let committed = !chat.history.lines.is_empty();
+        let committed = chat.has_conversation();
         let mut panel = col()
             .max_w(px(510.))
             .w_full()
@@ -144,17 +172,12 @@ impl Goldesk {
                 cx.notify()
             }));
         if menu == Menu::Thread {
-            let mut actions = col().gap(px(1.));
+            let id = chat.handle.id();
+            let mut actions = col().gap(px(1.)).when(!chat.busy() && !chat.stale, |el| {
+                el.child(Self::rename_action(id, p, cx))
+            });
             if committed {
-                let id = chat.handle.id().to_owned();
-                let pinned = self.workspace.prefs.pinned.contains(&id);
-                actions = actions.child(
-                    control("pin-thread", p)
-                        .child(icon(if pinned { "pin-off" } else { "pin" }, 14.))
-                        .child(if pinned { "取消置顶" } else { "置顶" })
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(&id, cx)))
-                        .test_support(),
-                );
+                actions = actions.child(self.pin_action(id, p, cx));
                 actions = actions.child(
                     control("copy-resume", p)
                         .child(icon("copy", 15.))
@@ -172,33 +195,10 @@ impl Goldesk {
                             .test_support(),
                     );
                     if !chat.stale {
-                        let id = chat.handle.id().to_owned();
-                        actions = actions.child(
-                            control("archive-thread", p)
-                                .child(icon("archive", 14.))
-                                .child("归档")
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.prompt_archive(&id, w, cx)
-                                }))
-                                .test_support(),
-                        );
+                        actions = actions.child(Self::archive_action(id, p, cx));
+                    }
+                    if !chat.stale && !chat.history.lines.is_empty() {
                         actions = actions
-                            .child(
-                                control("rename", p)
-                                    .child(icon("pencil", 15.))
-                                    .child("重命名")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        if let Some(chat) = this.chat() {
-                                            let title =
-                                                chat.handle.snapshot().title.unwrap_or_default();
-                                            chat.rename.update(cx, |s, cx| {
-                                                s.set_value(title, w, cx);
-                                                s.focus(w, cx);
-                                            });
-                                            this.toggle_menu(Menu::Rename, cx);
-                                        }
-                                    })),
-                            )
                             .child(
                                 control("preview-undo", p)
                                     .child(icon("undo-2", 15.))
@@ -234,18 +234,6 @@ impl Goldesk {
                 .shadow_md()
                 .text_color(p.text)
                 .text_size(px(13.));
-        }
-        if menu == Menu::Rename {
-            return panel.child(
-                row()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&chat.rename)))
-                    .child(
-                        primary("save-title", "保存", p)
-                            .on_click(cx.listener(|this, _, _, cx| this.rename_chat(cx))),
-                    )
-                    .child(close),
-            );
         }
         let (label, description) = match menu {
             Menu::Clear => (
@@ -317,7 +305,7 @@ impl Goldesk {
 
     pub fn copy_resume(&mut self, cx: &mut Context<Self>) {
         if let Some(chat) = self.chat()
-            && !chat.history.lines.is_empty()
+            && chat.has_conversation()
         {
             cx.write_to_clipboard(ClipboardItem::new_string(format!(
                 "goldbot --session {}",

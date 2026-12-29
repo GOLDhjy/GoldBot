@@ -329,6 +329,62 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
 }
 
 #[test]
+fn conditional_rename_checks_live_and_saved_titles_without_losing_revision_checks() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let other = env.engine();
+
+    block_on_non_tokio(async {
+        let opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        let id = opened.handle.id().to_owned();
+        let rename = |expected: Option<&str>, title: &str| {
+            engine.rename_session_if_unchanged(
+                id.clone(),
+                expected.map(str::to_owned),
+                title.into(),
+            )
+        };
+        assert_eq!(rename(None, "  新  标题 ").await.unwrap(), "新 标题");
+        assert!(matches!(
+            rename(None, "迟到的初次命名").await,
+            Err(SessionError::Stale)
+        ));
+        assert_eq!(opened.handle.snapshot().title.as_deref(), Some("新 标题"));
+
+        // 活动句柄中的标题仍匹配，但磁盘版本已经过期。
+        other
+            .rename_session(id.clone(), "外部更新".into())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rename(Some("新 标题"), "误改").await,
+            Err(SessionError::Stale)
+        ));
+        opened.handle.close().await.unwrap();
+
+        // 关闭后从列表改名时，仍须比对打开弹窗时看到的标题。
+        assert!(matches!(
+            rename(Some("新 标题"), "误改").await,
+            Err(SessionError::Stale)
+        ));
+        assert_eq!(
+            rename(Some("外部更新"), "最终标题").await.unwrap(),
+            "最终标题"
+        );
+        assert_eq!(
+            engine.list_conversations().await.unwrap()[0]
+                .title
+                .as_deref(),
+            Some("最终标题")
+        );
+    });
+}
+
+#[test]
 fn archive_and_restore_keep_history_and_close_only_the_successful_target() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);

@@ -70,7 +70,6 @@ struct Chat {
     files: Vec<attachments::Attachment>,
     attaching: bool,
     answer: Option<interaction::AnswerForm>,
-    rename: Entity<InputState>,
     undo_files: Vec<(PathBuf, bool)>,
     stale: bool,
     changing: bool,
@@ -111,11 +110,16 @@ impl Chat {
         }
     }
 
+    // 主动命名会保存会话，尚未发送消息时也不能作为空白草稿复用。
+    fn has_conversation(&self) -> bool {
+        !self.history.lines.is_empty() || self.handle.snapshot().title.is_some()
+    }
+
     pub(crate) fn is_blank_reusable(&self, path: &Path, sources: &[PathBuf], cx: &App) -> bool {
         self.handle.cwd() == path
             && !self.stale
             && self.planned_tree.is_none()
-            && self.history.lines.is_empty()
+            && !self.has_conversation()
             && self.drafts.returned.is_empty()
             && self.files.is_empty()
             && !self.attaching
@@ -131,7 +135,7 @@ impl Chat {
         if let Some(reason) = self.close_blocker(cx) {
             return Err(reason);
         }
-        if self.history.lines.is_empty() {
+        if !self.has_conversation() {
             return Err("当前会话还没有历史记录，无需删除。");
         }
         Ok(())

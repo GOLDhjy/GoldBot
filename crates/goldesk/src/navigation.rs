@@ -15,7 +15,7 @@ use goldbot_core::{
 use gpui_kit::{
     component::{
         TitleBar,
-        input::{InputEvent, InputState, TextareaState},
+        input::{InputEvent, TextareaState},
     },
     *,
 };
@@ -181,7 +181,7 @@ impl Goldesk {
         if chat.busy()
             || chat.history.started.is_some()
             || chat.attaching
-            || chat.history.lines.is_empty()
+            || !chat.has_conversation()
         {
             return;
         }
@@ -475,15 +475,6 @@ impl Goldesk {
             .detach();
             input
         };
-        let rename = cx.new(|cx| InputState::new(window, cx).placeholder("输入新的会话标题"));
-        cx.subscribe_in(&rename, window, |desk, _, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. })
-                && desk.ui.menu == Some(crate::composer::Menu::Rename)
-            {
-                desk.rename_chat(cx);
-            }
-        })
-        .detach();
         let event_key = key.clone();
         let mut events = opened.events;
         let receiver = cx.spawn_in(window, async move |this, cx| {
@@ -531,7 +522,6 @@ impl Goldesk {
             recall: None,
             drafts: Default::default(),
             answer: None,
-            rename,
             undo_files: vec![],
             stale: false,
             changing: false,
@@ -609,7 +599,10 @@ impl Goldesk {
             if ev.keystroke.key == "escape" {
                 self.dismiss_project_popup(w, cx);
                 cx.stop_propagation();
-            } else if !matches!(self.ui.project_popup, Some(Popup::Editor(_))) {
+            } else if !matches!(
+                self.ui.project_popup,
+                Some(Popup::Editor(_) | Popup::Rename(_))
+            ) {
                 cx.stop_propagation();
             }
             return;

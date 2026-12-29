@@ -30,7 +30,7 @@ use crate::{
         runtime::{AgentRuntime, Host, Interjection},
         state::AgentState,
     },
-    session::{self, HistoryEvent, Session, SessionError, Turn, TurnInput, TurnStatus},
+    session::{self, HistoryEvent, Session, SessionError, TitleGuard, Turn, TurnInput, TurnStatus},
     tools::{
         file_edits::FileHost,
         mcp::{ProjectMcpBundle, trust_project_mcp},
@@ -133,6 +133,21 @@ impl TurnControl {
 
     fn update_snapshot(&self, edit: impl FnOnce(&mut SessionSnapshot)) {
         self.snapshot.send_modify(edit);
+    }
+
+    async fn set_title(&self, title: String, guard: TitleGuard) -> session::Result<String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(SessionError::NotFound);
+        }
+        let session = self.session.clone();
+        let saved = self
+            .runtime
+            .spawn_blocking(move || session.set_title(&title, guard))
+            .await
+            .map_err(super::map_join_error)??;
+        self.update_snapshot(|s| s.title = Some(saved.clone()));
+        self.emit(CoreEvent::TitleChanged(saved.clone()));
+        Ok(saved)
     }
 
     fn is_running(&self) -> bool {
@@ -248,27 +263,18 @@ impl ActorRef {
     }
 
     /// 若会话仍在同进程打开，则经活动 `Session` 改名以同步修订号与快照，避免标签页 `Stale`。
-    pub(super) async fn rename(&self, title: String) -> Option<session::Result<String>> {
+    pub(super) async fn rename(
+        &self,
+        title: String,
+        guard: TitleGuard,
+    ) -> Option<session::Result<String>> {
         let control = self.control.upgrade()?;
         if control.closed.load(Ordering::Acquire)
             || self.cmd_tx.upgrade().is_none_or(|tx| tx.is_closed())
         {
             return None;
         }
-        let session = control.session.clone();
-        let saved = match control
-            .runtime
-            .spawn_blocking(move || session.set_title(&title))
-            .await
-            .map_err(super::map_join_error)
-        {
-            Ok(Ok(saved)) => saved,
-            Ok(Err(err)) => return Some(Err(err)),
-            Err(err) => return Some(Err(err)),
-        };
-        control.update_snapshot(|s| s.title = Some(saved.clone()));
-        control.emit(CoreEvent::TitleChanged(saved.clone()));
-        Some(Ok(saved))
+        Some(control.set_title(title, guard).await)
     }
 
     pub(super) async fn remove(&self, action: SessionRemoval) -> Option<session::Result<()>> {
@@ -607,21 +613,7 @@ impl SessionHandle {
     }
 
     pub async fn set_title(&self, title: impl Into<String>) -> session::Result<String> {
-        if self.control.closed.load(Ordering::Acquire) {
-            return Err(SessionError::NotFound);
-        }
-        let title = title.into();
-        let session = self.control.session.clone();
-        let saved = self
-            .control
-            .runtime
-            .spawn_blocking(move || session.set_title(&title))
-            .await
-            .map_err(super::map_join_error)??;
-        self.control
-            .update_snapshot(|s| s.title = Some(saved.clone()));
-        self.control.emit(CoreEvent::TitleChanged(saved.clone()));
-        Ok(saved)
+        self.control.set_title(title.into(), TitleGuard::Any).await
     }
 
     pub async fn set_use_memory(&self, enabled: bool) -> session::Result<()> {

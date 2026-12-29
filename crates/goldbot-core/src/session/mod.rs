@@ -75,6 +75,13 @@ pub struct SessionManager {
     store: SessionStore,
 }
 
+/// 区分无条件改名与要求会话仍未命名的情况。
+#[derive(Clone)]
+pub(crate) enum TitleGuard {
+    Any,
+    Matches(Option<String>),
+}
+
 impl Default for SessionManager {
     fn default() -> Self {
         Self::new(crate::paths::data_dir())
@@ -122,9 +129,9 @@ impl SessionManager {
     }
 
     /// 从列表直接改名时不激活会话，也不依赖原模型或工作区仍然可用。
-    pub fn set_title(&self, id: &str, title: &str) -> Result<String> {
+    pub fn set_title(&self, id: &str, title: &str, guard: TitleGuard) -> Result<String> {
         let (record, revision) = self.store.load(None, id)?;
-        State::new(record, revision).set_title(&self.store, title)
+        State::new(record, revision).set_title(&self.store, title, guard)
     }
 
     #[cfg(test)]
@@ -205,7 +212,18 @@ impl State {
         }
     }
 
-    fn set_title(&mut self, store: &SessionStore, title: &str) -> Result<String> {
+    fn set_title(
+        &mut self,
+        store: &SessionStore,
+        title: &str,
+        guard: TitleGuard,
+    ) -> Result<String> {
+        // 活动会话在同一状态锁内比对和写入。磁盘并发变更仍由 write_info 按原修订号复核。
+        if let TitleGuard::Matches(expected) = guard
+            && self.record.info.title != expected
+        {
+            return Err(SessionError::Stale);
+        }
         let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
         if title.is_empty() || title.chars().any(char::is_control) {
             return Err(SessionError::Invalid("会话标题不能为空或含有控制字符"));
@@ -485,8 +503,8 @@ impl Session {
         self.change_locked(&mut state, settings)
     }
 
-    pub fn set_title(&self, title: &str) -> Result<String> {
-        self.state()?.set_title(&self.manager.store, title)
+    pub fn set_title(&self, title: &str, guard: TitleGuard) -> Result<String> {
+        self.state()?.set_title(&self.manager.store, title, guard)
     }
 
     pub fn change(
