@@ -165,6 +165,74 @@ fn review_comments_reach_the_model_only_on_send(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn finding_during_approval_preserves_queue_and_review_draft_until_stop(cx: &mut TestAppContext) {
+    let (host, model, handle) = super::super::project_and_tools::awaiting_write(cx, None);
+    let root = prepare(&host, cx);
+    host.window(cx, |w, cx| {
+        w.input("排队检查", cx);
+        w.press("alt-enter", cx);
+        assert_eq!(handle.snapshot().queued_messages, ["排队检查"]);
+        w.input("草稿", cx);
+    });
+    let image = paste_bitmap(&host, cx);
+    open(&host, cx);
+    click(&host, cx, ("change", change(&root, FILE, false)));
+    click(&host, cx, ("comment-hunk", 0usize));
+    let draft = host.window(cx, |w, cx| {
+        w.input("保留这一行", cx);
+        let draft = host.view.read(cx).chat().unwrap().input.read(cx).value();
+        assert!(draft.starts_with("草稿\n\nGit · 工作区（未暂存）"));
+        assert!(draft.contains("+本地首行") && draft.ends_with("评论：保留这一行"));
+        w.press("ctrl-f", cx);
+        w.input("测试待审批写入", cx);
+        draft
+    });
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        let find = chat.find.as_ref().unwrap();
+        assert!(find.input.focus_handle(cx).is_focused(w));
+        assert_eq!(find.label(), "1 / 1");
+        w.press("enter", cx);
+        w.press("shift-enter", cx);
+        w.press("alt-enter", cx);
+        w.press("escape", cx);
+    });
+    cx.run_until_parked();
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.find.is_none() && chat.input.focus_handle(cx).is_focused(w));
+        assert!(!chat.history.submitting && !chat.history.approvals.is_empty());
+        assert!(chat.history.notice.is_none());
+        assert!(handle.snapshot().running);
+        assert_eq!(handle.snapshot().queued_messages, ["排队检查"]);
+        assert_eq!(chat.input.read(cx).value(), draft);
+        w.click("stop", cx);
+    });
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        !chat.busy() && chat.drafts.returned.len() == 1
+    });
+    host.window(cx, |w, cx| {
+        assert!(handle.snapshot().queued_messages.is_empty());
+        w.click(("take-back", 0usize), cx);
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.drafts.returned[0].text, "排队检查");
+        assert_eq!(chat.input.read(cx).value(), draft);
+        assert_eq!(chat.files.len(), 1);
+        let goldbot_core::HistoryEvent::Image { image: kept, .. } = &chat.files[0].event else {
+            panic!("取回队列消息不应覆盖图片附件");
+        };
+        assert_eq!(
+            format!("data:image/png;base64,{}", kept.base64_data()),
+            image
+        );
+    });
+    assert!(!root.join("pending.txt").exists());
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
 fn review_comments_keyboard_returns_to_compact_chat(cx: &mut TestAppContext) {
     let host = Fixture::start(cx);
     let root = prepare(&host, cx);
