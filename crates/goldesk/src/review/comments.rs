@@ -1,26 +1,62 @@
 //! 加号只在预览与活动会话之间传递本地事件。引用作为一次可撤销的输入插入。
-mod hunk;
 
 use std::{cell::Cell, sync::Arc};
 
-use goldbot_core::git::Preview;
+use goldbot_core::git::{Change, DiffHunk, LineSpan, Preview};
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
-use super::{COMPACT_WIDTH, Detail, Review};
+use super::{COMPACT_WIDTH, Detail, Review, fenced};
 use crate::{Goldesk, splitter, style::*, summary::Tab};
 
 const PAGE_LINES: usize = 600;
+const MAX_QUOTE_BYTES: usize = 4096;
+const MAX_QUOTE_LINES: usize = 80;
+
+fn span_label(span: LineSpan) -> String {
+    match span.count {
+        0 => format!("{}（0 行）", span.start),
+        1 => span.start.to_string(),
+        _ => format!("{}–{}", span.start, span.end().unwrap_or(span.start)),
+    }
+}
+
+fn quote(hunk: &DiffHunk, file: &Change, text: &str) -> String {
+    let source = if file.staged {
+        "已暂存"
+    } else {
+        "工作区（未暂存）"
+    };
+    let path = serde_json::Value::from(file.path.as_str());
+    let chunk = hunk.slice(text);
+    let limit = chunk
+        .split_inclusive('\n')
+        .take(MAX_QUOTE_LINES)
+        .map(str::len)
+        .sum::<usize>();
+    let end = chunk.floor_char_boundary(limit.min(MAX_QUOTE_BYTES));
+    let note = if end < chunk.len() {
+        "（片段已截断）\n"
+    } else {
+        ""
+    };
+    let patch = fenced("review.diff", chunk[..end].trim_end_matches('\n'));
+    format!(
+        "Git · {source} · {path} · 旧 {} → 新 {}\n{patch}{note}评论：",
+        span_label(hunk.old),
+        span_label(hunk.new),
+    )
+}
 
 pub(super) struct Diff {
     pub(super) preview: Arc<Preview>,
-    hunks: Vec<hunk::Hunk>,
+    hunks: Vec<DiffHunk>,
     limit: usize,
 }
 
 impl Diff {
     pub(super) fn new(preview: Preview) -> Self {
         Self {
-            hunks: hunk::parse(&preview.file, &preview.diff),
+            hunks: preview.hunks(),
             preview: Arc::new(preview),
             limit: PAGE_LINES,
         }
@@ -65,7 +101,11 @@ impl Goldesk {
             cx.notify();
             return;
         }
-        let quote = diff.hunks[comment.index].quote(&diff.preview.file, &diff.preview.diff);
+        let quote = quote(
+            &diff.hunks[comment.index],
+            &diff.preview.file,
+            &diff.preview.diff,
+        );
         self.ui.dismiss_menu();
         let Some(chat) = self.active_chat_mut() else {
             return;
@@ -203,5 +243,75 @@ impl Review {
             }))
             .test_support()
             .track_focus(&focus)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goldbot_core::git::{Change, DiffHunk};
+
+    use super::{MAX_QUOTE_BYTES, quote};
+
+    fn file() -> Change {
+        Change {
+            path: "目录/说明 \"草稿\"\t.md".into(),
+            staged: false,
+            kind: 'M',
+        }
+    }
+
+    #[test]
+    fn quote_formats_source_escaped_path_spans_and_no_newline() {
+        let mut file = file();
+        let diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,2 @@ 方法\n-旧行\n+新行\n+@@ -2 +2 @@\n@@ -8,2 +9 @@\n 同一行\n-末行\n\\ No newline at end of file\n";
+        let hunks = DiffHunk::parse_all(&file, diff);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(
+            quote(&hunks[0], &file, diff),
+            "Git · 工作区（未暂存） · \"目录/说明 \\\"草稿\\\"\\t.md\" · 旧 1 → 新 1–2\n~~~diff\n@@ -1 +1,2 @@ 方法\n-旧行\n+新行\n+@@ -2 +2 @@\n~~~\n评论："
+        );
+        file.staged = true;
+        let second = quote(&hunks[1], &file, diff);
+        assert!(second.starts_with("Git · 已暂存"));
+        assert!(second.contains("旧 8–9 → 新 9"));
+        assert!(second.contains("-末行\n\\ No newline at end of file"));
+        assert!(!second.contains("新行"));
+    }
+
+    #[test]
+    fn quote_handles_zero_length_ranges_and_embedded_fences() {
+        let mut file = file();
+        file.kind = '?';
+        file.path = "新建\n@@ -1 +1 @@\n-a\n+b\n伪标题".into();
+        let text = format!(
+            "--- /dev/null\n+++ {}\n@@ -0,0 +1,2 @@\n+~~~\n+```\n",
+            file.path
+        );
+        let hunks = DiffHunk::parse_all(&file, &text);
+        assert_eq!(hunks.len(), 1);
+        let rendered = quote(&hunks[0], &file, &text);
+        assert!(rendered.contains("旧 0（0 行） → 新 1–2"));
+        assert!(rendered.contains("\n~~~~diff\n"));
+        assert!(rendered.ends_with("\n~~~~\n评论："));
+
+        let deleted = "@@ -9 +8,0 @@\n-旧行\n";
+        file.kind = 'D';
+        assert!(
+            quote(&DiffHunk::parse_all(&file, deleted)[0], &file, deleted)
+                .contains("旧 9 → 新 8（0 行）")
+        );
+    }
+
+    #[test]
+    fn quote_truncation_keeps_utf8_and_closes_the_fence() {
+        for diff in [
+            format!("@@ -0,0 +1 @@\n+{}尾部\n", "码".repeat(MAX_QUOTE_BYTES)),
+            format!("@@ -0,0 +1,81 @@\n{}+尾部\n", "+行\n".repeat(80)),
+        ] {
+            let rendered = quote(&DiffHunk::parse_all(&file(), &diff)[0], &file(), &diff);
+            assert!(rendered.contains("片段已截断"));
+            assert!(!rendered.contains("尾部"));
+            assert!(rendered.ends_with("\n~~~\n（片段已截断）\n评论："));
+        }
     }
 }

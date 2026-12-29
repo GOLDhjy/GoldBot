@@ -1,8 +1,10 @@
 //! 供本地用户主动操作的 Git 工作区接口，不向模型注册新工具。
 //! 每次操作使用明确的目录与字面路径。展示的版本已变化时，拒绝执行。
 mod branches;
+mod diff;
 mod transfer;
 pub use branches::PushTarget;
+pub use diff::{DiffHunk, LineSpan};
 pub use transfer::Handoff;
 
 use std::{
@@ -349,8 +351,7 @@ impl Status {
         let fingerprint = version()?;
         let diff = if file.kind == '?' {
             let body = file_text(&resolved)?;
-            let d = similar::TextDiff::from_lines("", body.as_str());
-            format!("{}", d.unified_diff().header("/dev/null", &file.path))
+            diff::untracked_unified_diff(&file.path, &body)
         } else {
             let mut args = vec![
                 "diff",
