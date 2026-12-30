@@ -110,10 +110,18 @@ pub(super) struct ApiRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [Value]>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct ChatOptions<'a> {
+    pub meter: crate::usage::Meter,
     pub manual_recovery: bool,
     pub show_thinking: bool,
     pub retry_preface: Option<&'a Message>,
@@ -198,7 +206,29 @@ impl<'a> ApiRequest<'a> {
             messages,
             tools: (!tools.is_empty()).then_some(tools),
             stream: !options.non_streaming,
+            stream_options: None,
         }
+    }
+
+    pub(super) fn model(&self) -> &str {
+        &self.params.model
+    }
+
+    /// 兼容网关可能拒绝未知参数。只向已知支持此选项的实际地址发送，不为用量重试。
+    pub(super) fn for_endpoint(mut self, base_url: &str) -> Self {
+        if self.stream
+            && matches!(
+                base_url.trim_end_matches('/'),
+                "https://api.deepseek.com"
+                    | "https://api.deepseek.com/v1"
+                    | "https://api.openai.com/v1"
+            )
+        {
+            self.stream_options = Some(StreamOptions {
+                include_usage: true,
+            });
+        }
+        self
     }
 }
 #[cfg(test)]
@@ -228,6 +258,39 @@ mod tests {
             .tool_calls
             .push(ToolCall::new("call_1", "glob", r#"{"pattern":"*.rs"}"#));
         message
+    }
+
+    #[test]
+    fn stream_usage_only_for_known_endpoints_and_streaming_requests() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let backend = LlmBackend::from_label("DeepSeek", "deepseek-v4-flash").unwrap();
+        let body = |url: &str, non_streaming| {
+            let options = ChatOptions {
+                non_streaming,
+                ..Default::default()
+            };
+            let request = ApiRequest::new(&backend, &[], &[], options).for_endpoint(url);
+            assert_eq!(request.model(), "deepseek-flash");
+            serde_json::to_value(request).unwrap()
+        };
+        for url in [
+            "https://api.deepseek.com",
+            "https://api.deepseek.com/v1/",
+            "https://api.openai.com/v1",
+        ] {
+            assert_eq!(
+                body(url, false)["stream_options"],
+                json!({"include_usage": true})
+            );
+            assert!(body(url, true).get("stream_options").is_none());
+        }
+        for url in [
+            "https://api.deepseek.com.proxy.test",
+            "https://proxy.test/v1",
+            "http://127.0.0.1",
+        ] {
+            assert!(body(url, false).get("stream_options").is_none());
+        }
     }
 
     #[test]
@@ -393,6 +456,7 @@ mod tests {
             &messages,
             &tools(),
             ChatOptions {
+                meter: Default::default(),
                 manual_recovery: false,
                 show_thinking: true,
                 retry_preface: Some(&preface),

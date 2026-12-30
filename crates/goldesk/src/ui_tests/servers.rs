@@ -64,7 +64,7 @@ fn settled(desk: &Goldesk) -> bool {
 fn open_servers(host: &Fixture, cx: &mut TestAppContext) {
     host.window(cx, |w, cx| {
         w.click("settings", cx);
-        w.click(("setting", 3usize), cx);
+        w.click(("setting", 4usize), cx);
     });
     host.until(cx, settled);
 }
@@ -213,10 +213,10 @@ fn settings_and_sidebar_share_one_plugins_page(cx: &mut TestAppContext) {
         host.window(cx, |w, cx| {
             if from_settings {
                 w.click("settings", cx);
-                assert!(w.find(("setting", 4usize)).visible());
                 assert!(w.find(("setting", 5usize)).visible());
-                assert!(w.try_find(("setting", 6usize)).is_none());
-                w.click(("setting", 3usize), cx);
+                assert!(w.find(("setting", 6usize)).visible());
+                assert!(w.try_find(("setting", 7usize)).is_none());
+                w.click(("setting", 4usize), cx);
             } else {
                 w.click("plugins-link", cx);
             }

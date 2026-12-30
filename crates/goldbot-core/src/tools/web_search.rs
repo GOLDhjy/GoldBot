@@ -3,7 +3,10 @@ use std::{collections::HashSet, fmt::Write, time::Duration};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::agent::provider::deepseek_base_url;
+use crate::{
+    agent::provider::{deepseek_base_url, receipt},
+    usage::Meter,
+};
 
 const SEARCH_MODEL: &str = "deepseek-flash";
 const MAX_RESULTS: usize = 5;
@@ -47,7 +50,7 @@ struct SearchSource {
     published_at: Option<String>,
 }
 
-pub async fn search(client: &reqwest::Client, query: &str) -> Result<String> {
+pub async fn search(client: &reqwest::Client, query: &str, meter: &Meter) -> Result<String> {
     let query = query.trim();
     ensure!(!query.is_empty(), "web search query cannot be empty");
     let api_key = crate::credentials::resolve_key("DEEPSEEK_API_KEY")
@@ -68,7 +71,7 @@ pub async fn search(client: &reqwest::Client, query: &str) -> Result<String> {
         "max_tokens": 128,
         "stream": false
     });
-    let response = client
+    let request = client
         .post(format!(
             "{}/chat/completions",
             base_url.trim_end_matches('/')
@@ -76,21 +79,29 @@ pub async fn search(client: &reqwest::Client, query: &str) -> Result<String> {
         .bearer_auth(api_key)
         .timeout(Duration::from_millis(timeout_ms))
         .json(&body)
-        .send()
+        .build()
+        .map_err(reqwest::Error::without_url)
+        .context("Failed to build DeepSeek web search request")?;
+    let mut attempt = meter.start("DeepSeek", SEARCH_MODEL);
+    let response = client
+        .execute(request)
         .await
         .map_err(reqwest::Error::without_url)
         .context("DeepSeek web search request failed")?;
     let status = response.status();
-    ensure!(
-        status.is_success(),
-        "DeepSeek web search HTTP error {status}"
-    );
+    if !status.is_success() {
+        receipt::error_body(response, &mut attempt).await;
+        anyhow::bail!("DeepSeek web search HTTP error {status}");
+    }
 
-    let response = response
-        .json::<SearchResponse>()
+    let bytes = response
+        .bytes()
         .await
         .map_err(reqwest::Error::without_url)
         .context("Failed to read DeepSeek web search response")?;
+    receipt::observe_json(&bytes, &mut attempt);
+    let response = serde_json::from_slice::<SearchResponse>(&bytes)
+        .map_err(|_| anyhow::anyhow!("Failed to parse DeepSeek web search response"))?;
     let choice = response
         .choices
         .first()

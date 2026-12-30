@@ -72,6 +72,7 @@ pub fn workspace(path: &Path) -> Result<PathBuf> {
 #[derive(Clone)]
 pub struct SessionManager {
     store: SessionStore,
+    pub(crate) usage: crate::usage::Journal,
 }
 
 /// 区分无条件改名与要求会话仍未命名的情况。
@@ -89,8 +90,10 @@ impl Default for SessionManager {
 
 impl SessionManager {
     pub fn new(base: PathBuf) -> Self {
+        let store = SessionStore::new(base);
         Self {
-            store: SessionStore::new(base),
+            usage: crate::usage::Journal::new(store.base()),
+            store,
         }
     }
 
@@ -413,6 +416,10 @@ impl Session {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn meter(&self) -> crate::usage::Meter {
+        self.manager.usage.meter(&self.cwd)
     }
 
     pub fn cwd(&self) -> &Path {

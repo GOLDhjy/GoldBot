@@ -40,7 +40,7 @@ fn assert_mode(result: &Value, mode: &str) {
 }
 
 impl Client {
-    fn select(&mut self, session: &str, key: &str, value: &str) -> Value {
+    pub(super) fn select(&mut self, session: &str, key: &str, value: &str) -> Value {
         self.request(
             100,
             "session/set_config_option",
@@ -440,6 +440,8 @@ fn change_during_compaction_is_used_by_the_following_request() {
     assert!(!main.to_string().contains("private-compaction"));
     Client::reply(stream, "ok");
     c.finished(4, "ok");
+    // 前三次回复和压缩由旧模型完成，只在压缩后的主请求切到 GLM。
+    c.check_usage(&[(FLASH, 168, 4, 0), (GLM, 42, 1, 0)]);
 }
 
 #[test]

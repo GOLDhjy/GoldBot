@@ -144,3 +144,12 @@ GoldBot/
 - 分类依据状态 + 措辞：401 → `InvalidCredential`；403 默认仍是可重试的瞬时拦截（见 `8f4f80c` 的说明：国内网关 / 鉴权服务短暂抖动），只有响应体明确含 `invalid api key` / `authentication failed` / `permission denied` / `密钥` 等措辞时才归为 `InvalidCredential`，`Forbidden` 这类 reason phrase 不足以判定；429 → `RateLimited`（可重试，遵守 `Retry-After`），但带 `insufficient_quota` 错误码的除外；402 或非 4xx 的 `quota` / `billing` / `余额不足` 措辞 → `QuotaExhausted`；413 或 `context length exceeded` 类措辞 → `ContextWindowExceeded`；4xx + `model not found` → `UnknownModel`；5xx / 408 / 其余 → `Http { status }`。
 - 两层重试语义不变：`ModelRequest::send` 只在尚未流出内容时按 `LlmError::is_retryable()` 重试（限流、5xx、408、非鉴权的 403、传输错误、首块前的流读取失败），等待时长取本地指数退避与 `Retry-After` 的较大值；`ReactEngine::advance` 对 `incomplete_reason()` 返回固定原因的情形走纠错重试并按原有规则降级为非流式，`RETRY_INSTRUCTION` 与参数校验路径未改。
 - 原 `IncompleteResponse` 已并入 `LlmError::Incomplete`；"缺少回复" / "缺少正文或工具调用" 为 `EmptyResponse`，流分片读取失败为 `StreamRead`。`pub(crate) fn incomplete_reason` 仍供引擎使用，实现改为 downcast `LlmError`。宿主可通过 `error.downcast_ref::<LlmError>()` 读取变体与字段。
+
+### 4.9 本地 Token 用量
+
+`CoreEngine::token_usage().await` 返回所在数据目录的 `UsageReport`。同目录的终端、ACP、桌面和自动化共享记录。查询不需要会话句柄，不打开旧会话，不使用上下文估计。桌面以 `project_key` 将已知的规范工作区路径映射到项目名。主目录不同的工作树分开统计。
+
+- **请求边界**　聊天、工作线程及模型压缩通过 `LlmBackend::chat_with`，内置联网搜索单独发送请求。两处都在构建成功后、调用 HTTP 客户端前创建 `usage::Attempt`，绑定本次实际发出的服务商和模型标识。每次重试有新的 UUID。普通工具、纯本地退化摘要、回放和预检不会生成记录。外部工具内部的模型请求以及网关内部重试不可观测。
+- **协议**　`agent/LLMProvider/receipt.rs` 解析 Chat Completions 回执，优先使用整数 `total_tokens`，否则仅在 `prompt_tokens` 与 `completion_tokens` 同时存在时相加。缓存和推理子项不再叠加。仅对已知的 DeepSeek 和 OpenAI 官方兼容地址发送流式 `stream_options.include_usage`。流内累计帧要等明确结束，独立用量尾帧或带用量的结束帧可在流中断前确认。收到新终值时覆盖，守卫析构时只结算一次。校验失败或取消不撤销已收回执。无可信终值时 `missing` 加一。非 2xx 只检查 8 KiB 摘录内的完整 JSON，错误结束帧后最多再等 100 ms 接收尾帧。
+- **落盘**　`usage/store.rs` 按引擎懒启动后台写线程，分片为 `<data_dir>/usage/YYYY-MM.jsonl`。每行仅有随机请求 ID、结束时的本地日期、工作区摘要、模型标识和可空的总量。无需会话 ID、原始路径、消息、服务地址或密钥。跨进程按文件加锁，坏尾行与后续记录隔离，读时按 UUID 去重。正常调用 `CoreEngine::shutdown` 等待取消结算并排空写入。强制终止可能丢失未写入的记录。读写故障、冲突或损坏置 `degraded`，可写时另留 `incomplete` 标记，无法写盘时仅能在当前进程提示。
+- **汇总**　`usage/report.rs` 按当地自然日计算，历史记录不随时区回拨重排。最近 365 天向前补齐起始日所在的周和月，当前周和月截到今天。按日、工作区、模型分别返回已知总量、已报告次数及缺报次数，未覆盖的日期没有数据。查询按日期和分片的大小、修改时间刷新缓存。记录保留在本机，查询只读取对应月份。

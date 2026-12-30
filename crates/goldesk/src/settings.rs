@@ -4,6 +4,7 @@ mod plugins;
 mod project;
 pub(crate) mod servers;
 mod skills;
+mod usage;
 mod worktree;
 
 use goldbot_core::{ManagedSkill, ProviderSettings, ServerSetting};
@@ -22,6 +23,7 @@ use crate::{Goldesk, style::*};
 pub enum Page {
     General,
     Models,
+    Usage,
     Memory,
     Servers,
     Skills,
@@ -35,6 +37,7 @@ pub(super) const PLUGINS_ENTRY: (Page, &str, &str) = (Page::Servers, "blocks", "
 const PAGES: &[(Page, &str, &str)] = &[
     (Page::General, "sliders-horizontal", "通用"),
     (Page::Models, "box", "模型与凭据"),
+    (Page::Usage, "chart-column", "Token 用量"),
     (Page::Memory, "brain", "项目记忆"),
     PLUGINS_ENTRY,
     (Page::Keys, "keyboard", "快捷键"),
@@ -43,6 +46,7 @@ const PAGES: &[(Page, &str, &str)] = &[
 
 pub struct Settings {
     page: Page,
+    usage: Option<Entity<usage::Panel>>,
     name: Entity<InputState>,
     value: Entity<InputState>,
     secret: Entity<InputState>,
@@ -68,6 +72,14 @@ enum Confirmation {
     Endpoint(String),
     Memory(usize),
     RemoveServer(ServerSetting),
+}
+
+fn rail_width(w: &Window) -> Pixels {
+    px(if w.viewport_size().width < px(850.) {
+        164.
+    } else {
+        240.
+    })
 }
 
 fn card(p: Palette) -> Div {
@@ -102,7 +114,11 @@ fn entry(label: &'static str, description: impl Into<SharedString>, p: Palette) 
 impl Settings {
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub fn blocks_update(&self) -> bool {
-        self.busy || !matches!(self.page, Page::General | Page::Keys | Page::Notifications)
+        self.busy
+            || !matches!(
+                self.page,
+                Page::General | Page::Usage | Page::Keys | Page::Notifications
+            )
     }
 
     pub fn blocks_navigation(&self, cx: &App) -> bool {
@@ -172,6 +188,7 @@ impl Goldesk {
         };
         let mut state = Settings {
             page,
+            usage: (page == Page::Usage).then(|| cx.new(|cx| usage::Panel::new(self, cx))),
             providers,
             provider,
             name: cx.new(|cx| InputState::new(w, cx).placeholder(name)),
@@ -203,8 +220,12 @@ impl Goldesk {
         if page == Page::Models {
             state.pick_provider(provider, w, cx);
         }
+        if let Some(panel) = &state.usage {
+            w.focus(&panel.read(cx).focus.clone(), cx);
+        } else {
+            w.focus(&self.ui.focus, cx);
+        }
         self.ui.settings = Some(state);
-        w.focus(&self.ui.focus, cx);
         if matches!(page, Page::Memory | Page::Servers | Page::Skills) {
             project::run_job(self, project::Job::Load, w, cx);
         }
@@ -231,11 +252,7 @@ impl Goldesk {
     ) -> Div {
         let mut rail = col()
             .h_full()
-            .w(px(if w.viewport_size().width < px(850.) {
-                164.
-            } else {
-                240.
-            }))
+            .w(rail_width(w))
             .flex_shrink_0()
             .bg(p.rail)
             .p_3()
@@ -294,7 +311,11 @@ impl Goldesk {
     ) -> Div {
         let mut content = col()
             .w_full()
-            .max_w(px(700.))
+            .max_w(px(if s.page == Page::Usage {
+                usage::WIDTH
+            } else {
+                700.
+            }))
             .gap_4()
             .pt_6()
             .pb_8()
@@ -359,6 +380,7 @@ impl Goldesk {
             content = content.child(match s.page {
                 Page::General => self.general(p, cx),
                 Page::Models => s.models(p, cx),
+                Page::Usage => col().child(s.usage.as_ref().unwrap().clone()),
                 Page::Keys => self.keys(p, cx),
                 Page::Notifications => self.notification_settings(p, cx),
                 Page::Memory => project::memory_form(self, s, p, cx),

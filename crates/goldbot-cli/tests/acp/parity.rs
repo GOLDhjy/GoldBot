@@ -189,6 +189,18 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
     let (_, replay) = c.reload(&id, &cwd);
     assert_eq!(replay.last().unwrap()["content"]["text"], "continued");
     assert_eq!(fs::read_to_string(&file).unwrap(), "manual change");
+    // 终端两次、桌面审批前后四次、并行会话一次，另有一个取消且未回报的请求。
+    // 忙碌、过期提交和 ACP 回放均不能新增调用。
+    let usage = engine.token_usage().await;
+    assert!(!usage.degraded);
+    assert_eq!(
+        super::usage::sum(usage.days.values().map(|day| day.total)),
+        goldbot_core::usage::Counts {
+            tokens: 294,
+            reported: 7,
+            missing: 1,
+        }
+    );
 
     let project = engine.project_configuration(&cwd).unwrap();
     project

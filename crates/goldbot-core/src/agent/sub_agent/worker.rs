@@ -41,6 +41,7 @@ pub(crate) struct WorkerConfig {
     pub system_prompt_append: String,
     session_settings: watch::Receiver<SessionSettings>,
     retry_log: engine::RetryLog,
+    meter: crate::usage::Meter,
     http_client: reqwest::Client,
     skills: Arc<Vec<Skill>>,
     pub preloaded_skill_contexts: Vec<String>,
@@ -64,6 +65,7 @@ impl WorkerConfig {
             system_prompt_append: String::new(),
             session_settings: session.subscribe(),
             retry_log: engine::RetryLog::new(session),
+            meter: session.meter(),
             http_client,
             skills,
             preloaded_skill_contexts: Vec::new(),
@@ -409,6 +411,7 @@ async fn run_loop(
                     &tools,
                     &mut engine.meter,
                     Some(config.retry_log.data_dir()),
+                    &config.meter,
                 )
                 .await;
                 // 压缩也会请求模型。期间若切换了模式或模型，按新配置重新准备本步。
@@ -421,6 +424,7 @@ async fn run_loop(
                     resuming: false,
                     backend: &backend, client: &config.http_client, messages, tools: &tools,
                     retry: engine.retry.as_ref(), retry_log: &config.retry_log, worker_id: Some(request.id),
+                    meter: &config.meter,
                     step_instruction: step_instruction.as_ref(),
                 };
                 Some(call.send(false, |_| {}, |_| {}).await)
@@ -511,7 +515,7 @@ async fn run_loop(
                     Ok(Tool::Web(query)) => tokio::select! {
                         biased;
                         _ = request.cancel.cancelled() => return Err(SubAgentStatus::Cancelled),
-                        result = dispatch::web(&config.http_client, query) => result.map(|body| (0, body)),
+                        result = dispatch::web(&config.http_client, query, &config.meter) => result.map(|body| (0, body)),
                     },
                     Ok(_) => {
                         let cancel = request.cancel.clone();

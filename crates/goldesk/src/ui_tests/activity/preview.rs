@@ -123,7 +123,7 @@ fn settings_can_remove_live_previews_without_disabling_completions(cx: &mut Test
     let id = cx.read(|cx| host.view.read(cx).active.clone().unwrap());
     host.window(cx, |w, cx| {
         w.click("settings", cx);
-        w.click(("setting", 5usize), cx);
+        w.click(("setting", 6usize), cx);
         assert!(w.find("notify-preview").visible());
     });
     hidden(&host, cx);

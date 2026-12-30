@@ -535,9 +535,10 @@ pub(super) fn execute_web_search(app: &mut AgentState, out: &mut dyn EventSink, 
     app.web_search_pending = true;
 
     let query = query.to_owned();
+    let meter = app.session.meter();
     tokio::spawn(async move {
         tokio::select! {
-            result = dispatch::web(&client, &query) => {
+            result = dispatch::web(&client, &query, &meter) => {
                 let result = result.map_err(|e| format!("{e:#}"));
                 let _ = tx.send(ShellExecResult::Text { result });
             }

@@ -261,10 +261,11 @@ impl Compaction {
         client: Option<reqwest::Client>,
         backend: LlmBackend,
         debug_log_dir: Option<&Path>,
+        meter: &crate::usage::Meter,
     ) -> String {
         match client {
             Some(client) => {
-                llm_summarize_for_compaction(&older, &client, &backend, debug_log_dir).await
+                llm_summarize_for_compaction(&older, &client, &backend, debug_log_dir, meter).await
             }
             None => summarize_for_compaction_fallback(&older),
         }
@@ -276,11 +277,12 @@ impl Compaction {
         client: Option<&reqwest::Client>,
         backend: &LlmBackend,
         debug_log_dir: Option<&Path>,
+        meter: &crate::usage::Meter,
     ) -> String {
         let older = &messages[self.prefix_end..self.split];
         match client {
             Some(client) => {
-                llm_summarize_for_compaction(older, client, backend, debug_log_dir).await
+                llm_summarize_for_compaction(older, client, backend, debug_log_dir, meter).await
             }
             None => summarize_for_compaction_fallback(older),
         }
@@ -294,10 +296,11 @@ impl Compaction {
         client: Option<&reqwest::Client>,
         backend: &LlmBackend,
         debug_log_dir: Option<&Path>,
+        meter: &crate::usage::Meter,
     ) -> Option<String> {
         self.split = self.max_split;
         let older = &messages[self.prefix_end..self.split];
-        let summary = model_summary(older, client?, backend, debug_log_dir)
+        let summary = model_summary(older, client?, backend, debug_log_dir, meter)
             .await
             .ok()??;
         let replacement = Message::user(format!("[Context compacted]\n{summary}"));
@@ -349,6 +352,7 @@ pub(super) async fn compact_worker(
     tools: &[Value],
     meter: &mut TokenMeter,
     debug_log_dir: Option<&Path>,
+    usage: &crate::usage::Meter,
 ) -> bool {
     meter.set_tools(tools);
     let budget = meter.budget_for(messages, backend);
@@ -360,7 +364,7 @@ pub(super) async fn compact_worker(
     };
     loop {
         let summary = plan
-            .summarize(messages, Some(client), backend, debug_log_dir)
+            .summarize(messages, Some(client), backend, debug_log_dir, usage)
             .await;
         if plan.commit(messages, &summary, budget).is_some() {
             return true;
@@ -394,8 +398,9 @@ async fn llm_summarize_for_compaction(
     client: &reqwest::Client,
     backend: &LlmBackend,
     debug_log_dir: Option<&Path>,
+    meter: &crate::usage::Meter,
 ) -> String {
-    match model_summary(messages, client, backend, debug_log_dir).await {
+    match model_summary(messages, client, backend, debug_log_dir, meter).await {
         Ok(Some(summary)) => summary,
         Ok(None) => summarize_for_compaction_fallback(messages),
         Err(_) => format!(
@@ -410,6 +415,7 @@ async fn model_summary(
     client: &reqwest::Client,
     backend: &LlmBackend,
     debug_log_dir: Option<&Path>,
+    meter: &crate::usage::Meter,
 ) -> anyhow::Result<Option<String>> {
     // 会话序列化保留工具参数和回执，自动排除后端私有的思考内容。
     let prompt_messages = vec![
@@ -423,6 +429,7 @@ async fn model_summary(
             &prompt_messages,
             &[],
             ChatOptions {
+                meter: meter.clone(),
                 debug_log_dir,
                 ..Default::default()
             },
@@ -727,7 +734,9 @@ mod tests {
             messages.push(Message::user("继续检查"));
             let budget = meter.budget(&messages, 200_000, None);
             let mut plan = budget.plan(&messages, prefix).unwrap();
-            let summary = plan.summarize(&messages, None, &backend, None).await;
+            let summary = plan
+                .summarize(&messages, None, &backend, None, &Default::default())
+                .await;
             assert!(summary.contains("read") && summary.contains("检测结果"));
             assert!(plan.commit(&mut messages, &summary, budget).is_some());
             assert_eq!(worker_prefix(&messages), prefix);

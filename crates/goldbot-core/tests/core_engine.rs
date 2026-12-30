@@ -18,7 +18,9 @@ use goldbot_core::{
     CoreEngine, CoreEvent, EmbeddedText, EventReceiver, FileHost, HistoryEvent, HistoryItem,
     HostBridges, ImageInput, LlmBackend, McpPolicy, OpenSessionRequest, PageRequest, QuestionReply,
     SessionError, SessionFilter, SessionPolicy, SessionSettings, TextFileReader, ToolOutputPart,
-    ToolStatus, TurnInput, TurnStatus, terminal::ShellExit,
+    ToolStatus, TurnInput, TurnStatus, automation,
+    terminal::ShellExit,
+    usage::{Counts, project_key},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -325,8 +327,52 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].duration_ms, Some(duration_ms));
         reopened.handle.close().await.unwrap();
+        // 在 GPUI 风格的执行器上查询，回放和重新打开均不能重复计量。
+        assert_single_usage(&engine, &env).await;
     });
 
+    server.join().unwrap();
+}
+
+async fn assert_single_usage(engine: &CoreEngine, env: &EnvFixture) {
+    let report = engine.token_usage().await;
+    assert!(!report.degraded);
+    assert_eq!(report.days.len(), 1);
+    let (&date, day) = report.days.first_key_value().unwrap();
+    let expected = Counts {
+        tokens: 20,
+        reported: 1,
+        missing: 0,
+    };
+    assert_eq!(report.day(date), expected);
+    assert_eq!(report.week(date).2, expected);
+    assert_eq!(report.month(date).2, expected);
+    assert_eq!(day.models["deepseek/deepseek-flash"], expected);
+    assert_eq!(
+        day.projects[&project_key(&env.cwd.canonicalize().unwrap())],
+        expected
+    );
+}
+
+#[test]
+fn automation_reports_usage_without_opening_a_desktop_session() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let mut book = automation::Book::default();
+    book.add(env.cwd.clone(), "例行检查".into(), "检查".into(), 5, 0)
+        .unwrap();
+    let server = thread::spawn(move || {
+        let (stream, req) = model.accept();
+        assert_eq!(req["model"], "deepseek-flash");
+        MockModel::reply_text(stream, "已检查");
+    });
+    block_on_non_tokio(async {
+        let result = automation::run_automation_rule(&engine, &book.rules[0], |_| true).await;
+        assert_eq!(result.status, "已完成");
+        assert_single_usage(&engine, &env).await;
+        engine.shutdown().await;
+    });
     server.join().unwrap();
 }
 

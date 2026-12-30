@@ -401,8 +401,12 @@ pub(super) fn shell(
     run_for_session(root, cmd, verify, cancel, preview, terminal).context("execution failed")
 }
 
-pub(super) async fn web(client: &reqwest::Client, query: &str) -> Result<String> {
-    crate::tools::web_search::search(client, query)
+pub(super) async fn web(
+    client: &reqwest::Client,
+    query: &str,
+    meter: &crate::usage::Meter,
+) -> Result<String> {
+    crate::tools::web_search::search(client, query, meter)
         .await
         .context("web search failed")
 }

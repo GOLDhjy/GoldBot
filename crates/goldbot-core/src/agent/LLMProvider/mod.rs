@@ -10,6 +10,7 @@ mod kimi;
 mod mimo;
 mod minimax;
 mod models_dev;
+pub(crate) mod receipt;
 mod request;
 mod response;
 mod spec;
@@ -100,6 +101,17 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+}
+
+impl Usage {
+    /// 保持旧版单任务摘要的字段宽度，异常大回执不能中断对话。
+    pub(super) fn accumulate(&mut self, other: &Self) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(other.completion_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+    }
 }
 
 /// 只允许把模型明确提供的公开摘要转发给外部客户端。
@@ -606,12 +618,22 @@ impl LlmBackend {
                     request = request.header(name, value);
                 }
                 let manual_recovery = options.manual_recovery;
-                let body = ApiRequest::new(self, messages, tools, options);
-                let resp = request.json(&body).send().await.map_err(error::transport)?;
+                let meter = options.meter.clone();
+                let body = ApiRequest::new(self, messages, tools, options).for_endpoint(&base_url);
+                let request = request.json(&body).build().map_err(error::transport)?;
+                // 请求体已完成模型别名归一化。预检及构建失败没有发出请求。
+                let mut attempt = meter.start(spec.id, body.model());
+                let resp = client.execute(request).await.map_err(error::transport)?;
                 if !resp.status().is_success() {
-                    let mut failure =
-                        response::read_error(spec.protocol, resp, spec, &self.model, &api_key)
-                            .await;
+                    let mut failure = response::read_error(
+                        spec.protocol,
+                        resp,
+                        spec,
+                        &self.model,
+                        &api_key,
+                        &mut attempt,
+                    )
+                    .await;
                     // 旧宿主自动退避沿用 60 秒上限。手动恢复必须知道完整的服务端等待时间。
                     if !manual_recovery
                         && let LlmError::RateLimited {
@@ -626,6 +648,7 @@ impl LlmBackend {
                 let (mut message, usage) = response::read_response(
                     spec.protocol,
                     resp,
+                    &mut attempt,
                     manual_recovery,
                     on_delta,
                     on_thinking_delta,
@@ -1017,7 +1040,7 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap();
         const KEY: &str = "sk-test-secret-1234567890";
         let body = format!(
-            r#"{{"error":{{"message":"rate limited for key {KEY}","code":"rate_limit_exceeded"}}}}"#
+            r#"{{"error":{{"message":"rate limited for key {KEY}","code":"rate_limit_exceeded"}},"usage":{{"total_tokens":3}}}}"#
         );
         let (url, server) = serve_errors(vec![
             (
@@ -1046,6 +1069,16 @@ mod tests {
                 "x-request-id: waf-1\r\n",
                 "<html>403 Forbidden</html>".to_owned(),
             ),
+            (
+                "200 OK",
+                "",
+                r#"{"choices":[{"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":6}}"#.to_owned(),
+            ),
+            (
+                "200 OK",
+                "",
+                r#"{"choices":"malformed","usage":{"total_tokens":20}}"#.to_owned(),
+            ),
         ]);
         let previous = std::env::var_os("BIGMODEL_CODING_BASE_URL");
         unsafe { std::env::set_var("BIGMODEL_CODING_BASE_URL", &url) }
@@ -1053,7 +1086,21 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         crate::credentials::set_runtime_key("BIGMODEL_API_KEY", KEY);
 
-        let call = || backend.chat_with(&client, &[], &[], Default::default(), |_| {}, |_| {});
+        let dir = tempfile::tempdir().unwrap();
+        let journal = crate::usage::Journal::new(dir.path());
+        let call = || {
+            backend.chat_with(
+                &client,
+                &[],
+                &[],
+                super::ChatOptions {
+                    meter: journal.meter(dir.path()),
+                    ..Default::default()
+                },
+                |_| {},
+                |_| {},
+            )
+        };
         let limited = call().await.unwrap_err();
         let limited = limited.downcast_ref::<LlmError>().unwrap();
         assert!(
@@ -1089,6 +1136,22 @@ mod tests {
             matches!(waf, LlmError::Http { status: 403, request_id: Some(id), .. } if id == "waf-1")
         );
         assert!(waf.is_retryable(), "WAF 瞬时拦截保持可重试");
+        assert!(call().await.is_err());
+        assert!(call().await.is_err());
+
+        // 429 的 3、达到长度上限的 5+6、错误格式回复的 20 均已消费；其余四次未报告。
+        let report = journal.query().await;
+        let totals = report
+            .days
+            .values()
+            .fold((0, 0, 0), |(tokens, reported, missing), day| {
+                (
+                    tokens + day.total.tokens,
+                    reported + day.total.reported,
+                    missing + day.total.missing,
+                )
+            });
+        assert_eq!(totals, (34, 3, 4));
 
         unsafe {
             match previous {
@@ -1120,10 +1183,17 @@ mod tests {
         .unwrap();
         let backend = LlmBackend::new(Provider::Custom(custom[0].clone()), "m".to_owned());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal = crate::usage::Journal::new(dir.path());
+        let options = super::ChatOptions {
+            meter: journal.meter(dir.path()),
+            ..Default::default()
+        };
         let error = backend
-            .chat_with(&client, &[], &[], Default::default(), |_| {}, |_| {})
+            .chat_with(&client, &[], &[], options, |_| {}, |_| {})
             .await
             .unwrap_err();
+        assert!(journal.query().await.days.is_empty());
         assert!(matches!(
             error.downcast_ref::<LlmError>(),
             Some(LlmError::MissingCredential { env_var, provider }) if env_var == "GOLDBOT_TEST_MISSING_KEY" && provider == "missing"

@@ -224,6 +224,7 @@ async fn run_async(
         tokio::task::yield_now().await;
     }
     let debug_log_dir = app.session.manager.data_dir().to_path_buf();
+    let meter = app.session.meter();
     let (summary, messages_dropped) = loop {
         let summary = tokio::select! {
             biased;
@@ -241,13 +242,13 @@ async fn run_async(
                 if require_model_summary {
                     session
                         .plan
-                        .recovery_summary(&app.messages, client, &app.backend, Some(&debug_log_dir))
+                        .recovery_summary(&app.messages, client, &app.backend, Some(&debug_log_dir), &meter)
                         .await
                 } else {
                     Some(
                         session
                             .plan
-                            .summarize(&app.messages, client, &app.backend, Some(&debug_log_dir))
+                            .summarize(&app.messages, client, &app.backend, Some(&debug_log_dir), &meter)
                             .await,
                     )
                 }
@@ -301,11 +302,12 @@ fn spawn_summary_worker(
     client: Option<reqwest::Client>,
     backend: LlmBackend,
     debug_log_dir: PathBuf,
+    meter: crate::usage::Meter,
 ) -> (oneshot::Receiver<String>, AbortOnDrop) {
     let (tx, rx) = oneshot::channel();
     let worker = tokio::spawn(async move {
         let summary =
-            Compaction::summarize_slice(older, client, backend, Some(&debug_log_dir)).await;
+            Compaction::summarize_slice(older, client, backend, Some(&debug_log_dir), &meter).await;
         let _ = tx.send(summary);
     });
     (rx, AbortOnDrop(worker))
@@ -353,6 +355,7 @@ impl PolledCompaction {
             app.http_client.clone(),
             app.backend.clone(),
             app.session.manager.data_dir().to_path_buf(),
+            app.session.meter(),
         );
         Some(Self {
             session,
@@ -386,6 +389,7 @@ impl PolledCompaction {
                 app.http_client.clone(),
                 app.backend.clone(),
                 app.session.manager.data_dir().to_path_buf(),
+                app.session.meter(),
             );
             pending.rx = rx;
             pending.worker = worker;

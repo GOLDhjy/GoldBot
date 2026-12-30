@@ -130,9 +130,7 @@ pub fn process_llm_result(
     result: anyhow::Result<(Message, Usage)>,
 ) {
     if let Ok((_, usage)) = &result {
-        app.total_usage.prompt_tokens += usage.prompt_tokens;
-        app.total_usage.completion_tokens += usage.completion_tokens;
-        app.total_usage.total_tokens += usage.total_tokens;
+        app.total_usage.accumulate(usage);
     }
     let recovery = app.client_run.as_mut().and_then(|run| run.retry.take());
     let text_only = recovery.is_some_and(crate::ModelRetry::text_only);

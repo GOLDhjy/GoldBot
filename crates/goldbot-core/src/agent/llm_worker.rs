@@ -79,6 +79,7 @@ pub(super) async fn spawn_llm_worker(
     let backend = app.backend.clone();
     let retry = app.engine.retry.clone();
     let retry_log = engine::RetryLog::new(&app.session);
+    let meter = app.session.meter();
 
     tokio::spawn(async move {
         let instruction = text_only.then(|| {
@@ -95,6 +96,7 @@ pub(super) async fn spawn_llm_worker(
             tools: if text_only { &[] } else { &tools },
             retry: retry.as_ref(),
             retry_log: &retry_log,
+            meter: &meter,
             worker_id: None,
             step_instruction: instruction.as_ref(),
         };

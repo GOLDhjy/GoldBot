@@ -302,6 +302,11 @@ impl CoreEngine {
         self.inner.manager.data_dir()
     }
 
+    /// 查询当前数据目录的本地用量，按查询时的当地日期返回最近一年和边界日所在周、月。
+    pub async fn token_usage(&self) -> crate::usage::UsageReport {
+        self.inner.manager.usage.query().await
+    }
+
     pub fn runtime(&self) -> &RuntimeHandle {
         &self.inner.runtime
     }
@@ -373,6 +378,7 @@ impl CoreEngine {
         for rx in pending {
             let _ = rx.await;
         }
+        self.inner.manager.usage.flush().await;
         crate::agent::provider::cleanup_debug_log(Some(self.data_dir()));
     }
 

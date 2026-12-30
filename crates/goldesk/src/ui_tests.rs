@@ -14,6 +14,7 @@ mod splitter;
 mod todo;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod update;
+mod usage;
 mod workers;
 mod worktree;
 

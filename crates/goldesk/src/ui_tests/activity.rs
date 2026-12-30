@@ -328,7 +328,7 @@ fn focus_unread_completion_failure_and_settings(cx: &mut TestAppContext) {
     assert!(cx.shown_system_notifications().is_empty());
     host.window(cx, |w, cx| {
         w.click("settings", cx);
-        w.click(("setting", 5usize), cx);
+        w.click(("setting", 6usize), cx);
         w.click("notify-completed", cx);
         w.click("notifications", cx);
         assert!(w.try_find("notify-completed").is_none());

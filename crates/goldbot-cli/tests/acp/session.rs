@@ -1060,7 +1060,7 @@ fn terminal_mcp_setup_requires_approval_and_keeps_secrets_out_of_history() {
 
 #[test]
 fn terminal_node_model_is_used_for_its_own_tool_loop_only() {
-    let c = Client::new();
+    let mut c = Client::new();
     let cwd = c.root.join("local-dag");
     fs::create_dir_all(&cwd).unwrap();
     fs::write(cwd.join("sample.txt"), "local test").unwrap();
@@ -1094,6 +1094,10 @@ fn terminal_node_model_is_used_for_its_own_tool_loop_only() {
     );
     Client::reply(stream, "complete");
     terminal_done(child, "complete");
+    c.check_usage(&[
+        ("deepseek/deepseek-flash", 84, 2, 0),
+        ("deepseek/deepseek-v4-pro", 84, 2, 0),
+    ]);
 }
 
 #[test]
@@ -1328,14 +1332,14 @@ fn acp_worker_identity_shares_project_rules_without_parent_history_or_extra_perm
 
 #[test]
 fn parent_and_worker_retry_the_same_request_without_repeating_tool_calls() {
-    let c = Client::new();
+    let mut c = Client::new();
     let cwd = c.root.join("transient-retry");
     fs::create_dir_all(&cwd).unwrap();
     fs::write(cwd.join("sample.txt"), "retry-data").unwrap();
     let terminal = c.terminal(&cwd).args(["-p", "delegate"]).spawn().unwrap();
 
     // 失败前各执行一次读取，重试必须原样带回那一条回执。
-    let retry_read = |stream| {
+    let retry_read = |stream, body: &str| {
         Client::reply_tool(stream, "read", json!({"path":"sample.txt"}));
         let (mut stream, first) = c.accept();
         let last = first["messages"].as_array().unwrap().last().unwrap();
@@ -1343,7 +1347,8 @@ fn parent_and_worker_retry_the_same_request_without_repeating_tool_calls() {
         assert!(last["content"].as_str().unwrap().contains("retry-data"));
         write!(
             stream,
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         )
         .unwrap();
         drop(stream);
@@ -1354,7 +1359,7 @@ fn parent_and_worker_retry_the_same_request_without_repeating_tool_calls() {
     };
     let (initial, _) = c.accept();
     Client::reply_tool(
-        retry_read(initial),
+        retry_read(initial, ""),
         "spawn_agent",
         json!({
             "description":"核对", "prompt":"独立核对样本", "name":"交叉核对员"
@@ -1365,10 +1370,15 @@ fn parent_and_worker_retry_the_same_request_without_repeating_tool_calls() {
         .as_u64()
         .unwrap();
     Client::reply_tool(parent, "wait_agent", json!({"agent_id":id}));
-    Client::reply(retry_read(worker), "child recovered");
+    Client::reply(
+        retry_read(worker, r#"{"usage":{"total_tokens":9}}"#),
+        "child recovered",
+    );
     let result = c.answer("verified");
     assert_eq!(agent_result(&result)["output"], "child recovered");
     terminal_done(terminal, "verified");
+    // 两次 503 只有子请求报告用量。六次正常回执和该次失败回执独立计入。
+    c.check_usage(&[("deepseek/deepseek-flash", 261, 7, 1)]);
 }
 
 #[test]
@@ -1726,6 +1736,7 @@ fn interrupted_streams_fall_back_once_without_replaying_tools_or_saving_retry_hi
     c.finished(3, "done");
     let snapshot = c.history(&id).to_string();
     assert!(!snapshot.contains("结束标记前中断") && !snapshot.contains("discarded.txt"));
+    c.check_usage(&[("deepseek/deepseek-flash", 126, 3, 2)]);
 }
 
 #[test]

@@ -412,6 +412,7 @@ pub(super) struct ModelRequest<'a> {
     pub tools: &'a [Value],
     pub retry: Option<&'a Retry>,
     pub retry_log: &'a RetryLog,
+    pub meter: &'a crate::usage::Meter,
     pub worker_id: Option<u64>,
     pub step_instruction: Option<&'a Message>,
 }
@@ -441,6 +442,7 @@ impl ModelRequest<'_> {
                     self.messages,
                     self.tools,
                     ChatOptions {
+                        meter: self.meter.clone(),
                         manual_recovery: self.manual_recovery,
                         show_thinking,
                         retry_preface: preface.as_ref(),

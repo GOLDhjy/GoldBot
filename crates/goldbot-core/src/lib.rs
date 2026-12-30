@@ -10,6 +10,7 @@ pub mod paths;
 pub(crate) mod session;
 pub(crate) mod tools;
 pub mod types;
+pub mod usage;
 
 pub use crate::agent::provider::{
     FailureSeverity, IMAGE_LABEL, ImageError, ImageInput, ImageLimits, LlmBackend, LlmError,

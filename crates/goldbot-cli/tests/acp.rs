@@ -43,6 +43,8 @@ mod session;
 mod streaming;
 #[path = "acp/terminal.rs"]
 mod terminal;
+#[path = "acp/usage.rs"]
+mod usage;
 #[path = "acp/workspaces.rs"]
 mod workspaces;
 
@@ -391,17 +393,23 @@ impl Client {
         );
     }
 
-    fn reply_message(mut stream: TcpStream, message: Value) {
+    fn reply_message(stream: TcpStream, message: Value) {
         let reason = if message.get("tool_calls").is_some() {
             "tool_calls"
         } else {
             "stop"
         };
-        let body = json!({
-            "choices":[{"message":message,"finish_reason":reason}],
-            "usage":{"total_tokens":42}
-        })
-        .to_string();
+        Self::reply_json(
+            stream,
+            json!({
+                "choices":[{"message":message,"finish_reason":reason}],
+                "usage":{"total_tokens":42}
+            }),
+        );
+    }
+
+    fn reply_json(mut stream: TcpStream, value: Value) {
+        let body = value.to_string();
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
     }
 }
