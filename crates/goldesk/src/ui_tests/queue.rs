@@ -33,13 +33,15 @@ fn queue_two(host: &Fixture, cx: &mut TestAppContext) {
         w.input("核对修改", cx);
         w.press("shift-enter", cx);
         w.input("列出风险", cx);
-        w.click("enqueue", cx);
+        w.press("alt-enter", cx);
         let input = host.view.read(cx).chat().unwrap().input.clone();
         assert!(input.read(cx).value().is_empty());
         w.input("补充测试", cx);
         w.press("alt-enter", cx);
         assert!(input.read(cx).value().is_empty());
         w.render_frame(cx);
+        assert!(w.find("stop").visible() && w.try_find("send").is_none());
+        assert!(w.try_find("enqueue").is_none());
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(
             chat.handle.snapshot().queued_messages,
@@ -61,6 +63,78 @@ fn queue_two(host: &Fixture, cx: &mut TestAppContext) {
                 .any(|line| matches!(line, Line::User(s) if s == "补充测试"))
         );
     });
+}
+
+#[gpui_kit::test]
+fn running_button_tracks_clear_queue_guidance_and_stop_in_one_window(cx: &mut TestAppContext) {
+    let (host, model, handle) = awaiting_write(cx, Some(question()));
+    let draft = "请先与我确认方案";
+    let button = host.window(cx, |w, cx| {
+        let button = w.find("stop").bounds();
+        assert!(w.try_find("send").is_none() && w.try_find("enqueue").is_none());
+        w.input("   ", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("stop").is_none());
+        w.click("send", cx);
+        assert!(
+            handle.snapshot().running && !host.view.read(cx).chat().unwrap().history.submitting
+        );
+        w.press("secondary-a", cx);
+        w.press("backspace", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("stop").bounds(), button);
+
+        w.input("稍后再检查", cx);
+        w.press("alt-enter", cx);
+        w.render_frame(cx);
+        assert_eq!(handle.snapshot().queued_messages, ["稍后再检查"]);
+        assert_eq!(w.find("stop").bounds(), button);
+        assert!(w.try_find("send").is_none());
+        w.input(draft, cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("send").bounds(), button);
+        assert!(w.try_find("stop").is_none() && w.try_find("enqueue").is_none());
+        w.click("send", cx);
+        button
+    });
+    host.until(cx, |d| d.chat().unwrap().history.submitting);
+    host.window(cx, |w, cx| w.click(("decision", 2usize), cx));
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        chat.history.question.is_some() && !chat.history.submitting
+    });
+    host.window(cx, |w, cx| {
+        assert!(handle.snapshot().running);
+        assert_eq!(handle.snapshot().queued_messages, ["稍后再检查"]);
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert_eq!(w.find("stop").bounds(), button);
+        assert!(w.try_find("send").is_none());
+        w.click("stop", cx);
+    });
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        !chat.busy() && chat.history.started.is_none() && chat.drafts.returned.len() == 1
+    });
+    host.window(cx, |w, _| {
+        assert!(w.find("send").visible() && w.try_find("stop").is_none());
+        assert!(w.find(("take-back", 0usize)).visible());
+    });
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let last = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(last["content"].as_str().unwrap().contains(draft));
+    assert!(!requests[1].to_string().contains("稍后再检查"));
 }
 
 #[gpui_kit::test]
@@ -134,7 +208,7 @@ fn switching_sessions_and_answering_runs_each_followup_once_in_order(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn stop_with_a_draft_returns_each_message_without_overwriting(cx: &mut TestAppContext) {
+fn escape_with_a_draft_returns_each_message_without_overwriting(cx: &mut TestAppContext) {
     let (host, model, handle) = awaiting_write(cx, None);
     queue_two(&host, cx);
     let draft = "新草稿\n下一行\n保留内容\n四\n五\n六\n七\n八";
@@ -143,13 +217,13 @@ fn stop_with_a_draft_returns_each_message_without_overwriting(cx: &mut TestAppCo
     cx.run_until_parked();
     host.window(cx, |w, cx| {
         w.render_frame(cx);
-        let stop = w.find("stop").bounds();
+        let send = w.find("send").bounds();
         assert!(
-            stop.bottom() <= px(500.) && stop.right() <= px(620.),
-            "{stop:?}"
+            send.bottom() <= px(500.) && send.right() <= px(620.),
+            "{send:?}"
         );
-        assert!(w.find("stop").visible());
-        w.click("stop", cx);
+        assert!(w.try_find("stop").is_none() && w.try_find("enqueue").is_none());
+        w.press("escape", cx);
     });
     host.until(cx, |desk| {
         let chat = desk.chat().unwrap();
@@ -282,14 +356,15 @@ fn ime_and_attachment_cannot_enqueue_but_configured_guidance_still_works(cx: &mu
             cx,
         );
         w.press("alt-enter", cx);
-        w.click("enqueue", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("enqueue").is_none() && w.try_find("stop").is_none());
         w.click("send", cx);
         assert!(input.read(cx).is_composing());
         assert!(!host.view.read(cx).chat().unwrap().history.submitting);
         TestInput::new(ElementInputHandler::new(bounds, input.clone()), w).commit_text("看", cx);
         w.press("enter", cx);
         w.input("这张截图", cx);
-        w.click("enqueue", cx);
+        w.press("alt-enter", cx);
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(chat.files.len(), 1);
         assert_eq!(input.read(cx).value().as_str(), "看\n这张截图");
@@ -328,7 +403,7 @@ fn stopped_guidance_recovers_the_original_attachment_separately(cx: &mut TestApp
     host.until(cx, |d| d.chat().unwrap().history.submitting);
     host.window(cx, |w, cx| {
         w.input("正在编辑", cx);
-        w.click("stop", cx);
+        w.press("escape", cx);
     });
     host.until(cx, |d| {
         !d.chat().unwrap().busy() && !d.chat().unwrap().drafts.returned.is_empty()
@@ -368,7 +443,7 @@ fn late_enqueue_is_rejected_and_limit_event_preserves_duplicate_returns(cx: &mut
                 .is_some()
         );
         w.input("迟到的消息", cx);
-        w.click("enqueue", cx);
+        w.press("alt-enter", cx);
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(chat.input.read(cx).value().as_str(), "迟到的消息");
         assert!(chat.history.notice.is_some() && !chat.busy());

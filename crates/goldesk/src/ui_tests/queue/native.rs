@@ -29,11 +29,14 @@ fn windows_queue_themes() {
         .block_on(session.handle.set_title("整理设计方案"))
         .unwrap();
     let closing = engine.clone();
-    let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/queue");
+    let shots = std::env::var_os("GOLDESK_QUEUE_SHOTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/queue"));
     fs::create_dir_all(&shots).unwrap();
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let options = WindowOptions {
+            focus: false,
             window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(820.)), cx)),
             ..TitleBar::window_options()
         };
@@ -52,10 +55,12 @@ fn windows_queue_themes() {
                 cx.spawn_in(w, async move |this, cx| {
                     for stage in [
                         "准备",
-                        "queue-light",
+                        "empty-light",
+                        "empty-dark",
                         "queue-dark",
-                        "returned-dark",
+                        "queue-light",
                         "returned-light",
+                        "returned-dark",
                     ] {
                         let mut ready = false;
                         for _ in 0..20 {
@@ -77,23 +82,29 @@ fn windows_queue_themes() {
                                         chat.handle
                                             .enqueue_followup("整理测试结果，补充到设计说明")
                                             .unwrap();
-                                        input.update(cx, |s, cx| {
-                                            s.set_value("请保留原有的键盘操作", w, cx)
-                                        });
                                     } else {
-                                        if stage.starts_with("returned")
-                                            && chat.drafts.returned.len() != 2
-                                        {
-                                            return false;
+                                        if stage.starts_with("returned") {
+                                            if chat.drafts.returned.len() != 2 {
+                                                return false;
+                                            }
+                                        } else {
+                                            assert!(chat.history.started.is_some());
+                                            assert_eq!(
+                                                input.read(cx).value().is_empty(),
+                                                stage.starts_with("empty")
+                                            );
                                         }
                                         w.render_to_image()
                                             .unwrap()
                                             .save(shots.join(format!("{stage}.png")))
                                             .unwrap();
-                                        if stage == "queue-dark" {
-                                            desk.stop_sending(cx);
-                                        } else {
-                                            desk.switch_theme(w, cx);
+                                        match stage {
+                                            "empty-dark" => input.update(cx, |s, cx| {
+                                                s.set_value("请保留原有的键盘操作", w, cx)
+                                            }),
+                                            "queue-light" => desk.stop_sending(cx),
+                                            "returned-dark" => (),
+                                            _ => desk.switch_theme(w, cx),
                                         }
                                     }
                                     cx.notify();

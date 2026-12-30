@@ -682,7 +682,7 @@ impl Goldesk {
             .gap_2()
             .children(todo::panel(self, p, cx))
             .children(self.interaction(w, p, cx))
-            .child(self.composer(body_width, p, cx))
+            .child(self.composer(p, cx))
             .child(chrome::status_bar(self, chat, &snapshot, body_width, p, cx));
         if fresh {
             center = center.child(chrome::starter_hints(chat, w, p, cx));

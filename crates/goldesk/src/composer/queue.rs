@@ -1,6 +1,6 @@
 //! 排队顺序和执行完全交给 Core。桌面只保存本窗口中尚未取回的草稿。
 use goldbot_core::{NoticeKind, SessionResult};
-use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
+use gpui_kit::{component::tooltip::Tooltip, *};
 
 use crate::{Chat, Goldesk, attachments::Attachment, style::*};
 
@@ -31,7 +31,7 @@ impl Chat {
     pub(super) fn enqueue(&mut self, text: String, w: &mut Window, cx: &mut App) {
         if !self.files.is_empty() {
             self.history.notice_kind = NoticeKind::General;
-            self.history.notice = Some("队列只支持纯文本。请移除附件，或选择「立即指导」。".into());
+            self.history.notice = Some("队列只支持纯文本。请移除附件，或按发送键补充本轮。".into());
             return;
         }
         match self.handle.enqueue_followup(text) {
@@ -88,12 +88,7 @@ impl Chat {
         if self.history.submitting || index >= self.drafts.returned.len() {
             return;
         }
-        let input = self.input.read(cx);
-        if input.is_composing()
-            || !input.value().is_empty()
-            || !self.files.is_empty()
-            || self.attaching
-        {
+        if !self.draft_empty(cx) {
             self.history.notice_kind = NoticeKind::General;
             self.history.notice = Some("请先发送或清空当前草稿和附件，再取回消息。".into());
             return;
@@ -209,101 +204,6 @@ pub(super) fn panel(
         );
     }
     Some(panel)
-}
-
-pub(super) fn turn_actions(
-    desk: &Goldesk,
-    ready: bool,
-    p: Palette,
-    cx: &mut Context<Goldesk>,
-) -> Div {
-    let chat = desk.chat().unwrap();
-    let id = chat.handle.id().to_owned();
-    let turn = chat.activity.turn;
-    let queue_hint = if !chat.files.is_empty() {
-        "队列只支持纯文本，请移除附件或选择「立即指导」"
-    } else {
-        "本轮成功后按顺序发送  Alt+Enter"
-    };
-    let guide_hint = if desk.workspace.prefs.ctrl_enter {
-        if cfg!(target_os = "macos") {
-            "补充本轮任务  ⌘Enter"
-        } else {
-            "补充本轮任务  Ctrl+Enter"
-        }
-    } else {
-        "补充本轮任务  Enter"
-    };
-    let can_queue = ready && chat.files.is_empty();
-    row()
-        .gap(px(6.))
-        .flex_shrink_0()
-        .child(
-            hit("enqueue")
-                .rounded_full()
-                .px_3()
-                .border_1()
-                .border_color(p.line)
-                .text_color(if can_queue { p.text } else { p.muted })
-                .when(ready, |el| el.hover(move |el| el.bg(p.hover)))
-                .when(!ready, |el| el.cursor_default())
-                .child("加入队列")
-                .tooltip(move |w, cx| Tooltip::new(queue_hint).build(w, cx))
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    if this.active.as_ref() == Some(&id) {
-                        this.submit_draft(true, w, cx);
-                    }
-                }))
-                .test_support(),
-        )
-        .child(
-            hit("send")
-                .rounded_full()
-                .px_3()
-                .text_color(p.bg)
-                .bg(p.accent)
-                .when(ready, |el| {
-                    el.hover(move |el| el.bg(p.accent.opacity(0.86)))
-                })
-                .when(!ready, |el| {
-                    el.bg(p.hover).text_color(p.muted).cursor_default()
-                })
-                .child("立即指导")
-                .tooltip(move |w, cx| Tooltip::new(guide_hint).build(w, cx))
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    if this
-                        .chat()
-                        .is_some_and(|c| c.activity.turn == turn && c.history.started.is_some())
-                    {
-                        this.submit(w, cx);
-                    }
-                }))
-                .test_support(),
-        )
-        .child(stop_button(desk, p, cx))
-}
-
-pub(super) fn stop_button(
-    desk: &Goldesk,
-    p: Palette,
-    cx: &mut Context<Goldesk>,
-) -> impl IntoElement + use<> {
-    let id = desk.active.clone();
-    hit("stop")
-        .size(px(32.))
-        .rounded_full()
-        .p_0()
-        .justify_center()
-        .bg(p.text)
-        .child(div().size(px(11.)).rounded(px(2.)).bg(p.bg))
-        .hover(move |el| el.bg(p.text.opacity(0.86)))
-        .tooltip(|w, cx| Tooltip::new("停止任务  Esc").build(w, cx))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if this.active == id {
-                this.stop_sending(cx);
-            }
-        }))
-        .test_support()
 }
 
 fn message_row(text: &str) -> Div {

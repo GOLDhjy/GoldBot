@@ -132,7 +132,7 @@ fn question_stop_discards_input_before_the_next_request(cx: &mut TestAppContext)
     ask(&host, cx);
     host.window(cx, |w, cx| {
         assert!(w.find("custom-answer").bounds().right() <= px(620.));
-        assert!(w.find("send").bounds().bottom() <= px(500.));
+        assert!(w.find("stop").bounds().bottom() <= px(500.));
         w.click("answer-input", cx);
         w.input("只显示正文", cx);
         w.click("custom-answer", cx);

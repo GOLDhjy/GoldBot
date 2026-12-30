@@ -601,7 +601,7 @@ pub(super) fn awaiting_write(
 }
 
 #[gpui_kit::test]
-fn guiding_a_turn_keeps_stop_visible_and_waits_for_acceptance(cx: &mut TestAppContext) {
+fn guiding_in_a_narrow_window_replaces_stop_and_waits_for_acceptance(cx: &mut TestAppContext) {
     let reply = json!({"role":"assistant","content":"已改为只读分析"});
     let (host, model, handle) = awaiting_write(cx, Some(reply));
     let draft = "只分析，不写文件";
@@ -612,9 +612,8 @@ fn guiding_a_turn_keeps_stop_visible_and_waits_for_acceptance(cx: &mut TestAppCo
         assert!(stop.right() <= px(620.) && stop.bottom() <= px(500.));
         w.input(draft, cx);
         w.render_frame(cx);
-        assert_eq!(w.find("stop").bounds(), stop);
-        assert!(w.find("enqueue").bounds().right() <= w.find("send").bounds().left());
-        assert!(w.find("send").bounds().right() <= stop.left());
+        assert_eq!(w.find("send").bounds(), stop);
+        assert!(w.try_find("stop").is_none() && w.try_find("enqueue").is_none());
         w.click("send", cx);
     });
     host.until(cx, |d| d.chat().unwrap().history.submitting);
@@ -622,6 +621,9 @@ fn guiding_a_turn_keeps_stop_visible_and_waits_for_acceptance(cx: &mut TestAppCo
         let chat = host.view.read(cx).chat().unwrap();
         assert_eq!(chat.input.read(cx).value().as_str(), draft);
         assert_eq!(chat.history.approvals.len(), 1);
+        assert!(w.try_find("stop").is_none());
+        w.click("send", cx);
+        assert!(handle.snapshot().running && handle.snapshot().queued_messages.is_empty());
         w.click(("decision", 2usize), cx);
     });
     host.until(cx, |d| {
@@ -715,7 +717,8 @@ fn stopping_before_an_enter_interjection_is_received_preserves_the_draft(cx: &mu
                 .as_str(),
             draft
         );
-        w.click("stop", cx);
+        assert!(w.find("send").visible() && w.try_find("stop").is_none());
+        w.press("escape", cx);
     });
     host.until(cx, |d| {
         let chat = d.chat().unwrap();

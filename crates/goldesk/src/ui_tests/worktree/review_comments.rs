@@ -206,7 +206,8 @@ fn finding_during_approval_preserves_queue_and_review_draft_until_stop(cx: &mut 
         assert!(handle.snapshot().running);
         assert_eq!(handle.snapshot().queued_messages, ["排队检查"]);
         assert_eq!(chat.input.read(cx).value(), draft);
-        w.click("stop", cx);
+        assert!(w.find("send").visible() && w.try_find("stop").is_none());
+        w.press("escape", cx);
     });
     host.until(cx, |desk| {
         let chat = desk.chat().unwrap();

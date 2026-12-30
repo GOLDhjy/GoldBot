@@ -1,5 +1,5 @@
 use goldbot_core::{
-    HistoryEvent, SessionHandle, SessionResult, TurnInput, command::match_builtin,
+    HistoryEvent, SessionHandle, SessionResult, SessionSnapshot, TurnInput, command::match_builtin,
     types::AssistMode,
 };
 use gpui_kit::{
@@ -29,8 +29,22 @@ pub(super) struct Recall {
 }
 
 impl Chat {
-    fn has_input(&self, cx: &App) -> bool {
-        !self.input.read(cx).value().trim().is_empty() || !self.files.is_empty() || self.attaching
+    // 空白、组字和加载中的附件暂时不能发送，但都不能让点击变成停止。
+    fn draft_empty(&self, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        input.value().is_empty()
+            && !input.is_composing()
+            && self.files.is_empty()
+            && !self.attaching
+    }
+
+    fn draft_ready(&self, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        !self.stale
+            && !self.attaching
+            && !self.updating()
+            && !input.is_composing()
+            && (!input.value().trim().is_empty() || !self.files.is_empty())
     }
 
     pub(crate) fn followup_placeholder(&self) -> &str {
@@ -199,13 +213,7 @@ impl Goldesk {
         let Some(chat) = self.chats.get_mut(&id) else {
             return;
         };
-        if self.workspace.loading
-            || chat.stale
-            || chat.attaching
-            || chat.input.read(cx).is_composing()
-            || !chat.has_input(cx)
-            || chat.updating()
-        {
+        if self.workspace.loading || !chat.draft_ready(cx) {
             return;
         }
         let text = chat.input.read(cx).value().to_string();
@@ -398,24 +406,86 @@ impl Goldesk {
         cx.notify();
     }
 
-    pub fn composer(&self, width: Pixels, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn composer_action(
+        &self,
+        snapshot: &SessionSnapshot,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let chat = self.chat().unwrap();
+        let id = chat.handle.id().to_owned();
+        let turn = chat.activity.turn;
+        let guiding = chat.history.started.is_some();
+        let busy = guiding || snapshot.running || chat.history.submitting;
+        let stop = busy && chat.draft_empty(cx);
+        let button = hit(if stop { "stop" } else { "send" })
+            .role(Role::Button)
+            .size(px(32.))
+            .rounded_full()
+            .p_0()
+            .justify_center();
+        if stop {
+            return button
+                .aria_label("停止任务")
+                .bg(p.text)
+                .child(div().size(px(11.)).rounded(px(2.)).bg(p.bg))
+                .hover(move |el| el.bg(p.text.opacity(0.86)))
+                .tooltip(|w, cx| Tooltip::new("停止任务  Esc").build(w, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.chat().is_some_and(|c| {
+                        c.handle.id() == id && c.activity.turn == turn && c.draft_empty(cx)
+                    }) {
+                        this.stop_sending(cx);
+                    }
+                }))
+                .test_support();
+        }
+
+        let (label, hint) = if guiding {
+            let hint = match (self.workspace.prefs.ctrl_enter, cfg!(target_os = "macos")) {
+                (false, _) => "补充本轮任务  Enter",
+                (true, true) => "补充本轮任务  ⌘Enter",
+                (true, false) => "补充本轮任务  Ctrl+Enter",
+            };
+            ("补充本轮任务", hint)
+        } else {
+            ("发送消息", "发送消息")
+        };
+        let ready = (!busy || (guiding && !snapshot.compacting))
+            && !self.workspace.loading
+            && chat.draft_ready(cx);
+        button
+            .aria_label(label)
+            .bg(p.accent)
+            .text_color(p.bg)
+            .when(!ready, |el| el.bg(p.text.opacity(0.31)).cursor_default())
+            .when(ready, |el| {
+                el.hover(move |el| el.bg(p.accent.opacity(0.86)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.chat().is_some_and(|c| {
+                            c.handle.id() == id
+                                && c.activity.turn == turn
+                                && c.history.started.is_some() == guiding
+                        }) {
+                            this.submit(window, cx);
+                        }
+                    }))
+            })
+            .child(icon("arrow-up", 20.))
+            .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
+            .test_support()
+    }
+
+    pub fn composer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let chat = self.chat().unwrap();
         let snapshot = chat.handle.snapshot();
         let backend = &snapshot.settings.backend;
-        let has_input = chat.has_input(cx);
-        let running = chat.history.started.is_some() && !snapshot.compacting;
         let (mode_icon, mode_label, _) = picker::mode_info(snapshot.settings.mode);
         let mode_color = if snapshot.settings.mode == AssistMode::Yolo {
             p.warn
         } else {
             p.muted
         };
-        let ready = !self.workspace.loading
-            && !chat.stale
-            && !chat.attaching
-            && !chat.updating()
-            && !chat.input.read(cx).is_composing()
-            && has_input;
         let mut panel = col()
             .gap(px(8.))
             .w_full()
@@ -571,37 +641,7 @@ impl Goldesk {
                 ),
             );
         }
-        if running {
-            let actions = queue::turn_actions(self, ready, p, cx);
-            toolbar = if width < px(540.) {
-                col()
-                    .gap_1()
-                    .child(toolbar)
-                    .child(row().justify_end().child(actions))
-            } else {
-                toolbar.child(actions)
-            };
-        } else if snapshot.running || chat.history.submitting {
-            toolbar = toolbar.child(queue::stop_button(self, p, cx));
-        } else {
-            toolbar = toolbar.child(
-                hit("send")
-                    .size(px(32.))
-                    .rounded_full()
-                    .p_0()
-                    .justify_center()
-                    .bg(p.accent)
-                    .text_color(p.bg)
-                    .when(!ready, |el| el.bg(p.text.opacity(0.31)).cursor_default())
-                    .when(ready, |el| {
-                        el.hover(move |el| el.bg(p.accent.opacity(0.86)))
-                    })
-                    .child(icon("arrow-up", 20.))
-                    .tooltip(|w, cx| Tooltip::new("发送消息").build(w, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                    .test_support(),
-            );
-        }
+        toolbar = toolbar.child(self.composer_action(&snapshot, p, cx));
         let show_tab_hint = self.can_accept_followup(cx).is_some();
         panel.child(
             col()
