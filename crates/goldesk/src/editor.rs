@@ -9,13 +9,18 @@ use goldbot_core::paths::display_path;
 const NOT_FOUND: &str =
     "找不到 VS Code。请安装 VS Code 或把 GOLDESK_EDITOR 设为编辑器可执行文件的绝对路径。";
 
-pub(crate) fn open_editor(dir: &Path) -> Result<(), String> {
+pub(crate) enum Target<'a> {
+    Project(&'a Path),
+    Source(&'a Path, Option<(u32, u32)>),
+}
+
+pub(crate) fn open_editor(target: Target<'_>) -> Result<(), String> {
     let custom = std::env::var_os("GOLDESK_EDITOR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
     let is_custom = custom.is_some();
     let editor = custom.or_else(default_editor).ok_or(NOT_FOUND)?;
-    let mut child = editor_command(&editor, dir).spawn().map_err(|err| {
+    let mut child = editor_command(&editor, target)?.spawn().map_err(|err| {
         if is_custom {
             format!("无法启动 GOLDESK_EDITOR 指定的编辑器：{err}")
         } else if err.kind() == std::io::ErrorKind::NotFound {
@@ -30,10 +35,32 @@ pub(crate) fn open_editor(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn editor_command(editor: &Path, dir: &Path) -> Command {
+fn editor_command(editor: &Path, target: Target<'_>) -> Result<Command, String> {
     let mut cmd = Command::new(editor);
-    cmd.arg(display_path(dir))
-        .stdin(Stdio::null())
+    match target {
+        Target::Project(dir) => cmd.arg(display_path(dir)),
+        Target::Source(path, position) => {
+            // Windows 会自动用 cmd.exe 解释批处理参数，禁止让聊天链接走这条路径。
+            #[cfg(windows)]
+            if !editor
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                return Err("请将 GOLDESK_EDITOR 设为编辑器 .exe 文件的绝对路径。".into());
+            }
+            if let Some((line, column)) = position
+                && editor
+                    .file_stem()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("code"))
+            {
+                cmd.arg("--goto")
+                    .arg(format!("{}:{line}:{column}", path.display()))
+            } else {
+                cmd.arg(path)
+            }
+        }
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
@@ -41,7 +68,7 @@ fn editor_command(editor: &Path, dir: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd
+    Ok(cmd)
 }
 
 #[cfg(not(windows))]
@@ -127,8 +154,22 @@ mod tests {
     #[test]
     fn passes_the_workspace_as_one_windows_path() {
         let exe = Path::new(r"E:\Microsoft VS Code\Code.exe");
-        let cmd = editor_command(exe, Path::new(r"\\?\G:\项目 A & B"));
+        let cmd = editor_command(exe, Target::Project(Path::new(r"\\?\G:\项目 A & B"))).unwrap();
         assert_eq!(cmd.get_program(), exe);
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), [r"G:\项目 A & B"]);
+    }
+
+    #[test]
+    fn goto_is_one_argument_and_custom_editors_keep_the_original_path() {
+        let path = Path::new(r"E:\项目 A & B\main.rs");
+        let target = || Target::Source(path, Some((64, 2)));
+        let code = editor_command(Path::new("Code.exe"), target()).unwrap();
+        assert_eq!(
+            code.get_args().collect::<Vec<_>>(),
+            ["--goto", r"E:\项目 A & B\main.rs:64:2"]
+        );
+        let other = editor_command(Path::new("custom.exe"), target()).unwrap();
+        assert_eq!(other.get_args().collect::<Vec<_>>(), [path.as_os_str()]);
+        assert!(editor_command(Path::new("code.cmd"), target()).is_err());
     }
 }

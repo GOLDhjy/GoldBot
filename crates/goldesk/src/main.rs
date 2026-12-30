@@ -248,7 +248,8 @@ impl Goldesk {
     pub fn editor(&mut self, cx: &mut Context<Self>) {
         let Some(chat) = self.chat() else { return };
         let dir = chat.handle.cwd().to_path_buf();
-        let launch = cx.background_spawn(async move { editor::open_editor(&dir) });
+        let launch =
+            cx.background_spawn(async move { editor::open_editor(editor::Target::Project(&dir)) });
         cx.spawn(async move |this, cx| {
             if let Err(message) = launch.await {
                 let _ = this.update(cx, |desk, cx| {
@@ -347,6 +348,7 @@ impl Render for Goldesk {
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         let update_notice = None::<String>;
         if let Some(msg) = update_notice.as_ref().or(self.ui.notice.as_ref()) {
+            let dismiss = button("dismiss", "x", "关闭", p).test_support();
             main = main.child(
                 row()
                     .p_2()
@@ -355,21 +357,19 @@ impl Render for Goldesk {
                     .rounded_lg()
                     .bg(p.warn.opacity(0.1))
                     .child(div().min_w_0().flex_1().child(msg.clone()))
-                    .child(button("dismiss", "x", "关闭", p).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            #[cfg(all(windows, target_arch = "x86_64"))]
-                            match &mut this.update {
-                                update::Status::RolledBack => this.update = update::Status::Idle,
-                                update::Status::Available(_, err) if err.is_some() => *err = None,
-                                _ => this.ui.clear_notice(),
-                            }
-                            #[cfg(not(all(windows, target_arch = "x86_64")))]
-                            {
-                                this.ui.clear_notice();
-                            }
-                            cx.notify();
-                        },
-                    ))),
+                    .child(dismiss.on_click(cx.listener(|this, _, _, cx| {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        match &mut this.update {
+                            update::Status::RolledBack => this.update = update::Status::Idle,
+                            update::Status::Available(_, err) if err.is_some() => *err = None,
+                            _ => this.ui.clear_notice(),
+                        }
+                        #[cfg(not(all(windows, target_arch = "x86_64")))]
+                        {
+                            this.ui.clear_notice();
+                        }
+                        cx.notify();
+                    }))),
             );
         }
         main = if let Some(settings) = &self.ui.settings {

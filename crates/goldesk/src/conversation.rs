@@ -1,5 +1,6 @@
 mod chrome;
 pub(crate) mod find;
+pub(crate) mod links;
 mod recovery;
 mod scrollbar;
 mod todo;
@@ -59,11 +60,16 @@ fn markdown_view(view: TextView, p: Palette, desk: Option<WeakEntity<Goldesk>>) 
     view.selectable(true)
         .scrollable(false)
         .stream_fade(true)
-        .markdown_extensions(crate::mermaid::markdown_extensions(desk))
+        .markdown_extensions(crate::mermaid::markdown_extensions(desk.clone()))
         .image_source(|_| ImageSource::from("icons/image.svg"))
-        .on_link_click(|url, _, _, cx| {
+        .on_link_click(move |url, event, _, cx| {
             if url.starts_with("https://") || url.starts_with("http://") {
                 cx.open_url(url)
+            } else if let Some(desk) = &desk
+                && !event.is_right_click()
+                && !matches!(event, ClickEvent::Touch(t) if t.long_press)
+            {
+                let _ = desk.update(cx, |_, cx| links::open(url.clone(), cx));
             }
         })
         .code_block_actions(move |block, _, _| {

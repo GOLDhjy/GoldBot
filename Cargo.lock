@@ -2603,12 +2603,14 @@ dependencies = [
  "goldbot-updater",
  "gpui-kit",
  "merman",
+ "percent-encoding",
  "portable-pty",
  "serde",
  "serde_json",
  "tokio",
  "uuid",
  "vt100",
+ "windows 0.62.2",
  "windows-registry",
 ]
 
