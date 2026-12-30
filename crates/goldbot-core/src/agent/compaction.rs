@@ -422,7 +422,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        agent::{executor::can_update_context, profile::HostProfile},
+        agent::{llm_worker::can_update_context, profile::HostProfile},
         session::SessionManager,
         types::{LlmAction, SessionSettings},
     };

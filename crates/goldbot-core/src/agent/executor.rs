@@ -1,51 +1,28 @@
-use std::sync::Arc;
-
-use serde_json::Value;
+//! 主代理 ReAct 回合响应处理、工具批次调度以及验证状态机的薄驱动壳。
 
 use super::{
+    approval::Reviewer,
     batch::ToolBatch,
-    compaction::{maybe_compact_before_call, report_context_budget},
+    compaction::report_context_budget,
+    dispatch::{self, Observation, Scope, Tool},
+    engine::{Policy, Step},
     events::EventSink,
+    provider::{Message, Usage},
+    react::reply_to_tool,
     state::AgentState,
-};
-use crate::agent::approval::Reviewer;
-use crate::agent::dispatch::{self, Local, Observation, Read, ReadOutput, Scope, Tool};
-use crate::agent::engine::{self, ModelRequest, Policy, Step};
-use crate::agent::provider::{Message, ThinkingDelta, Usage};
-use crate::agent::react::reply_to_tool;
-use crate::agent::sub_agent::WorkerConfig;
-#[cfg(test)]
-use crate::agent::sub_agent::WorkerPermit;
-use crate::agent::verification;
-use crate::session::{HistoryEvent, TurnStatus};
-use crate::tools::safety::RiskLevel;
-#[cfg(test)]
-use crate::types::CommandReply;
-use crate::types::{
-    AgentAction, AgentEvent, AssistMode, CommandTiming, LlmAction, TodoStatus, ToolResult,
-};
-
-fn shorten_text(text: &str, limit: usize) -> String {
-    let text = text.trim();
-    if text.chars().count() <= limit {
-        return text.into();
-    }
-    let mut result: String = text.chars().take(limit.saturating_sub(1)).collect();
-    result.push('…');
-    result
-}
-
-#[derive(Debug)]
-pub(crate) enum ShellExecResult {
-    Command {
-        result: Result<crate::tools::shell::CommandResult, String>,
+    tool_runner::{
+        create_mcp, delegate, emit_phase_summary_event, emit_shell_result, emit_tool_result_event,
+        execute_command, execute_mcp_tool, execute_read, execute_web_search, finish_local,
+        finish_mcp_tool, local_call, poll_subagents, record_tool_result, request_mcp_setup,
+        request_shell, run_local,
     },
-    Text {
-        result: Result<String, String>,
-    },
-    Read(anyhow::Result<ReadOutput>),
-    Mcp(anyhow::Result<crate::tools::mcp::McpCallResult>),
-}
+    verification::{Next, ScheduleDecision, StartOutcome},
+};
+use crate::{
+    session::{HistoryEvent, TurnStatus},
+    tools::{safety::RiskLevel, shell::CommandResult},
+    types::{AgentEvent, AssistMode, LlmAction, TodoStatus},
+};
 
 impl AgentState {
     /// 声明工具只影响模型可见性。审批和执行时都重新读取会话模式、检查宿主边界。
@@ -59,7 +36,7 @@ impl AgentState {
         )
     }
 
-    fn file_scope(&self) -> Scope {
+    pub(super) fn file_scope(&self) -> Scope {
         if self.profile.policy().restrict_files {
             Scope::Workspace
         } else {
@@ -136,7 +113,7 @@ fn stop_invalid_response(app: &mut AgentState, out: &mut dyn EventSink, reason: 
         .client_run
         .as_ref()
         .is_some_and(|run| !run.sent.is_empty());
-    if !sent && verification::repair_failed(app, out, &reason) {
+    if !sent && repair_failed(app, out, &reason) {
         return;
     }
     stop_progress(app, out);
@@ -213,7 +190,7 @@ pub fn process_llm_result(
             return;
         }
         Err(e) => {
-            if verification::repair_failed(app, out, "模型请求失败。") {
+            if repair_failed(app, out, "模型请求失败。") {
                 return;
             }
             stop_progress(app, out);
@@ -328,7 +305,7 @@ pub(crate) async fn review_verification<R: Reviewer>(
         };
         if let Some(reason) = app.authorize(ui, &mut action).await? {
             emit_tool_result_event(app, out, -1, reason.clone());
-            verification::skip(app, out, &reason);
+            skip_verification(app, out, &reason);
         } else {
             execute_command(app, out, &command);
         }
@@ -512,7 +489,7 @@ pub(super) fn execute_batch(
                 app.emit(out, AgentEvent::Todo(app.todo_items.clone()));
             }
             LlmAction::Final { summary } => {
-                verification::before_finish(app, out, summary);
+                before_finish(app, out, summary);
                 return;
             }
             _ => unreachable!("通用工具已在上面分派"),
@@ -537,613 +514,7 @@ fn apply_assist_mode_change(app: &mut AgentState, out: &mut dyn EventSink, mode:
     app.task_event(out, ev);
 }
 
-pub(crate) fn emit_phase_summary_event(app: &mut AgentState, out: &mut dyn EventSink, text: &str) {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let normalized = shorten_text(&normalized, 180);
-    if normalized.is_empty() {
-        return;
-    }
-    if app.current_phase_summary.as_deref() == Some(normalized.as_str()) {
-        return;
-    }
-    app.current_phase_summary = Some(normalized.clone());
-    let ev = AgentEvent::PhaseSummary { text: normalized };
-    app.task_event(out, ev);
-}
-
-pub(crate) fn push_tool_result_to_llm(app: &mut AgentState, header: &str, body: &str) {
-    engine::observe(&mut app.messages, header, body);
-}
-
-pub(super) fn emit_tool_result_event(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    exit_code: i32,
-    display_output: impl Into<String>,
-) {
-    emit_result(app, out, ToolResult::new(exit_code, display_output));
-}
-
-fn emit_result(app: &mut AgentState, out: &mut dyn EventSink, result: ToolResult) {
-    app.task_event(out, AgentEvent::ToolResult(result));
-}
-
-fn record_tool_result(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    header: &str,
-    exit_code: i32,
-    output: impl Into<String>,
-) {
-    let output = output.into();
-    push_tool_result_to_llm(app, header, &output);
-    emit_tool_result_event(app, out, exit_code, output);
-}
-
-fn request_shell(app: &mut AgentState, out: &mut dyn EventSink, command: &str, risk: RiskLevel) {
-    match risk {
-        RiskLevel::Safe => {
-            execute_command(app, out, command);
-        }
-        RiskLevel::Confirm => {
-            if app.current_mode() == AssistMode::Yolo {
-                let ev = AgentEvent::Thinking {
-                    text: format!("Yolo approved: {command}"),
-                };
-                app.task_event(out, ev);
-                execute_command(app, out, command);
-            } else if app.profile.is_headless() {
-                let reason = "命令需要确认，未执行。请在交互模式中审核后重试。";
-                app.record_history(out, HistoryEvent::named_tool("shell", command.to_owned()));
-                record_tool_result(app, out, "Tool result (exit=-1):", -1, reason);
-                app.needs_agent_executor = true;
-            } else {
-                let label = crate::tools::shell::classify_command(command).label();
-                let ev = AgentEvent::NeedsConfirmation {
-                    command: command.to_owned(),
-                    reason: label,
-                };
-                app.task_event(out, ev);
-                app.pending_confirm = Some(command.to_owned());
-            }
-        }
-        RiskLevel::Block => {
-            // 展示被拦截的命令类别。
-            let label = crate::tools::shell::classify_command(command).label();
-            let call_ev = AgentEvent::ToolCall {
-                name: "shell".into(),
-                label,
-                command: command.to_owned(),
-                multiline: false,
-            };
-            app.task_event(out, call_ev);
-
-            let (_, msg) = crate::tools::safety::assess_command_in(&app.workspace, command);
-            record_tool_result(app, out, "Tool result:", -1, msg);
-            app.needs_agent_executor = true;
-        }
-    }
-}
-
-/// 轮询宿主只提交选择，执行器复核最新权限并配对模型回执。
-#[cfg(test)]
-pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, reply: CommandReply) {
-    let Some(cmd) = app.pending_confirm.take() else {
-        return;
-    };
-    if app.turn_cancel.is_cancelled() {
-        return;
-    }
-    if let Some(request) = app.subagents.pending_command.take() {
-        let result = match reply {
-            CommandReply::Run => Ok(WorkerPermit::Run {
-                terminal: None,
-                auto: false,
-            }),
-            CommandReply::Skip => Err(anyhow::anyhow!("用户拒绝执行命令")),
-            CommandReply::Revise(note) => Ok(WorkerPermit::Revise(note)),
-        };
-        let _ = request.reply.send((request.files, result));
-        return;
-    }
-    let reason = match reply {
-        CommandReply::Run => {
-            let action = LlmAction::Shell {
-                command: cmd.clone(),
-            };
-            match app.prepare_tool(&action) {
-                Ok(Tool::Shell { command, risk }) if risk != RiskLevel::Block => {
-                    return execute_command(app, out, command);
-                }
-                Ok(_) => "命令被安全策略拦截".to_owned(),
-                Err(error) => error.to_string(),
-            }
-        }
-        CommandReply::Skip if app.verification.is_running() => "用户跳过了验证命令".to_owned(),
-        CommandReply::Skip => format!("User chose to skip this command: {cmd}"),
-        CommandReply::Revise(note) => {
-            app.record_history(out, HistoryEvent::user(&note));
-            verification::decline_with_note(app);
-            app.batch = Default::default();
-            super::react::close_pending_calls(&mut app.messages, "用户拒绝执行命令");
-            app.messages.push(Message::user(format!(
-                "User rejected the pending risky command and added instruction:\n{note}\nPending command was:\n{cmd}"
-            )));
-            report_context_budget(app, out);
-            app.task_event(
-                out,
-                AgentEvent::Thinking {
-                    text: format!("User note: {note}"),
-                },
-            );
-            app.needs_agent_executor = true;
-            return;
-        }
-    };
-    if app.verification.is_running() {
-        return verification::skip(app, out, &reason);
-    }
-    app.record_history(out, HistoryEvent::named_tool("shell", cmd));
-    record_tool_result(app, out, "Tool result:", -1, reason);
-    app.needs_agent_executor = true;
-}
-
-pub(super) fn execute_command(app: &mut AgentState, out: &mut dyn EventSink, cmd: &str) {
-    if app.shell_task_running {
-        let msg = "Another shell task is still running. Please wait.";
-        record_tool_result(app, out, "Tool result (exit=-1):", -1, msg);
-        app.needs_agent_executor = true;
-        return;
-    }
-
-    let verifying = app.verification.is_running();
-    let label = app
-        .verification
-        .label()
-        .unwrap_or_else(|| crate::tools::shell::classify_command(cmd).label());
-    let call_ev = AgentEvent::ToolCall {
-        name: "shell".into(),
-        label: label.clone(),
-        command: cmd.to_string(),
-        multiline: false,
-    };
-    app.task_event(out, call_ev);
-
-    // 命令开始后先显示命令本身，收到管道输出后在同一状态区刷新预览。
-    let short_cmd = truncate_utf8_prefix(cmd, 60);
-    let status = if verifying {
-        format!("{label} · {short_cmd}")
-    } else {
-        format!("Running: {short_cmd}")
-    };
-    app.emit(out, AgentEvent::Status(status));
-    let cancel = app.turn_cancel.clone();
-
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    app.shell_exec_rx = Some(rx);
-    app.shell_task_running = true;
-
-    // 命令回执必须可靠送达，预览单独使用只保留最新一帧的通道。
-    let preview = (!app.profile.is_headless()).then(|| {
-        let (sender, receiver) = tokio::sync::watch::channel(String::new());
-        app.shell_preview_rx = Some(receiver);
-        sender
-    });
-    let cmd_owned = cmd.to_string();
-    let root = app.workspace.clone();
-    let terminal = app.client_run.as_mut().and_then(|r| r.terminal.take());
-    tokio::task::spawn_blocking(move || {
-        let result = dispatch::shell(
-            &root,
-            &cmd_owned,
-            verifying,
-            &cancel,
-            preview.as_ref(),
-            terminal,
-        )
-        .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(ShellExecResult::Command { result });
-    });
-}
-
-pub(crate) fn execute_mcp_tool(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    tool: &str,
-    arguments: &Value,
-) {
-    let args_text = serde_json::to_string(arguments).unwrap_or_else(|_| "{}".to_string());
-    let call_ev = AgentEvent::ToolCall {
-        name: tool.into(),
-        label: format!("MCP({tool})"),
-        command: args_text,
-        multiline: false,
-    };
-    app.task_event(out, call_ev);
-    app.emit(out, AgentEvent::Status(format!("Running MCP: {tool}")));
-
-    app.verification.before_external(&app.workspace);
-    let registry = app.mcp_registry.clone();
-    let tool = tool.to_owned();
-    let arguments = arguments.clone();
-    let cancel = app.turn_cancel.clone();
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    app.shell_exec_rx = Some(rx);
-    app.shell_task_running = true;
-    app.needs_agent_executor = false;
-
-    tokio::task::spawn_blocking(move || {
-        let result = registry.execute_tool_with_cancel(&tool, &arguments, Some(&cancel));
-        let _ = tx.send(ShellExecResult::Mcp(result));
-    });
-}
-
-fn finish_mcp_tool(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    result: anyhow::Result<crate::tools::mcp::McpCallResult>,
-) {
-    app.verification.after_external(&app.workspace);
-    app.needs_agent_executor = true;
-    match result {
-        Ok(receipt) => {
-            let header = format!("Tool result (exit={}):", receipt.exit_code);
-            record_tool_result(app, out, &header, receipt.exit_code, receipt.output);
-        }
-        Err(e) => {
-            let err = if !app.profile.policy().uses_local_mcp() {
-                e.to_string()
-            } else {
-                format!("MCP execution failed: {e}")
-            };
-            record_tool_result(app, out, "Tool result (exit=-1):", -1, err);
-        }
-    }
-}
-
-pub(super) fn emit_shell_result(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    result: &crate::tools::shell::CommandResult,
-) {
-    let outcome = ToolResult {
-        exit_code: result.exit_code,
-        output: result.output.clone(),
-        timing: Some(CommandTiming {
-            duration_ms: result.duration_ms,
-            timed_out: result.timed_out,
-            interrupted: false,
-        }),
-    };
-    emit_result(app, out, outcome);
-}
-
-pub(crate) fn handle_shell_exec_result(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    result: ShellExecResult,
-) {
-    match result {
-        ShellExecResult::Command { result } if app.verification.is_running() => {
-            verification::on_result(app, out, result);
-            return;
-        }
-        ShellExecResult::Command { result } => match result {
-            Ok(receipt) => {
-                let header = format!("Tool result (exit={}):", receipt.exit_code);
-                push_tool_result_to_llm(app, &header, &receipt.output);
-                emit_shell_result(app, out, &receipt);
-                app.verification.record_paths(receipt.changed_paths);
-            }
-            Err(err) => {
-                record_tool_result(app, out, "Tool result (exit=-1):", -1, err);
-            }
-        },
-        ShellExecResult::Text { result } => match result {
-            Ok(output) => record_tool_result(app, out, "Tool result (exit=0):", 0, output),
-            Err(err) => record_tool_result(app, out, "Tool result (exit=-1):", -1, err),
-        },
-        ShellExecResult::Read(result) => {
-            let (code, body) = dispatch::read_reply(&mut app.file_edits, result);
-            record_tool_result(app, out, &format!("Tool result (exit={code}):"), code, body);
-        }
-        ShellExecResult::Mcp(result) => {
-            finish_mcp_tool(app, out, result);
-        }
-    }
-
-    app.emit(out, AgentEvent::Status(String::new()));
-    report_context_budget(app, out);
-    app.needs_agent_executor = true;
-}
-
-fn local_call(action: &LlmAction) -> AgentEvent {
-    let (label, command) = match action {
-        LlmAction::ReadFile {
-            path,
-            offset,
-            limit,
-        } => {
-            let label = match (offset, limit) {
-                (Some(o), Some(l)) => {
-                    format!("Read({path}:{o}-{})", o.saturating_add(l.saturating_sub(1)))
-                }
-                (Some(o), None) => format!("Read({path}:{o}-)"),
-                _ => format!("Read({path})"),
-            };
-            (label, path.as_str())
-        }
-        LlmAction::SearchFiles { pattern, path } => (
-            format!("Searching({})", shorten_text(pattern, 40)),
-            path.as_str(),
-        ),
-        LlmAction::GlobFiles { pattern, path } => (
-            format!("Glob({})", shorten_text(pattern, 40)),
-            path.as_str(),
-        ),
-        LlmAction::WriteFile { path, .. } => ("Write".into(), path.as_str()),
-        LlmAction::UpdateFile { path, .. } => (format!("Update({path})"), path.as_str()),
-        LlmAction::Skill { name } => (format!("Skill({name})"), ""),
-        _ => unreachable!("非本地工具"),
-    };
-    AgentEvent::ToolCall {
-        name: action.tool_name().into(),
-        label,
-        command: command.to_owned(),
-        multiline: false,
-    }
-}
-
-fn run_local(app: &mut AgentState, tool: Local<'_>) -> (i32, String) {
-    let command = match &tool {
-        Local::Edit { display, .. } => display.clone(),
-        _ => String::new(),
-    };
-    let result = tool.run(&mut app.file_edits, &app.skills);
-    finish_local(app, &command, result)
-}
-
-fn finish_local(
-    app: &mut AgentState,
-    command: &str,
-    result: anyhow::Result<Observation>,
-) -> (i32, String) {
-    let observed = match result {
-        Ok(value) => value,
-        Err(error) => {
-            let reason = format!("{error:#}");
-            push_tool_result_to_llm(app, "Tool result (exit=-1):", &reason);
-            return (-1, reason);
-        }
-    };
-    app.record_edit(&observed);
-    let display = match &observed {
-        Observation::Text(_) => None,
-        Observation::Edited {
-            target: _,
-            summary,
-            diff,
-        } => {
-            let mut display = format!("{summary}\nDiff {command}:\n");
-            for line in diff.lines() {
-                display.push_str(&format!("  {line}\n"));
-            }
-            Some(display)
-        }
-        Observation::Skill {
-            name,
-            found,
-            content,
-        } => {
-            // 上下文保留技能全文，界面只展示加载状态。
-            Some(if *found {
-                app.active_skill_contents.push(content.clone());
-                format!("Loaded skill `{name}`")
-            } else {
-                format!("Skill `{name}` not found")
-            })
-        }
-    };
-    let (code, body) = observed.into_reply();
-    let header = format!("Tool result (exit={code}):");
-    push_tool_result_to_llm(app, &header, &body);
-    (code, display.unwrap_or(body))
-}
-
-fn execute_read(app: &mut AgentState, out: &mut dyn EventSink, read: Read, call: AgentEvent) {
-    app.task_event(out, call);
-    let context = dispatch::ReadContext {
-        workspace: app.workspace.clone(),
-        directories: app.additional_directories.clone(),
-        scope: app.file_scope(),
-        settings: app.session.subscribe(),
-        reader: app.file_edits.reader(),
-        cancel: app.turn_cancel.clone(),
-        on_scan: None,
-    };
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    app.shell_exec_rx = Some(rx);
-    app.shell_task_running = true;
-    tokio::spawn(async move {
-        let result = read.run(context).await;
-        let _ = tx.send(ShellExecResult::Read(result));
-    });
-}
-
-pub(crate) fn execute_web_search(app: &mut AgentState, out: &mut dyn EventSink, query: &str) {
-    if app.shell_task_running {
-        let msg = "Another task is still running. Please wait.";
-        record_tool_result(app, out, "Tool result (exit=-1):", -1, msg);
-        return;
-    }
-
-    let call_ev = AgentEvent::ToolCall {
-        name: "web_search".into(),
-        label: format!("WebSearch({query})"),
-        command: query.to_string(),
-        multiline: false,
-    };
-    app.task_event(out, call_ev);
-
-    let Some(client) = app.http_client.clone() else {
-        let msg = "Web search HTTP client is unavailable.";
-        record_tool_result(app, out, "Tool result (exit=-1):", -1, msg);
-        return;
-    };
-
-    app.emit(
-        out,
-        AgentEvent::Status(format!("Searching web: {}", shorten_text(query, 40))),
-    );
-
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    app.shell_exec_rx = Some(rx);
-    app.shell_task_running = true;
-    app.web_search_pending = true;
-
-    let query = query.to_owned();
-    tokio::spawn(async move {
-        tokio::select! {
-            result = dispatch::web(&client, &query) => {
-                let result = result.map_err(|e| format!("{e:#}"));
-                let _ = tx.send(ShellExecResult::Text { result });
-            }
-            _ = tx.closed() => {}
-        }
-    });
-}
-
-/// 已立即回执时返回 true，需要等待的调用由管理器在后续轮询中完成。
-fn delegate(app: &mut AgentState, out: &mut dyn EventSink, action: LlmAction) -> bool {
-    let title = |text: &str| {
-        let clean = text.replace(char::is_control, " ");
-        shorten_text(clean.trim(), 46)
-    };
-    let label = match &action {
-        LlmAction::SubAgent { graph } => format!("执行子任务图 · {} 个节点", graph.nodes.len()),
-        LlmAction::Agent(action) => match action {
-            AgentAction::Spawn {
-                description,
-                identity,
-                ..
-            } => {
-                format!("启动子代理 · {}", title(&identity.title(description)))
-            }
-            AgentAction::Send { agent_id, .. } => format!("发送补充指令 · #{agent_id}"),
-            AgentAction::Resume { agent_id, .. } => format!("恢复子代理 · #{agent_id}"),
-            AgentAction::List => "查看子代理".into(),
-            AgentAction::Wait {
-                agent_id: Some(id), ..
-            } => format!("等待子代理 · #{id}"),
-            AgentAction::Wait { agent_id: None, .. } => "等待任一子代理".into(),
-            AgentAction::Cancel { agent_id } => format!("取消子代理 · #{agent_id}"),
-        },
-        _ => unreachable!(),
-    };
-    let event = AgentEvent::ToolCall {
-        name: action.tool_name().into(),
-        label,
-        command: String::new(),
-        multiline: false,
-    };
-    app.task_event(out, event);
-    let result = match action {
-        _ if app.http_client.is_none() => Err(anyhow::anyhow!("子代理 HTTP 客户端未初始化")),
-        LlmAction::SubAgent { graph } => app.subagents.graph(graph).map(|()| None),
-        LlmAction::Agent(action) => app.subagents.manage(action, &mut app.batch),
-        _ => unreachable!(),
-    };
-    let (failed, output) = match result {
-        Ok(Some(output)) => (false, output),
-        Ok(None) => {
-            app.needs_agent_executor = false;
-            return false;
-        }
-        Err(error) => (true, error.to_string()),
-    };
-    record_agent_result(app, out, failed, output);
-    true
-}
-
-fn record_agent_result(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    failed: bool,
-    output: String,
-) {
-    let exit_code = if failed { -1 } else { 0 };
-    push_tool_result_to_llm(app, &format!("Tool result (exit={exit_code}):"), &output);
-    emit_tool_result_event(app, out, exit_code, output);
-    app.needs_agent_executor = true;
-}
-
-/// 原生函数列表会向模型公开配置入口。持久化启动命令前沿用项目命令的显式授权规则。
-fn request_mcp_setup(app: &mut AgentState, out: &mut dyn EventSink, config: Value) {
-    let mode = app.current_mode();
-    if !app.profile.policy().allows_mcp_setup() || mode == AssistMode::Plan {
-        reply_to_tool(&mut app.messages, "当前模式不允许配置 MCP 服务");
-    } else if app.explicit_yes && mode == AssistMode::Yolo {
-        create_mcp(app, out, &config);
-    } else if app.profile.is_headless() {
-        reply_to_tool(
-            &mut app.messages,
-            "未保存 MCP 配置。启动命令需要用户在交互模式中审核。",
-        );
-    } else {
-        // 只在本次审批中展示启动命令，不记录到任务历史或调试日志。
-        let mut command = format!("服务 {}\n启动命令 {}", config["name"], config["command"]);
-        if let Some(cwd) = config.get("cwd") {
-            command.push_str(&format!("\n工作目录 {cwd}"));
-        }
-        if let Some(env) = config.get("env").and_then(Value::as_object) {
-            let keys = env.keys().collect::<Vec<_>>();
-            command.push_str(&format!("\n环境变量名 {keys:?}"));
-        }
-        app.pending_mcp = Some(config);
-        app.emit(
-            out,
-            AgentEvent::NeedsConfirmation {
-                command,
-                reason: "保存或覆盖 MCP 配置，重启时将运行此命令".into(),
-            },
-        );
-
-        return;
-    }
-    app.needs_agent_executor = true;
-}
-
-fn create_mcp(app: &mut AgentState, out: &mut dyn EventSink, config: &Value) {
-    let call_ev = AgentEvent::ToolCall {
-        name: "create_mcp".into(),
-        label: "CreateMCP".to_string(),
-        command: String::new(),
-        multiline: false,
-    };
-    app.task_event(out, call_ev);
-
-    let name = config
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    // 由配置模块规范化命令和可选参数。
-    let (exit_code, result_msg) = match crate::tools::mcp::create_mcp_server(&name, config) {
-        Ok(path) => (
-            0,
-            format!(
-                "MCP server `{name}` saved to `{}`. Restart GoldBot to activate it.",
-                path.display()
-            ),
-        ),
-        Err(e) => (1, format!("Failed to create MCP server: {e}")),
-    };
-
-    record_tool_result(app, out, "Tool result:", exit_code, result_msg);
-}
-
-pub(crate) fn finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
+fn finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
     app.last_task_elapsed = app.task_started_at.take().map(|t| t.elapsed());
     app.running = false;
     app.needs_agent_executor = false;
@@ -1164,418 +535,133 @@ pub(crate) fn finish(app: &mut AgentState, out: &mut dyn EventSink, summary: Str
     }
 }
 
-pub fn refresh_llm_status(app: &mut AgentState, out: &mut dyn EventSink) {
-    if !app.llm_calling {
-        return;
-    }
-    report_context_budget(app, out);
-    app.emit(
-        out,
-        AgentEvent::ModelProgress(app.engine.retry.as_ref().map(|r| r.status())),
-    );
-}
+// ── 验证状态机驱动壳（消费 Verification 纯状态机输出）──────────────────────────
 
-pub fn run_blocking_compat<T>(f: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
+fn before_finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
+    let unverified = app.file_edits.has_unverified_editor_writes(&app.workspace);
+    match app.verification.begin(&app.workspace, unverified, summary) {
+        StartOutcome::PassThrough(summary) => finish(app, out, summary),
+        StartOutcome::Skip { draft, report } => report_and_finish(app, out, draft, report, false),
+        StartOutcome::Started => {
+            app.needs_agent_executor = false;
+            schedule_verification(app, out);
         }
-        _ => f(),
     }
 }
 
-pub(super) fn tail_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    s.chars().skip(count - max_chars).collect()
-}
-
-// ── LLM 重试策略 ──────────────────────────────────────────────────────────────
-
-pub(crate) enum LlmWorkerEvent {
-    Delta(String),
-    ThinkingDelta(String),
-    ThoughtSummary(String),
-    Done(anyhow::Result<(Message, Usage)>),
-}
-
-pub(super) async fn spawn_llm_worker(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    tx: &tokio::sync::mpsc::Sender<LlmWorkerEvent>,
-    http_client: &reqwest::Client,
-) -> Option<tokio::task::JoinHandle<()>> {
-    app.sync_session_settings(out);
-    let manual_recovery = app.engine.manual_recovery;
-    let recovery = app.client_run.as_ref().and_then(|run| run.retry);
-    if app.profile.is_hosted() && recovery.is_none() {
-        maybe_compact_before_call(app, out).await;
-    }
-    if app.turn_cancel.is_cancelled() {
-        app.needs_agent_executor = false;
-        return None;
-    }
-    app.needs_agent_executor = false;
-    app.llm_calling = true;
-    app.llm_call_started_at = Some(std::time::Instant::now());
-    app.emit(out, AgentEvent::ModelStarted);
-    refresh_llm_status(app, out);
-
-    let tx_done = tx.clone();
-    let tx_delta = tx.clone();
-    let client = http_client.clone();
-    let messages = app.messages.clone();
-    let tools = Arc::clone(&app.llm_tools);
-    let show_thinking = app.show_thinking;
-    let text_only = recovery.is_some_and(crate::ModelRetry::text_only);
-    let suggest_followup = app.profile.policy().suggest_followup && !text_only;
-    let preview = !app.profile.is_hosted();
-    let mut forward_text = !text_only
-        && !app.subagents.manager.has_unclaimed()
-        && (preview || app.verification.can_stream_answer());
-    if let Some(run) = &mut app.client_run {
-        run.sent.clear();
-    }
-    let backend = app.backend.clone();
-    let retry = app.engine.retry.clone();
-    let retry_log = engine::RetryLog::new(&app.session);
-
-    tokio::spawn(async move {
-        let instruction = text_only.then(|| {
-            Message::user(
-                "请根据已有进度和工具回执直接用文字答复，说明尚未完成的部分，不要再次调用工具。",
-            )
-        });
-        let request = ModelRequest {
-            manual_recovery,
-            resuming: recovery.is_some(),
-            backend: &backend,
-            client: &client,
-            messages: &messages,
-            tools: if text_only { &[] } else { &tools },
-            retry: retry.as_ref(),
-            retry_log: &retry_log,
-            worker_id: None,
-            step_instruction: instruction.as_ref(),
-        };
-        let mut pending_summary = String::new();
-        let mut followup_filter = suggest_followup.then(super::react::FollowUpFilter::new);
-        let result = request
-            .send(
-                show_thinking,
-                |piece| {
-                    let filtered = match &mut followup_filter {
-                        Some(filter) => filter.push(piece),
-                        None => piece.to_string(),
-                    };
-                    if filtered.is_empty() {
-                        return;
-                    }
-                    // 队列满时客户端停止预览，结束后从完整答案补齐剩余正文。
-                    if forward_text
-                        && tx_delta.try_send(LlmWorkerEvent::Delta(filtered)).is_err()
-                        && !preview
-                    {
-                        forward_text = false;
-                    }
+fn schedule_verification(app: &mut AgentState, out: &mut dyn EventSink) {
+    let mode = app.current_mode();
+    match app.verification.next_command(
+        &app.workspace,
+        mode,
+        app.explicit_yes,
+        app.profile.is_hosted(),
+        app.profile.is_headless(),
+    ) {
+        ScheduleDecision::None => {}
+        ScheduleDecision::Skip { draft, report } => {
+            report_and_finish(app, out, draft, report, false);
+        }
+        ScheduleDecision::Confirm { command, label } => {
+            app.task_event(
+                out,
+                AgentEvent::NeedsConfirmation {
+                    command: command.clone(),
+                    reason: label,
                 },
-                |delta| match delta {
-                    ThinkingDelta::Private(chunk) if preview => {
-                        let _ = tx_delta.try_send(LlmWorkerEvent::ThinkingDelta(chunk.to_string()));
-                    }
-                    ThinkingDelta::Summary(chunk) if !preview && show_thinking => {
-                        // 摘要不保存在最终回复中，队列满时合并待发片段。
-                        pending_summary.push_str(chunk);
-                        if let Ok(slot) = tx_delta.try_reserve() {
-                            slot.send(LlmWorkerEvent::ThoughtSummary(std::mem::take(
-                                &mut pending_summary,
-                            )));
-                        }
-                    }
-                    _ => {}
-                },
-            )
-            .await;
-        if !pending_summary.is_empty() {
-            let _ = tx_done
-                .send(LlmWorkerEvent::ThoughtSummary(pending_summary))
-                .await;
+            );
+            app.pending_confirm = Some(command);
         }
-        let _ = tx_done.send(LlmWorkerEvent::Done(result)).await;
-    })
-    .into()
-}
-
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    &s[..cut]
-}
-
-// ── 轮询/生命周期辅助（从 main.rs 迁入）─────────────────────────────────────────
-
-pub(crate) fn poll_subagents(app: &mut AgentState, out: &mut dyn EventSink) {
-    let reply = app.subagents.poll(&mut app.batch);
-    for event in app.subagents.manager.transitions() {
-        app.record_activity(out, event);
-    }
-    let manager = &mut app.subagents.manager;
-    if manager.can_start() && !app.turn_cancel.is_cancelled() {
-        if !app.subagents.watching {
-            app.verification.before_external(&app.workspace);
-            app.subagents.watching = true;
+        ScheduleDecision::Run { command } => {
+            execute_command(app, out, &command);
         }
-        let client = app.http_client.clone().expect("派发前已检查 HTTP 客户端");
-        let mut config = WorkerConfig::new(
-            client,
-            &app.session,
-            Arc::new(app.skills.clone()),
-            app.file_edits.fork(),
-            app.profile,
-        );
-        config.additional_directories = app.additional_directories.clone();
-        config.system_prompt_append = app.system_prompt_append.clone();
-        config.preloaded_skill_contexts = app.active_skill_contents.clone();
-        manager.start_ready(&config, &app.turn_cancel);
-    }
-    if app.subagents.watching && !manager.busy() {
-        app.verification.after_external(&app.workspace);
-        app.subagents.watching = false;
-    }
-    let notices = manager.notices();
-    if let Some(views) = manager.snapshot() {
-        app.emit(out, AgentEvent::Agents(views));
-    }
-
-    if app.turn_cancel.is_cancelled() {
-        if !app.subagents.busy() && !app.shell_task_running && app.session.is_active() {
-            app.finish_polled_turn(out, TurnStatus::Cancelled, None);
-        }
-        return;
-    }
-    for text in notices {
-        app.emit(out, AgentEvent::WorkerProgress(text));
-    }
-    // 子任务可能在等待用户确认期间超时。先关闭旧菜单，再在下一次轮询展示其他请求。
-    if app
-        .subagents
-        .pending_command
-        .as_ref()
-        .is_some_and(|request| request.expired())
-    {
-        app.subagents.pending_command = None;
-        app.pending_confirm = None;
-        app.emit(
-            out,
-            AgentEvent::Notice("子任务已结束，命令确认已失效。".into()),
-        );
-    } else if !app.profile.is_hosted()
-        && app.subagents.blocking()
-        && app.pending_confirm.is_none()
-        && let Some((_, request)) = app.subagents.manager.next_review()
-        && let LlmAction::Shell { command } = &request.action
-    {
-        let command = command.clone();
-        app.pending_confirm = Some(command.clone());
-        app.subagents.pending_command = Some(request);
-        app.emit(
-            out,
-            AgentEvent::NeedsConfirmation {
-                command,
-                reason: "子任务命令".into(),
-            },
-        );
-    }
-    if let Some(reply) = reply {
-        if reply.automatic {
-            app.messages.push(Message::user(format!(
-                "[后台子代理的工具结果，请核对后继续]\n{}",
-                reply.output
-            )));
-            app.needs_agent_executor = true;
-        } else {
-            record_agent_result(app, out, reply.failed, reply.output);
-        }
-        report_context_budget(app, out);
     }
 }
 
-pub(crate) fn can_update_context(app: &AgentState) -> bool {
-    !app.interrupt_llm_loop_requested
-        && !app.compacting
-        && app
-            .client_run
-            .as_ref()
-            .is_none_or(|run| run.pending.is_none())
-        && app.batch.is_empty()
-        && app.pending_confirm.is_none()
-        && app.pending_mcp.is_none()
-        && !app.llm_calling
-        && !app.shell_task_running
-        && !app.subagents.busy()
+pub(super) fn skip_verification(app: &mut AgentState, out: &mut dyn EventSink, reason: &str) {
+    if let Some((draft, report)) = app.verification.take_skip(reason) {
+        report_and_finish(app, out, draft, report, false);
+    }
 }
 
-fn poll_shell_preview(app: &mut AgentState, out: &mut dyn EventSink) {
-    if app.turn_cancel.is_cancelled() {
-        app.buffered_preview = None;
-        return;
-    }
-    let snapshot = if let Some(snapshot) = app.buffered_preview.take() {
-        snapshot
-    } else {
-        let Some(rx) = &mut app.shell_preview_rx else {
-            return;
-        };
-        if !rx.has_changed().unwrap_or(false) {
-            return;
-        }
-        rx.borrow_and_update().clone()
+fn repair_failed(app: &mut AgentState, out: &mut dyn EventSink, reason: &str) -> bool {
+    let Some(report) = app.verification.take_repair_failure(reason) else {
+        return false;
     };
-    if let Some(id) = app.session.active_shell() {
-        app.emit(out, AgentEvent::ShellOutput { id, text: snapshot });
-    }
+    report_and_finish(app, out, String::new(), report, false);
+    true
 }
 
-fn record_interrupted_command(
+pub(super) fn on_verification_result(
     app: &mut AgentState,
     out: &mut dyn EventSink,
-    result: ShellExecResult,
+    result: Result<CommandResult, String>,
 ) {
-    // 外部宿主还需按调用 ID 发送中断通知，由它记录同一份回执。
-    if !app.profile.is_hosted()
-        && let ShellExecResult::Command {
-            result: Ok(command),
-        } = result
-    {
-        emit_result(
-            app,
-            out,
-            ToolResult::interrupted("任务已取消", Some(command.duration_ms)),
-        );
-    }
-}
-
-pub(crate) fn poll_shell_exec_result(app: &mut AgentState, out: &mut dyn EventSink) {
-    let result = if let Some(result) = app.buffered_shell.take() {
-        result
-    } else {
-        let Some(rx) = app.shell_exec_rx.as_mut() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(result) => result,
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => ShellExecResult::Command {
-                result: Err("tool worker disconnected unexpectedly".to_string()),
-            },
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                return poll_shell_preview(app, out);
-            }
-        }
-    };
-    app.shell_preview_rx = None;
-    app.buffered_preview = None;
-    app.shell_exec_rx = None;
-    app.shell_task_running = false;
-    app.web_search_pending = false;
-    if !app.running && !app.profile.is_hosted() {
-        record_interrupted_command(app, out, result);
-        app.finish_polled_turn(out, TurnStatus::Cancelled, None);
-        return;
-    }
-    handle_shell_exec_result(app, out, result);
-}
-
-fn cancel_web_search(app: &mut AgentState) {
-    if std::mem::take(&mut app.web_search_pending) {
-        app.shell_exec_rx = None;
-        app.buffered_shell = None;
-        app.buffered_preview = None;
-        app.shell_task_running = false;
-    }
-}
-
-pub(crate) fn interrupt_active_llm_loop(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    llm_task_handle: &mut Option<tokio::task::JoinHandle<()>>,
-) {
-    app.turn_cancel.cancel();
-    app.batch = Default::default();
-    app.buffered_shell = None;
-    app.buffered_preview = None;
-    cancel_web_search(app);
-    if app.shell_task_running {
-        app.verification.interrupt();
-    }
-    app.subagents.cancel();
-    app.interrupt_llm_loop_requested = false;
-    if !app.shell_task_running && !app.subagents.busy() {
-        app.finish_polled_turn(out, TurnStatus::Cancelled, None);
-    }
-    app.pending_confirm = None;
-    app.pending_mcp = None;
-    app.running = false;
-    app.needs_agent_executor = false;
-    app.llm_calling = false;
-    app.llm_call_started_at = None;
     app.emit(out, AgentEvent::Status(String::new()));
-    if let Some(handle) = llm_task_handle.take() {
-        handle.abort();
+    let Some(run) = app.verification.take_active_run() else {
+        return;
+    };
+    if !app.running || app.turn_cancel.is_cancelled() {
+        return;
+    }
+    let (code, output) = match result {
+        Ok(receipt) => {
+            emit_shell_result(app, out, &receipt);
+            app.verification.record_check_changes(receipt.changed_paths);
+            (receipt.exit_code, receipt.output)
+        }
+        Err(e) => {
+            emit_tool_result_event(app, out, -1, &e);
+            (-1, e)
+        }
+    };
+    match app.verification.advance(run, code, &output) {
+        Next::Check => schedule_verification(app, out),
+        Next::Finish {
+            draft,
+            report,
+            passed,
+        } => report_and_finish(app, out, draft, report, passed),
+        Next::Repair { status, feedback } => {
+            app.followup_suggestion = None;
+            app.messages.push(Message::user(feedback));
+            app.needs_agent_executor = true;
+            app.emit(out, AgentEvent::PhaseSummary { text: status });
+            report_context_budget(app, out);
+        }
     }
 }
 
-pub(crate) async fn shutdown_background_work(
+fn report_and_finish(
     app: &mut AgentState,
     out: &mut dyn EventSink,
-    llm_task_handle: &mut Option<tokio::task::JoinHandle<()>>,
+    draft: String,
+    report: String,
+    passed: bool,
 ) {
-    interrupt_active_llm_loop(app, out, llm_task_handle);
-    // 命令真正退出前仍持有会话锁，不能让下一轮与上轮的文件操作交叠。
-    app.shell_preview_rx = None;
-    if let Some(mut rx) = app.shell_exec_rx.take()
-        && let Some(result) = rx.recv().await
-    {
-        record_interrupted_command(app, out, result);
+    app.verification_failed = !passed;
+    if !passed {
+        app.followup_suggestion = None;
     }
-    app.shell_task_running = false;
-    app.subagents.manager.drain().await;
-    poll_subagents(app, out);
-    app.finish_polled_turn(out, TurnStatus::Cancelled, None);
+    let (report, summary) = app.verification.format_report(draft, report, passed);
+    app.messages
+        .push(Message::user(format!("[GoldBot 自动验证]\n{report}")));
+    finish(app, out, summary);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{can_update_context, truncate_utf8_prefix};
-    use crate::agent::provider::{Message, ToolCall};
-    use crate::agent::state::{AgentState, test_state};
-    use crate::tools::safety::RiskLevel;
+    use crate::agent::{
+        engine::MAX_INVALID_RESPONSE_RETRIES,
+        events::EventSink,
+        llm_worker::{can_update_context, interrupt_active_llm_loop},
+        provider::{Message, ToolCall},
+        state::{AgentState, test_state},
+        tool_runner::{ShellExecResult, handle_shell_exec_result, poll_shell_exec_result},
+        verification::Verification,
+    };
+    use crate::tools::shell::CommandResult;
     use crate::types::{AgentAction, AgentEvent, AssistMode};
-
-    #[test]
-    fn agent_mode_waits_for_confirmation_before_starting_shell() {
-        let (_dir, mut app) = test_state();
-        let mut events = std::collections::VecDeque::new();
-        app.change_mode(&mut events, AssistMode::Off);
-        events.clear();
-        let cmd = "git add --dry-run README.md";
-        super::request_shell(&mut app, &mut events, cmd, RiskLevel::Confirm);
-        assert!(!app.shell_task_running);
-        assert_eq!(app.pending_confirm.as_deref(), Some(cmd));
-        assert!(matches!(
-            events.front(),
-            Some(AgentEvent::NeedsConfirmation { command, .. }) if command == cmd
-        ));
-    }
 
     #[tokio::test]
     async fn batch_spawn_returns_every_id_even_when_some_workers_must_queue() {
@@ -1626,49 +712,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_manual_compact_waits_until_agent_is_idle() {
-        let (_dir, mut app) = test_state();
-        assert!(can_update_context(&app));
-
-        app.llm_calling = true;
-        assert!(!can_update_context(&app));
-        app.llm_calling = false;
-
-        app.shell_task_running = true;
-        assert!(!can_update_context(&app));
-        app.shell_task_running = false;
-
-        app.subagents
-            .manage(
-                AgentAction::Spawn {
-                    description: "检查".into(),
-                    prompt: "示例".into(),
-                    identity: Default::default(),
-                },
-                &mut app.batch,
-            )
-            .unwrap();
-        assert!(!app.subagents.blocking());
-        assert!(!can_update_context(&app));
-        app.subagents
-            .manage(
-                AgentAction::Wait {
-                    agent_id: None,
-                    timeout_ms: None,
-                },
-                &mut app.batch,
-            )
-            .unwrap();
-        assert!(app.subagents.blocking());
-        assert!(!can_update_context(&app));
-        app.subagents.cancel();
-        assert!(can_update_context(&app));
-
-        app.pending_confirm = Some("rm -rf target".to_string());
-        assert!(!can_update_context(&app));
-    }
-
-    #[test]
     fn terminal_edits_stop_on_failure_or_interruption_between_writes() {
         use std::fs;
 
@@ -1695,9 +738,9 @@ mod tests {
                 app.messages.last().unwrap().tool_call_id.as_deref(),
                 Some("first")
             );
-            assert!(!super::can_update_context(&app));
+            assert!(!can_update_context(&app));
             if interrupt {
-                super::interrupt_active_llm_loop(&mut app, &mut events, &mut None);
+                interrupt_active_llm_loop(&mut app, &mut events, &mut None);
                 assert!(!app.needs_agent_executor);
             } else {
                 let mut runtime = crate::agent::runtime::AgentRuntime::new();
@@ -1728,14 +771,13 @@ mod tests {
         let path = root.join("sample.txt");
         let original = "alpha\r\nbravo\r\ncharlie\r\n";
         fs::write(&path, original).unwrap();
-        let send = |app: &mut AgentState,
-                    events: &mut dyn crate::agent::events::EventSink,
-                    (name, args): (&str, &str)| {
-            app.needs_agent_executor = false;
-            let mut response = Message::assistant("");
-            response.tool_calls.push(ToolCall::new("edit", name, args));
-            super::process_llm_result(app, events, Ok((response, Default::default())));
-        };
+        let send =
+            |app: &mut AgentState, events: &mut dyn EventSink, (name, args): (&str, &str)| {
+                app.needs_agent_executor = false;
+                let mut response = Message::assistant("");
+                response.tool_calls.push(ToolCall::new("edit", name, args));
+                super::process_llm_result(app, events, Ok((response, Default::default())));
+            };
         let read = ("read", r#"{"path":"sample.txt"}"#);
         let write = ("write", r#"{"path":"sample.txt","content":"partial"#);
         let update = (
@@ -1746,7 +788,7 @@ mod tests {
             send(&mut app, &mut events, read);
             while app.shell_task_running {
                 tokio::task::yield_now().await;
-                super::poll_shell_exec_result(&mut app, &mut events);
+                poll_shell_exec_result(&mut app, &mut events);
             }
             assert!(app.engine.retry.is_none());
             send(&mut app, &mut events, invalid);
@@ -1755,26 +797,17 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
             assert!(app.file_edits.undo_preview().unwrap().is_empty());
         }
-        for _ in 0..super::engine::MAX_INVALID_RESPONSE_RETRIES {
+        for _ in 0..MAX_INVALID_RESPONSE_RETRIES {
             send(&mut app, &mut events, write);
         }
         assert!(!app.needs_agent_executor && !app.running);
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, crate::types::AgentEvent::Failed { .. }))
+                .any(|e| matches!(e, AgentEvent::Failed { .. }))
         );
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn truncate_utf8_prefix_handles_multibyte_chars() {
-        let s = r#"Select-String -Path src/ui/input.rs -Pattern "文件选择器" -Context 2,2"#;
-        let out = truncate_utf8_prefix(s, 60);
-        assert!(s.starts_with(out));
-        assert!(out.is_char_boundary(out.len()));
-        assert!(out.len() <= 60);
     }
 
     #[test]
@@ -1799,5 +832,84 @@ mod tests {
         let (message, llm_error) = found.expect("hosted 模式下应发出 AgentEvent::Failed");
         assert!(!message.is_empty());
         assert_eq!(llm_error, Some(err));
+    }
+
+    #[test]
+    fn custom_checks_require_confirmation_and_restart_at_first_command_after_repair() {
+        let (_dir, mut app) = test_state();
+        let mut events = std::collections::VecDeque::new();
+        app.running = true;
+        app.change_mode(&mut events, AssistMode::Yolo);
+        app.verification = Verification::test_configured(true, 2);
+        let result = |exit_code, changed_paths| ShellExecResult::Command {
+            result: Ok(CommandResult {
+                exit_code,
+                output: "test diagnostic".into(),
+                duration_ms: 1,
+                timed_out: false,
+                changed_paths,
+            }),
+        };
+        // 即使命令失败，只要写过文件也要检查。
+        handle_shell_exec_result(&mut app, &mut events, result(1, vec!["app.py".into()]));
+        let respond = |app: &mut AgentState, events: &mut dyn EventSink| {
+            super::process_llm_result(
+                app,
+                events,
+                Ok((Message::assistant("draft"), Default::default())),
+            );
+        };
+        respond(&mut app, &mut events);
+        assert_eq!(app.pending_confirm.take().as_deref(), Some("cargo check"));
+        assert!(!app.shell_task_running && !app.needs_agent_executor);
+        handle_shell_exec_result(&mut app, &mut events, result(0, vec![]));
+        assert_eq!(app.pending_confirm.take().as_deref(), Some("cargo test"));
+        handle_shell_exec_result(
+            &mut app,
+            &mut events,
+            result(1, vec!["generated.lock".into()]),
+        );
+        assert!(app.needs_agent_executor && app.final_summary.is_none());
+        let feedback = &app.messages.last().unwrap().content;
+        assert!(feedback.contains("test diagnostic") && feedback.contains("generated.lock"));
+        respond(&mut app, &mut events);
+        assert_eq!(app.pending_confirm.as_deref(), Some("cargo check"));
+        app.verification.decline_with_note();
+        assert!(!app.verification.is_running());
+        assert!(app.verification.test_is_skipped());
+    }
+
+    #[test]
+    fn interrupted_command_does_not_launch_checks_or_repair_after_resume() {
+        let (_dir, mut app) = test_state();
+        let mut events = std::collections::VecDeque::new();
+        app.verification = Verification::test_configured(false, 2);
+        app.verification.test_start_draft("stale");
+        app.verification.interrupt();
+        app.running = true;
+        super::on_verification_result(&mut app, &mut events, Err("cancelled".into()));
+        assert!(!app.verification.is_running());
+        assert!(!app.needs_agent_executor && !app.shell_task_running);
+        assert!(app.final_summary.is_none());
+        assert_eq!(app.verification.test_repairs(), 0);
+    }
+
+    #[test]
+    fn switching_session_to_plan_mid_turn_skips_next_verification_command() {
+        let (_dir, mut app) = test_state();
+        let mut events = std::collections::VecDeque::new();
+        app.running = true;
+        app.verification = Verification::test_configured(false, 1);
+        app.verification.record_paths(vec!["src/lib.rs".into()]);
+        // 直接更新会话真值，不调用 sync_session_settings，验证不再误读旧 assist_mode 影子字段。
+        app.session
+            .change(|settings| {
+                settings.mode = AssistMode::Plan;
+                Ok(())
+            })
+            .unwrap();
+        super::before_finish(&mut app, &mut events, "done".into());
+        assert!(!app.shell_task_running && app.pending_confirm.is_none());
+        assert!(app.verification_failed);
     }
 }

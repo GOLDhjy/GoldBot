@@ -6,12 +6,13 @@ use tokio::{
 };
 
 use super::compaction::{PolledCompaction, report_context_budget, should_auto_compact};
-use super::executor::{
-    LlmWorkerEvent, ShellExecResult, can_update_context, execute_batch, interrupt_active_llm_loop,
-    poll_shell_exec_result, poll_subagents, process_llm_result, shutdown_background_work,
+use super::executor::{execute_batch, process_llm_result};
+use super::llm_worker::{
+    LlmWorkerEvent, can_update_context, interrupt_active_llm_loop, shutdown_background_work,
     spawn_llm_worker,
 };
 use super::provider::Message;
+use super::tool_runner::{ShellExecResult, poll_shell_exec_result, poll_subagents};
 use crate::{
     agent::{approval::Reviewer, events::EventSink, state::AgentState},
     session::{self, TurnStatus},
@@ -719,9 +720,9 @@ mod tests {
 
     use super::*;
     use crate::agent::{
-        executor::{ShellExecResult, emit_tool_result_event, handle_shell_exec_result},
         profile::HostProfile,
         provider::{Message, ToolCall},
+        tool_runner::{ShellExecResult, emit_tool_result_event, handle_shell_exec_result},
     };
     use crate::session::{HistoryEvent, SessionManager};
 
@@ -777,7 +778,7 @@ mod tests {
 
     #[test]
     fn skipping_one_command_continues_the_batch_but_new_instructions_stop_it() {
-        use crate::agent::executor::resolve_command;
+        use crate::agent::tool_runner::resolve_command;
         use crate::types::{AssistMode, CommandReply};
 
         for revise in [false, true] {

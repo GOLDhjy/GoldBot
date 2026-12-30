@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{compaction, events::EventSink, executor, provider::Message, state::AgentState};
+use super::{compaction, events::EventSink, llm_worker, provider::Message, state::AgentState};
 use crate::{
     session::{HistoryEvent, Result, SessionError, TurnStatus},
     types::AgentEvent,
@@ -109,7 +109,7 @@ impl AgentState {
         out: &mut dyn EventSink,
         require_model_summary: bool,
     ) -> Result<Option<(String, usize)>> {
-        if !executor::can_update_context(self)
+        if !llm_worker::can_update_context(self)
             || (require_model_summary
                 && (self.session.is_active() || self.pending_question.is_some()))
         {
@@ -120,7 +120,7 @@ impl AgentState {
     }
 
     pub(super) async fn process_pending_operations(&mut self, out: &mut dyn EventSink) {
-        if !executor::can_update_context(self) {
+        if !llm_worker::can_update_context(self) {
             return;
         }
         // 非托管终端走 AgentRuntime 的后台非阻塞压缩，确保压缩期间可按 Esc 取消。
@@ -158,7 +158,7 @@ impl AgentState {
     pub fn undo(&mut self, out: &mut dyn EventSink) -> Result<String> {
         self.ensure_idle()?;
         self.session.begin_edit(vec![HistoryEvent::user("/undo")])?;
-        let result = executor::run_blocking_compat(|| self.file_edits.undo())
+        let result = llm_worker::run_blocking_compat(|| self.file_edits.undo())
             .map(|count| format!("已撤销本轮原生文件工具对 {count} 个文件的修改。"))
             .map_err(|error| SessionError::Operation(format!("撤销未完成，{error:#}")));
         let (status, notice) = match &result {
@@ -181,7 +181,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        agent::{executor::resolve_command, profile::HostProfile},
+        agent::{profile::HostProfile, tool_runner::resolve_command},
         session::{SessionManager, workspace},
         tools::{AdditionalDirectories, file_edits::Edit},
         types::{AssistMode, CommandReply, Question, SessionSettings},

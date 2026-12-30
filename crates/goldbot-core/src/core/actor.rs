@@ -290,7 +290,7 @@ impl SessionActor {
         }
         self.control.drain_followups();
         self.state.shutdown_model_tools().await;
-        let _ = crate::agent::executor::run_blocking_compat(|| self.state.session.close());
+        let _ = crate::agent::llm_worker::run_blocking_compat(|| self.state.session.close());
         self.unregister();
     }
 
@@ -348,7 +348,7 @@ impl SessionActor {
             SessionCommand::ToggleThinking { reply } => {
                 let before = self.state.session.settings();
                 let mut sink = ActorSink::new(&self.control, false);
-                let res = crate::agent::executor::run_blocking_compat(|| {
+                let res = crate::agent::llm_worker::run_blocking_compat(|| {
                     self.state.toggle_thinking(&mut sink)
                 });
                 let settings = self.state.session.settings();
@@ -425,7 +425,7 @@ impl SessionActor {
             SessionCommand::ClearContext { reply } => {
                 self.sync_settings_from_session();
                 let res =
-                    crate::agent::executor::run_blocking_compat(|| self.state.clear_context());
+                    crate::agent::llm_worker::run_blocking_compat(|| self.state.clear_context());
                 if res.is_ok() {
                     self.state.followup_suggestion = None;
                     self.control.emit(CoreEvent::FollowUpSuggestion(None));
@@ -435,13 +435,14 @@ impl SessionActor {
                 let _ = reply.send(res);
             }
             SessionCommand::UndoPreview { reply } => {
-                let res = crate::agent::executor::run_blocking_compat(|| self.state.undo_preview());
+                let res =
+                    crate::agent::llm_worker::run_blocking_compat(|| self.state.undo_preview());
                 let _ = reply.send(res);
             }
             SessionCommand::Undo { reply } => {
                 let mut sink = ActorSink::new(&self.control, false);
                 let res =
-                    crate::agent::executor::run_blocking_compat(|| self.state.undo(&mut sink));
+                    crate::agent::llm_worker::run_blocking_compat(|| self.state.undo(&mut sink));
                 if res.is_ok() {
                     self.state.followup_suggestion = None;
                     self.control.emit(CoreEvent::FollowUpSuggestion(None));
@@ -453,7 +454,7 @@ impl SessionActor {
                 self.control.drain_followups();
                 self.state.shutdown_model_tools().await;
                 let res =
-                    crate::agent::executor::run_blocking_compat(|| self.state.session.close());
+                    crate::agent::llm_worker::run_blocking_compat(|| self.state.session.close());
                 self.unregister();
                 let _ = reply.send(res);
                 return false;

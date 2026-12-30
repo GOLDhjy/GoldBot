@@ -618,9 +618,9 @@ impl Drop for Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::executor::{poll_subagents, resolve_command};
     use crate::agent::state::test_state;
     use crate::agent::sub_agent::WorkerPermit;
+    use crate::agent::tool_runner::{poll_subagents, resolve_command};
     use crate::types::{AgentAction, AgentEvent, CommandReply, LlmAction};
 
     #[tokio::test]

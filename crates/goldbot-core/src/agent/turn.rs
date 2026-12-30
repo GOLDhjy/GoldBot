@@ -1,7 +1,7 @@
 //! 所有交互入口在此处启动、结束和恢复 Agent 轮次。网络传输和界面渲染不参与快照。
 
 use super::{
-    compaction, executor, provider::Message, react::reply_to_tool, runtime::ClientRun,
+    compaction, executor, llm_worker, provider::Message, react::reply_to_tool, runtime::ClientRun,
     verification::Verification,
 };
 use crate::{
@@ -235,7 +235,7 @@ impl AgentState {
                 "外部宿主请通过 run_turn 提交下一轮输入",
             ));
         }
-        if !executor::can_update_context(self) || self.pending_question.is_some() {
+        if !llm_worker::can_update_context(self) || self.pending_question.is_some() {
             return Err(SessionError::Busy);
         }
         if text.trim().is_empty() {

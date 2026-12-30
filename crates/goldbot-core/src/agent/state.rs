@@ -5,12 +5,12 @@ use std::{collections::VecDeque, sync::Arc};
 use crate::{
     agent::{
         self,
-        executor::ShellExecResult,
         profile::HostProfile,
         provider::{LlmBackend, Message},
         react::{build_system_prompt, build_workspace_context},
         runtime::ClientRun,
         sub_agent::SubAgents,
+        tool_runner::ShellExecResult,
     },
     cancel::TurnCancel,
     memory::project::ProjectStore,
