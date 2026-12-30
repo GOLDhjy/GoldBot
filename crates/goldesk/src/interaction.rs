@@ -265,9 +265,14 @@ impl Goldesk {
                             this.consent(&deny, id, false, false, cx)
                         }),
                     ))
-                    .child(control("once-mcp", p).child("仅本次").on_click(
-                        cx.listener(move |this, _, _, cx| this.consent(&once, id, true, false, cx)),
-                    ))
+                    .child(
+                        control("once-mcp", p)
+                            .child("仅本次")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.consent(&once, id, true, false, cx)
+                            }))
+                            .test_support(),
+                    )
                     .child(primary("trust-mcp", "信任此配置", p).on_click(
                         cx.listener(move |this, _, _, cx| this.consent(&trust, id, true, true, cx)),
                     )),
