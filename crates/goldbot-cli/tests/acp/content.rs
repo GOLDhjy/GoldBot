@@ -289,8 +289,9 @@ fn compaction_describes_old_images_without_serializing_base64_as_text() {
         "session/prompt",
         json!({"sessionId":id,"prompt":[photo]}),
     );
-    c.answer("已阅");
-    c.finished(3, "已阅");
+    let original = "已阅，准备核对截图中的控件。".repeat(20);
+    c.answer(&original);
+    c.finished(3, &original);
     for i in 4..=5 {
         c.prompt(i, &id, "补充");
         c.answer("确认");
@@ -323,13 +324,15 @@ fn compaction_describes_old_images_without_serializing_base64_as_text() {
     assert_eq!(req["model"], "deepseek-v4-pro");
     assert!(!req.to_string().contains(photo["data"].as_str().unwrap()));
     assert!(req.get("tools").is_none());
-    Client::reply(stream, "截图显示登录框");
-    let messages = c.answer("结束");
-    assert!(
-        !messages
-            .to_string()
-            .contains(photo["data"].as_str().unwrap())
-    );
+    // 新旧片段分开处理，换模后也不能再次压缩先前生成的图片摘要。
+    assert!(req.to_string().contains(&original));
+    assert!(!req.to_string().contains("截图显示登录框"));
+    Client::reply(stream, "已核对控件");
+    let messages = c.answer("结束").to_string();
+    assert_eq!(messages.matches("截图显示登录框").count(), 1);
+    assert!(messages.contains("已核对控件"));
+    assert!(!messages.contains(&original));
+    assert!(!messages.contains(photo["data"].as_str().unwrap()));
     c.finished(7, "结束");
 }
 

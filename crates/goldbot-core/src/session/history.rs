@@ -215,6 +215,8 @@ pub enum HistoryEvent {
         id: String,
         state: ActivityState,
         dropped: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<crate::CompactionDetails>,
     },
     WorkerDetail {
         id: String,
@@ -280,6 +282,8 @@ enum HistoryEventWire {
         id: String,
         state: ActivityState,
         dropped: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<crate::CompactionDetails>,
     },
     WorkerDetail {
         id: String,
@@ -312,9 +316,17 @@ impl<'de> Deserialize<'de> for HistoryEvent {
             HistoryEventWire::Plan { entries } => Self::Todo {
                 items: Self::parse_legacy_plan_entries(&entries),
             },
-            HistoryEventWire::Compaction { id, state, dropped } => {
-                Self::Compaction { id, state, dropped }
-            }
+            HistoryEventWire::Compaction {
+                id,
+                state,
+                dropped,
+                details,
+            } => Self::Compaction {
+                id,
+                state,
+                dropped,
+                details,
+            },
             HistoryEventWire::WorkerDetail { id, detail } => Self::WorkerDetail { id, detail },
             HistoryEventWire::Worker {
                 id,

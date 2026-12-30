@@ -398,9 +398,13 @@ fn delegated_tasks_inherit_the_session_even_when_the_graph_requests_another_mode
 
 #[test]
 fn change_during_compaction_is_used_by_the_following_request() {
-    let mut c = Client::configured(None, &[("GOLDBOT_CONTEXT_WINDOW_TOKENS", "100")]);
+    let mut c = Client::configured(None, &[("GOLDBOT_CONTEXT_WINDOW_TOKENS", "64000")]);
     let id = c.session("compact");
     c.select(&id, "thought_level", "max");
+    c.prompt(10, &id, "original-task");
+    let earlier = "earlier-answer".repeat(100);
+    c.answer(&earlier);
+    c.finished(10, &earlier);
     // 构造一批两个调用，让按消息条数切分的边界恰好落在工具调用和结果之间。
     fs::write(c.root.join("compact/item.txt"), "item").unwrap();
     c.prompt(3, &id, "inspect");
@@ -422,10 +426,13 @@ fn change_during_compaction_is_used_by_the_following_request() {
     c.answer("done");
     c.finished(3, "done");
     c.ask_and_capture(&id);
-    c.prompt(4, &id, "continue");
+    // 最后一次输入才进入动态预留范围，保留首任务后仍有可以概括的早期答复。
+    c.prompt(4, &id, &"continue".repeat(14_000));
     let (stream, summary) = c.accept();
     assert_eq!(summary["messages"].as_array().unwrap().len(), 2);
     assert!(summary.get("tools").is_none());
+    assert!(summary.to_string().contains(&earlier));
+    assert!(!summary.to_string().contains("item.txt"));
     assert!(!summary.to_string().contains("private-compaction"));
     assert_eq!(summary["model"], "deepseek-flash");
     assert_eq!(summary["reasoning_effort"], "max");
@@ -437,11 +444,14 @@ fn change_during_compaction_is_used_by_the_following_request() {
     assert_eq!(main["reasoning_effort"], "low");
     assert!(tool_schema(&main, "glob").is_some());
     assert!(main["messages"].to_string().contains("[Context compacted]"));
+    assert!(main["messages"].to_string().contains("original-task"));
+    assert!(main["messages"].to_string().contains("item.txt"));
+    assert!(!main["messages"].to_string().contains(&earlier));
     assert!(!main.to_string().contains("private-compaction"));
     Client::reply(stream, "ok");
     c.finished(4, "ok");
-    // 前三次回复和压缩由旧模型完成，只在压缩后的主请求切到 GLM。
-    c.check_usage(&[(FLASH, 168, 4, 0), (GLM, 42, 1, 0)]);
+    // 前四次回复和压缩由旧模型完成，只在压缩后的主请求切到 GLM。
+    c.check_usage(&[(FLASH, 210, 5, 0), (GLM, 42, 1, 0)]);
 }
 
 #[test]

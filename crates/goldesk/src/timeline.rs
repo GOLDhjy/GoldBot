@@ -8,10 +8,10 @@ use std::{
 use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 
 use goldbot_core::{
-    ActivityState, ApprovalId, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, LlmError,
-    McpConsentId, McpConsentRequest, NoticeKind, QuestionId, QuestionRequest, ToolCallRecord,
-    ToolName, ToolStatus, TurnHistory, TurnStatus, WorkerEvent, WorkerPhase, WorkerReport,
-    tool_action_verb,
+    ActivityState, ApprovalId, ApprovalRequest, CompactionDetails, CoreEvent, HistoryItem,
+    ImageInput, LlmError, McpConsentId, McpConsentRequest, NoticeKind, QuestionId, QuestionRequest,
+    ToolCallRecord, ToolName, ToolStatus, TurnHistory, TurnStatus, WorkerEvent, WorkerPhase,
+    WorkerReport, tool_action_verb,
     types::{TodoItem, TodoStatus},
 };
 
@@ -147,6 +147,33 @@ pub enum Line {
     Error(FailureDisplay),
 }
 
+fn compaction_label(
+    state: ActivityState,
+    dropped: usize,
+    details: Option<CompactionDetails>,
+) -> String {
+    let outcome = match state {
+        ActivityState::Running => "正在压缩上下文".to_owned(),
+        ActivityState::Completed => format!("已压缩 {dropped} 条记录"),
+        ActivityState::Cancelled => "已取消压缩".into(),
+        ActivityState::Failed => "未能压缩，已保留原上下文".into(),
+    };
+    let Some(info) = details else {
+        return outcome;
+    };
+    let mut parts = vec![info.reason.label().to_owned(), outcome];
+    if info.fallback {
+        parts.push("本地摘录".into());
+    }
+    if matches!(state, ActivityState::Completed) {
+        parts.push(format!("估算 {} → {} tokens", info.before, info.after));
+    }
+    if info.over_limit && !matches!(state, ActivityState::Running) {
+        parts.push("估算仍超限，请缩短输入或切换模型".into());
+    }
+    parts.join(" · ")
+}
+
 /// 侧栏复用聊天原文，按公开事件区分工具、结果与上下文，不解析文本。
 #[derive(Clone, Copy)]
 pub enum WorkerStep {
@@ -276,6 +303,8 @@ pub struct Timeline {
     // 以原文索引定位计时，展开其他轮次不影响归属。
     pub turn_durations: HashMap<usize, Duration>,
     calls: HashMap<String, (usize, usize)>,
+    // 同一会话串行压缩。按活动 ID 更新原行，圆环只引用最近一次状态。
+    last_compaction: Option<(String, usize)>,
     workers: HashMap<String, usize>,
     active_groups: HashMap<String, usize>,
     worker_commands: HashMap<String, Option<usize>>,
@@ -309,6 +338,14 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    pub fn compaction_status(&self) -> Option<&str> {
+        let (_, index) = self.last_compaction.as_ref()?;
+        match &self.lines[*index] {
+            Line::Compaction(label) => Some(label),
+            _ => None,
+        }
+    }
+
     pub fn push(&mut self, line: Line) {
         self.rows.push(Row::Line(self.lines.len()));
         self.lines.push(line);
@@ -555,6 +592,7 @@ impl Timeline {
         self.summary.clear();
         self.last_status = Some(status);
         if status == TurnStatus::ContextCleared {
+            self.last_compaction = None;
             self.clear_todos();
         } else if !self.todos.is_empty() {
             if status.interruption().is_some() {
@@ -810,19 +848,27 @@ impl Timeline {
                     });
                 }
             }
-            HistoryItem::Compaction { state, dropped, .. } => {
+            HistoryItem::Compaction {
+                id,
+                state,
+                dropped,
+                details,
+            } => {
                 if matches!(state, ActivityState::Completed) {
                     self.recovery = None;
                 }
-                let label = match state {
-                    ActivityState::Running => "正在压缩上下文".to_owned(),
-                    ActivityState::Completed => format!("已压缩 {dropped} 条记录"),
-                    ActivityState::Cancelled => "已取消压缩".into(),
-                    ActivityState::Failed => "压缩失败".into(),
-                };
-                self.push(Line::Compaction(label));
+                let line = Line::Compaction(compaction_label(state, dropped, details));
+                if let Some((active, index)) = &self.last_compaction
+                    && *active == id
+                {
+                    self.lines[*index] = line;
+                } else {
+                    self.last_compaction = Some((id, self.lines.len()));
+                    self.push(line);
+                }
             }
             HistoryItem::ContextCleared => {
+                self.last_compaction = None;
                 self.recovery = None;
                 self.last_input = None;
                 self.turn_context_cleared = true;
@@ -1023,6 +1069,58 @@ mod tests {
     }
 
     #[test]
+    fn compaction_replay_tracks_one_status_per_activity_and_forgets_it_on_clear() {
+        let activity = |state| HistoryItem::Compaction {
+            id: "image-pressure".into(),
+            state,
+            dropped: 5,
+            details: Some(CompactionDetails {
+                reason: goldbot_core::CompactionReason::Images,
+                before: 12345,
+                after: 9500,
+                fallback: true,
+                over_limit: true,
+            }),
+        };
+        let mut log = Timeline::replay(vec![TurnHistory {
+            status: TurnStatus::Completed,
+            duration_ms: None,
+            items: vec![
+                activity(ActivityState::Running),
+                activity(ActivityState::Completed),
+            ],
+        }]);
+        assert_eq!(log.rows, [Row::Line(0)]);
+        let label = log.compaction_status().unwrap();
+        for part in [
+            "历史图片",
+            "已压缩 5 条",
+            "估算 12345 → 9500",
+            "本地摘录",
+            "仍超限",
+        ] {
+            assert!(label.contains(part), "{label}");
+        }
+        assert!(!label.contains("正在"));
+        for (id, state, outcome) in [
+            ("legacy", ActivityState::Completed, "已压缩 4 条记录"),
+            ("cancel", ActivityState::Cancelled, "已取消压缩"),
+            ("failure", ActivityState::Failed, "未能压缩，已保留原上下文"),
+        ] {
+            log.apply(CoreEvent::HistoryAppended(HistoryItem::Compaction {
+                id: id.into(),
+                state,
+                dropped: 4,
+                details: None,
+            }));
+            assert_eq!(log.compaction_status(), Some(outcome));
+        }
+        log.apply(CoreEvent::HistoryAppended(HistoryItem::ContextCleared));
+        assert!(log.compaction_status().is_none());
+        assert_eq!(log.rows.len(), 5);
+    }
+
+    #[test]
     fn replay_folds_each_process_without_hiding_user_input_or_merging_turns() {
         let mut log = Timeline::replay(vec![
             TurnHistory {
@@ -1048,6 +1146,7 @@ mod tests {
                         id: "1".into(),
                         state: ActivityState::Completed,
                         dropped: 1,
+                        details: None,
                     },
                     assistant("第一轮结论"),
                 ],

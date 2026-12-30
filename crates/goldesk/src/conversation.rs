@@ -695,6 +695,7 @@ mod tests {
                         id: "pre".into(),
                         state: ActivityState::Completed,
                         dropped: 1,
+                        details: None,
                     },
                     HistoryItem::AssistantText {
                         text: "完成".into(),
@@ -703,6 +704,7 @@ mod tests {
                         id: "compact".into(),
                         state: ActivityState::Completed,
                         dropped: 1,
+                        details: None,
                     },
                 ],
             }]);

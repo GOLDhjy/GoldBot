@@ -590,6 +590,111 @@ fn terminal_and_acp_expand_the_same_skill_and_replay_the_original_request() {
 }
 
 #[test]
+fn terminal_and_acp_compact_worker_batches_once_without_replaying_tools() {
+    let mut c = Client::configured(None, &[("GOLDBOT_CONTEXT_WINDOW_TOKENS", "100")]);
+    let cwd = c.root.join("worker-compaction");
+    fs::create_dir_all(&cwd).unwrap();
+    let task = "检查四个文件";
+    let private = "子任务内部摘要";
+    let calls = (0..4)
+        .map(|n| {
+            let name = format!("{n}.txt");
+            fs::write(cwd.join(&name), format!("record-{n}").repeat(50)).unwrap();
+            function_call("read", json!({"path":name}))
+        })
+        .collect::<Vec<_>>();
+    let inspect = |c: &Client| {
+        c.tool(
+            "sub_agent",
+            json!({
+                "nodes":[{"id":"check","task":task}],"output_nodes":["check"]
+            }),
+        );
+        for call in &calls {
+            let (stream, request) = c.accept();
+            assert!(tool_schema(&request, "read").is_some());
+            assert_verification_prompt(&request["messages"], true);
+            reply_batch(stream, std::slice::from_ref(call));
+        }
+        let (stream, summary) = c.accept();
+        assert!(summary.get("tools").is_none());
+        let older: serde_json::Value =
+            serde_json::from_str(summary["messages"][1]["content"].as_str().unwrap()).unwrap();
+        super::assert_tool_pairs(older.as_array().unwrap());
+        assert_eq!(older.as_array().unwrap().len(), 2);
+        assert!(older[1]["content"].as_str().unwrap().contains("record-0"));
+        // 摘要使用独立回执，避免子任务漏记或误算主请求时总量仍然相等。
+        Client::reply_json(
+            stream,
+            json!({
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": private}}],
+                "usage": {"total_tokens": 17}
+            }),
+        );
+        let (stream, worker) = c.accept();
+        assert!(tool_schema(&worker, "read").is_some());
+        assert_verification_prompt(&worker["messages"], true);
+        let messages = worker["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[1]["content"].as_str().unwrap().contains(task));
+        assert_eq!(
+            messages[2]["content"],
+            format!("[Context compacted]\n{private}")
+        );
+        let tail = messages[3..].to_vec();
+        assert_eq!(tail.len(), 6);
+        Client::reply(stream, "核对完毕");
+        let parent = c.answer("完成");
+        assert!(parent.to_string().contains("核对完毕"));
+        assert!(!parent.to_string().contains(private));
+        tail
+    };
+
+    let child = c
+        .terminal(&cwd)
+        .env("GOLDBOT_CONTEXT_WINDOW_TOKENS", "100")
+        .args(["-p", "检查"])
+        .spawn()
+        .unwrap();
+    let terminal_tail = inspect(&c);
+    terminal_done(child, "完成");
+    let local_id = only_session(&mut c, &cwd);
+    let id = c.session("worker-compaction");
+    c.prompt(3, &id, "检查");
+    assert_eq!(terminal_tail, inspect(&c));
+    loop {
+        let msg = c.recv();
+        assert!(!msg.to_string().contains(private));
+        if msg["id"] == 3 {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+    for session in [&local_id, &id] {
+        let (_, replay) = c.reload(session, &cwd);
+        assert!(!json!(replay).to_string().contains(private));
+        let saved = c.history(session);
+        assert!(!saved.to_string().contains(private));
+        assert!(saved["history"].to_string().contains("模型摘要"));
+        let mut ends = saved["history"][0]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["event"] == "worker" && event["state"] == "completed");
+        let report = &ends.next().unwrap()["report"];
+        assert!(ends.next().is_none());
+        assert_eq!(report["node"], "check");
+        assert_eq!(report["runs"], 1);
+        assert_eq!(
+            report["usage"],
+            json!({"tokens": 5 * 42 + 17, "reported": 6, "missing": 0})
+        );
+    }
+    // 每端两次主请求、四次子代理读取、一次子代理压缩和一次子代理答复。
+    c.check_usage(&[("deepseek/deepseek-flash", 14 * 42 + 2 * 17, 16, 0)]);
+}
+
+#[test]
 fn terminal_and_acp_share_the_same_read_and_final_answer() {
     let model = "Gateway/Flash-Next";
     let mut c = Client::configured(

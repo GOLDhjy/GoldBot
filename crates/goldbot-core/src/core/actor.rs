@@ -172,6 +172,7 @@ pub(super) fn spawn_session_actor(
         session: state.session.clone(),
         runtime: runtime.clone(),
         snapshot: snap_tx,
+        summary_preview: Mutex::new(crate::agent::context::summary_preview(&state.messages)),
         events_tx,
         closed: AtomicBool::new(false),
         use_memory: AtomicBool::new(state.use_memory),
@@ -408,6 +409,7 @@ impl SessionActor {
                             id,
                             state: crate::session::ActivityState::Cancelled,
                             dropped: 0,
+                            details: None,
                         }));
                 }
                 self.control.drain_followups();
@@ -670,6 +672,10 @@ impl SessionActor {
     }
 
     fn sync_snapshot(&self) {
+        // 清空或提交失败回滚时，预览和实际模型上下文一起恢复。
+        if let Ok(mut preview) = self.control.summary_preview.lock() {
+            *preview = crate::agent::context::summary_preview(&self.state.messages);
+        }
         let info = self.state.session.info().ok();
         let settings = self.state.session.settings();
         let (running, compacting) = {
@@ -947,6 +953,11 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
     match event {
         AgentEvent::History(item) => {
             control.emit(CoreEvent::HistoryAppended(HistoryItem::from_event(&item)))
+        }
+        AgentEvent::ConversationCompacted { summary, .. } => {
+            if let Ok(mut preview) = control.summary_preview.lock() {
+                *preview = Some(summary);
+            }
         }
         AgentEvent::ModelStarted => control.emit(CoreEvent::ModelStarted),
         AgentEvent::ModelProgress(retry) => control.emit(CoreEvent::ModelProgress(retry)),

@@ -13,7 +13,7 @@ use crate::agent::{
     engine::{self, ModelRequest, Policy, ReactEngine, Step},
     profile::HostProfile,
     protocol,
-    provider::Message,
+    provider::{LlmBackend, Message, SummarySource},
     react::{close_pending_calls, session_context, sync_worker_access, worker_prompt},
 };
 use crate::cancel::TurnCancel;
@@ -365,6 +365,56 @@ fn report_budget(
     }
 }
 
+/// 与主代理共用切片和验收。只发送计数与状态，摘要正文留在子任务上下文。
+async fn compact_worker(
+    config: &WorkerConfig,
+    messages: &mut Vec<Message>,
+    backend: &LlmBackend,
+    engine: &mut ReactEngine,
+) -> Option<String> {
+    let budget = engine.meter.budget_for(messages, backend);
+    let reason = budget.auto_reason()?;
+    let mut text = if let Some(plan) = budget.plan(messages, false) {
+        let summary = context::summarize(
+            &plan.slice(messages),
+            Some(&config.http_client),
+            backend,
+            Some(config.retry_log.data_dir()),
+            &config.meter,
+            false,
+        )
+        .await;
+        if plan
+            .commit(messages, summary.as_ref(), budget, &mut engine.meter)
+            .is_some()
+        {
+            let fallback = summary.is_some_and(|s| s.source == SummarySource::Local);
+            let source = if fallback {
+                "本地摘录"
+            } else {
+                "模型摘要"
+            };
+            let after = engine.meter.budget_for(messages, backend);
+            format!(
+                "{}，已压缩（{source}）· 估算 {} → {} tokens",
+                reason.label(),
+                budget.used_prompt_tokens,
+                after.used_prompt_tokens
+            )
+        } else {
+            "未获得有效的短摘要，已保留原上下文".into()
+        }
+    } else if budget.over_limit() {
+        "没有可压缩的历史".into()
+    } else {
+        return None;
+    };
+    if engine.meter.budget_for(messages, backend).over_limit() {
+        text.push_str("，估算仍超限，请缩短输入或切换模型");
+    }
+    Some(text)
+}
+
 async fn run_loop(
     request: &mut WorkerRequest,
     mut config: WorkerConfig,
@@ -378,6 +428,7 @@ async fn run_loop(
     });
     let mut engine = ReactEngine::default();
     let mut last_usage = None;
+    let mut previous_backend = None;
     while engine.steps < config.max_steps {
         request.check_cancelled()?;
         while let Ok(text) = request.inbox.try_recv() {
@@ -390,6 +441,10 @@ async fn run_loop(
             && let Some(model) = &request.job.model
         {
             backend = backend.with_model(model);
+        }
+        if previous_backend.as_ref() != Some(&backend) {
+            engine.meter.reset_model();
+            previous_backend = Some(backend.clone());
         }
         let read_only = settings.mode == AssistMode::Plan;
         sync_worker_access(&mut messages[0].content, read_only);
@@ -422,18 +477,12 @@ async fn run_loop(
                 continue;
             }
             result = async {
-                let compacted = context::compact_worker(
-                    messages,
-                    &backend,
-                    &config.http_client,
-                    &tools,
-                    &mut engine.meter,
-                    Some(config.retry_log.data_dir()),
-                    &config.meter,
-                )
-                .await;
-                // 压缩也会请求模型。期间若切换了模式或模型，按新配置重新准备本步。
-                if compacted && config.session_settings.has_changed().unwrap_or(false) {
+                engine.set_tools(&tools);
+                if let Some(text) = compact_worker(&config, messages, &backend, &mut engine).await {
+                    let _ = request.events.send((request.id, Activity::Detail(WorkerEvent::Message { text })));
+                }
+                // 压缩也会请求模型。换模或切换模式后按新设置重新准备本步。
+                if config.session_settings.has_changed().unwrap_or(false) {
                     return None;
                 }
                 report_budget(&request.events,request.id,&engine,messages,backend.context_window_tokens(),&mut last_usage);

@@ -138,6 +138,7 @@ pub enum HistoryItem {
         id: String,
         state: ActivityState,
         dropped: usize,
+        details: Option<crate::CompactionDetails>,
     },
     Worker {
         id: String,
@@ -204,10 +205,16 @@ impl HistoryItem {
             HistoryEvent::Todo { items } => Self::Todo {
                 items: items.clone(),
             },
-            HistoryEvent::Compaction { id, state, dropped } => Self::Compaction {
+            HistoryEvent::Compaction {
+                id,
+                state,
+                dropped,
+                details,
+            } => Self::Compaction {
                 id: id.clone(),
                 state: *state,
                 dropped: *dropped,
+                details: *details,
             },
             HistoryEvent::Worker {
                 id,
@@ -401,10 +408,16 @@ impl HistoryItem {
             Self::ToolCall(record) => record.to_history_event(),
             Self::ToolUpdate(record) => record.to_history_event(),
             Self::Todo { items } => HistoryEvent::todo(items.clone()),
-            Self::Compaction { id, state, dropped } => HistoryEvent::Compaction {
+            Self::Compaction {
+                id,
+                state,
+                dropped,
+                details,
+            } => HistoryEvent::Compaction {
                 id: id.clone(),
                 state: *state,
                 dropped: *dropped,
+                details: *details,
             },
             Self::Worker {
                 id,
@@ -454,6 +467,20 @@ fn parse_outputs(fields: &Map<String, Value>) -> Vec<ToolOutputPart> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_history_without_estimates_remains_readable() {
+        let old = serde_json::json!({
+            "event":"compaction", "id":"old", "state":"completed", "dropped":12
+        });
+        let event: HistoryEvent = serde_json::from_value(old.clone()).unwrap();
+        let item = HistoryItem::from_event(&event);
+        assert!(matches!(
+            item,
+            HistoryItem::Compaction { details: None, .. }
+        ));
+        assert_eq!(serde_json::to_value(item.to_history_event()).unwrap(), old);
+    }
 
     #[test]
     fn parse_tool_call_deserializes_kind_via_tool_category() {

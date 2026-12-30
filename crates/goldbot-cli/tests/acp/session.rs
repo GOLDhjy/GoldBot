@@ -776,20 +776,20 @@ fn compaction_reloads_the_summary_and_tail_but_replays_every_visible_turn() {
     let mut c = Client::configured(None, &[("GOLDBOT_CONTEXT_WINDOW_TOKENS", "100")]);
     let id = c.session("compressed");
     let cwd = c.root.join("compressed");
-    for n in 1..=3 {
+    for n in 1..=4 {
         c.prompt(10 + n, &id, &format!("original-request-{n}"));
-        let reply = format!("reply-{n}");
+        let reply = format!("reply-{n}").repeat(20);
         c.answer(&reply);
         c.finished(10 + n, &reply);
     }
-    c.prompt(14, &id, "recent-request");
+    c.prompt(15, &id, "recent-request");
     let (stream, summary) = c.accept();
     assert!(summary.get("tools").is_none());
     assert!(
         summary["messages"][1]["content"]
             .as_str()
             .unwrap()
-            .contains("original-request-1")
+            .contains("reply-1")
     );
     Client::reply_message(
         stream,
@@ -798,20 +798,22 @@ fn compaction_reloads_the_summary_and_tail_but_replays_every_visible_turn() {
         }),
     );
     let compacted = c.answer("latest-answer");
-    c.finished(14, "latest-answer");
+    c.finished(15, "latest-answer");
+    assert_eq!(compacted[1]["content"], "original-request-1");
     assert!(
-        compacted[1]["content"]
+        compacted[2]["content"]
             .as_str()
             .unwrap()
             .contains("[Context compacted]\ncondensed-goal")
     );
-    assert!(!compacted.to_string().contains("original-request-1"));
+    assert!(!compacted.to_string().contains("reply-1"));
     assert!(compacted.to_string().contains("original-request-3"));
     c.close(&id);
     let (_, replay) = c.reload(&id, &cwd);
-    assert_eq!(replay.len(), 8);
+    assert_eq!(replay.len(), 10);
     assert_eq!(replay[0]["content"]["text"], "original-request-1");
-    assert_eq!(replay[7]["content"]["text"], "latest-answer");
+    assert_eq!(replay[1]["content"]["text"], "reply-1".repeat(20));
+    assert_eq!(replay[9]["content"]["text"], "latest-answer");
     assert!(!c.history(&id).to_string().contains("private-summary"));
     c.close(&id);
     let terminal = c

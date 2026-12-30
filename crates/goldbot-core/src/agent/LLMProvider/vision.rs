@@ -285,6 +285,14 @@ impl Message {
         self.images.iter().map(|item| item.image.data.len()).sum()
     }
 
+    /// 首任务压缩后仅移除程序插入的图片占位符，保留用户自己输入的同名文本。
+    pub(crate) fn remove_images(&mut self) {
+        for image in self.images.drain(..).rev() {
+            self.content
+                .replace_range(image.offset..image.offset + IMAGE_LABEL.len(), "");
+        }
+    }
+
     /// 压缩用的文本记录去掉二进制字段，图片按原顺序单独交给视觉模型。
     pub(crate) fn take_images(&mut self) -> impl Iterator<Item = ImageInput> + use<> {
         std::mem::take(&mut self.images)
