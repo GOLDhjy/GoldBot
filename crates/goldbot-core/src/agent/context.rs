@@ -1,10 +1,12 @@
 //! 主代理和子代理共用的上下文预算与压缩，不依赖终端或会话存储。
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use super::{
     engine::RETRY_INSTRUCTION,
-    provider::{LlmBackend, Message, Role},
+    provider::{ChatOptions, LlmBackend, Message, Role},
 };
 
 const KEEP_RECENT_MESSAGES_AFTER_COMPACTION: usize = 18;
@@ -260,7 +262,7 @@ impl Compaction {
         backend: LlmBackend,
     ) -> String {
         match client {
-            Some(client) => llm_summarize_for_compaction(&older, &client, &backend).await,
+            Some(client) => llm_summarize_for_compaction(&older, &client, &backend, None).await,
             None => summarize_for_compaction_fallback(&older),
         }
     }
@@ -271,9 +273,21 @@ impl Compaction {
         client: Option<&reqwest::Client>,
         backend: &LlmBackend,
     ) -> String {
+        self.summarize_in(messages, client, backend, None).await
+    }
+
+    pub async fn summarize_in(
+        &self,
+        messages: &[Message],
+        client: Option<&reqwest::Client>,
+        backend: &LlmBackend,
+        debug_log_dir: Option<&Path>,
+    ) -> String {
         let older = &messages[self.prefix_end..self.split];
         match client {
-            Some(client) => llm_summarize_for_compaction(older, client, backend).await,
+            Some(client) => {
+                llm_summarize_for_compaction(older, client, backend, debug_log_dir).await
+            }
             None => summarize_for_compaction_fallback(older),
         }
     }
@@ -288,7 +302,7 @@ impl Compaction {
     ) -> Option<String> {
         self.split = self.max_split;
         let older = &messages[self.prefix_end..self.split];
-        let summary = model_summary(older, client?, backend).await.ok()??;
+        let summary = model_summary(older, client?, backend, None).await.ok()??;
         let replacement = Message::user(format!("[Context compacted]\n{summary}"));
         (estimate_prompt_tokens_raw(&[replacement]) < estimate_prompt_tokens_raw(older))
             .then_some(summary)
@@ -337,6 +351,7 @@ pub(super) async fn compact_worker(
     client: &reqwest::Client,
     tools: &[Value],
     meter: &mut TokenMeter,
+    debug_log_dir: Option<&Path>,
 ) -> bool {
     meter.set_tools(tools);
     let budget = meter.budget_for(messages, backend);
@@ -347,7 +362,9 @@ pub(super) async fn compact_worker(
         return false;
     };
     loop {
-        let summary = plan.summarize(messages, Some(client), backend).await;
+        let summary = plan
+            .summarize_in(messages, Some(client), backend, debug_log_dir)
+            .await;
         if plan.commit(messages, &summary, budget).is_some() {
             return true;
         }
@@ -379,8 +396,9 @@ async fn llm_summarize_for_compaction(
     messages: &[Message],
     client: &reqwest::Client,
     backend: &LlmBackend,
+    debug_log_dir: Option<&Path>,
 ) -> String {
-    match model_summary(messages, client, backend).await {
+    match model_summary(messages, client, backend, debug_log_dir).await {
         Ok(Some(summary)) => summary,
         Ok(None) => summarize_for_compaction_fallback(messages),
         Err(_) => format!(
@@ -394,6 +412,7 @@ async fn model_summary(
     messages: &[Message],
     client: &reqwest::Client,
     backend: &LlmBackend,
+    debug_log_dir: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
     // 会话序列化保留工具参数和回执，自动排除后端私有的思考内容。
     let prompt_messages = vec![
@@ -406,7 +425,10 @@ async fn model_summary(
             client,
             &prompt_messages,
             &[],
-            Default::default(),
+            ChatOptions {
+                debug_log_dir,
+                ..Default::default()
+            },
             |_| {},
             |_| {},
         )

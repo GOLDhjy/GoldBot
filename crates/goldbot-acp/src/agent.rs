@@ -215,6 +215,7 @@ impl Sessions {
             slot.cancel.send_replace(());
             slot.handle.cancel_turn();
         }
+        let engine = self.engine.clone();
         let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async move {
             for stop in loading {
                 stop.closed().await;
@@ -223,6 +224,7 @@ impl Sessions {
                 drop(slot.conversation.lock().await);
                 let _ = slot.handle.close().await;
             }
+            engine.shutdown().await;
         })
         .await;
     }

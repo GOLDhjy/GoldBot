@@ -26,16 +26,34 @@ use spec::{ReasoningReplay, RefreshSource, WireProtocol};
 pub use vision::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits};
 
 // ── Debug context logger ──────────────────────────────────────────────────────
-/// 若 `GOLDBOT_DEBUG_LOG` 非空，则将每次 LLM 调用前的完整消息列表追加写入
-/// `~/.goldbot/llm_context.log`，方便排查 Sub-Agent / skill 上下文传递问题。
-fn maybe_write_debug_log(messages: &[Message]) {
-    if crate::credentials::resolve_env("GOLDBOT_DEBUG_LOG")
+const DEBUG_LOG_ENV: &str = "GOLDBOT_DEBUG_LOG";
+const DEBUG_LOG_FILE: &str = "llm_context.log";
+
+/// 统一按运行期覆盖 → 进程环境变量 → `<data_dir>/.env` 判定是否启用上下文调试日志。
+pub(crate) fn debug_log_enabled() -> bool {
+    !crate::credentials::resolve_env(DEBUG_LOG_ENV)
         .unwrap_or_default()
+        .trim()
         .is_empty()
-    {
+}
+
+/// 统一解析调试日志路径：优先归属引擎实例 `data_dir`，缺省回退默认 `paths::data_dir()`。
+pub(crate) fn debug_log_path(data_dir: Option<&std::path::Path>) -> std::path::PathBuf {
+    data_dir
+        .map_or_else(crate::paths::data_dir, std::path::Path::to_path_buf)
+        .join(DEBUG_LOG_FILE)
+}
+
+/// 若 `GOLDBOT_DEBUG_LOG` 非空，则将每次 LLM 调用前的完整消息列表追加写入
+/// `<data_dir>/llm_context.log`，方便排查 Sub-Agent / skill 上下文传递问题。
+pub(crate) fn maybe_write_debug_log(data_dir: Option<&std::path::Path>, messages: &[Message]) {
+    if !debug_log_enabled() {
         return;
     }
-    let log_path = crate::paths::data_dir().join("llm_context.log");
+    let log_path = debug_log_path(data_dir);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -58,6 +76,14 @@ fn maybe_write_debug_log(messages: &[Message]) {
             use std::io::Write;
             f.write_all(out.as_bytes())
         });
+}
+
+/// 在引擎退出时按与写入完全一致的开关与路径语义清理 `llm_context.log`。
+pub(crate) fn cleanup_debug_log(data_dir: Option<&std::path::Path>) {
+    if !debug_log_enabled() {
+        return;
+    }
+    let _ = std::fs::remove_file(debug_log_path(data_dir));
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,7 +587,7 @@ impl LlmBackend {
     {
         // 会话可在同一轮中切换模型，实际发出请求时也必须校验。
         self.check_image_context(messages)?;
-        maybe_write_debug_log(messages);
+        maybe_write_debug_log(options.debug_log_dir, messages);
         let spec = self.provider.spec();
         let key = spec.key_env;
         let api_key =
@@ -1204,5 +1230,78 @@ mod tests {
         .unwrap();
         let backend = LlmBackend::new(Provider::Custom(custom[0].clone()), "demo".into());
         assert_eq!(backend.display_host().as_deref(), Some("127.0.0.1:9090"));
+    }
+
+    #[test]
+    fn debug_log_write_and_cleanup_follow_dotenv_and_env_consistently() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var_os(super::DEBUG_LOG_ENV);
+        let dir = tempfile::tempdir().unwrap();
+        let data_a = dir.path().join("data_a");
+        let data_b = dir.path().join("data_b");
+        std::fs::create_dir_all(&data_a).unwrap();
+        std::fs::create_dir_all(&data_b).unwrap();
+        let empty_env = dir.path().join("empty.env");
+        std::fs::write(&empty_env, "").unwrap();
+        let dotenv = data_a.join(".env");
+        std::fs::write(&dotenv, "GOLDBOT_DEBUG_LOG=1\n").unwrap();
+
+        let messages = [super::Message::user("hello debug log")];
+
+        // 1. 仅在 .env 中启用时，写入与清理同样生效，且只作用于对应 data_dir。
+        unsafe {
+            std::env::remove_var(super::DEBUG_LOG_ENV);
+        }
+        crate::credentials::load_dotenv(&dotenv);
+        assert!(super::debug_log_enabled());
+        let log_a = super::debug_log_path(Some(&data_a));
+        let log_b = super::debug_log_path(Some(&data_b));
+        std::fs::write(&log_b, "sibling").unwrap();
+        super::maybe_write_debug_log(Some(&data_a), &messages);
+        assert!(log_a.is_file());
+        assert!(
+            std::fs::read_to_string(&log_a)
+                .unwrap()
+                .contains("hello debug log")
+        );
+        super::cleanup_debug_log(Some(&data_a));
+        assert!(!log_a.exists());
+        assert_eq!(std::fs::read_to_string(&log_b).unwrap(), "sibling");
+
+        // 2. 进程环境变量为空字符串时覆盖 .env，写入与清理均保持关闭语义。
+        unsafe {
+            std::env::set_var(super::DEBUG_LOG_ENV, "");
+        }
+        assert!(!super::debug_log_enabled());
+        std::fs::write(&log_a, "manual").unwrap();
+        super::maybe_write_debug_log(Some(&data_a), &messages);
+        assert_eq!(std::fs::read_to_string(&log_a).unwrap(), "manual");
+        super::cleanup_debug_log(Some(&data_a));
+        assert!(log_a.exists());
+
+        // 3. 进程环境变量启用时同样成对写入与清理。
+        crate::credentials::load_dotenv(&empty_env);
+        unsafe {
+            std::env::set_var(super::DEBUG_LOG_ENV, "1");
+        }
+        assert!(super::debug_log_enabled());
+        super::maybe_write_debug_log(Some(&data_a), &messages);
+        assert!(
+            std::fs::read_to_string(&log_a)
+                .unwrap()
+                .contains("hello debug log")
+        );
+        super::cleanup_debug_log(Some(&data_a));
+        assert!(!log_a.exists());
+
+        // 恢复测试前状态，避免污染同进程其他用例。
+        crate::credentials::load_dotenv(&empty_env);
+        unsafe {
+            if let Some(value) = prev_env {
+                std::env::set_var(super::DEBUG_LOG_ENV, value);
+            } else {
+                std::env::remove_var(super::DEBUG_LOG_ENV);
+            }
+        }
     }
 }

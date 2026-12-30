@@ -514,14 +514,6 @@ async fn run_loop(
         if app.quit || (app.headless && (app.turn_finished || screen.task_error.is_some())) {
             app.engine.shutdown().await;
             app.drain_events(screen);
-            // 退出时删除 debug 日志（仅在开启了 GOLDBOT_DEBUG_LOG 时才有该文件）。
-            if !std::env::var("GOLDBOT_DEBUG_LOG")
-                .unwrap_or_default()
-                .is_empty()
-            {
-                let log_path = goldbot_core::paths::data_dir().join("llm_context.log");
-                let _ = std::fs::remove_file(&log_path);
-            }
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

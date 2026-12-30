@@ -402,7 +402,15 @@ async fn run_loop(
                 continue;
             }
             result = async {
-                let compacted = context::compact_worker(messages, &backend, &config.http_client, &tools, &mut engine.meter).await;
+                let compacted = context::compact_worker(
+                    messages,
+                    &backend,
+                    &config.http_client,
+                    &tools,
+                    &mut engine.meter,
+                    Some(config.retry_log.data_dir()),
+                )
+                .await;
                 // 压缩也会请求模型。期间若切换了模式或模型，按新配置重新准备本步。
                 if compacted && config.session_settings.has_changed().unwrap_or(false) {
                     return None;

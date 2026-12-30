@@ -109,6 +109,7 @@ impl Retry {
 
 #[derive(Clone)]
 pub(super) struct RetryLog {
+    data_dir: PathBuf,
     path: PathBuf,
     session_id: String,
     turn: Option<usize>,
@@ -116,11 +117,17 @@ pub(super) struct RetryLog {
 
 impl RetryLog {
     pub fn new(session: &crate::session::Session) -> Self {
+        let data_dir = session.manager.data_dir().to_owned();
         Self {
-            path: session.manager.data_dir().join("tool_retries.jsonl"),
+            path: data_dir.join("tool_retries.jsonl"),
+            data_dir,
             session_id: session.id().to_owned(),
             turn: session.active_turn_number(),
         }
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
     }
 
     /// 只序列化白名单字段，不写入原始响应、错误链、请求参数或指纹。
@@ -440,6 +447,7 @@ impl ModelRequest<'_> {
                         retry_instruction: instruction.as_ref(),
                         step_instruction: self.step_instruction,
                         non_streaming: self.retry.is_some_and(|r| r.non_streaming),
+                        debug_log_dir: Some(self.retry_log.data_dir()),
                     },
                     |part| {
                         streamed.store(true, Ordering::Relaxed);

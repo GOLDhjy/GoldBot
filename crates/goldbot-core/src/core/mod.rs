@@ -352,7 +352,8 @@ impl CoreEngine {
         ModelCatalog::current()
     }
 
-    /// 优雅关闭全部活动会话：并行取消运行中轮次、等待子代理与工具回收并释放全部 `.lock` 文件锁。
+    /// 优雅关闭全部活动会话：并行取消运行中轮次、等待子代理与工具回收并释放全部 `.lock` 文件锁，
+    /// 随后按实例 `data_dir` 统一清理调试日志（当 `GOLDBOT_DEBUG_LOG` 启用时）。
     /// 适合桌面端退出窗口前调用，不要求调用线程处于 Tokio 上下文。
     pub async fn shutdown(&self) {
         let actors: Vec<actor::ActorRef> = {
@@ -372,6 +373,7 @@ impl CoreEngine {
         for rx in pending {
             let _ = rx.await;
         }
+        crate::agent::provider::cleanup_debug_log(Some(self.data_dir()));
     }
 
     fn active_actor(&self, id: &str) -> Option<actor::ActorRef> {

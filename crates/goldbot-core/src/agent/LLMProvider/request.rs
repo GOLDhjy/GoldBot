@@ -120,6 +120,7 @@ pub(crate) struct ChatOptions<'a> {
     pub retry_instruction: Option<&'a Message>,
     pub step_instruction: Option<&'a Message>,
     pub non_streaming: bool,
+    pub debug_log_dir: Option<&'a std::path::Path>,
 }
 
 impl<'a> ApiRequest<'a> {
@@ -398,6 +399,7 @@ mod tests {
                 retry_instruction: Some(&instruction),
                 step_instruction: None,
                 non_streaming: true,
+                debug_log_dir: None,
             },
         ))
         .unwrap();

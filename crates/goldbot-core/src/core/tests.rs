@@ -841,3 +841,122 @@ async fn interactive_session_streams_clean_answer_and_emits_transient_followup()
     std::fs::write(&empty_env, "").unwrap();
     crate::credentials::load_dotenv(&empty_env);
 }
+
+// 全程持锁：避免其他测试在请求与退出清理期间修改进程内 .env 或环境变量。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn core_engine_shutdown_cleans_only_own_debug_log_across_dotenv_and_isolated_dirs() {
+    use crate::session::TurnStatus;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let _guard = crate::agent::provider::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_env = std::env::var_os("GOLDBOT_DEBUG_LOG");
+    let dir = tempfile::tempdir().unwrap();
+    let empty_env = dir.path().join("empty.env");
+    std::fs::write(&empty_env, "").unwrap();
+
+    struct CleanupGuard {
+        prev_env: Option<std::ffi::OsString>,
+        empty_env: std::path::PathBuf,
+    }
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            crate::credentials::load_dotenv(&self.empty_env);
+            unsafe {
+                if let Some(val) = &self.prev_env {
+                    std::env::set_var("GOLDBOT_DEBUG_LOG", val);
+                } else {
+                    std::env::remove_var("GOLDBOT_DEBUG_LOG");
+                }
+            }
+        }
+    }
+    let _cleanup = CleanupGuard {
+        prev_env,
+        empty_env: empty_env.clone(),
+    };
+
+    unsafe {
+        std::env::remove_var("GOLDBOT_DEBUG_LOG");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"调试日志已写入\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let data_a = dir.path().join("data_a");
+    let data_b = dir.path().join("data_b");
+    let workspace = dir.path().join("work");
+    std::fs::create_dir_all(&data_a).unwrap();
+    std::fs::create_dir_all(&data_b).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // 1. 仅在 data_a/.env 中开启 GOLDBOT_DEBUG_LOG：写入与 shutdown 清理均归属 data_a，不误删 data_b。
+    let env_text = format!(
+        "LLM_PROVIDER=glm\nBIGMODEL_API_KEY=test-key-debug-log\nBIGMODEL_CODING_BASE_URL=http://{addr}\nGOLDBOT_DEBUG_LOG=1\n"
+    );
+    std::fs::write(data_a.join(".env"), env_text).unwrap();
+    let sibling_log = data_b.join("llm_context.log");
+    std::fs::write(&sibling_log, "keep-sibling").unwrap();
+
+    let mut config_a = CoreConfig::with_data_dir(&data_a).with_dot_env(true);
+    config_a.http_client = Some(reqwest::Client::builder().no_proxy().build().unwrap());
+    let engine_a = CoreEngine::with_runtime(config_a, RuntimeHandle::current()).unwrap();
+    let mut req = OpenSessionRequest::interactive_local(&workspace);
+    req.policy.mcp = McpPolicy::Disabled;
+    let mut opened = engine_a.create_session(req).await.unwrap();
+    opened.handle.submit_text("验证隔离调试日志").await.unwrap();
+    while let Some(event) = opened.events.recv().await {
+        if let CoreEvent::TurnFinished { status, .. } = event {
+            assert_eq!(status, TurnStatus::Completed);
+            break;
+        }
+    }
+    let _ = server.join();
+
+    let log_a = data_a.join("llm_context.log");
+    assert!(log_a.is_file(), "开启 .env 调试日志后应写入实例 data_dir");
+    assert!(
+        std::fs::read_to_string(&log_a)
+            .unwrap()
+            .contains("验证隔离调试日志")
+    );
+
+    engine_a.shutdown().await;
+    assert!(
+        !log_a.exists(),
+        "CoreEngine::shutdown 应按 .env 开关清理本实例调试日志"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sibling_log).unwrap(),
+        "keep-sibling",
+        "不应误删其他隔离数据目录中的调试日志"
+    );
+
+    // 2. 未启用 GOLDBOT_DEBUG_LOG 时，shutdown 不删除该目录中已有的同名文件。
+    crate::credentials::load_dotenv(&empty_env);
+    let data_c = dir.path().join("data_c");
+    std::fs::create_dir_all(&data_c).unwrap();
+    let log_c = data_c.join("llm_context.log");
+    std::fs::write(&log_c, "manual-file").unwrap();
+    let engine_c =
+        CoreEngine::with_runtime(CoreConfig::with_data_dir(&data_c), RuntimeHandle::current())
+            .unwrap();
+    engine_c.shutdown().await;
+    assert_eq!(std::fs::read_to_string(&log_c).unwrap(), "manual-file");
+}
