@@ -201,6 +201,11 @@ fn thread_actions(id: &str, pinned: bool, p: Palette, cx: &mut Context<Goldesk>)
 }
 
 pub(super) fn rail(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> Div {
+    let search_hint = if cfg!(target_os = "macos") {
+        "搜索项目和会话  ⌘K"
+    } else {
+        "搜索项目和会话  Ctrl+K"
+    };
     let query = if desk.ui.searching {
         desk.ui.search.read(cx).value().to_lowercase()
     } else {
@@ -231,7 +236,7 @@ pub(super) fn rail(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> Div
                 )
                 .child(div().flex_1())
                 .child(
-                    button("search", "search", "搜索项目和会话  Ctrl+K", p)
+                    button("search", "search", search_hint, p)
                         .text_color(p.muted)
                         .when(desk.ui.searching, |el| el.bg(p.selected))
                         .on_click(cx.listener(|this, _, w, cx| this.search_threads(w, cx)))

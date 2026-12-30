@@ -27,7 +27,7 @@ Windows x64 提供两种下载，选一种即可。已有的旧版本可能只�
 已有压缩包时也可以在仓库根目录运行以下命令。
 
 ```powershell
-.\scripts\install.ps1 -ArchivePath .\target\dist\goldbot-v1.3.3-windows-x86_64.zip
+.\scripts\install.ps1 -ArchivePath .\target\dist\goldbot-v1.3.4-windows-x86_64.zip
 ```
 
 Windows 安装脚本校验线上压缩包的 SHA-256，替换程序失败时尝试一起恢复两个旧文件。macOS 和 Linux 在解压后的顶层目录运行 `bash ./install.sh`，默认安装到 `~/.local/bin`，可用 `INSTALL_BIN_DIR` 指定目录。在线安装命令依赖已发布的对应平台双入口包。
@@ -61,7 +61,8 @@ Windows 安装脚本校验线上压缩包的 SHA-256，替换程序失败时尝�
 
 | 操作 | 快捷键或位置 |
 | --- | --- |
-| 新对话、创建项目、搜索、切换侧栏 | Ctrl+N、Ctrl+O、Ctrl+K、Ctrl+B |
+| 新对话、创建项目、搜索项目和会话、切换侧栏 | Ctrl+N、Ctrl+O、Ctrl+K、Ctrl+B，macOS 上将 Ctrl 换为 ⌘ |
+| 在当前对话中查找 | Ctrl+F，macOS 上用 ⌘F。按 Enter 查找下一处，Shift+Enter 查找上一处，Esc 关闭 |
 | 重命名对话 | 右键侧栏中的对话，选择「重命名」。按 Enter 或点「保存」确认，按 Esc 取消。也可从当前对话标题旁的「…」进入 |
 | 置顶、取消置顶或归档会话 | 鼠标悬停在侧栏已保存的会话上，点击右侧图钉或归档图标。当前会话也可从标题旁的「…」操作 |
 | 恢复会话 | 点侧栏底部「已归档」，核对会话标题和项目路径后点「恢复」 |
@@ -212,7 +213,7 @@ P0 至 P6 已按下表顺序落到源码。Windows 可本地构建和打包，ma
 
 ## 源码构建与验证
 
-GoldBot 和 Goldesk 共用工作区版本。当前为 `1.3.3`。桌面依赖锁定 [GPUI Kit 1.1.0](https://gpui-kit.com/zh-CN/docs/installation/)，对应 GPUI 0.3.0，完整工作区使用 Rust 1.100.0。仓库根目录是虚拟工作区，默认成员为 `goldesk`。`cargo run` 启动桌面端，`cargo run -p goldbot-cli` 启动终端。`cargo test` 仅测试桌面端，全量测试需加 `--workspace`。
+GoldBot 和 Goldesk 共用工作区版本。当前为 `1.3.4`。桌面依赖锁定 [GPUI Kit 1.1.0](https://gpui-kit.com/zh-CN/docs/installation/)，对应 GPUI 0.3.0，完整工作区使用 Rust 1.100.0。仓库根目录是虚拟工作区，默认成员为 `goldesk`。`cargo run` 启动桌面端，`cargo run -p goldbot-cli` 启动终端。`cargo test` 仅测试桌面端，全量测试需加 `--workspace`。
 
 Windows 使用 x64 MSVC Rust 工具链、Visual Studio C++ Build Tools 和 Windows SDK。macOS 需要 Xcode 及相应的构建工具。Linux 需要图形和字体开发包，Ubuntu 的安装命令见 [发布工作流](https://github.com/GOLDhjy/GoldBot/blob/master/.github/workflows/release.yml) 和 [GPUI Linux 构建指南](https://github.com/zed-industries/gpui/blob/main/docs/src/platforms/linux.md)。Git 审查与工作树功能需要 PATH 中有 Git。
 
@@ -230,8 +231,8 @@ Windows 在仓库根目录执行下列命令，生成 ZIP、离线 Setup 和 `SH
 
 ```powershell
 .\scripts\package.ps1
-.\scripts\test-install.ps1 -ArchivePath .\target\dist\goldbot-v1.3.3-windows-x86_64.zip
-.\scripts\test-setup.ps1 -ArchivePath .\target\dist\goldbot-v1.3.3-windows-x86_64.zip
+.\scripts\test-install.ps1 -ArchivePath .\target\dist\goldbot-v1.3.4-windows-x86_64.zip
+.\scripts\test-setup.ps1 -ArchivePath .\target\dist\goldbot-v1.3.4-windows-x86_64.zip
 ```
 
 向导测试校验两个发行文件，用相同的 NSIS 源文件和 ZIP 内容构建隔离版，临时替换桌面、菜单、PATH 和卸载登记位置，覆盖便携副本保护、安装、勾选、升级、卸载和数据保留。发布作业将两个 Windows 包与其他平台的包一起生成最终校验清单。

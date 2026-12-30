@@ -94,7 +94,7 @@ fn long_chat_navigation_and_streaming(cx: &mut TestAppContext) {
         assert_eq!(scroll.item_count(), 10001);
         assert!(scroll.logical_scroll_top().item_ix > 9900);
         w.input("保留草稿", cx);
-        w.press("ctrl-f", cx);
+        w.press("secondary-f", cx);
         assert!(w.find("chat-find").visible());
         assert_eq!(label(&host, cx), "");
         w.input("定位", cx);
@@ -222,7 +222,7 @@ fn tall_markdown_match_survives_turn_folding(cx: &mut TestAppContext) {
 
 fn query(host: &Fixture, cx: &mut TestAppContext, text: &str) {
     host.window(cx, |w, cx| {
-        w.press("ctrl-f", cx);
+        w.press("secondary-f", cx);
         if text.is_empty() {
             w.press("backspace", cx);
         } else {
@@ -399,7 +399,7 @@ fn find_while_waiting_for_an_answer_does_not_submit_or_cancel(cx: &mut TestAppCo
         assert!(chat.history.question.is_some());
         assert!(chat.input.focus_handle(cx).is_focused(w));
         w.click("answer-input", cx);
-        w.press("ctrl-f", cx);
+        w.press("secondary-f", cx);
         assert!(host.view.read(cx).chat().unwrap().find.is_none());
         w.click(("answer", 0usize), cx);
     });
@@ -419,18 +419,19 @@ fn shortcuts_and_session_isolation(cx: &mut TestAppContext) {
     cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
     host.window(cx, |w, cx| {
         receive(&host, vec![start("旧会话"), finish()], w, cx);
-        w.press("ctrl-k", cx);
+        // macOS 输入框会把 Ctrl+K 和 Ctrl+F 作为文本编辑命令处理。
+        w.press("secondary-k", cx);
         assert!(host.view.read(cx).ui.searching);
-        w.press("ctrl-f", cx);
+        w.press("secondary-f", cx);
         assert!(host.view.read(cx).chat().unwrap().find.is_none());
         w.press("escape", cx);
         assert!(!host.view.read(cx).ui.searching);
         host.view.update(cx, |desk, cx| desk.toggle_terminal(w, cx));
         w.render_frame(cx);
         assert!(host.view.read(cx).chat().unwrap().show_terminal);
-        w.press("ctrl-f", cx);
+        w.press("secondary-f", cx);
         assert!(host.view.read(cx).chat().unwrap().find.is_none());
-        w.press("ctrl-`", cx);
+        w.press("secondary-`", cx);
         assert!(!host.view.read(cx).chat().unwrap().show_terminal);
         // 隐藏终端仍会保留 Shell，会话切换前显式回收该测试进程。
         host.view.update(cx, |desk, cx| {

@@ -183,7 +183,7 @@ fn finding_during_approval_preserves_queue_and_review_draft_until_stop(cx: &mut 
         let draft = host.view.read(cx).chat().unwrap().input.read(cx).value();
         assert!(draft.starts_with("草稿\n\nGit · 工作区（未暂存）"));
         assert!(draft.contains("+本地首行") && draft.ends_with("评论：保留这一行"));
-        w.press("ctrl-f", cx);
+        w.press("secondary-f", cx);
         w.input("测试待审批写入", cx);
         draft
     });

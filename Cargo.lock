@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "goldbot-acp"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2532,7 +2532,7 @@ dependencies = [
 
 [[package]]
 name = "goldbot-cli"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "goldbot-core"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "goldbot-updater"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "goldesk"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "async-channel",
  "chrono",
