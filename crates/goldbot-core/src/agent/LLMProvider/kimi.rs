@@ -29,8 +29,8 @@ fn kimi_params(model: &str, enabled: bool, coding: bool) -> GenerationParams {
 
 /// 显式 `KIMI_BASE_URL` 优先；否则按密钥前缀区分 coding 与通用端点。
 pub(super) fn base_url_from_env() -> String {
-    crate::agent::credentials::resolve_env("KIMI_BASE_URL").unwrap_or_else(|| {
-        if crate::agent::credentials::resolve_key("KIMI_API_KEY")
+    crate::credentials::resolve_env("KIMI_BASE_URL").unwrap_or_else(|| {
+        if crate::credentials::resolve_key("KIMI_API_KEY")
             .is_some_and(|key| key.starts_with("sk-kimi-"))
         {
             DEFAULT_CODING_BASE_URL.to_string()
@@ -73,7 +73,7 @@ fn resolve_base_url(_spec: &ProviderSpec) -> String {
 }
 
 fn default_model(_spec: &ProviderSpec) -> String {
-    crate::agent::credentials::resolve_env("KIMI_MODEL").unwrap_or_else(default_kimi_model)
+    crate::credentials::resolve_env("KIMI_MODEL").unwrap_or_else(default_kimi_model)
 }
 
 /// 预设随端点变化；自定义网关明确指定的模型名仍由 `models.toml` 保留。

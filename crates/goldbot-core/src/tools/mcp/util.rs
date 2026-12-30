@@ -121,7 +121,7 @@ pub(super) fn resolve_env_var_refs(s: &str) -> String {
             return out;
         };
         let var_name = &after[..rel_end];
-        if let Some(value) = crate::agent::credentials::resolve_env(var_name) {
+        if let Some(value) = crate::credentials::resolve_env(var_name) {
             out.push_str(&value);
         }
         rest = &after[rel_end + 1..];
@@ -150,9 +150,9 @@ mod tests {
     #[test]
     fn resolve_env_var_refs_reads_runtime_credentials() {
         let name = "GOLDBOT_TEST_RUNTIME_MCP_API_KEY";
-        crate::agent::credentials::set_runtime_key(name, "sk-runtime-mcp");
+        crate::credentials::set_runtime_key(name, "sk-runtime-mcp");
         let resolved = resolve_env_var_refs(&format!("Bearer ${{{name}}}"));
-        crate::agent::credentials::set_runtime_key(name, "");
+        crate::credentials::set_runtime_key(name, "");
         assert_eq!(resolved, "Bearer sk-runtime-mcp");
     }
 }

@@ -1,7 +1,6 @@
 pub mod approval;
 mod batch;
 pub(crate) mod context;
-pub mod credentials;
 pub mod dag;
 mod dispatch;
 pub mod engine;

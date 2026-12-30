@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::session::TurnCancel;
+use crate::cancel::TurnCancel;
 
 use super::{
     ENV_MCP_DISCOVERY_TIMEOUT_MS,

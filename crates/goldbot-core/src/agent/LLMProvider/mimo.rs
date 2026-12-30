@@ -6,7 +6,7 @@ use super::{
     spec::{keep_model, no_extra_headers},
     valid_model_id,
 };
-use crate::agent::credentials::resolve_env;
+use crate::credentials::resolve_env;
 
 /// 当前官方聊天模型均支持 1M 上下文和图片。第一项是未指定模型时的默认值。
 pub(super) const PRESETS: &[&str] = &[

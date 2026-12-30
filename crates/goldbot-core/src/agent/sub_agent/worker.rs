@@ -16,7 +16,8 @@ use crate::agent::{
     provider::Message,
     react::{close_pending_calls, session_context, sync_worker_access, worker_prompt},
 };
-use crate::session::{Session, TurnCancel, WorkerEvent};
+use crate::cancel::TurnCancel;
+use crate::session::{Session, WorkerEvent};
 use crate::tools::{
     AdditionalDirectories, file_edits::FileEdits, safety::RiskLevel, skills::Skill,
     terminal::Terminal,

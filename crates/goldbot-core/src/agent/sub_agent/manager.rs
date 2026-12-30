@@ -14,7 +14,8 @@ use super::{
     Activity, AgentView, Job, Mailbox, SubAgentResult, SubAgentStatus, WorkerConfig, WorkerRequest,
     WorkerReview, worker,
 };
-use crate::session::{ActivityState, HistoryEvent, TurnCancel, WorkerEvent};
+use crate::cancel::TurnCancel;
+use crate::session::{ActivityState, HistoryEvent, WorkerEvent};
 use crate::types::{ToolName, tool_action_verb};
 
 const DEFAULT_PARALLEL_AGENTS: usize = 8;
@@ -177,7 +178,7 @@ pub(crate) struct Manager {
 
 impl Default for Manager {
     fn default() -> Self {
-        let value = crate::agent::credentials::resolve_env("GOLDBOT_MAX_PARALLEL_AGENTS");
+        let value = crate::credentials::resolve_env("GOLDBOT_MAX_PARALLEL_AGENTS");
         Self::with_parallel_limit(value.as_deref())
     }
 }

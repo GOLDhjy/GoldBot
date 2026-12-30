@@ -248,7 +248,7 @@ impl CoreEngine {
     /// 启动独立 Tokio 后台运行时，供 GPUI 等非 Tokio 前端直接调用。
     pub fn start(config: CoreConfig) -> Result<Self> {
         if config.load_dot_env {
-            crate::agent::credentials::load_dotenv(&config.data_dir.join(".env"));
+            crate::credentials::load_dotenv(&config.data_dir.join(".env"));
         }
         crate::agent::provider::load_model_cache(&config.data_dir)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -278,7 +278,7 @@ impl CoreEngine {
     /// 复用调用方已有的 Tokio 运行时（适合 TUI / ACP / 异步测试）。
     pub fn with_runtime(config: CoreConfig, runtime: tokio::runtime::Handle) -> Result<Self> {
         if config.load_dot_env {
-            crate::agent::credentials::load_dotenv(&config.data_dir.join(".env"));
+            crate::credentials::load_dotenv(&config.data_dir.join(".env"));
         }
         crate::agent::provider::load_model_cache(&config.data_dir)?;
         let http = match config.http_client {
@@ -386,7 +386,7 @@ impl CoreEngine {
 
     /// 持久化并立即在进程内生效指定后端的 API Key（不使用 `unsafe set_var`），并通知活动会话刷新内建 MCP 凭据。
     pub fn update_api_key(&self, key_name: &str, key_value: &str) -> Result<()> {
-        crate::agent::credentials::persist_api_key(self.data_dir(), key_name, key_value)?;
+        crate::credentials::persist_api_key(self.data_dir(), key_name, key_value)?;
         self.refresh_credentials();
         Ok(())
     }

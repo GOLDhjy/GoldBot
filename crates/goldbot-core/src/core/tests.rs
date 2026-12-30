@@ -151,7 +151,7 @@ fn builtin_minimax_mcp_receives_runtime_api_key() {
     unsafe {
         std::env::remove_var("MINIMAX_API_KEY");
     }
-    crate::agent::credentials::set_runtime_key("MINIMAX_API_KEY", "sk-minimax-runtime");
+    crate::credentials::set_runtime_key("MINIMAX_API_KEY", "sk-minimax-runtime");
     let mut registry = crate::tools::mcp::McpRegistry::default();
     registry.inject_builtin_for_backend("MiniMax");
     // 通过工具发现配置间接验证（无需实际拉起 uvx）：检查 builtin_minimax 已注册且启动状态可见。
@@ -162,7 +162,7 @@ fn builtin_minimax_mcp_receives_runtime_api_key() {
             .iter()
             .any(|(name, _)| name == "builtin_minimax")
     );
-    crate::agent::credentials::set_runtime_key("MINIMAX_API_KEY", "");
+    crate::credentials::set_runtime_key("MINIMAX_API_KEY", "");
     unsafe {
         if let Some(v) = prev {
             std::env::set_var("MINIMAX_API_KEY", v);
@@ -662,7 +662,7 @@ async fn core_event_failed_preserves_structured_llm_error_and_fallback_message()
     // 清理进程内 .env 覆盖，避免污染同进程其余用例。
     let empty_env = dir.path().join("empty.env");
     std::fs::write(&empty_env, "").unwrap();
-    crate::agent::credentials::load_dotenv(&empty_env);
+    crate::credentials::load_dotenv(&empty_env);
 
     let (message, llm_error) = failed.expect("应收到 CoreEvent::Failed");
     assert!(!message.is_empty(), "应保留字符串错误兜底文案");
@@ -839,5 +839,5 @@ async fn interactive_session_streams_clean_answer_and_emits_transient_followup()
     engine.shutdown().await;
     let empty_env = dir.path().join("empty.env");
     std::fs::write(&empty_env, "").unwrap();
-    crate::agent::credentials::load_dotenv(&empty_env);
+    crate::credentials::load_dotenv(&empty_env);
 }

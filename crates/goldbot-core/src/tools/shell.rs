@@ -17,7 +17,7 @@ use similar::{ChangeTag, TextDiff};
 use tokio::sync::watch;
 
 use super::terminal::{self, ShellExit, Terminal};
-use crate::session::TurnCancel;
+use crate::cancel::TurnCancel;
 
 const MAX_OUTPUT_CHARS: usize = 10_000;
 // 额外保留一个完整 UTF-8 字符，便于在截断边界判断是否有更多内容。
@@ -144,7 +144,7 @@ pub(crate) fn run_for_session(
     let capture = if verify { Capture::Tail } else { Capture::Head };
     let before_compare = (capture == Capture::Head).then(|| capture_before_compare(root, cmd));
     let before = WorkspaceSnapshot::capture(root);
-    let timeout_secs: u64 = crate::agent::credentials::resolve_env("GOLDBOT_CMD_TIMEOUT")
+    let timeout_secs: u64 = crate::credentials::resolve_env("GOLDBOT_CMD_TIMEOUT")
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS);
     let timeout = Duration::from_secs(timeout_secs);
@@ -1079,7 +1079,7 @@ mod tests {
         } else {
             "printf new > new.rs; head -c 1048576 /dev/zero; printf FAILED; head -c 1048576 /dev/zero >&2; printf DIAGNOSTIC >&2; exit 37"
         };
-        let cancel = crate::session::TurnCancel::default();
+        let cancel = crate::cancel::TurnCancel::default();
         let result = run_for_session(&root, cmd, true, &cancel, None, None).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(result.exit_code, 37);

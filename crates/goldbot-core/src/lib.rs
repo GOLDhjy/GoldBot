@@ -2,21 +2,21 @@
 //! 终端、ACP 适配器和 GPUI Kit 桌面客户端均通过本 crate 复用同一套会话与运行时核心。
 
 pub(crate) mod agent;
+pub(crate) mod cancel;
 pub mod core;
+pub(crate) mod credentials;
 pub(crate) mod memory;
 pub mod paths;
 pub(crate) mod session;
 pub(crate) mod tools;
 pub mod types;
 
-pub use crate::agent::credentials::{
-    create_template as ensure_dot_env_template, ensure_default_dot_env, normalize_api_key_value,
-};
 pub use crate::agent::provider::{
     FailureSeverity, IMAGE_LABEL, ImageError, ImageInput, ImageLimits, LlmBackend, LlmError,
     TransportKind, Usage, model_display_name,
 };
 pub use crate::agent::sub_agent::AgentView;
+pub use crate::cancel::TurnCancel;
 pub use crate::core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, AttachmentError,
     AttachmentInput, CodexServerInfo, ContextUsage, CoreConfig, CoreEngine, CoreEvent,
@@ -30,6 +30,9 @@ pub use crate::core::{
     SessionTerminalFactory, SettingsOverride, TerminalFactory, ToolCallRecord, ToolOrigin,
     ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory, automation,
     load_and_validate_attachments, load_attachment, refresh_failure_notice, validate_attachments,
+};
+pub use crate::credentials::{
+    create_template as ensure_dot_env_template, ensure_default_dot_env, normalize_api_key_value,
 };
 pub use crate::memory::project::ProjectStore;
 pub use crate::session::{

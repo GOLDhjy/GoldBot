@@ -84,7 +84,7 @@ impl StdioMcpSession {
         method: &'static str,
         params: Value,
         timeout: Duration,
-        cancel: Option<&crate::session::TurnCancel>,
+        cancel: Option<&crate::cancel::TurnCancel>,
     ) -> Result<Value> {
         let mut session = Self::spawn(spec)?;
         let child = session.child.take();
@@ -98,7 +98,7 @@ impl StdioMcpSession {
 
         let deadline = std::time::Instant::now() + timeout;
         let outcome = loop {
-            if cancel.is_some_and(crate::session::TurnCancel::is_cancelled) {
+            if cancel.is_some_and(crate::cancel::TurnCancel::is_cancelled) {
                 break Err(anyhow::anyhow!("MCP 请求已取消"));
             }
             let now = std::time::Instant::now();
@@ -501,7 +501,7 @@ impl RemoteMcpSession {
         method: &str,
         params: Value,
         timeout: Duration,
-        cancel: Option<&crate::session::TurnCancel>,
+        cancel: Option<&crate::cancel::TurnCancel>,
     ) -> Result<Value> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

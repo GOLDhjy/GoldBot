@@ -3,10 +3,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::{CoreEngine, ModelCatalog, events::NoticeKind};
 use crate::{
-    agent::{
-        credentials,
-        provider::{self, LlmBackend, Provider, valid_model_id},
-    },
+    agent::provider::{self, LlmBackend, Provider, valid_model_id},
+    credentials,
     types::SessionSettings,
 };
 

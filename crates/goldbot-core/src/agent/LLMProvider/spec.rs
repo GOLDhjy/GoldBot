@@ -201,7 +201,7 @@ impl Provider {
 
     /// 显式 `LLM_PROVIDER` 优先，否则按已有密钥探测；都没有时回退到 GLM。
     pub(crate) fn from_env() -> Self {
-        let explicit = crate::agent::credentials::resolve_env("LLM_PROVIDER")
+        let explicit = crate::credentials::resolve_env("LLM_PROVIDER")
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
@@ -222,7 +222,7 @@ impl Provider {
         ]
         .into_iter()
         .chain(custom_providers().into_iter().map(Self::Custom))
-        .find(|provider| crate::agent::credentials::resolve_key(provider.spec().key_env).is_some())
+        .find(|provider| crate::credentials::resolve_key(provider.spec().key_env).is_some())
         .unwrap_or(Self::Glm)
     }
 
@@ -271,7 +271,7 @@ pub(super) fn keep_model(_spec: &ProviderSpec, model: String) -> (String, bool) 
 
 /// 没有环境变量时使用声明或内置的默认地址。
 pub(super) fn env_or_default_base_url(spec: &ProviderSpec) -> String {
-    crate::agent::credentials::resolve_env(spec.base_url_env)
+    crate::credentials::resolve_env(spec.base_url_env)
         .unwrap_or_else(|| spec.default_base_url.clone())
 }
 
@@ -282,7 +282,7 @@ pub(super) fn first_preset(spec: &ProviderSpec) -> String {
 /// `model_env` 未设置时退回会话回退模型，再退回首个预设。
 pub(super) fn env_model_or_fallback(spec: &ProviderSpec) -> String {
     spec.model_env
-        .and_then(crate::agent::credentials::resolve_env)
+        .and_then(crate::credentials::resolve_env)
         .unwrap_or_else(|| {
             spec.fallback_model
                 .clone()

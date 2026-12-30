@@ -140,7 +140,7 @@ impl McpRegistry {
 
         // Explicit env override: inline JSON string.
         if inherit_user_mcp
-            && let Some(v) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS)
+            && let Some(v) = crate::credentials::resolve_env(ENV_MCP_SERVERS)
             && !v.trim().is_empty()
         {
             let mut registry = Self::default();
@@ -160,7 +160,7 @@ impl McpRegistry {
 
         // Explicit env override: single file path.
         if inherit_user_mcp
-            && let Some(path) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS_FILE)
+            && let Some(path) = crate::credentials::resolve_env(ENV_MCP_SERVERS_FILE)
         {
             let p = PathBuf::from(path);
             if !p.as_os_str().is_empty() {
@@ -466,7 +466,7 @@ impl McpRegistry {
                 self.servers.entry(MINIMAX.into())
         {
             let mut env = HashMap::new();
-            if let Some(key) = crate::agent::credentials::resolve_key("MINIMAX_API_KEY") {
+            if let Some(key) = crate::credentials::resolve_key("MINIMAX_API_KEY") {
                 env.insert("MINIMAX_API_KEY".to_string(), key);
             }
             env.insert(
@@ -488,12 +488,12 @@ impl McpRegistry {
     /// Run tool discovery synchronously. Intended to be called from a background thread.
     #[cfg(test)]
     pub fn run_discovery(self) -> (Self, Vec<McpDiscoveryWarning>) {
-        self.discover_with_cancel(&crate::session::TurnCancel::default())
+        self.discover_with_cancel(&crate::cancel::TurnCancel::default())
     }
 
     pub(super) fn discover_with_cancel(
         mut self,
-        cancel: &crate::session::TurnCancel,
+        cancel: &crate::cancel::TurnCancel,
     ) -> (Self, Vec<McpDiscoveryWarning>) {
         if self.servers.is_empty() {
             return (self, Vec::new());
@@ -600,7 +600,7 @@ impl McpRegistry {
         &self,
         action_name: &str,
         arguments: &Value,
-        cancel: Option<&crate::session::TurnCancel>,
+        cancel: Option<&crate::cancel::TurnCancel>,
     ) -> Result<McpCallResult> {
         let (tool, args) = self.prepare_call(action_name, arguments)?;
         match &self.servers[&tool.server_name] {
@@ -683,7 +683,7 @@ impl McpRegistry {
     fn discover_tools(
         &mut self,
         timeout: Duration,
-        cancel: &crate::session::TurnCancel,
+        cancel: &crate::cancel::TurnCancel,
     ) -> Vec<McpDiscoveryWarning> {
         self.status.take();
         self.tools.clear();

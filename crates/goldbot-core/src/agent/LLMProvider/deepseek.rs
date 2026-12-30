@@ -37,7 +37,7 @@ pub(super) fn normalize_deepseek_model_name(model: &str) -> Option<String> {
 
 /// `DEEPSEEK_MODEL` 或最新版 Flash。
 pub(super) fn default_deepseek_model() -> String {
-    crate::agent::credentials::resolve_env("DEEPSEEK_MODEL")
+    crate::credentials::resolve_env("DEEPSEEK_MODEL")
         .and_then(|model| normalize_deepseek_model_name(&model))
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }

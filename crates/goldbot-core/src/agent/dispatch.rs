@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 
 use crate::agent::profile::ExecutionPolicy;
-use crate::session::TurnCancel;
+use crate::cancel::TurnCancel;
 use crate::tools::{
     AdditionalDirectories,
     file_edits::{Change, Edit, FileEdits, FileRead, TextFileReader},

@@ -23,7 +23,7 @@ pub(crate) struct FileWalk<'a> {
 
 impl<'a> FileWalk<'a> {
     pub fn new(path: &Path, cancel: Option<&'a AtomicBool>) -> Result<Self> {
-        let timeout = crate::agent::credentials::resolve_env("GOLDBOT_SEARCH_TIMEOUT")
+        let timeout = crate::credentials::resolve_env("GOLDBOT_SEARCH_TIMEOUT")
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_TIMEOUT_SECS);
         let root = std::path::absolute(path)?;

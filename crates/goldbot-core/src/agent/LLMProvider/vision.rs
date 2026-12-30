@@ -295,9 +295,7 @@ impl Message {
 
 impl LlmBackend {
     pub fn supports_images(&self) -> bool {
-        self.image_model_allowed(
-            crate::agent::credentials::resolve_env("GOLDBOT_IMAGE_MODELS").as_deref(),
-        )
+        self.image_model_allowed(crate::credentials::resolve_env("GOLDBOT_IMAGE_MODELS").as_deref())
     }
 
     fn image_model_allowed(&self, configured: Option<&str>) -> bool {

@@ -77,7 +77,7 @@ pub(super) fn call_tool_once(
     spec: &LocalServerSpec,
     tool_name: &str,
     arguments: &Value,
-    cancel: Option<&crate::session::TurnCancel>,
+    cancel: Option<&crate::cancel::TurnCancel>,
 ) -> Result<McpCallResult> {
     let response = StdioMcpSession::blocking_request_with_cancel(
         spec,
@@ -93,7 +93,7 @@ pub(super) fn call_tool_once(
 }
 
 pub(super) fn tool_timeout() -> Duration {
-    crate::agent::credentials::resolve_env("API_TIMEOUT_MS")
+    crate::credentials::resolve_env("API_TIMEOUT_MS")
         .and_then(|v| v.parse::<u64>().ok())
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(30))
@@ -103,7 +103,7 @@ pub(super) fn call_tool_remote(
     spec: &RemoteServerSpec,
     tool_name: &str,
     arguments: &Value,
-    cancel: Option<&crate::session::TurnCancel>,
+    cancel: Option<&crate::cancel::TurnCancel>,
 ) -> Result<McpCallResult> {
     let response = RemoteMcpSession::blocking_request(
         spec,

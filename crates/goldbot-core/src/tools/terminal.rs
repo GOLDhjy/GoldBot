@@ -4,7 +4,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::Result;
 
-use crate::session::TurnCancel;
+use crate::cancel::TurnCancel;
 
 pub struct Command {
     pub program: &'static str,

@@ -237,7 +237,7 @@ pub(super) fn spawn_session_actor(
 }
 
 type McpUpdate = (
-    session::TurnCancel,
+    crate::cancel::TurnCancel,
     (
         crate::tools::mcp::McpRegistry,
         Vec<crate::tools::mcp::McpDiscoveryWarning>,

@@ -2,10 +2,8 @@
 
 use super::{Result, SessionError, SessionInfo};
 use crate::{
-    agent::{
-        credentials::resolve_key,
-        provider::{LlmBackend, LlmError},
-    },
+    agent::provider::{LlmBackend, LlmError},
+    credentials::resolve_key,
     types::{AssistMode, LlmAction, SessionSettings},
 };
 
@@ -34,7 +32,7 @@ impl SessionSettings {
         backend.use_session_defaults();
         // 模板中的占位密钥不应盖过用户实际配置的其他后端。
         if !configured(&backend)
-            && crate::agent::credentials::resolve_env("LLM_PROVIDER")
+            && crate::credentials::resolve_env("LLM_PROVIDER")
                 .unwrap_or_default()
                 .trim()
                 .is_empty()

@@ -12,6 +12,7 @@ use crate::{
         runtime::ClientRun,
         sub_agent::SubAgents,
     },
+    cancel::TurnCancel,
     memory::project::ProjectStore,
     session::{self, Session},
     tools::{
@@ -62,7 +63,7 @@ pub struct AgentState {
     pub web_search_pending: bool,
     pub subagents: SubAgents,
     /// 当前轮次的工具和子任务只观察该会话的取消信号。
-    pub turn_cancel: session::TurnCancel,
+    pub turn_cancel: TurnCancel,
     /// 下次轮询中断当前任务并丢弃已经排队的模型回复。
     pub interrupt_llm_loop_requested: bool,
     pub running: bool,
@@ -162,7 +163,7 @@ impl AgentState {
             buffered_preview: None,
             web_search_pending: false,
             subagents: SubAgents::default(),
-            turn_cancel: session::TurnCancel::default(),
+            turn_cancel: TurnCancel::default(),
             interrupt_llm_loop_requested: false,
             running: false,
             pending_confirm: None,

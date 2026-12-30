@@ -50,11 +50,11 @@ struct SearchSource {
 pub async fn search(client: &reqwest::Client, query: &str) -> Result<String> {
     let query = query.trim();
     ensure!(!query.is_empty(), "web search query cannot be empty");
-    let api_key = crate::agent::credentials::resolve_key("DEEPSEEK_API_KEY")
+    let api_key = crate::credentials::resolve_key("DEEPSEEK_API_KEY")
         .context("Set DEEPSEEK_API_KEY to use web search")?;
 
     let base_url = deepseek_base_url();
-    let timeout_ms = crate::agent::credentials::resolve_env("API_TIMEOUT_MS")
+    let timeout_ms = crate::credentials::resolve_env("API_TIMEOUT_MS")
         .and_then(|ms| ms.parse().ok())
         .unwrap_or(DEFAULT_SEARCH_TIMEOUT_MS);
     let body = serde_json::json!({

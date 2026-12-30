@@ -377,7 +377,7 @@ pub fn create_mcp_server(name: &str, config: &serde_json::Value) -> anyhow::Resu
 }
 
 fn resolve_mcp_servers_file_path() -> PathBuf {
-    if let Some(path) = crate::agent::credentials::resolve_env(ENV_MCP_SERVERS_FILE) {
+    if let Some(path) = crate::credentials::resolve_env(ENV_MCP_SERVERS_FILE) {
         let p = PathBuf::from(path);
         if !p.as_os_str().is_empty() {
             return p;
@@ -388,7 +388,7 @@ fn resolve_mcp_servers_file_path() -> PathBuf {
 }
 
 pub(super) fn mcp_discovery_timeout() -> Duration {
-    let ms = crate::agent::credentials::resolve_env(ENV_MCP_DISCOVERY_TIMEOUT_MS)
+    let ms = crate::credentials::resolve_env(ENV_MCP_DISCOVERY_TIMEOUT_MS)
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(DEFAULT_MCP_DISCOVERY_TIMEOUT_MS);

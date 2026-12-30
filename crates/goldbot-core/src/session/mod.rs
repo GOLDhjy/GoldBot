@@ -1,7 +1,6 @@
 //! GoldBot 的会话核心。存储与状态转换不依赖终端、ACP SDK 或具体前端。
 //! 每个入口通过同一个 Session 管理轮次、配置、消息快照和可见历史。
 
-mod cancel;
 mod history;
 mod legacy;
 pub mod modes;
@@ -21,8 +20,8 @@ use std::{
 
 use tokio::sync::watch;
 
+use crate::cancel::TurnCancel;
 use crate::types::{SessionSettings, TodoItem, TodoStatus, ToolResult};
-pub use cancel::TurnCancel;
 use history::Record;
 pub use history::{
     ActivityState, EmbeddedText, HistoryEvent, SessionContext, SessionInfo, Turn, TurnInput,

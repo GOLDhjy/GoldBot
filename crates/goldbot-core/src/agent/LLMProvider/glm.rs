@@ -26,7 +26,7 @@ pub(super) fn request_params(model: &str, thinking: RequestThinking) -> Generati
 
 /// 只认 coding 端点变量；通用端点的 `BIGMODEL_BASE_URL` 不再生效。
 pub(super) fn base_url_from_env() -> String {
-    crate::agent::credentials::resolve_env("BIGMODEL_CODING_BASE_URL")
+    crate::credentials::resolve_env("BIGMODEL_CODING_BASE_URL")
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
 }
@@ -47,7 +47,7 @@ pub(super) fn normalize_glm_model_name(model: &str) -> Option<String> {
 pub(super) fn default_glm_model() -> String {
     ["BIGMODEL_MODEL", "BIGMODEL_CODING_MODEL"]
         .iter()
-        .filter_map(|name| crate::agent::credentials::resolve_env(name))
+        .filter_map(|name| crate::credentials::resolve_env(name))
         .find_map(|model| normalize_glm_model_name(&model))
         .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }

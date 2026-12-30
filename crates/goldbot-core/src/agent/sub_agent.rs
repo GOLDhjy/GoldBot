@@ -20,7 +20,7 @@ use super::{
     dag::{DagRun, TaskGraph},
     provider::Message,
 };
-use crate::session::TurnCancel;
+use crate::cancel::TurnCancel;
 use crate::tools::{file_edits::FileEdits, terminal::Terminal};
 use crate::types::{AgentAction, AgentIdentity, LlmAction};
 

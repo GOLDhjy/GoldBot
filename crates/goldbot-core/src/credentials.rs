@@ -161,7 +161,7 @@ fn parse_dotenv_value(raw: &str) -> String {
 pub fn ensure_default_dot_env() {
     let home = crate::paths::data_dir();
     if !home.join(".env").exists() {
-        let _ = create_template(&home, include_str!("../../../../.env.example"));
+        let _ = create_template(&home, include_str!("../../../.env.example"));
     }
 }
 

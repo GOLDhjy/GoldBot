@@ -29,7 +29,7 @@ pub use vision::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits};
 /// 若 `GOLDBOT_DEBUG_LOG` 非空，则将每次 LLM 调用前的完整消息列表追加写入
 /// `~/.goldbot/llm_context.log`，方便排查 Sub-Agent / skill 上下文传递问题。
 fn maybe_write_debug_log(messages: &[Message]) {
-    if crate::agent::credentials::resolve_env("GOLDBOT_DEBUG_LOG")
+    if crate::credentials::resolve_env("GOLDBOT_DEBUG_LOG")
         .unwrap_or_default()
         .is_empty()
     {
@@ -267,13 +267,13 @@ impl Utf8StreamDecoder {
 pub fn build_http_client() -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
 
-    if let Some(proxy_url) = crate::agent::credentials::resolve_env("HTTP_PROXY")
+    if let Some(proxy_url) = crate::credentials::resolve_env("HTTP_PROXY")
         && !proxy_url.trim().is_empty()
     {
         builder = builder.proxy(reqwest::Proxy::all(&proxy_url)?);
     }
 
-    if let Some(ms) = crate::agent::credentials::resolve_env("API_TIMEOUT_MS")
+    if let Some(ms) = crate::credentials::resolve_env("API_TIMEOUT_MS")
         && let Ok(ms) = ms.parse::<u64>()
     {
         builder = builder
@@ -426,7 +426,7 @@ impl LlmBackend {
         let levels = mode.levels();
         let configured = spec
             .effort_env
-            .and_then(crate::agent::credentials::resolve_env)
+            .and_then(crate::credentials::resolve_env)
             .and_then(|raw| {
                 levels
                     .iter()
@@ -564,12 +564,11 @@ impl LlmBackend {
         maybe_write_debug_log(messages);
         let spec = self.provider.spec();
         let key = spec.key_env;
-        let api_key = crate::agent::credentials::resolve_key(key).ok_or_else(|| {
-            LlmError::MissingCredential {
+        let api_key =
+            crate::credentials::resolve_key(key).ok_or_else(|| LlmError::MissingCredential {
                 provider: spec.id.to_owned(),
                 env_var: key.to_owned(),
-            }
-        })?;
+            })?;
         let base_url = (spec.resolve_base_url)(spec);
         // 协议分发点：端点、鉴权与额外头都来自同一份 spec，新增协议时在此增加分支。
         match spec.protocol {
@@ -660,14 +659,14 @@ fn extract_display_host(url: &str) -> Option<String> {
 }
 
 fn env_u32(name: &str) -> Option<u32> {
-    crate::agent::credentials::resolve_env(name)?
+    crate::credentials::resolve_env(name)?
         .trim()
         .parse::<u32>()
         .ok()
 }
 
 pub(super) fn effort_from_env(name: &str, allow_off: bool) -> Option<&'static str> {
-    match crate::agent::credentials::resolve_env(name)?
+    match crate::credentials::resolve_env(name)?
         .trim()
         .to_ascii_lowercase()
         .as_str()
@@ -1026,7 +1025,7 @@ mod tests {
         unsafe { std::env::set_var("BIGMODEL_CODING_BASE_URL", &url) }
         let backend = LlmBackend::from_label("GLM", "glm-5.4").unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        crate::agent::credentials::set_runtime_key("BIGMODEL_API_KEY", KEY);
+        crate::credentials::set_runtime_key("BIGMODEL_API_KEY", KEY);
 
         let call = || backend.chat_with(&client, &[], &[], Default::default(), |_| {}, |_| {});
         let limited = call().await.unwrap_err();
@@ -1071,7 +1070,7 @@ mod tests {
                 None => std::env::remove_var("BIGMODEL_CODING_BASE_URL"),
             }
         }
-        crate::agent::credentials::set_runtime_key("BIGMODEL_API_KEY", "");
+        crate::credentials::set_runtime_key("BIGMODEL_API_KEY", "");
         drop(server);
     }
 
