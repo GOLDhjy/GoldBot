@@ -1,4 +1,4 @@
-//! 主任务提交最终答复前，按顺序验证改动并将失败信息交回原对话。
+//! 仅在项目明确配置命令时，主任务提交最终答复前按顺序验证改动。
 //! 本模块仅保留纯验证状态机与命令策略判定，不依赖执行器、运行时状态或事件输出。
 
 mod config;
@@ -76,10 +76,10 @@ impl Verification {
         }
     }
 
-    fn from_config(result: anyhow::Result<Config>) -> Self {
+    fn from_config(result: anyhow::Result<Option<Config>>) -> Self {
         match result {
             Ok(config) => Self {
-                config: Some(config),
+                config,
                 ..Self::default()
             },
             Err(e) => Self {
@@ -87,6 +87,11 @@ impl Verification {
                 ..Self::default()
             },
         }
+    }
+
+    /// 无规则时无需追踪改动。配置错误仍须在有改动时报告。
+    pub(super) fn tracks_changes(&self) -> bool {
+        self.config.is_some() || self.skipped.is_some()
     }
 
     pub(crate) fn record_file(&mut self, root: &Path, path: &Path) {
@@ -99,6 +104,9 @@ impl Verification {
     }
 
     pub(crate) fn record_paths(&mut self, paths: Vec<PathBuf>) {
+        if !self.tracks_changes() {
+            return;
+        }
         self.files.extend(
             paths
                 .into_iter()
@@ -112,48 +120,29 @@ impl Verification {
 
     // 主代理使用 MCP 时，后台子代理也可能在写文件。共用最早的快照，最后退出时统一比较。
     pub(crate) fn before_external(&mut self, root: &Path) {
-        self.external_depth += 1;
-        if self.external_depth > 1 {
+        if !self.tracks_changes() {
             return;
         }
-        if let Some(config) = self.config.as_mut() {
-            config.detect_rust(root);
-            if config.commands.is_empty() {
-                return;
-            }
+        self.external_depth += 1;
+        if self.external_depth == 1 {
+            self.external = Some(WorkspaceSnapshot::capture(root));
         }
-        self.external = Some(WorkspaceSnapshot::capture(root));
     }
 
     pub(crate) fn after_external(&mut self, root: &Path) {
-        self.external_depth = self.external_depth.saturating_sub(1);
-        if self.external_depth != 0 {
+        if self.external_depth == 0 {
             return;
         }
-        if let Some(before) = self.external.take() {
-            self.record_paths(before.changed_paths(root));
-        } else if let Some(config) = self.config.as_mut()
-            && config.auto_detect_rust
-            && config.commands.is_empty()
+        self.external_depth -= 1;
+        if self.external_depth == 0
+            && let Some(before) = self.external.take()
         {
-            // 非 Rust 项目无需遍历整棵目录树，只检测本次是否新建了 Cargo 项目。
-            config.detect_rust(root);
-            if !config.commands.is_empty() {
-                self.files.insert("Cargo.toml".into());
-            }
+            self.record_paths(before.changed_paths(root));
         }
     }
 
     pub(crate) fn is_running(&self) -> bool {
         self.run.is_some()
-    }
-
-    pub(super) fn requires_confirmation(&self, risk: RiskLevel) -> bool {
-        risk != RiskLevel::Safe
-            || self
-                .config
-                .as_ref()
-                .is_none_or(|config| config.custom_commands)
     }
 
     pub(super) fn can_stream_answer(&self) -> bool {
@@ -177,16 +166,6 @@ impl Verification {
         ))
     }
 
-    fn needs_checks(&mut self, root: &Path) -> bool {
-        let Some(config) = self.config.as_mut() else {
-            return false;
-        };
-        config.detect_rust(root);
-        !config.commands.is_empty()
-            && !self.files.is_empty()
-            && (config.custom_commands || self.files.iter().any(|path| rust_input(path)))
-    }
-
     fn scope(&self) -> String {
         let mut scope = format!(
             "本轮改动（{} 个文件） {}",
@@ -204,23 +183,20 @@ impl Verification {
 
     pub(super) fn begin(
         &mut self,
-        root: &Path,
-        has_unverified_editor_writes: bool,
         summary: String,
+        has_unverified_editor_writes: impl FnOnce() -> bool,
     ) -> StartOutcome {
-        if !self.files.is_empty()
-            && let Some(reason) = &self.skipped
-        {
+        if self.files.is_empty() {
+            return StartOutcome::PassThrough(summary);
+        }
+        if let Some(reason) = &self.skipped {
             return StartOutcome::Skip {
                 draft: summary,
                 report: format!("自动验证未完成，{reason}"),
             };
         }
-        if !self.needs_checks(root) {
-            return StartOutcome::PassThrough(summary);
-        }
         // 只在项目确实要执行磁盘验证时复核，允许编辑器在写入确认后自行保存。
-        if has_unverified_editor_writes {
+        if has_unverified_editor_writes() {
             return StartOutcome::Skip {
                 draft: summary,
                 report: "自动验证未完成，编辑器修改尚未保存或无法确认磁盘版本。请保存后重新验证。"
@@ -257,7 +233,7 @@ impl Verification {
         }
         // 默认 Yolo 不代表用户已审核项目提供的验证命令。
         let auto_approve = explicit_yes && mode == AssistMode::Yolo;
-        if is_hosted || (self.requires_confirmation(risk) && !auto_approve) {
+        if is_hosted || !auto_approve {
             if is_headless {
                 return self.skip_decision("项目命令需要确认，请审核后在交互模式运行或显式使用 -y");
             }
@@ -375,12 +351,10 @@ impl Verification {
     }
 
     #[cfg(test)]
-    pub(super) fn test_configured(custom: bool, max_repairs: usize) -> Self {
+    pub(super) fn test_configured(max_repairs: usize) -> Self {
         Self {
             config: Some(Config {
                 commands: vec!["cargo check".into(), "cargo test".into()],
-                custom_commands: custom,
-                auto_detect_rust: !custom,
                 max_repairs,
             }),
             ..Self::default()
@@ -405,17 +379,6 @@ impl Verification {
     pub(super) fn test_repairs(&self) -> usize {
         self.repairs
     }
-}
-
-fn rust_input(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-        || matches!(
-            path.file_name().and_then(|s| s.to_str()),
-            Some("Cargo.toml" | "Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml")
-        )
-        || path.ends_with(".cargo/config")
-        || path.ends_with(".cargo/config.toml")
 }
 
 fn paths_text(paths: &BTreeSet<PathBuf>) -> String {

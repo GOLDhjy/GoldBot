@@ -1287,6 +1287,7 @@ fn acp_worker_identity_shares_project_rules_without_parent_history_or_extra_perm
     assert!(title.contains("依赖关系调查员") && !title.contains("生成报告"));
     let (wait, stream, worker) = c.wait_for_worker(&spawn);
     let system = worker["messages"][0]["content"].as_str().unwrap();
+    super::parity::assert_verification_prompt(&worker["messages"], false);
     for expected in [
         "shared-project-rule",
         "worker-only-template",
@@ -1562,6 +1563,7 @@ fn dag_releases_a_dependent_while_an_unrelated_root_is_still_running() {
     // 保持另一个根节点的连接未回复，确保依赖就绪后不等待同层任务。
     let (next, request) = c.accept();
     let messages = request["messages"].to_string();
+    super::parity::assert_verification_prompt(&request["messages"], true);
     assert!(messages.contains("dependent") && messages.contains("evidence"));
     Client::reply(next, "first output");
     // 通过第三个节点的后继确认它已经结束，避免依赖线程调度顺序。

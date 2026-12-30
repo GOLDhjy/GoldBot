@@ -1,8 +1,6 @@
-use super::*;
+use std::fs;
 
-fn configured(custom: bool, max_repairs: usize) -> Verification {
-    Verification::test_configured(custom, max_repairs)
-}
+use super::*;
 
 fn draft(text: &str) -> Run {
     Run {
@@ -13,70 +11,83 @@ fn draft(text: &str) -> Run {
 }
 
 #[test]
-fn only_relevant_changes_trigger_default_checks() {
-    let root = Path::new(".");
-    let mut state = configured(false, 2);
-    assert!(!state.needs_checks(root));
-    state.record_paths(vec![
-        "README.md".into(),
-        "target/build.rs".into(),
-        ".git/f.rs".into(),
-    ]);
-    assert!(!state.needs_checks(root));
-    assert_eq!(state.files.len(), 1);
-    for path in [
-        "crates/lib/src/lib.rs",
-        "member/Cargo.toml",
-        "Cargo.lock",
-        ".cargo/config.toml",
-        "rust-toolchain",
+fn inactive_rules_never_track_changes_or_hold_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".goldbot")).unwrap();
+    for settings in [
+        None,
+        Some(""),
+        Some("enabled = false\ncommands = ['disabled']"),
     ] {
-        assert!(rust_input(Path::new(path)));
+        if let Some(settings) = settings {
+            fs::write(root.join(".goldbot/verify.toml"), settings).unwrap();
+        }
+        let mut state = Verification::new(root);
+        state.before_external(root);
+        assert!(state.external.is_none());
+        assert_eq!(state.external_depth, 0);
+        fs::write(root.join("Cargo.toml"), "").unwrap();
+        // 本轮新增的项目命令不能被同一任务加载执行。
+        fs::write(root.join(".goldbot/verify.toml"), "commands = ['later']").unwrap();
+        state.after_external(root);
+        state.record_paths(vec!["src/main.rs".into(), "Cargo.toml".into()]);
+        assert!(state.files.is_empty() && state.can_stream_answer());
+        assert!(matches!(
+            state.begin("done".into(), || panic!("不应复核磁盘")),
+            StartOutcome::PassThrough(answer) if answer == "done"
+        ));
     }
-    state.record_paths(vec!["src/main.rs".into()]);
-    assert!(state.needs_checks(root));
-    let mut custom = configured(true, 2);
-    custom.record_paths(vec!["app.py".into()]);
-    assert!(custom.needs_checks(root));
+    assert!(Verification::new(root).tracks_changes());
 }
 
 #[test]
-fn external_tools_can_create_a_project_and_change_or_delete_inputs() {
-    use std::fs;
-    let root = std::env::temp_dir().join(format!(
-        "goldbot-external-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+fn invalid_config_reports_only_after_edits_and_never_runs_commands() {
+    let mut state = Verification::from_config(Err(anyhow::anyhow!("配置错误")));
+    state.record_paths(vec!["target/build.rs".into(), ".git/f.rs".into()]);
+    assert!(matches!(
+        state.begin("done".into(), || panic!()),
+        StartOutcome::PassThrough(_)
     ));
-    fs::create_dir(&root).unwrap();
-    let mut state = Verification::new(&root);
-    state.before_external(&root);
-    assert!(state.external.is_none());
-    fs::write(root.join("Cargo.toml"), "").unwrap();
-    state.after_external(&root);
-    assert!(state.needs_checks(&root));
-    state.before_external(&root);
-    fs::write(root.join("lib.rs"), "pub fn f() {}").unwrap();
+    state.record_paths(vec!["README.md".into()]);
+    assert!(matches!(
+        state.begin("done".into(), || panic!()),
+        StartOutcome::Skip { report, .. } if report.contains("配置错误")
+    ));
+    assert!(!state.is_running());
+}
+
+#[test]
+fn explicit_checks_track_external_changes_and_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut state = Verification::test_configured(2);
+    assert!(matches!(
+        state.begin("done".into(), || panic!()),
+        StartOutcome::PassThrough(_)
+    ));
+    state.before_external(root);
+    fs::write(root.join("note.txt"), "changed").unwrap();
     // 主代理的 MCP 调用嵌在后台子任务期间，不能冲掉最初的文件快照。
-    state.before_external(&root);
-    state.after_external(&root);
+    state.before_external(root);
+    state.after_external(root);
     assert!(state.external.is_some());
-    state.after_external(&root);
-    assert!(state.files.contains(Path::new("lib.rs")));
+    state.after_external(root);
+    assert!(state.files.contains(Path::new("note.txt")));
+    assert!(!state.can_stream_answer());
     state.files.clear();
-    state.before_external(&root);
-    fs::remove_file(root.join("lib.rs")).unwrap();
-    state.after_external(&root);
-    assert!(state.needs_checks(&root));
-    fs::remove_dir_all(root).unwrap();
+    state.before_external(root);
+    fs::remove_file(root.join("note.txt")).unwrap();
+    state.after_external(root);
+    assert!(matches!(
+        state.begin("done".into(), || false),
+        StartOutcome::Started
+    ));
 }
 
 #[test]
 fn failed_check_requests_repair_then_only_delivers_new_draft() {
-    let mut state = configured(false, 2);
+    let mut state = Verification::test_configured(2);
     state.record_paths(vec!["src/lib.rs".into()]);
     assert!(matches!(state.advance(draft("first"), 0, ""), Next::Check));
     let run = state.run.take().unwrap();
@@ -106,7 +117,7 @@ fn failed_check_requests_repair_then_only_delivers_new_draft() {
 #[test]
 fn retry_budget_stops_after_initial_check_plus_repairs() {
     for limit in [0, 1, 2, 5] {
-        let mut state = configured(false, limit);
+        let mut state = Verification::test_configured(limit);
         for _ in 0..limit {
             assert!(matches!(
                 state.advance(draft("draft"), 1, "error"),

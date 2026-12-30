@@ -6,26 +6,14 @@ use serde::Deserialize;
 const CONFIG_PATH: &str = ".goldbot/verify.toml";
 const DEFAULT_REPAIRS: usize = 2;
 const MAX_REPAIRS: usize = 5;
-const RUST_CHECKS: [&str; 3] = ["cargo fmt --check", "cargo check", "cargo test"];
 
 #[derive(Debug, Clone)]
 pub(super) struct Config {
     pub(super) commands: Vec<String>,
     pub(super) max_repairs: usize,
-    pub(super) custom_commands: bool,
-    pub(super) auto_detect_rust: bool,
 }
 
-impl Config {
-    /// 本轮可能新建了 Cargo.toml，只补充内置检查，不重新加载本轮修改的自定义命令。
-    pub(super) fn detect_rust(&mut self, root: &Path) {
-        if self.auto_detect_rust && self.commands.is_empty() && root.join("Cargo.toml").is_file() {
-            self.commands = RUST_CHECKS.map(String::from).into();
-        }
-    }
-}
-
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     enabled: Option<bool>,
@@ -34,40 +22,41 @@ struct Settings {
 }
 
 /// 项目配置文件优先于 AGENTS.md，两处配置不合并，避免意外执行另一处的命令。
-pub(super) fn load(root: &Path) -> Result<Config> {
-    load_with(root, |name| read_optional(&root.join(name)))
+pub(super) fn load(root: &Path) -> Result<Option<Config>> {
+    load_with(|name| read_optional(&root.join(name)))
 }
 
-pub(super) fn load_for_client(root: &Path) -> Result<Config> {
-    load_with(root, |name| {
+pub(super) fn load_for_client(root: &Path) -> Result<Option<Config>> {
+    load_with(|name| {
         let path =
             crate::tools::workspace_path(root, name).context("验证配置超出工作区或无法访问")?;
         read_optional(&path)
     })
 }
 
-fn load_with(root: &Path, read: impl Fn(&str) -> Result<Option<String>>) -> Result<Config> {
+fn load_with(read: impl Fn(&str) -> Result<Option<String>>) -> Result<Option<Config>> {
     let settings = if let Some(text) = read(CONFIG_PATH)? {
         parse(&text, CONFIG_PATH)?
-    } else if let Some(text) = read("AGENTS.md")? {
-        match verify_block(&text)? {
-            Some(block) => parse(&block, "AGENTS.md 的 goldbot-verify 配置块")?,
-            None => Settings::default(),
-        }
+    } else if let Some(text) = read("AGENTS.md")?
+        && let Some(block) = verify_block(&text)?
+    {
+        parse(&block, "AGENTS.md 的 goldbot-verify 配置块")?
     } else {
-        Settings::default()
+        return Ok(None);
     };
 
-    let custom_commands = settings.commands.is_some();
-    let enabled = settings.enabled.unwrap_or(true);
-    let mut config = Config {
-        commands: settings.commands.filter(|_| enabled).unwrap_or_default(),
-        max_repairs: settings.max_repairs.unwrap_or(DEFAULT_REPAIRS),
-        custom_commands,
-        auto_detect_rust: enabled && !custom_commands,
+    let Settings {
+        enabled: None | Some(true),
+        commands: Some(commands),
+        max_repairs,
+    } = settings
+    else {
+        return Ok(None);
     };
-    config.detect_rust(root);
-    Ok(config)
+    Ok(Some(Config {
+        commands,
+        max_repairs: max_repairs.unwrap_or(DEFAULT_REPAIRS),
+    }))
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {
@@ -158,68 +147,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_defaults_and_config_precedence() {
-        let root = test_dir("precedence");
-        fs::create_dir(&root).unwrap();
-        let mut config = load(&root).unwrap();
-        assert!(config.commands.is_empty());
-        assert_eq!(config.max_repairs, 2);
+    fn only_explicit_enabled_commands_activate_project_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let inactive = || {
+            assert!(load(&root).unwrap().is_none());
+            assert!(load_for_client(&root).unwrap().is_none());
+        };
+        inactive();
         fs::write(root.join("Cargo.toml"), "").unwrap();
-        config.detect_rust(&root);
-        assert_eq!(config.commands, RUST_CHECKS);
-        assert!(!config.custom_commands);
+        inactive();
 
         let agents = root.join("AGENTS.md");
+        for text in [
+            "Run cargo test\n```toml\ncommands = ['example']\n```",
+            "```goldbot-verify\n```",
+            "```goldbot-verify\nenabled = false\ncommands = ['disabled']\n```",
+        ] {
+            fs::write(&agents, text).unwrap();
+            inactive();
+        }
         fs::write(
             &agents,
             "```goldbot-verify\r\ncommands = ['npm test']\r\n```",
         )
         .unwrap();
-        let config = load(&root).unwrap();
+        let config = load(&root).unwrap().unwrap();
         assert_eq!(config.commands, ["npm test"]);
-        assert!(config.custom_commands);
-        assert!(!config.auto_detect_rust);
         assert_eq!(config.max_repairs, 2);
 
         fs::create_dir(root.join(".goldbot")).unwrap();
-        fs::write(root.join(CONFIG_PATH), "max_repairs = 1").unwrap();
-        let config = load(&root).unwrap();
-        assert_eq!(config.commands, RUST_CHECKS);
-        assert_eq!(config.max_repairs, 1);
-        assert!(!config.custom_commands);
-        fs::write(root.join(CONFIG_PATH), "enabled = false").unwrap();
-        let mut config = load(&root).unwrap();
-        assert!(!config.auto_detect_rust);
-        config.detect_rust(&root);
-        assert!(config.commands.is_empty());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    fn test_dir(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "goldbot-verify-{name}-{}-{nanos}",
-            std::process::id()
-        ))
+        for text in [
+            "",
+            "enabled = true",
+            "max_repairs = 1",
+            "enabled = false\ncommands = ['disabled']",
+        ] {
+            fs::write(root.join(CONFIG_PATH), text).unwrap();
+            inactive();
+        }
+        fs::write(root.join(CONFIG_PATH), "commands = ['check']").unwrap();
+        assert_eq!(load_for_client(&root).unwrap().unwrap().commands, ["check"]);
     }
 
     #[test]
     fn zero_repairs_still_runs_verification() {
-        let root = test_dir("zero");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         fs::create_dir_all(root.join(".goldbot")).unwrap();
         fs::write(
             root.join(CONFIG_PATH),
             "commands = ['npm test']\nmax_repairs = 0",
         )
         .unwrap();
-        let config = load(&root).unwrap();
+        let config = load(root).unwrap().unwrap();
         assert_eq!(config.commands, ["npm test"]);
         assert_eq!(config.max_repairs, 0);
-        assert!(config.custom_commands);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

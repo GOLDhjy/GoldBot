@@ -45,6 +45,9 @@ impl AgentState {
     }
 
     pub(super) fn record_edit(&mut self, observed: &Observation) {
+        if !self.verification.tracks_changes() {
+            return;
+        }
         let Observation::Edited { target, .. } = observed else {
             return;
         };
@@ -548,8 +551,9 @@ fn finish(
 // ── 验证状态机驱动壳（消费 Verification 纯状态机输出）──────────────────────────
 
 fn before_finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
-    let unverified = app.file_edits.has_unverified_editor_writes(&app.workspace);
-    match app.verification.begin(&app.workspace, unverified, summary) {
+    match app.verification.begin(summary, || {
+        app.file_edits.has_unverified_editor_writes(&app.workspace)
+    }) {
         StartOutcome::PassThrough(summary) => finish(app, out, summary, None),
         StartOutcome::Skip { draft, report } => report_and_finish(app, out, draft, report, false),
         StartOutcome::Started => {
@@ -888,7 +892,7 @@ mod tests {
         let mut events = std::collections::VecDeque::new();
         app.running = true;
         app.change_mode(&mut events, AssistMode::Yolo);
-        app.verification = Verification::test_configured(true, 2);
+        app.verification = Verification::test_configured(2);
         let result = |exit_code, changed_paths| ShellExecResult::Command {
             result: Ok(CommandResult {
                 exit_code,
@@ -931,7 +935,7 @@ mod tests {
     fn interrupted_command_does_not_launch_checks_or_repair_after_resume() {
         let (_dir, mut app) = test_state();
         let mut events = std::collections::VecDeque::new();
-        app.verification = Verification::test_configured(false, 2);
+        app.verification = Verification::test_configured(2);
         app.verification.test_start_draft("stale");
         app.verification.interrupt();
         app.running = true;
@@ -947,7 +951,7 @@ mod tests {
         let (_dir, mut app) = test_state();
         let mut events = std::collections::VecDeque::new();
         app.running = true;
-        app.verification = Verification::test_configured(false, 1);
+        app.verification = Verification::test_configured(1);
         app.verification.record_paths(vec!["src/lib.rs".into()]);
         // 直接更新会话真值，不调用 sync_session_settings，验证不再误读旧 assist_mode 影子字段。
         app.session

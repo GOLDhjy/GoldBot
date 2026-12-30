@@ -365,6 +365,8 @@ fn automation_reports_usage_without_opening_a_desktop_session() {
     let server = thread::spawn(move || {
         let (stream, req) = model.accept();
         assert_eq!(req["model"], "deepseek-flash");
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Plan Mode Rules") && !system.contains("## Verification"));
         MockModel::reply_text(stream, "已检查");
     });
     block_on_non_tokio(async {

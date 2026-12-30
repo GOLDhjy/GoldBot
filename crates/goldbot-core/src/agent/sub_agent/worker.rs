@@ -385,7 +385,7 @@ async fn run_loop(
         let step_instruction = match remaining {
             1 => Some(Message::user(SUMMARY_INSTRUCTION)),
             STEP_WARNING_THRESHOLD => Some(Message::user(format!(
-                "本次子任务剩余 {remaining} 步（含本步），最后一步仅用于总结。请优先完成必要的验证，准备汇报已有结果。"
+                "本次子任务剩余 {remaining} 步（含本步），最后一步仅用于总结。请在权限内完成必要工作，准备汇报已有结果。"
             ))),
             _ => None,
         };
