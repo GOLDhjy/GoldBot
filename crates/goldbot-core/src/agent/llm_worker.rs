@@ -136,6 +136,7 @@ pub(super) async fn spawn_llm_worker(
                     }
                     _ => {}
                 },
+                || {},
             )
             .await;
         if !pending_summary.is_empty() {

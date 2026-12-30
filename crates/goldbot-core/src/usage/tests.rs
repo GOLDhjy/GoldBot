@@ -51,6 +51,48 @@ fn each_attempt_finishes_once_with_its_last_terminal_usage() {
 }
 
 #[test]
+fn worker_meters_share_one_journal_but_never_share_receipts() {
+    let sink = Arc::new(Capture::default());
+    let parent = Meter::new(Path::new("project"), sink.clone());
+    let scoped = || {
+        let mut meter = parent.clone();
+        let counts = Arc::new(Mutex::new(Counts::default()));
+        let copy = counts.clone();
+        meter.observe(move |tokens| copy.lock().unwrap().record(tokens));
+        (meter, counts)
+    };
+    let (a, first) = scoped();
+    let (b, second) = scoped();
+    let mut pending = a.start("mock", "same");
+    pending.report(Some(4));
+    b.start("mock", "same").report(Some(0));
+    parent.start("mock", "same").report(Some(99));
+    drop(a.clone().start("mock", "same"));
+    pending.report(Some(6));
+    pending.report(Some(6));
+    drop(pending);
+    assert_eq!(
+        *first.lock().unwrap(),
+        Counts {
+            tokens: 6,
+            reported: 1,
+            missing: 1
+        }
+    );
+    assert_eq!(
+        *second.lock().unwrap(),
+        Counts {
+            tokens: 0,
+            reported: 1,
+            missing: 0
+        }
+    );
+    let rows = sink.0.lock().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.iter().filter_map(|row| row.tokens).sum::<u64>(), 105);
+}
+
+#[test]
 fn calendar_pads_both_edges_and_counts_only_known_receipts() {
     let dir = tempdir().unwrap();
     let first = date("2024-02-29");

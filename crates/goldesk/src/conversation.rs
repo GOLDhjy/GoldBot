@@ -5,6 +5,7 @@ mod recovery;
 mod scrollbar;
 mod todo;
 mod tools;
+mod worker_chat;
 
 use std::time::Duration;
 
@@ -410,6 +411,7 @@ impl Goldesk {
         history: &Timeline,
         i: usize,
         p: Palette,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         match history.rows.get(i).copied() {
@@ -443,13 +445,13 @@ impl Goldesk {
                         .test_support(),
                 )
             }
-            Some(Row::Line(line)) => self.message_line(id, history, line, p, cx),
+            Some(Row::Line(line)) => self.message_line(id, history, line, p, w, cx),
             Some(Row::Step(line)) => div()
                 .w_full()
                 .pl_3()
                 .border_l_1()
                 .border_color(p.line)
-                .child(self.message_line(id, history, line, p, cx)),
+                .child(self.message_line(id, history, line, p, w, cx)),
             None => div(),
         }
     }
@@ -460,40 +462,19 @@ impl Goldesk {
         history: &Timeline,
         i: usize,
         p: Palette,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let line = &history.lines[i];
-        let marks = self
+        let chat = self
             .chats
             .get(id)
-            .filter(|chat| std::ptr::eq(&chat.history, history))
+            .filter(|chat| std::ptr::eq(&chat.history, history));
+        let marks = chat
             .and_then(|chat| chat.find.as_ref())
             .map(|find| find.marks(i))
             .unwrap_or_default();
-        let expanded = history.expanded.contains(&i);
-        let mut block = col().flex_shrink_0().w_full().gap(px(5.));
-        let disclosure = |name: &'static str, title: String, color: Hsla| {
-            let id = id.to_owned();
-            control(("detail", i), p)
-                .h_auto()
-                .py_1()
-                .px_1()
-                .max_w_full()
-                .text_color(color)
-                .text_size(px(13.))
-                .child(icon(name, 15.))
-                .child(div().min_w_0().truncate().child(title))
-                .child(icon(
-                    if expanded {
-                        "chevron-down"
-                    } else {
-                        "chevron-right"
-                    },
-                    13.,
-                ))
-                .on_click(cx.listener(move |desk, _, _, cx| desk.toggle_detail(&id, i, None, cx)))
-                .test_support()
-        };
+        let block = col().flex_shrink_0().w_full().gap(px(5.));
         match line {
             Line::Picture(picture) => match picture.preview() {
                 Some(preview) => block.items_end().py_1().child(
@@ -547,33 +528,7 @@ impl Goldesk {
                     .child(row().child(copy_button(("copy", i), text.clone(), p).test_support()))
             }
             Line::Tools(steps) => tools::tool_group(id, history, i, steps, marks, p, cx),
-            Line::Worker {
-                title,
-                state,
-                details,
-                ..
-            } => {
-                block = block.items_start().child(disclosure(
-                    "bot",
-                    process_label(
-                        history,
-                        i,
-                        format!("{title} · {}", crate::workers::status_label(*state)),
-                    ),
-                    p.muted,
-                ));
-                if expanded {
-                    block = block.child(
-                        div()
-                            .bg(p.rail)
-                            .rounded_lg()
-                            .p_3()
-                            .w_full()
-                            .child(details.join("\n")),
-                    );
-                }
-                block
-            }
+            Line::Worker { .. } => worker_chat::render(id, history, i, chat.is_some(), p, w, cx),
             Line::Note(message) | Line::Compaction(message) => block
                 .py_2()
                 .text_color(p.muted)
@@ -624,7 +579,7 @@ impl Goldesk {
         let scroll = chat.scroll.clone();
         let items = list(
             scroll.clone(),
-            cx.processor(move |desk, i: usize, _, cx| {
+            cx.processor(move |desk, i: usize, w, cx| {
                 let Some(chat) = desk.chats.get(&showing) else {
                     return div().into_any_element();
                 };
@@ -640,7 +595,8 @@ impl Goldesk {
                 }
                 let mut content = col().w_full().max_w(px(748.));
                 if i < chat.history.rows.len() {
-                    content = content.child(desk.playback_line(&showing, &chat.history, i, p, cx));
+                    content =
+                        content.child(desk.playback_line(&showing, &chat.history, i, p, w, cx));
                 } else {
                     content = content.pb_4().children(tools::progress(chat, p));
                 }

@@ -30,6 +30,7 @@ pub(crate) enum Tab {
 
 #[derive(Default)]
 pub(crate) struct Summary {
+    pub(crate) worker_scroll: ScrollHandle,
     pub tab: Tab,
     pub automatic: bool,
     pub writing: bool,

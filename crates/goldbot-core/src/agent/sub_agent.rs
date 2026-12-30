@@ -21,6 +21,7 @@ use super::{
     provider::Message,
 };
 use crate::cancel::TurnCancel;
+use crate::session::{WorkerFailure, WorkerPhase, WorkerReport};
 use crate::tools::{file_edits::FileEdits, terminal::Terminal};
 use crate::types::{AgentAction, AgentIdentity, LlmAction};
 
@@ -32,6 +33,9 @@ pub(super) const MAX_WAIT_MS: u64 = 60_000;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentView {
     pub id: u64,
+    /// 与 Worker 历史事件相同的稳定标识，id 仅供轮内调度。
+    pub worker_id: String,
+    pub report: Option<Box<WorkerReport>>,
     pub title: String,
     pub status: &'static str,
     pub active: bool,
@@ -78,6 +82,8 @@ pub(super) struct WorkerRequest {
 
 pub(super) enum Activity {
     Detail(crate::session::WorkerEvent),
+    Receipt(Option<u64>),
+    Retrying,
     Review(Box<WorkerReview>),
     Thinking,
     Tool(&'static str, Option<String>),
@@ -114,26 +120,27 @@ pub(super) struct SubAgentResult {
     pub status: SubAgentStatus,
     pub output: String,
     pub messages: Vec<Message>,
+    pub duration: Option<Duration>,
 }
 
 pub(super) enum SubAgentStatus {
     Completed,
     Incomplete(String),
-    Failed(String),
+    Failed(WorkerFailure, String),
     Timeout,
     Cancelled,
     Skipped,
 }
 
 impl SubAgentStatus {
-    fn label(&self) -> &'static str {
+    fn phase(&self) -> WorkerPhase {
         match self {
-            Self::Completed => "已完成",
-            Self::Incomplete(_) => "未完成",
-            Self::Failed(_) => "失败",
-            Self::Timeout => "已超时",
-            Self::Cancelled => "已取消",
-            Self::Skipped => "已跳过",
+            Self::Completed => WorkerPhase::Completed,
+            Self::Incomplete(_) => WorkerPhase::Incomplete,
+            Self::Failed(..) => WorkerPhase::Failed,
+            Self::Timeout => WorkerPhase::TimedOut,
+            Self::Cancelled => WorkerPhase::Cancelled,
+            Self::Skipped => WorkerPhase::Skipped,
         }
     }
 }
@@ -148,6 +155,7 @@ impl SubAgentResult {
             status,
             output: output.to_owned(),
             messages: Vec::new(),
+            duration: None,
         }
     }
 }
@@ -249,7 +257,13 @@ impl SubAgents {
                 prompt,
                 identity,
             } => {
-                let id = manager.reserve(identity.title(&description), true);
+                let id = manager.register(
+                    identity.title(&description),
+                    WorkerReport {
+                        group_id: batch.worker_group(),
+                        ..Default::default()
+                    },
+                );
                 manager.queue(
                     id,
                     Job {

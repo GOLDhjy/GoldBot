@@ -15,7 +15,9 @@ use super::{
     WorkerReview, worker,
 };
 use crate::cancel::TurnCancel;
-use crate::session::{ActivityState, HistoryEvent, WorkerEvent};
+use crate::session::{
+    ActivityState, HistoryEvent, WorkerEvent, WorkerFailure, WorkerPhase, WorkerReport,
+};
 use crate::types::{ToolName, tool_action_verb};
 
 const DEFAULT_PARALLEL_AGENTS: usize = 8;
@@ -24,6 +26,7 @@ const MAX_HISTORY: usize = 80;
 
 struct Agent {
     runtime_id: uuid::Uuid,
+    report: WorkerReport,
     open_calls: Vec<String>,
     view: AgentView,
     dynamic: bool,
@@ -38,6 +41,35 @@ struct Agent {
 }
 
 impl Agent {
+    fn set_phase(&mut self, phase: WorkerPhase) {
+        self.report.phase = phase;
+        self.view.status = phase.label();
+    }
+
+    fn start(&mut self) {
+        self.started = Instant::now();
+        self.last_activity = self.started;
+        self.report.runs = self.report.runs.saturating_add(1);
+        self.set_phase(WorkerPhase::Running);
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        let mut total = self.report.elapsed_ms;
+        if self.report.phase.is_running() {
+            total = total.saturating_add(self.started.elapsed().as_millis() as u64);
+        }
+        total
+    }
+
+    fn snapshot(&self) -> AgentView {
+        let mut view = self.view.clone();
+        view.report = Some(Box::new(WorkerReport {
+            elapsed_ms: self.elapsed_ms(),
+            ..self.report.clone()
+        }));
+        view
+    }
+
     fn detail(&mut self, detail: WorkerEvent) -> HistoryEvent {
         match &detail {
             WorkerEvent::ToolStarted { call_id, .. } => self.open_calls.push(call_id.clone()),
@@ -55,6 +87,7 @@ impl Agent {
             id: self.runtime_id.to_string(),
             title: self.view.title.clone(),
             state,
+            report: Some(Box::new(self.report.clone())),
         }
     }
 }
@@ -73,6 +106,7 @@ impl AgentView {
                 let index = views.len();
                 views.push(Self {
                     id: index as u64 + 1,
+                    worker_id: id.clone(),
                     title: "子任务".into(),
                     status: "未完成",
                     ..Self::default()
@@ -81,8 +115,14 @@ impl AgentView {
             });
             let view = &mut views[index];
             match event {
-                HistoryEvent::Worker { title, state, .. } => {
+                HistoryEvent::Worker {
+                    title,
+                    state,
+                    report,
+                    ..
+                } => {
                     view.title = Self::label(title, 120);
+                    view.report = report.clone();
                     view.status = match state {
                         ActivityState::Running => {
                             view.record(if view.history.is_empty() {
@@ -97,7 +137,13 @@ impl AgentView {
                         ActivityState::Cancelled => "已取消",
                     };
                     if !matches!(state, ActivityState::Running) {
+                        if let Some(report) = &view.report {
+                            view.status = report.phase.label();
+                        }
                         view.record(view.status);
+                    } else {
+                        // 历史只有登记没有结束回执时，不能把初始零值当作最终统计。
+                        view.report = None;
                     }
                 }
                 HistoryEvent::WorkerDetail { detail, .. } => match detail {
@@ -141,7 +187,14 @@ impl AgentView {
 
     fn activity(&mut self, event: Activity) {
         let text = match event {
-            Activity::Detail(_) | Activity::Review(_) | Activity::Scan(_) => return,
+            Activity::Detail(_)
+            | Activity::Review(_)
+            | Activity::Scan(_)
+            | Activity::Receipt(_) => return,
+            Activity::Retrying => {
+                self.current = "重试模型请求".into();
+                return;
+            }
             Activity::Thinking => {
                 self.current = "等待模型响应".into();
                 return;
@@ -209,23 +262,47 @@ impl Manager {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve(&mut self, title: String, dynamic: bool) -> u64 {
+        self.register(
+            title,
+            WorkerReport {
+                group_id: uuid::Uuid::new_v4().to_string(),
+                node: (!dynamic).then(|| "test".into()),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub(crate) fn register(&mut self, title: String, mut report: WorkerReport) -> u64 {
         let id = self.agents.len() as u64 + 1;
         let title = AgentView::label(&title, 120);
+        let runtime_id = uuid::Uuid::new_v4();
+        // 公开标签与原有标题采用相同的边界，不复制任务正文或指令。
+        for name in report
+            .node
+            .iter_mut()
+            .chain(&mut report.dependencies)
+            .chain(&mut report.waiting_for)
+        {
+            *name = AgentView::label(name, 120);
+        }
         let view = AgentView {
             id,
+            worker_id: runtime_id.to_string(),
             title,
-            status: "等待依赖",
+            status: report.phase.label(),
             active: true,
             ..Default::default()
         };
         self.agents.insert(
             id,
             Agent {
-                runtime_id: uuid::Uuid::new_v4(),
+                runtime_id,
                 open_calls: Vec::new(),
                 view,
-                dynamic,
+                dynamic: report.node.is_none(),
+                report,
                 claimed: false,
                 cancel: TurnCancel::default(),
                 mailbox: None,
@@ -242,16 +319,28 @@ impl Manager {
         id
     }
 
+    pub(crate) fn release_dependency(&mut self, id: u64, name: &str) {
+        if let Some(agent) = self.agents.get_mut(&id) {
+            let name = AgentView::label(name, 120);
+            if let Some(i) = agent.report.waiting_for.iter().position(|dep| dep == &name) {
+                agent.report.waiting_for.remove(i);
+                self.dirty = true;
+            }
+        }
+    }
+
     pub(crate) fn queue(&mut self, id: u64, job: Job) {
         let agent = self.agents.get_mut(&id).expect("子代理已登记");
         let (tx, inbox) = Mailbox::channel();
         agent.mailbox = Some(tx);
+        agent.set_phase(WorkerPhase::Queued);
+        agent.report.failure = None;
+        agent.view.current.clear();
         if !agent.view.active {
             self.transitions
                 .push(agent.activity(ActivityState::Running));
         }
         agent.view.active = true;
-        agent.view.status = "排队中";
         agent.started = Instant::now();
         agent.last_activity = agent.started;
         agent.claimed = false;
@@ -286,7 +375,7 @@ impl Manager {
                 break;
             };
             let agent = self.agents.get_mut(&id).expect("子代理已登记");
-            agent.view.status = "运行中";
+            agent.start();
             agent.view.record(if job.context.is_empty() {
                 "开始工作"
             } else {
@@ -317,7 +406,19 @@ impl Manager {
                 agent.scanned_files = agent.scanned_files.max(count);
                 return;
             }
-            if let Activity::Review(review) = event {
+            if agent.report.phase.is_running() && agent.report.phase != WorkerPhase::Cancelling {
+                match event {
+                    Activity::Retrying => agent.set_phase(WorkerPhase::Retrying),
+                    Activity::Thinking | Activity::Detail(WorkerEvent::ToolStarted { .. }) => {
+                        agent.set_phase(WorkerPhase::Running);
+                    }
+                    _ => {}
+                }
+            }
+            if let Activity::Receipt(tokens) = event {
+                agent.report.usage.record(tokens);
+            } else if let Activity::Review(review) = event {
+                agent.view.current = "等待工具确认".into();
                 self.reviews.push_back((agent.runtime_id, review));
             } else if let Activity::Detail(detail) = event {
                 match &detail {
@@ -380,7 +481,10 @@ impl Manager {
             let reason = "子代理异常退出";
             (
                 err.id(),
-                SubAgentResult::stopped(SubAgentStatus::Failed(reason.into()), reason),
+                SubAgentResult::stopped(
+                    SubAgentStatus::Failed(WorkerFailure::WorkerExit, reason.into()),
+                    reason,
+                ),
             )
         });
         let id = self.running.remove(&key).expect("后台任务已登记");
@@ -415,7 +519,17 @@ impl Manager {
         agent.tool_started = None;
         agent.scanned_files = 0;
         agent.view.current.clear();
-        agent.view.status = result.status.label();
+        agent.report.elapsed_ms = match result.duration {
+            Some(elapsed) => agent
+                .report
+                .elapsed_ms
+                .saturating_add(elapsed.as_millis() as u64),
+            None => agent.elapsed_ms(),
+        };
+        agent.set_phase(result.status.phase());
+        if let SubAgentStatus::Failed(cause, _) = result.status {
+            agent.report.failure = Some(cause);
+        }
         let state = match result.status {
             SubAgentStatus::Completed => ActivityState::Completed,
             SubAgentStatus::Cancelled | SubAgentStatus::Skipped => ActivityState::Cancelled,
@@ -549,8 +663,7 @@ impl Manager {
     }
 
     pub(crate) fn snapshot(&mut self) -> Option<Vec<AgentView>> {
-        std::mem::take(&mut self.dirty)
-            .then(|| self.agents.values().map(|a| a.view.clone()).collect())
+        std::mem::take(&mut self.dirty).then(|| self.agents.values().map(Agent::snapshot).collect())
     }
 
     pub(crate) fn notices(&mut self) -> Vec<String> {
@@ -573,7 +686,7 @@ impl Manager {
         let agent = self.agents.get_mut(&id).expect("子代理已登记");
         agent.cancel.cancel();
         if self.running.values().any(|v| *v == id) {
-            agent.view.status = "取消中";
+            agent.set_phase(WorkerPhase::Cancelling);
             self.dirty = true;
         } else {
             self.finish(
@@ -718,6 +831,21 @@ mod tests {
         assert_eq!(manager.workers.len(), 3);
         assert_eq!(manager.queue.len(), 2);
         let waiting = ids[3];
+        let active = manager.snapshot().unwrap();
+        let statuses: Vec<_> = active
+            .iter()
+            .map(|v| v.report.as_ref().unwrap().phase)
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                WorkerPhase::Running,
+                WorkerPhase::Running,
+                WorkerPhase::Running,
+                WorkerPhase::Queued,
+                WorkerPhase::Queued
+            ]
+        );
         manager.send(waiting, "准备".into()).unwrap();
         manager.cancel_one(waiting).unwrap();
         assert!(manager.send(waiting, "迟到的消息".into()).is_err());
@@ -730,6 +858,8 @@ mod tests {
         assert!(!manager.busy());
         let agent = &manager.agents[&waiting];
         assert_eq!(agent.view.status, "已取消");
+        assert_eq!(agent.report.phase, WorkerPhase::Cancelled);
+        assert_eq!((agent.report.runs, agent.report.elapsed_ms), (0, 0));
         assert!(!agent.view.history.iter().any(|text| text == "开始工作"));
         assert!(!app.turn_cancel.is_cancelled());
     }
@@ -745,14 +875,88 @@ mod tests {
         let (failed, output) = manager.collect(id).unwrap();
         assert!(failed && output.contains("异常退出"));
         assert!(!output.contains("模拟内部异常"));
+        let saved = manager.transitions();
+        assert!(
+            matches!(saved.last(), Some(HistoryEvent::Worker { report: Some(report), .. }) if report.failure == Some(WorkerFailure::WorkerExit))
+        );
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("模拟内部异常")
+        );
         assert!(!manager.has_unclaimed());
         assert_eq!(manager.next_completed(), None);
+    }
+
+    #[test]
+    fn resumes_keep_one_id_and_only_sum_real_runs_and_receipts() {
+        use crate::agent::provider::Message;
+        use std::time::Duration;
+        let mut manager = Manager::with_parallel_limit(None);
+        let id = manager.reserve("检查".into(), true);
+        manager.agents.get_mut(&id).unwrap().start();
+        manager.apply_activity(id, Activity::Receipt(None));
+        manager.apply_activity(id, Activity::Retrying);
+        let view = manager.snapshot().unwrap().pop().unwrap();
+        assert_eq!(view.report.unwrap().phase, WorkerPhase::Retrying);
+        manager.apply_activity(id, Activity::Receipt(Some(19)));
+        let mut partial =
+            SubAgentResult::stopped(SubAgentStatus::Incomplete("部分".into()), "部分");
+        partial.messages.push(Message::user("私有指令"));
+        partial.duration = Some(Duration::from_millis(350));
+        manager.finish(id, partial);
+        manager.resume(id, "私有补充".into()).unwrap();
+        let resumed = manager.snapshot().unwrap().pop().unwrap();
+        let report = resumed.report.unwrap();
+        assert_eq!(resumed.worker_id, view.worker_id);
+        assert_eq!(
+            (report.phase, report.elapsed_ms),
+            (WorkerPhase::Queued, 350)
+        );
+        manager.agents.get_mut(&id).unwrap().start();
+        manager.apply_activity(id, Activity::Receipt(Some(4)));
+        let mut result = SubAgentResult::stopped(SubAgentStatus::Completed, "公开结果");
+        result.duration = Some(Duration::from_millis(17));
+        manager.finish(id, result);
+        let saved = serde_json::to_string(&manager.transitions()).unwrap();
+        assert!(!saved.contains("私有"));
+        let decoded: Vec<HistoryEvent> = serde_json::from_str(&saved).unwrap();
+        let restored: Vec<_> = decoded
+            .iter()
+            .map(|event| crate::HistoryItem::from_event(event).to_history_event())
+            .collect();
+        let replay = AgentView::from_history(&restored);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].worker_id, view.worker_id);
+        let report = replay[0].report.as_ref().unwrap();
+        assert_eq!(
+            (report.phase, report.runs, report.elapsed_ms),
+            (WorkerPhase::Completed, 2, 367)
+        );
+        assert_eq!(
+            report.usage,
+            crate::usage::Counts {
+                tokens: 23,
+                reported: 2,
+                missing: 1
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_worker_has_unknown_usage_and_no_guessed_group() {
+        let event: HistoryEvent = serde_json::from_value(json!({
+            "event":"worker","id":"old","title":"检查","state":"completed"
+        }))
+        .unwrap();
+        assert!(AgentView::from_history(&[event])[0].report.is_none());
     }
 
     #[test]
     fn replay_groups_resumed_workers_and_keeps_incomplete_snapshots_inactive() {
         let state = |id: &str, state| HistoryEvent::Worker {
             id: id.into(),
+            report: None,
             title: format!("检查\x1b{id}"),
             state,
         };

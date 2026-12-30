@@ -17,7 +17,7 @@ use crate::agent::{
     react::{close_pending_calls, session_context, sync_worker_access, worker_prompt},
 };
 use crate::cancel::TurnCancel;
-use crate::session::{Session, WorkerEvent};
+use crate::session::{Session, WorkerEvent, WorkerFailure};
 use crate::tools::{
     AdditionalDirectories, file_edits::FileEdits, safety::RiskLevel, skills::Skill,
     terminal::Terminal,
@@ -287,12 +287,19 @@ fn activity_target(action: &LlmAction) -> Option<String> {
 type Outcome = Result<String, SubAgentStatus>;
 
 pub(super) async fn run(mut request: WorkerRequest, config: WorkerConfig) -> SubAgentResult {
+    // 主循环可能正在等待审批，结束到回收之间的延迟不属于子任务。
+    let started = tokio::time::Instant::now();
     let mut messages = match config.initial_messages(&mut request) {
         Ok(messages) => messages,
         Err(error) => {
             let reason = error.to_string();
             let output = format!("[SubAgent failed: {reason}]");
-            return SubAgentResult::stopped(SubAgentStatus::Failed(reason), &output);
+            let mut result = SubAgentResult::stopped(
+                SubAgentStatus::Failed(WorkerFailure::Initialization, reason),
+                &output,
+            );
+            result.duration = Some(started.elapsed());
+            return result;
         }
     };
     let cancel = request.cancel.clone();
@@ -309,8 +316,8 @@ pub(super) async fn run(mut request: WorkerRequest, config: WorkerConfig) -> Sub
         Err(status) => {
             let output = match &status {
                 SubAgentStatus::Incomplete(summary) => summary.clone(),
-                SubAgentStatus::Failed(reason) => format!("[SubAgent failed: {reason}]"),
-                status => format!("[子任务{}]", status.label()),
+                SubAgentStatus::Failed(_, reason) => format!("[SubAgent failed: {reason}]"),
+                status => format!("[子任务{}]", status.phase().label()),
             };
             (status, output)
         }
@@ -319,6 +326,7 @@ pub(super) async fn run(mut request: WorkerRequest, config: WorkerConfig) -> Sub
         status,
         output,
         messages,
+        duration: Some(started.elapsed()),
     }
 }
 
@@ -362,6 +370,12 @@ async fn run_loop(
     mut config: WorkerConfig,
     messages: &mut Vec<Message>,
 ) -> Outcome {
+    // 任务独占本次配置，主请求、摘要、搜索和每次重试都使用同一个归属。
+    let events = request.events.clone();
+    let id = request.id;
+    config.meter.observe(move |tokens| {
+        let _ = events.send((id, Activity::Receipt(tokens)));
+    });
     let mut engine = ReactEngine::default();
     let mut last_usage = None;
     while engine.steps < config.max_steps {
@@ -394,7 +408,11 @@ async fn run_loop(
         } else {
             protocol::worker_tools(read_only)
         };
-        request.report(Activity::Thinking);
+        request.report(if engine.retry.is_some() {
+            Activity::Retrying
+        } else {
+            Activity::Thinking
+        });
         let llm_result = tokio::select! {
             biased;
             _ = request.cancel.cancelled() => return Err(SubAgentStatus::Cancelled),
@@ -427,7 +445,9 @@ async fn run_loop(
                     meter: &config.meter,
                     step_instruction: step_instruction.as_ref(),
                 };
-                Some(call.send(false, |_| {}, |_| {}).await)
+                Some(call.send(false, |_| {}, |_| {}, || {
+                    let _ = request.events.send((request.id, Activity::Retrying));
+                }).await)
             } => match result {
                 Some(result) => result,
                 None => continue,
@@ -446,11 +466,15 @@ async fn run_loop(
                 accept_final: &mut accept_final,
             }
         };
-        let step = engine
-            .advance(messages, llm_result, policy)
-            .unwrap_or_else(|_| {
-                Step::Failed("子代理模型请求失败，请检查模型配置和网络连接".into())
-            });
+        let outcome = engine.advance(messages, llm_result, policy);
+        let failure = if outcome.is_err() {
+            WorkerFailure::ModelRequest
+        } else {
+            WorkerFailure::InvalidResponse
+        };
+        let step = outcome.unwrap_or_else(|_| {
+            Step::Failed("子代理模型请求失败，请检查模型配置和网络连接".into())
+        });
         report_budget(
             &request.events,
             request.id,
@@ -466,7 +490,7 @@ async fn run_loop(
             Step::Failed(reason) if summary_only => {
                 return Err(SubAgentStatus::Incomplete(format!("[未完成] {reason}")));
             }
-            Step::Failed(reason) => return Err(SubAgentStatus::Failed(reason)),
+            Step::Failed(reason) => return Err(SubAgentStatus::Failed(failure, reason)),
         };
         let mut batch = ToolBatch::new(actions);
         while let Some(action) = batch.next(messages) {
@@ -524,7 +548,12 @@ async fn run_loop(
                             (config, result)
                         })
                         .await
-                        .map_err(|_| SubAgentStatus::Failed("子代理工具异常退出".into()))?;
+                        .map_err(|_| {
+                            SubAgentStatus::Failed(
+                                WorkerFailure::ToolExit,
+                                "子代理工具异常退出".into(),
+                            )
+                        })?;
                         config = next;
                         result
                     }
@@ -539,6 +568,7 @@ async fn run_loop(
         }
     }
     Err(SubAgentStatus::Failed(
+        WorkerFailure::StepLimit,
         "达到步数上限，未收到完整的最终答复".into(),
     ))
 }

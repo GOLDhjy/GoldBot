@@ -423,6 +423,7 @@ impl ModelRequest<'_> {
         show_thinking: bool,
         mut text: impl FnMut(&str),
         mut thinking: impl FnMut(ThinkingDelta<'_>),
+        mut retrying: impl FnMut(),
     ) -> Result<(Message, Usage)> {
         let mut retries = 0;
         let streamed = AtomicBool::new(false);
@@ -472,6 +473,7 @@ impl ModelRequest<'_> {
                             })) =>
                 {
                     retries += 1;
+                    retrying();
                     // 限流时遵守服务端的 Retry-After，其余按本地指数退避。
                     let retry_after = error
                         .downcast_ref::<LlmError>()

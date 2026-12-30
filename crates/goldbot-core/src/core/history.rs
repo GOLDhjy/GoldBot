@@ -8,7 +8,9 @@ use serde_json::{Map, Value};
 
 use crate::{
     agent::provider::ImageInput,
-    session::{ActivityState, EmbeddedText, HistoryEvent, Turn, TurnStatus, WorkerEvent},
+    session::{
+        ActivityState, EmbeddedText, HistoryEvent, Turn, TurnStatus, WorkerEvent, WorkerReport,
+    },
     types::{CommandTiming, TodoItem, ToolCategory, ToolOrigin},
 };
 
@@ -141,6 +143,7 @@ pub enum HistoryItem {
         id: String,
         title: String,
         state: ActivityState,
+        report: Option<Box<WorkerReport>>,
     },
     WorkerDetail {
         id: String,
@@ -206,10 +209,16 @@ impl HistoryItem {
                 state: *state,
                 dropped: *dropped,
             },
-            HistoryEvent::Worker { id, title, state } => Self::Worker {
+            HistoryEvent::Worker {
+                id,
+                title,
+                state,
+                report,
+            } => Self::Worker {
                 id: id.clone(),
                 title: title.clone(),
                 state: *state,
+                report: report.clone(),
             },
             HistoryEvent::WorkerDetail { id, detail } => Self::WorkerDetail {
                 id: id.clone(),
@@ -397,10 +406,16 @@ impl HistoryItem {
                 state: *state,
                 dropped: *dropped,
             },
-            Self::Worker { id, title, state } => HistoryEvent::Worker {
+            Self::Worker {
+                id,
+                title,
+                state,
+                report,
+            } => HistoryEvent::Worker {
                 id: id.clone(),
                 title: title.clone(),
                 state: *state,
+                report: report.clone(),
             },
             Self::WorkerDetail { id, detail } => HistoryEvent::WorkerDetail {
                 id: id.clone(),

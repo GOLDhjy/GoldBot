@@ -1,5 +1,5 @@
 //! 以模型请求为单位的本地用量。只有协议适配层能判断哪一帧提供了可信终值。
-//! 计量不参与会话快照、上下文估算和工具执行。
+//! 日历与上下文估算独立。子任务可订阅所属请求的终值，不接触日历数据。
 
 mod report;
 mod store;
@@ -45,6 +45,7 @@ trait Sink: Send + Sync {
 pub(crate) struct Meter {
     project: Arc<str>,
     sink: Option<Arc<dyn Sink>>,
+    observer: Option<Arc<dyn Fn(Option<u64>) + Send + Sync>>,
 }
 
 impl std::fmt::Debug for Meter {
@@ -58,7 +59,13 @@ impl Meter {
         Self {
             project: project_key(cwd).into(),
             sink: Some(sink),
+            observer: None,
         }
+    }
+
+    /// 仅作用于当前副本及其后代，不替换全局写入端，也无需为任务再写一次日历。
+    pub(crate) fn observe(&mut self, observer: impl Fn(Option<u64>) + Send + Sync + 'static) {
+        self.observer = Some(Arc::new(observer));
     }
 
     /// 每次实际发送前单独调用。只接受注册的服务商和模型标识，不传地址或请求体。
@@ -108,6 +115,9 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
+        if let Some(observer) = &self.meter.observer {
+            observer(self.tokens);
+        }
         if let Some(sink) = &self.meter.sink {
             sink.finish(Entry {
                 id: self.id.to_string(),

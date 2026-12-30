@@ -1,0 +1,300 @@
+//! 聊天只展开短步骤。详情和本次任务的用量都由原侧栏展示。
+use goldbot_core::{ActivityState, WorkerPhase};
+use gpui_kit::{prelude::FluentBuilder, *};
+
+use crate::{
+    Goldesk,
+    style::*,
+    timeline::{Line, Timeline, WorkerStep, WorkerView},
+    workers::{elapsed, phase_color, reason, reveal, task_label},
+};
+
+struct Member<'a> {
+    index: usize,
+    title: String,
+    phase: WorkerPhase,
+    view: &'a WorkerView,
+    details: &'a [String],
+}
+
+impl<'a> Member<'a> {
+    fn new(history: &'a Timeline, index: usize, ordinal: Option<usize>) -> Self {
+        let Line::Worker {
+            title,
+            state,
+            details,
+            view,
+        } = &history.lines[index]
+        else {
+            unreachable!("子任务组只含子任务")
+        };
+        let phase = view.report.as_ref().map_or_else(
+            || match state {
+                ActivityState::Running => WorkerPhase::Running,
+                ActivityState::Completed => WorkerPhase::Completed,
+                ActivityState::Cancelled => WorkerPhase::Cancelled,
+                ActivityState::Failed => WorkerPhase::Failed,
+            },
+            |r| r.phase,
+        );
+        Self {
+            index,
+            title: task_label(title, view.report.as_deref(), ordinal),
+            phase,
+            view,
+            details,
+        }
+    }
+
+    fn time(&self) -> Option<String> {
+        if self.view.report.as_ref().is_some_and(|r| r.runs == 0) {
+            return None;
+        }
+        self.view.duration().map(elapsed)
+    }
+
+    fn summary(&self) -> String {
+        if let Some(text) = self.view.report.as_deref().and_then(reason) {
+            return text;
+        }
+        if !self.view.current.is_empty() {
+            return self.view.current.clone();
+        }
+        if self.view.latest.is_none() {
+            return String::new();
+        }
+        self.view
+            .steps
+            .iter()
+            .rev()
+            .find(|(_, step)| !matches!(step, WorkerStep::Receipt(_)))
+            .and_then(|(i, _)| self.details.get(*i))
+            .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
+            .map(|text| text.chars().take(160).collect())
+            .unwrap_or_default()
+    }
+
+    fn row(
+        &self,
+        id: &str,
+        p: Palette,
+        w: &mut Window,
+        cx: &mut Context<Goldesk>,
+    ) -> impl IntoElement + use<> {
+        let key = id.to_owned();
+        let index = self.index;
+        let label = self.phase.label();
+        let color = phase_color(self.phase, p);
+        let note = self.summary();
+        let head = row()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(self.title.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .child(label),
+            )
+            .when_some(self.time(), |el, time| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(time),
+                )
+            });
+        control(("worker-link", index), p)
+            .w_full()
+            .h_auto()
+            .py_1()
+            .gap_2()
+            .focus(move |el| el.bg(p.selected))
+            .role(Role::Button)
+            .aria_label(format!("查看子任务 {} · {label}", self.title))
+            .child(div().size(px(6.)).rounded_full().bg(color).flex_shrink_0())
+            .child(
+                col().flex_1().min_w_0().child(head).child(
+                    div()
+                        .w_full()
+                        .h(px(20.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(if note.is_empty() {
+                            "暂无公开步骤".to_owned()
+                        } else {
+                            note
+                        }),
+                ),
+            )
+            .on_click(cx.listener(move |desk, _, w, cx| reveal(desk, &key, index, w, cx)))
+            .test_support()
+            .track_focus(&focus(("worker-link-focus", index), w, cx))
+    }
+}
+
+fn focus(key: (&'static str, usize), w: &mut Window, cx: &mut Context<Goldesk>) -> FocusHandle {
+    w.use_keyed_state(key, cx, |_, cx| cx.focus_handle().tab_stop(true))
+        .read(cx)
+        .clone()
+}
+
+// 异常靠前，窄窗截断也不会被已完成数量盖住。
+fn counts(
+    members: &[Member<'_>],
+    p: Palette,
+) -> (String, Vec<(std::ops::Range<usize>, HighlightStyle)>) {
+    use WorkerPhase::*;
+    let order = [
+        (Failed, "失败"),
+        (TimedOut, "超时"),
+        (Incomplete, "未完成"),
+        (Cancelling, "取消中"),
+        (Retrying, "重试中"),
+        (Running, "运行"),
+        (Waiting, "等待"),
+        (Queued, "排队"),
+        (Cancelled, "取消"),
+        (Skipped, "跳过"),
+        (Completed, "完成"),
+    ];
+    let mut summary = String::new();
+    let mut highlights = Vec::new();
+    for (phase, name) in order {
+        let count = members.iter().filter(|m| m.phase == phase).count();
+        if count > 0 {
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            let start = summary.len();
+            summary.push_str(&format!("{name} {count}"));
+            if matches!(phase, Failed | TimedOut | Incomplete) {
+                highlights.push((
+                    start..summary.len(),
+                    HighlightStyle {
+                        color: Some(phase_color(phase, p)),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+    }
+    (summary, highlights)
+}
+
+pub(super) fn render(
+    id: &str,
+    history: &Timeline,
+    head: usize,
+    linked: bool,
+    p: Palette,
+    w: &mut Window,
+    cx: &mut Context<Goldesk>,
+) -> Div {
+    let group = &history.worker_groups[&head];
+    let members: Vec<_> = group
+        .iter()
+        .enumerate()
+        .map(|(ordinal, &i)| Member::new(history, i, (group.len() > 1).then_some(ordinal)))
+        .collect();
+    let expanded = history.expanded.contains(&head);
+    let (name, status, color, highlights) = if let [one] = members.as_slice() {
+        let mut label = one.phase.label().to_string();
+        if let Some(time) = one.time() {
+            label.push_str(&format!(" · {time}"));
+        }
+        (one.title.clone(), label, phase_color(one.phase, p), vec![])
+    } else {
+        let (summary, highlights) = counts(&members, p);
+        let kind = if members[0]
+            .view
+            .report
+            .as_ref()
+            .is_some_and(|r| r.node.is_some())
+        {
+            "任务图"
+        } else {
+            "并行任务"
+        };
+        (
+            format!("{kind} · {} 项", members.len()),
+            summary,
+            p.muted,
+            highlights,
+        )
+    };
+    let key = id.to_owned();
+    let header = control(("detail", head), p)
+        .max_w_full()
+        .px_1()
+        .gap_2()
+        .focus(move |el| el.bg(p.selected))
+        .role(Role::Button)
+        .aria_label(format!("{name} · {status}"))
+        .text_color(p.muted)
+        .child(icon("bot", 16.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(members.len() > 1, |el| el.flex_shrink_0())
+                .text_color(p.text)
+                .child(name),
+        )
+        .child(
+            div()
+                .text_color(color)
+                .truncate()
+                .when(members.len() == 1, |el| el.flex_shrink_0())
+                .child(StyledText::new(status).with_highlights(highlights)),
+        )
+        .child(icon(
+            if expanded {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
+            14.,
+        ))
+        .on_click(cx.listener(move |desk, _, _, cx| desk.toggle_detail(&key, head, None, cx)))
+        .test_support()
+        .track_focus(&focus(("worker-heading-focus", head), w, cx));
+    let mut block = col()
+        .w_full()
+        .items_start()
+        .py_1()
+        .gap_1()
+        .text_size(px(13.))
+        .line_height(px(20.))
+        .child(header);
+    if expanded {
+        let mut body = col()
+            .ml_3()
+            .pl_2()
+            .border_l_1()
+            .border_color(p.line)
+            .max_w(px(520.))
+            .flex_1();
+        for member in members {
+            if linked {
+                body = body.child(member.row(id, p, w, cx));
+            } else {
+                // 只读工作树预览没有关联的侧栏，保留查看历史明细的能力。
+                body = body
+                    .child(div().child(member.title.to_owned()))
+                    .child(div().text_color(p.muted).child(member.details.join("\n")));
+            }
+        }
+        block = block.child(row().w_full().child(body));
+    }
+    block
+}

@@ -272,12 +272,12 @@ impl Goldesk {
             .unwrap_or_else(|| "工作树对话".into());
         let messages = list(
             view.scroll.clone(),
-            cx.processor(move |desk, i, _, cx| {
+            cx.processor(move |desk, i, w, cx| {
                 let Some(view) = desk.ui.overlay.as_ref().and_then(Overlay::worktree_history)
                 else {
                     return div().into_any_element();
                 };
-                desk.playback_line(&view.id, &view.history, i, p, cx)
+                desk.playback_line(&view.id, &view.history, i, p, w, cx)
                     .into_any_element()
             }),
         )

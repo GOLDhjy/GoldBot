@@ -406,6 +406,7 @@ mod tests {
     fn replay_shows_worker_and_compaction_outcomes_without_live_progress() {
         let worker = |state| HistoryEvent::Worker {
             id: "worker".into(),
+            report: None,
             title: "检查\x1b文件".into(),
             state,
         };

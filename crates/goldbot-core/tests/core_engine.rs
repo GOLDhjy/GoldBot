@@ -797,9 +797,30 @@ fn interjection_ends_the_wait_and_lets_the_parent_cancel_a_silent_worker() {
             .await
             .unwrap();
         opened.handle.submit_text("派发检查").await.unwrap();
+        let mut running_id = None;
+        let mut cancelled = None;
         let mut first_wait = None;
         loop {
             match next_event(&mut opened.events).await {
+                CoreEvent::AgentsChanged(views) => {
+                    for view in views {
+                        if view
+                            .report
+                            .is_some_and(|r| r.phase == goldbot_core::WorkerPhase::Running)
+                        {
+                            running_id = Some(view.worker_id);
+                        }
+                    }
+                }
+                CoreEvent::HistoryAppended(HistoryItem::Worker {
+                    id,
+                    report: Some(report),
+                    ..
+                }) if report.phase == goldbot_core::WorkerPhase::Cancelled => {
+                    assert_eq!(Some(&id), running_id.as_ref());
+                    assert_eq!((report.usage.reported, report.usage.missing), (0, 1));
+                    cancelled = Some((id, report));
+                }
                 CoreEvent::HistoryAppended(HistoryItem::ToolCall(call))
                     if first_wait.is_none() && call.name.as_deref() == Some("wait_agent") =>
                 {
@@ -818,7 +839,18 @@ fn interjection_ends_the_wait_and_lets_the_parent_cancel_a_silent_worker() {
                 _ => {}
             }
         }
+        let (worker, terminal) = cancelled.expect("静默请求取消也应发布终态");
+        let session = opened.handle.id().to_owned();
         opened.handle.close().await.unwrap();
+        let restored = engine
+            .open_session(session, env.desktop_request(AssistMode::Off))
+            .await
+            .unwrap();
+        let turns = restored.handle.history().await.unwrap();
+        assert!(turns[0].items.iter().any(|item| matches!(
+            item, HistoryItem::Worker { id, report: Some(r), .. } if *id == worker && *r == terminal
+        )));
+        restored.handle.close().await.unwrap();
     });
     server.join().unwrap();
 }

@@ -72,6 +72,77 @@ impl EmbeddedText {
     }
 }
 
+/// 细分管理器实际观测到的状态。原 ActivityState 继续供旧版回放和协议映射使用。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerPhase {
+    Waiting,
+    #[default]
+    Queued,
+    Running,
+    Retrying,
+    Cancelling,
+    Completed,
+    Incomplete,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Skipped,
+}
+
+impl WorkerPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "等待依赖",
+            Self::Queued => "排队中",
+            Self::Running => "运行中",
+            Self::Retrying => "重试中",
+            Self::Cancelling => "取消中",
+            Self::Completed => "已完成",
+            Self::Incomplete => "未完成",
+            Self::Failed => "失败",
+            Self::TimedOut => "已超时",
+            Self::Cancelled => "已取消",
+            Self::Skipped => "已跳过",
+        }
+    }
+
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Running | Self::Retrying | Self::Cancelling)
+    }
+}
+
+/// 仅公开失败类别，底层错误可能带有请求内容、环境配置或私有参数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerFailure {
+    Initialization,
+    ModelRequest,
+    InvalidResponse,
+    ToolExit,
+    StepLimit,
+    WorkerExit,
+}
+
+/// 公开快照。组标识独立于标题、轮内短编号和模型指定的节点名。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerReport {
+    pub group_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    pub dependencies: Vec<String>,
+    /// 等待中的上游，或导致跳过的上游。
+    pub waiting_for: Vec<String>,
+    pub phase: WorkerPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<WorkerFailure>,
+    /// 每次真正启动才增加，模型请求重试仍属同一次运行。
+    pub runs: u32,
+    pub elapsed_ms: u64,
+    /// 跨继续执行累计已结束的请求。与 WorkerEvent::Usage 的上下文预算独立。
+    pub usage: crate::usage::Counts,
+}
+
 /// 子任务拥有独立时间线。仅保留公开结果、工具摘要和预算，不保存子代理的提示、原始思考或文件内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -153,6 +224,8 @@ pub enum HistoryEvent {
         id: String,
         title: String,
         state: ActivityState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        report: Option<Box<WorkerReport>>,
     },
     ContextCleared,
 }
@@ -216,6 +289,8 @@ enum HistoryEventWire {
         id: String,
         title: String,
         state: ActivityState,
+        #[serde(default)]
+        report: Option<Box<WorkerReport>>,
     },
     ContextCleared,
 }
@@ -241,7 +316,17 @@ impl<'de> Deserialize<'de> for HistoryEvent {
                 Self::Compaction { id, state, dropped }
             }
             HistoryEventWire::WorkerDetail { id, detail } => Self::WorkerDetail { id, detail },
-            HistoryEventWire::Worker { id, title, state } => Self::Worker { id, title, state },
+            HistoryEventWire::Worker {
+                id,
+                title,
+                state,
+                report,
+            } => Self::Worker {
+                id,
+                title,
+                state,
+                report,
+            },
             HistoryEventWire::ContextCleared => Self::ContextCleared,
         })
     }

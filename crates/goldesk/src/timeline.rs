@@ -1,6 +1,6 @@
 //! 用同一套规则把历史回放和实时事件转为对话行。此模块不持久化会话。
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -10,7 +10,8 @@ use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 use goldbot_core::{
     ActivityState, ApprovalId, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, LlmError,
     McpConsentId, McpConsentRequest, NoticeKind, QuestionId, QuestionRequest, ToolCallRecord,
-    ToolStatus, TurnHistory, TurnStatus, WorkerEvent, tool_action_verb,
+    ToolName, ToolStatus, TurnHistory, TurnStatus, WorkerEvent, WorkerPhase, WorkerReport,
+    tool_action_verb,
     types::{TodoItem, TodoStatus},
 };
 
@@ -140,15 +141,29 @@ pub enum Line {
         title: String,
         state: ActivityState,
         details: Vec<String>,
-        view: WorkerView,
+        view: Box<WorkerView>,
     },
     Note(String),
     Error(FailureDisplay),
 }
 
-/// 历史事件没有时间戳，仅在本窗口实际观察到运行时计时。恢复同一子任务时跳过空闲时间。
+/// 侧栏复用聊天原文，按公开事件区分工具、结果与上下文，不解析文本。
+#[derive(Clone, Copy)]
+pub enum WorkerStep {
+    Tool,
+    Receipt(bool),
+    Message,
+}
+
 #[derive(Default)]
 pub struct WorkerView {
+    pub group_head: usize,
+    pub report: Option<Box<WorkerReport>>,
+    /// 缺少终态时保留分组与公开步骤，不能把启动快照当作最终用量。
+    pub interrupted: bool,
+    pub current: String,
+    pub context: Option<(u32, u32)>,
+    pub steps: Vec<(usize, WorkerStep)>,
     since: Option<Instant>,
     elapsed: Option<Duration>,
     pub latest: Option<usize>,
@@ -156,14 +171,44 @@ pub struct WorkerView {
 }
 
 impl WorkerView {
-    fn transition(&mut self, state: ActivityState, live: bool) {
-        if matches!(state, ActivityState::Running) {
+    fn transition(&mut self, state: ActivityState, report: Option<Box<WorkerReport>>, live: bool) {
+        self.current.clear();
+        if let Some(report) = report {
+            if matches!(state, ActivityState::Running)
+                && self.report.as_ref().is_some_and(|old| {
+                    !old.phase.is_running()
+                        && !matches!(old.phase, WorkerPhase::Waiting | WorkerPhase::Queued)
+                })
+            {
+                self.latest = None;
+            }
+            // 累计时长已含本段。只在实际运行时从收到的快照向前计时。
+            self.since =
+                (live && matches!(state, ActivityState::Running) && report.phase.is_running())
+                    .then(Instant::now);
+            self.elapsed = Some(Duration::from_millis(report.elapsed_ms));
+            self.report = Some(report);
+        } else if matches!(state, ActivityState::Running) {
+            // 兼容没有报告的旧事件，回放时绝不补算。
             if live && self.since.is_none() {
                 self.since = Some(Instant::now());
                 self.latest = None;
             }
         } else if let Some(start) = self.since.take() {
             *self.elapsed.get_or_insert(Duration::ZERO) += start.elapsed();
+        }
+    }
+
+    fn interrupt(&mut self, state: ActivityState) {
+        self.transition(state, None, false);
+        self.interrupted = true;
+        if let Some(report) = &mut self.report {
+            self.elapsed = None;
+            report.phase = if matches!(state, ActivityState::Failed) {
+                WorkerPhase::Failed
+            } else {
+                WorkerPhase::Cancelled
+            };
         }
     }
 
@@ -232,6 +277,10 @@ pub struct Timeline {
     pub turn_durations: HashMap<usize, Duration>,
     calls: HashMap<String, (usize, usize)>,
     workers: HashMap<String, usize>,
+    active_groups: HashMap<String, usize>,
+    worker_commands: HashMap<String, Option<usize>>,
+    /// 两处视图共用的原文索引，保留派发顺序，只有组首占据聊天行。
+    pub worker_groups: BTreeMap<usize, Vec<usize>>,
     // 面板按创建顺序索引全部轮次，活动事件只查当前轮的 ID。
     pub worker_rows: Vec<usize>,
     // 索引来源行与附件名，不复制图片或内嵌正文，也不从用户消息推断附件。
@@ -279,6 +328,10 @@ impl Timeline {
     }
 
     pub fn row_for_line(&self, index: usize) -> Option<usize> {
+        let index = match self.lines.get(index) {
+            Some(Line::Worker { view, .. }) => view.group_head,
+            _ => index,
+        };
         let row = self.row_position(index);
         matches!(self.rows.get(row), Some(Row::Line(i) | Row::Step(i)) if *i == index)
             .then_some(row)
@@ -399,6 +452,8 @@ impl Timeline {
 
     // 旧历史或被中断的轮次可能没有最后一条子任务回执，不能留下永远运行的行。
     fn stop_workers(&mut self, status: TurnStatus) {
+        self.active_groups.clear();
+        self.worker_commands.clear();
         for (_, i) in self.workers.drain() {
             if let Line::Worker { state, view, .. } = &mut self.lines[i]
                 && matches!(*state, ActivityState::Running)
@@ -407,14 +462,14 @@ impl Timeline {
                     TurnStatus::Failed | TurnStatus::LimitReached => ActivityState::Failed,
                     _ => ActivityState::Cancelled,
                 };
-                view.transition(*state, false);
+                view.interrupt(*state);
             }
         }
     }
 
-    // 完成前本轮每条原文都独占一行。之前的轮次可以随时展开或收起。
+    // 同批任务共用一行，不能再按原文数量倒推轮首。
     pub fn turn_row(&self) -> usize {
-        self.rows.len() - (self.lines.len() - self.turn_start)
+        self.row_position(self.turn_start)
     }
 
     fn fold_process(&mut self, duration_ms: Option<u64>) {
@@ -436,7 +491,11 @@ impl Timeline {
         let mut last_process = None;
         // 插话、附件和错误保留在原位，过程不能跨过这些消息。
         for end in self.turn_start..=answer {
+            // 已有批次摘要的任务单独展示，避免套进执行过程后隐藏失败或重置用户的展开选择。
+            let grouped =
+                matches!(&self.lines[end], Line::Worker { view, .. } if view.report.is_some());
             if end != answer
+                && !grouped
                 && matches!(
                     self.lines[end],
                     Line::Assistant(_) | Line::Tools(_) | Line::Worker { .. } | Line::Compaction(_)
@@ -449,6 +508,7 @@ impl Timeline {
             }
             match &self.lines[start..end] {
                 [] => {}
+                [Line::Assistant(_)] if grouped => self.rows.push(Row::Line(start)),
                 // 单组工具或子任务已有自己的摘要，避免再套一层。
                 [Line::Tools(_) | Line::Worker { .. }] => {
                     self.expanded.remove(&start);
@@ -460,7 +520,9 @@ impl Timeline {
                     open: false,
                 }),
             }
-            self.rows.push(Row::Line(end));
+            if !matches!(&self.lines[end], Line::Worker { view, .. } if view.group_head != end) {
+                self.rows.push(Row::Line(end));
+            }
             start = end + 1;
         }
         self.rows
@@ -535,14 +597,26 @@ impl Timeline {
     // 回执可能晚于后续正文。展开的工具行需要单独重算高度。
     pub fn updated_row(&self, event: &CoreEvent) -> Option<usize> {
         let id = match event {
-            CoreEvent::HistoryAppended(
-                HistoryItem::Worker { id, .. } | HistoryItem::WorkerDetail { id, .. },
-            ) => return self.workers.get(id).copied(),
+            CoreEvent::HistoryAppended(HistoryItem::Worker { id, report, .. }) => {
+                return self
+                    .worker_head(id)
+                    .or_else(|| self.active_groups.get(&report.as_ref()?.group_id).copied());
+            }
+            CoreEvent::HistoryAppended(HistoryItem::WorkerDetail { id, .. }) => {
+                return self.worker_head(id);
+            }
             CoreEvent::HistoryAppended(HistoryItem::ToolUpdate(update)) => &update.id,
             CoreEvent::ShellOutput { id, .. } => id,
             _ => return None,
         };
         self.calls.get(id).map(|&(row, _)| row)
+    }
+
+    fn worker_head(&self, id: &str) -> Option<usize> {
+        match self.lines.get(*self.workers.get(id)?)? {
+            Line::Worker { view, .. } => Some(view.group_head),
+            _ => None,
+        }
     }
 
     fn add_resource(&mut self, name: &str) {
@@ -575,6 +649,28 @@ impl Timeline {
                 }
             }
             HistoryItem::ToolCall(call) => {
+                // 派发和等待回执包含调度协议和结果原文，公开的子任务事件已提供展示内容。
+                if !call.is_mcp()
+                    && let Some(name) = call.name.as_deref()
+                    && matches!(
+                        name,
+                        ToolName::SPAWN_AGENT
+                            | ToolName::SUB_AGENT
+                            | ToolName::SEND_MESSAGE
+                            | ToolName::RESUME_AGENT
+                            | ToolName::LIST_AGENTS
+                            | ToolName::WAIT_AGENT
+                            | ToolName::CANCEL_AGENT
+                    )
+                {
+                    let count = match name {
+                        ToolName::SUB_AGENT => Some(self.workers.len()),
+                        ToolName::WAIT_AGENT => Some(0),
+                        _ => None,
+                    };
+                    self.worker_commands.insert(call.id, count);
+                    return;
+                }
                 // 仅合并当前轮的相邻工具。正文、计划、子任务和新轮次都会开启新组。
                 if self.calls.is_empty() || !matches!(self.lines.last(), Some(Line::Tools(_))) {
                     self.push(Line::Tools(Vec::new()));
@@ -595,6 +691,17 @@ impl Timeline {
                 }
             }
             HistoryItem::ToolUpdate(update) => {
+                if let Some(status @ (ToolStatus::Failed | ToolStatus::Completed)) = update.status
+                    && let Some(previous) = self.worker_commands.remove(&update.id)
+                {
+                    // 无对应节点的失败仍需反馈，例如任务图校验未通过。
+                    if status == ToolStatus::Failed
+                        && previous.is_none_or(|n| self.workers.len() == n)
+                    {
+                        self.push(Line::Note("子任务操作失败".into()));
+                    }
+                    return;
+                }
                 if let Some(step) = self.tool_mut(&update.id) {
                     if let Some(status) = update.status {
                         step.call.status = status;
@@ -615,21 +722,44 @@ impl Timeline {
                 }
             }
             HistoryItem::Todo { items } => self.set_todos(items),
-            HistoryItem::Worker { id, title, state } => {
+            HistoryItem::Worker {
+                id,
+                title,
+                state,
+                report,
+            } => {
                 let live = self.started.is_some();
                 if let Some(&i) = self.workers.get(&id)
                     && let Line::Worker {
                         state: old, view, ..
                     } = &mut self.lines[i]
                 {
-                    view.transition(state, live);
+                    view.transition(state, report, live);
                     *old = state;
                 } else {
-                    let mut view = WorkerView::default();
-                    view.transition(state, live);
-                    self.workers.insert(id, self.lines.len());
-                    self.worker_rows.push(self.lines.len());
-                    self.push(Line::Worker {
+                    let index = self.lines.len();
+                    let head =
+                        report
+                            .as_ref()
+                            .filter(|r| !r.group_id.is_empty())
+                            .map_or(index, |r| {
+                                *self
+                                    .active_groups
+                                    .entry(r.group_id.clone())
+                                    .or_insert(index)
+                            });
+                    let mut view = Box::new(WorkerView {
+                        group_head: head,
+                        ..Default::default()
+                    });
+                    view.transition(state, report, live);
+                    self.workers.insert(id, index);
+                    self.worker_rows.push(index);
+                    self.worker_groups.entry(head).or_default().push(index);
+                    if head == index {
+                        self.rows.push(Row::Line(index));
+                    }
+                    self.lines.push(Line::Worker {
                         title,
                         state,
                         details: vec![],
@@ -641,8 +771,21 @@ impl Timeline {
                 if let Some(&i) = self.workers.get(&id)
                     && let Line::Worker { details, view, .. } = &mut self.lines[i]
                 {
-                    if !matches!(detail, WorkerEvent::Usage { .. }) {
+                    let step = match &detail {
+                        WorkerEvent::ToolStarted { .. } => Some(WorkerStep::Tool),
+                        WorkerEvent::ToolFinished { exit_code, .. } => {
+                            Some(WorkerStep::Receipt(*exit_code == 0))
+                        }
+                        WorkerEvent::Message { .. } => Some(WorkerStep::Message),
+                        WorkerEvent::Usage { used, size } => {
+                            view.context = Some((*used, *size));
+                            None
+                        }
+                    };
+                    if let Some(step) = step {
                         view.latest = Some(details.len());
+                        view.steps.push((details.len(), step));
+                        view.current.clear();
                     }
                     details.push(match detail {
                         WorkerEvent::ToolStarted { name, target, .. } => {
@@ -653,8 +796,15 @@ impl Timeline {
                             }
                         }
                         WorkerEvent::ToolFinished {
+                            exit_code: 0,
+                            summary,
+                            ..
+                        } => summary,
+                        WorkerEvent::ToolFinished {
                             exit_code, summary, ..
-                        } => format!("[{exit_code}] {summary}"),
+                        } => {
+                            format!("{summary} · 退出码 {exit_code}")
+                        }
                         WorkerEvent::Message { text } => text,
                         WorkerEvent::Usage { used, size } => format!("上下文 {used} / {size}"),
                     });
@@ -791,6 +941,25 @@ impl Timeline {
                     self.consent = Some(req);
                 }
             }
+            CoreEvent::AgentsChanged(agents) => {
+                // 实时进度只更新本轮已登记的任务。结束回执和跨轮记录不可被迟到的快照覆盖。
+                for agent in agents {
+                    if agent.active
+                        && let Some(&i) = self.workers.get(&agent.worker_id)
+                        && let Line::Worker {
+                            state: ActivityState::Running,
+                            view,
+                            ..
+                        } = &mut self.lines[i]
+                    {
+                        if let Some(report) = agent.report {
+                            view.transition(ActivityState::Running, Some(report), true);
+                        }
+                        view.current = agent.current;
+                        view.context = agent.context_usage.or(view.context);
+                    }
+                }
+            }
             // 队列从快照展示，退回的草稿由所属 Chat 接收，不写入时间线。
             CoreEvent::QueuedMessagesReturned(_) | CoreEvent::QueueChanged(_) => {}
             CoreEvent::SettingsChanged(_) => self.recovery = None,
@@ -798,7 +967,6 @@ impl Timeline {
             CoreEvent::ModelStarted
             | CoreEvent::ModelProgress(_)
             | CoreEvent::Status(_)
-            | CoreEvent::AgentsChanged(_)
             | CoreEvent::TitleChanged(_)
             | CoreEvent::ContextUsage(_)
             | CoreEvent::McpStatusChanged(_) => {}
@@ -839,6 +1007,7 @@ mod tests {
             id: "same".into(),
             title: "检查 · 运行测试".into(),
             state,
+            report: None,
         }
     }
 

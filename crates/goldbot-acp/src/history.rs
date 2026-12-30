@@ -173,7 +173,9 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
                 "[会话上下文已清空]".into(),
             )));
         }
-        HistoryEvent::Worker { id, title, state } => {
+        HistoryEvent::Worker {
+            id, title, state, ..
+        } => {
             let idle = |why| StateUpdate::Idle(IdleStateUpdate::new().stop_reason(why));
             let state = match state {
                 ActivityState::Running => StateUpdate::Running(RunningStateUpdate::new()),

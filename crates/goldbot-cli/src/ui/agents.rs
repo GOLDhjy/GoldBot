@@ -214,6 +214,7 @@ mod tests {
             commands: 8,
             current: "读取文件".into(),
             history: (1..=11).map(|i| format!("操作 {i}")).collect(),
+            ..Default::default()
         }
     }
 

@@ -10,6 +10,7 @@ use crate::types::{AgentAction, LlmAction};
 #[derive(Default)]
 pub(super) struct ToolBatch {
     actions: std::vec::IntoIter<LlmAction>,
+    worker_group: Option<uuid::Uuid>,
     edit_failed: bool,
     wait_deadline: Option<Instant>,
     wait_incomplete: bool,
@@ -25,6 +26,13 @@ impl ToolBatch {
 
     pub fn is_empty(&self) -> bool {
         self.actions.len() == 0
+    }
+
+    /// 只在该批第一次派发子任务时创建，工具调用间即使穿插等待也保持不变。
+    pub fn worker_group(&mut self) -> String {
+        self.worker_group
+            .get_or_insert_with(uuid::Uuid::new_v4)
+            .to_string()
     }
 
     pub fn fail_edit(&mut self) {

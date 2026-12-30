@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
 use super::sub_agent::{Job, Manager, SubAgentResult, SubAgentStatus};
+use crate::session::{WorkerPhase, WorkerReport};
 use crate::types::AgentIdentity;
 
 /// DAG 节点 ID，由模型在 sub_agent 的 nodes 中指定，便于引用依赖。
@@ -176,6 +177,7 @@ impl DagRun {
                 .map(|id| deps.indices[id])
                 .collect()
         };
+        let group_id = uuid::Uuid::new_v4().to_string();
         let ids = graph
             .nodes
             .iter()
@@ -185,7 +187,21 @@ impl DagRun {
                 } else {
                     format!("DAG · {} ← {}", node.id, node.depends_on.join(", "))
                 };
-                manager.reserve(node.identity().title(&title), false)
+                manager.register(
+                    node.identity().title(&title),
+                    WorkerReport {
+                        group_id: group_id.clone(),
+                        node: Some(node.id.clone()),
+                        dependencies: node.depends_on.clone(),
+                        waiting_for: node.depends_on.clone(),
+                        phase: if node.depends_on.is_empty() {
+                            WorkerPhase::Queued
+                        } else {
+                            WorkerPhase::Waiting
+                        },
+                        ..Default::default()
+                    },
+                )
             })
             .collect();
         let mut run = Self {
@@ -258,6 +274,12 @@ impl DagRun {
             // 同一轮可能还有与当前图无关的后台任务。
             if let Some(index) = self.running.remove(id) {
                 let succeeded = manager.result(*id).is_some_and(SubAgentResult::success);
+                // 已成功的依赖从等待列表移除，失败的保留到跳过回执。
+                if succeeded {
+                    for &child in &self.deps.children[index] {
+                        manager.release_dependency(self.ids[child], &self.graph.nodes[index].id);
+                    }
+                }
                 self.failed |= !succeeded;
                 if self.first.is_none()
                     && self.outputs.contains(&index)
@@ -363,6 +385,41 @@ mod tests {
         let views = manager.snapshot().unwrap();
         assert_eq!(views[0].title, "DAG · a");
         assert_eq!(views[1].title, "评审员 · DAG · b ← a");
+        let root = views[0].report.as_ref().unwrap();
+        let dep = views[1].report.as_ref().unwrap();
+        assert_eq!(root.group_id, dep.group_id);
+        assert_eq!(dep.dependencies, ["a"]);
+        assert_eq!(dep.phase, WorkerPhase::Waiting);
+        assert_eq!(root.phase, WorkerPhase::Queued);
+        assert!(
+            !serde_json::to_string(&manager.transitions())
+                .unwrap()
+                .contains("准备")
+        );
+    }
+
+    #[test]
+    fn waiting_snapshot_only_lists_unresolved_dependencies() {
+        let graph = graph(json!([
+            {"id":"a","task":"a"}, {"id":"b","task":"b"},
+            {"id":"c","task":"c","depends_on":["a","b"]}
+        ]));
+        let mut manager = Manager::default();
+        let mut run = DagRun::start(graph, &mut manager).unwrap();
+        let [a, b, _] = run.ids[..] else { panic!() };
+        manager.finish(a, SubAgentResult::stopped(SubAgentStatus::Completed, "ok"));
+        assert!(run.advance(&[a], &mut manager).is_none());
+        let views = manager.snapshot().unwrap();
+        let waiting = views[2].report.as_ref().unwrap();
+        assert_eq!(waiting.dependencies, ["a", "b"]);
+        assert_eq!(waiting.waiting_for, ["b"]);
+        assert_eq!(waiting.phase, WorkerPhase::Waiting);
+        manager.finish(b, SubAgentResult::stopped(SubAgentStatus::Timeout, "超时"));
+        assert!(run.advance(&[b], &mut manager).unwrap().0);
+        let views = manager.snapshot().unwrap();
+        let skipped = views[2].report.as_ref().unwrap();
+        assert_eq!(skipped.waiting_for, ["b"]);
+        assert_eq!(skipped.phase, WorkerPhase::Skipped);
     }
 
     #[test]
@@ -385,6 +442,13 @@ mod tests {
             ));
         }
         assert_eq!(run.running.len(), 1);
+        let views = manager.snapshot().unwrap();
+        let reports: Vec<_> = views.iter().map(|v| v.report.as_ref().unwrap()).collect();
+        assert_eq!(reports[0].phase, WorkerPhase::TimedOut);
+        assert_eq!(reports[1].phase, WorkerPhase::Skipped);
+        assert_eq!(reports[1].waiting_for, ["a"]);
+        assert_eq!(reports[2].waiting_for, ["b"]);
+        assert_eq!(reports[2].runs, 0);
         manager.finish(
             d,
             SubAgentResult::stopped(SubAgentStatus::Completed, "独立结果"),
@@ -437,7 +501,10 @@ mod tests {
         assert!(run.advance(&[b], &mut manager).is_none());
         manager.finish(
             c,
-            SubAgentResult::stopped(SubAgentStatus::Failed("次要失败".into()), "次要失败"),
+            SubAgentResult::stopped(
+                SubAgentStatus::Failed(crate::WorkerFailure::ModelRequest, "次要失败".into()),
+                "次要失败",
+            ),
         );
         let (failed, output) = run.advance(&[c], &mut manager).unwrap();
         assert!(!failed);

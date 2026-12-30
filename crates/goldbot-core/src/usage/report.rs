@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, Days, Months, NaiveDate};
+use serde::{Deserialize, Serialize};
 
 /// reported 为 0 时，tokens 不代表真实零用量。missing 为没有可信终值的调用数。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Counts {
     pub tokens: u64,
     pub reported: u64,
@@ -11,6 +12,18 @@ pub struct Counts {
 }
 
 impl Counts {
+    pub(crate) fn record(&mut self, tokens: Option<u64>) {
+        self.add(Self::receipt(tokens));
+    }
+
+    fn receipt(tokens: Option<u64>) -> Self {
+        Self {
+            tokens: tokens.unwrap_or_default(),
+            reported: u64::from(tokens.is_some()),
+            missing: u64::from(tokens.is_none()),
+        }
+    }
+
     fn add(&mut self, other: Self) {
         self.tokens = self.tokens.saturating_add(other.tokens);
         self.reported = self.reported.saturating_add(other.reported);
@@ -47,11 +60,7 @@ impl UsageReport {
         model: String,
         tokens: Option<u64>,
     ) {
-        let counts = Counts {
-            tokens: tokens.unwrap_or_default(),
-            reported: u64::from(tokens.is_some()),
-            missing: u64::from(tokens.is_none()),
-        };
+        let counts = Counts::receipt(tokens);
         let day = self.days.entry(date).or_default();
         self.degraded |= day.total.tokens.checked_add(counts.tokens).is_none();
         day.total.add(counts);
