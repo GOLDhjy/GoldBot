@@ -15,6 +15,7 @@ pub enum Menu {
     More,
     Commands,
     Files,
+    Mcp,
     Workspace,
     WorkspaceProjects,
     Environment,
@@ -149,7 +150,7 @@ pub(super) fn render_suggestions_popup(
     let menu = desk
         .ui
         .menu
-        .filter(|m| matches!(m, Menu::Commands | Menu::Files))?;
+        .filter(|m| matches!(m, Menu::Commands | Menu::Files | Menu::Mcp))?;
     let panel = menu_panel(desk, menu, p, cx)
         .absolute()
         .left_0()
@@ -317,6 +318,20 @@ fn menu_panel(desk: &Goldesk, menu: Menu, p: Palette, cx: &mut Context<Goldesk>)
         }
         Menu::Thread | Menu::Undo | Menu::Clear | Menu::Reload => {
             return desk.thread_panel(menu, p, cx);
+        }
+        Menu::Mcp => {
+            let pending = chat
+                .history
+                .consent
+                .as_ref()
+                .map(|consent| consent.servers.as_slice())
+                .unwrap_or_default();
+            items = items.child(crate::settings::servers::status_popup(
+                &snapshot.mcp_status,
+                pending,
+                p,
+            ));
+            "MCP"
         }
         Menu::Commands | Menu::Files => {
             items = desk.suggestion_list(items, p, cx);

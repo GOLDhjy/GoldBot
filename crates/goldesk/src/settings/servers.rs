@@ -91,14 +91,7 @@ pub(super) fn count(desk: &Goldesk, s: &Settings) -> usize {
             .count()
 }
 
-pub(crate) fn show_failed(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>) {
-    desk.show_settings(Page::Servers, w, cx);
-    if let Some(s) = &mut desk.ui.settings
-        && s.page == Page::Servers
-    {
-        s.mcp.failures_only = true;
-    }
-}
+pub(crate) use session::status_popup;
 
 pub(crate) fn cancel_view(desk: &mut Goldesk, w: &mut Window, cx: &mut Context<Goldesk>) -> bool {
     let Some(s) = &mut desk.ui.settings else {

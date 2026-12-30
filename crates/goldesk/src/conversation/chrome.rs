@@ -276,28 +276,6 @@ pub(super) fn status_bar(
                 cx,
             ),
         )
-        .when(!snapshot.mcp_status.failed.is_empty(), |el| {
-            let names = snapshot.mcp_status.failed.join("、");
-            el.child(
-                hit("mcp-warning")
-                    .px_1()
-                    .h(px(23.))
-                    .text_color(p.warn)
-                    .hover(move |el| el.bg(p.hover))
-                    .child(icon("triangle-alert", 13.))
-                    .child(format!(
-                        "{} 个 MCP 未连接",
-                        snapshot.mcp_status.failed.len()
-                    ))
-                    .tooltip(move |w, cx| {
-                        Tooltip::new(format!("{names} 连接失败，查看 MCP 服务器")).build(w, cx)
-                    })
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        crate::settings::servers::show_failed(this, w, cx)
-                    }))
-                    .test_support(),
-            )
-        })
         .child(div().flex_1())
         .when_some(
             chat.trees.as_ref().and_then(|res| res.as_ref().ok()),

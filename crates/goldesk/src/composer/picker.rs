@@ -55,7 +55,7 @@ impl Menu {
     pub fn picker(self) -> bool {
         matches!(
             self,
-            Self::Mode | Self::Thinking | Self::Model | Self::TreeBranch
+            Self::Mode | Self::Thinking | Self::Model | Self::TreeBranch | Self::Mcp
         )
     }
 }

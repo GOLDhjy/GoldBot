@@ -60,6 +60,15 @@ impl Fixture {
     }
 
     fn open(cx: &mut TestAppContext, model: Option<&TestModel>) -> Self {
+        Self::open_configured(cx, model, goldbot_core::McpPolicy::Disabled, |_| {})
+    }
+
+    fn open_configured(
+        cx: &mut TestAppContext,
+        model: Option<&TestModel>,
+        mcp: goldbot_core::McpPolicy,
+        setup: impl FnOnce(&std::path::Path),
+    ) -> Self {
         // 并行测试可能在同一个系统时钟刻度启动，独占创建目录避免相互清理。
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = loop {
@@ -76,7 +85,11 @@ impl Fixture {
         };
         let project = root.join("测试工作区");
         fs::create_dir_all(&project).unwrap();
-        let engine = CoreEngine::start(CoreConfig::with_data_dir(root.join("data"))).unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        setup(&root);
+        let engine = CoreEngine::start(CoreConfig::with_data_dir(root.join("data")))
+            .unwrap()
+            .without_user_mcp();
         if let Some(model) = model {
             model.configure(&engine);
         }
@@ -91,15 +104,7 @@ impl Fixture {
                     project: Some(project),
                     session: None,
                 };
-                let desk = cx.new(|cx| {
-                    Goldesk::new(
-                        engine,
-                        launch,
-                        goldbot_core::McpPolicy::Disabled,
-                        window,
-                        cx,
-                    )
-                });
+                let desk = cx.new(|cx| Goldesk::new(engine, launch, mcp, window, cx));
                 view = Some(desk.clone());
                 Root::new(desk, window, cx)
             },

@@ -1,4 +1,61 @@
 use super::*;
+use std::collections::HashMap;
+
+use crate::composer::Menu;
+
+fn serve_mcp(listener: TcpListener) -> usize {
+    listener.set_nonblocking(true).unwrap();
+    let limit = Duration::from_secs(5);
+    for method in ["initialize", "notifications/initialized", "tools/list"] {
+        let start = Instant::now();
+        let mut socket = loop {
+            if let Ok((socket, _)) = listener.accept() {
+                break socket;
+            }
+            assert!(start.elapsed() < limit, "未收到 {method}");
+            thread::sleep(Duration::from_millis(5));
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(limit)).unwrap();
+        let mut reader = BufReader::new(&socket);
+        let mut lines = reader.by_ref().lines().map(Result::unwrap);
+        assert_eq!(lines.next().unwrap(), "POST /mcp HTTP/1.1");
+        let mut headers = HashMap::new();
+        for line in lines.take_while(|line| !line.is_empty()) {
+            let (name, value) = line.split_once(':').unwrap();
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
+        let mut body = vec![0; headers["content-length"].parse().unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["method"], method);
+        if method == "notifications/initialized" {
+            write!(
+                socket,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            continue;
+        }
+        let result = if method == "initialize" {
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})
+        } else {
+            json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}]})
+        };
+        let body = json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMCP-Session-Id: discovery\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+    3
+}
+
+fn status_id(state: &str, name: &str) -> SharedString {
+    SharedString::from(format!("mcp-status-state-{state}-{name}"))
+}
 
 fn settled(desk: &Goldesk) -> bool {
     desk.ui.settings.as_ref().is_some_and(|s| !s.busy())
@@ -20,6 +77,133 @@ fn config(host: &Fixture) -> Value {
 fn add_server(w: &mut Window, cx: &mut App) {
     w.click("plugin-add", cx);
     w.click("new-server", cx);
+}
+
+#[gpui_kit::test]
+fn mcp_command_reads_session_snapshot_without_warning_or_changes(cx: &mut TestAppContext) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let online_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let offline = TcpListener::bind("127.0.0.1:0").unwrap();
+    let offline_url = format!("http://{}/mcp", offline.local_addr().unwrap());
+    drop(offline);
+    let server = thread::spawn(move || serve_mcp(listener));
+    let config = json!({"mcpServers":{
+        "online":{"type":"remote","url":online_url,"enabled":true},
+        "offline":{"type":"remote","url":offline_url,"enabled":true},
+        "disabled":{"type":"remote","url":"http://127.0.0.1:9/mcp","enabled":true}
+    }});
+    let host = Fixture::open_configured(cx, None, goldbot_core::McpPolicy::Local, move |root| {
+        fs::create_dir(root.join("测试工作区/.git")).unwrap();
+        fs::write(root.join("测试工作区/mcp_servers.json"), config.to_string()).unwrap();
+        fs::write(
+            root.join("data/goldesk.json"),
+            json!({"disabled_mcp_servers":["disabled"]}).to_string(),
+        )
+        .unwrap();
+    });
+    host.until(cx, |desk| {
+        desk.chat()
+            .is_some_and(|chat| chat.history.consent.is_some())
+    });
+    host.type_suggestion("/mcp", cx);
+    host.window(cx, |w, cx| {
+        w.press("enter", cx);
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Mcp));
+        assert!(w.find("mcp-status").visible());
+        for name in ["online", "offline", "disabled"] {
+            assert!(w.find(status_id("pending", name)).visible());
+        }
+        assert!(host.view.read(cx).ui.settings.is_none());
+        w.press("escape", cx);
+        w.click("once-mcp", cx);
+        assert!(host.view.read(cx).chat().unwrap().history.consent.is_none());
+        assert!(host.view.read(cx).chat().unwrap().changing);
+    });
+    host.until(cx, |desk| {
+        let status = &desk.chat().unwrap().handle.snapshot().mcp_status;
+        status.ok.len() == 1 && status.failed.len() == 1 && status.disabled.len() == 1
+    });
+    let expected = cx.read(|cx| {
+        host.view
+            .read(cx)
+            .chat()
+            .unwrap()
+            .handle
+            .snapshot()
+            .mcp_status
+    });
+    assert_eq!(expected.ok, [("online".to_owned(), 1)]);
+    assert_eq!(expected.failed, ["offline"]);
+    assert!(expected.disabled.contains("disabled"));
+    assert!(expected.startup_ms.contains_key("online"));
+    assert!(expected.startup_ms.contains_key("offline"));
+    assert_eq!(expected.tools["online"], ["echo"]);
+    let path = host.root.join("测试工作区/mcp_servers.json");
+    let original_config = fs::read(&path).unwrap();
+
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("mcp-warning").is_none());
+    });
+    host.type_suggestion("/mcp", cx);
+    host.window(cx, |w, cx| {
+        w.press("enter", cx);
+        assert!(w.find(status_id("available", "online")).visible());
+        assert!(w.find(status_id("failed", "offline")).visible());
+        assert!(w.find(status_id("disabled", "disabled")).visible());
+        assert!(w.try_find("mcp-status-empty").is_none());
+        let desk = host.view.read(cx);
+        let chat = desk.chat().unwrap();
+        assert_eq!(chat.handle.snapshot().mcp_status, expected);
+        assert!(chat.history.lines.is_empty() && !chat.busy());
+        assert!(chat.input.read(cx).value().is_empty());
+        w.press("escape", cx);
+    });
+    assert_eq!(fs::read(&path).unwrap(), original_config);
+
+    open_servers(&host, cx);
+    host.window(cx, |w, cx| {
+        assert!(w.find("mcp-search").visible());
+        w.click("mcp-failures", cx);
+        assert!(w.find(("session-server", 0usize)).visible());
+        assert!(w.try_find(("session-server", 1usize)).is_none());
+        w.click(("session-server", 0usize), cx);
+        assert!(w.find("mcp-detail").visible());
+    });
+    assert_eq!(fs::read(&path).unwrap(), original_config);
+    host.close(cx);
+    assert_eq!(server.join().unwrap(), 3);
+}
+
+#[gpui_kit::test]
+fn mcp_command_empty_state_never_submits_to_the_model(cx: &mut TestAppContext) {
+    let model = TestModel::new(vec![]);
+    let host = Fixture::open(cx, Some(&model));
+    host.type_suggestion("/mcp", cx);
+    host.window(cx, |w, cx| {
+        w.press("enter", cx);
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Mcp));
+        assert!(w.find("mcp-status-empty").visible());
+        assert!(w.try_find("mcp-warning").is_none());
+        assert!(host.view.read(cx).ui.settings.is_none());
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.history.lines.is_empty() && !chat.busy());
+        assert!(chat.input.read(cx).value().is_empty());
+        w.press("enter", cx);
+        assert_eq!(host.view.read(cx).ui.menu, None);
+    });
+    host.type_suggestion("/mcp", cx);
+    host.window(cx, |w, cx| {
+        w.press("escape", cx);
+        w.click("send", cx);
+        assert_eq!(host.view.read(cx).ui.menu, Some(Menu::Mcp));
+        assert!(w.find("mcp-status-empty").visible());
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.history.lines.is_empty() && !chat.busy());
+        w.press("escape", cx);
+    });
+    host.close(cx);
+    assert!(model.requests().is_empty());
 }
 
 #[gpui_kit::test]

@@ -119,6 +119,103 @@ fn project_actions(i: usize, server: &ServerSetting, p: Palette, cx: &mut Contex
         )
 }
 
+pub(crate) fn status_popup(
+    status: &McpStatusSummary,
+    pending: &[String],
+    p: Palette,
+) -> impl IntoElement {
+    let mut servers = session_servers(status, false, "").collect::<Vec<_>>();
+    servers.sort_by_key(|(server, _)| (status.builtin.contains(server.name), server.name));
+    let mut rows = col().id("mcp-status").w_full().flex_shrink_0();
+    let mut any = false;
+    for (server, _) in servers {
+        any = true;
+        let (glyph, state, label, tone) = server.availability(p);
+        rows = rows.child(status_row(
+            server.name,
+            server.summary(),
+            glyph,
+            state,
+            label,
+            tone,
+            p,
+        ));
+    }
+    for name in pending.iter().filter(|name| !status.contains_server(name)) {
+        any = true;
+        rows = rows.child(status_row(
+            name,
+            Some("等待信任确认后加载".into()),
+            "shield-question-mark",
+            "pending",
+            "待信任",
+            p.warn,
+            p,
+        ));
+    }
+    if !any {
+        rows = rows.child(
+            row()
+                .id("mcp-status-empty")
+                .h(px(52.))
+                .px_2()
+                .text_color(p.muted)
+                .child("当前会话没有已加载的 MCP 服务器")
+                .test_support(),
+        );
+    }
+    rows.test_support()
+}
+
+fn status_row(
+    name: &str,
+    summary: Option<String>,
+    glyph: &'static str,
+    state: &'static str,
+    label: &'static str,
+    tone: Hsla,
+    p: Palette,
+) -> impl IntoElement {
+    row()
+        .id(SharedString::from(format!("mcp-status-server-{name}")))
+        .w_full()
+        .min_h(px(44.))
+        .flex_shrink_0()
+        .gap_2()
+        .border_t_1()
+        .border_color(p.line.opacity(0.65))
+        .px_2()
+        .py_2()
+        .child(icon(glyph, 15.).text_color(tone))
+        .child(
+            col()
+                .flex_1()
+                .gap_1()
+                .child(div().truncate().child(name.to_owned()))
+                .when_some(summary, |el, summary| {
+                    el.child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(p.muted)
+                            .child(summary),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "mcp-status-state-{state}-{name}"
+                )))
+                .flex_shrink_0()
+                .text_size(px(12.))
+                .text_color(tone)
+                .child(label)
+                .test_support(),
+        )
+        .test_support()
+}
+
 impl Goldesk {
     pub(super) fn server_list(
         &self,
@@ -278,6 +375,16 @@ impl Goldesk {
 }
 
 impl SessionServer<'_> {
+    fn availability(&self, p: Palette) -> (&'static str, &'static str, &'static str, Hsla) {
+        if self.disabled {
+            ("clock", "disabled", "已停用", p.muted)
+        } else if self.count.is_some() {
+            ("check", "available", "可用", p.good)
+        } else {
+            ("x", "failed", "连接失败", p.bad)
+        }
+    }
+
     fn summary(&self) -> Option<String> {
         if self.disabled {
             return None;
@@ -410,5 +517,33 @@ mod tests {
         assert_eq!(failed.len(), 1);
         assert!(failed[0].0.remote && failed[0].0.count.is_none());
         assert_eq!(session_servers(&status, true, "scene").count(), 0);
+    }
+
+    #[test]
+    fn status_rows_keep_timing_failure_and_disabled_summaries() {
+        let status = McpStatusSummary {
+            ok: vec![("online".into(), 1)],
+            failed: vec!["offline".into()],
+            disabled: std::collections::BTreeSet::from(["disabled".into()]).into(),
+            startup_ms: std::collections::BTreeMap::from([
+                ("online".into(), 42),
+                ("offline".into(), 7),
+            ])
+            .into(),
+            ..Default::default()
+        };
+        let servers = session_servers(&status, false, "")
+            .map(|(server, _)| server)
+            .collect::<Vec<_>>();
+        let server = |name| servers.iter().find(|server| server.name == name).unwrap();
+        assert_eq!(
+            server("online").summary().as_deref(),
+            Some("启动耗时 42ms · 1 个工具")
+        );
+        assert_eq!(
+            server("offline").summary().as_deref(),
+            Some("启动失败，耗时 7ms · 工具不可用")
+        );
+        assert_eq!(server("disabled").summary(), None);
     }
 }
