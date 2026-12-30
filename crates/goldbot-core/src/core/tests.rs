@@ -846,9 +846,10 @@ async fn interactive_session_streams_clean_answer_and_emits_transient_followup()
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "current_thread")]
 async fn core_engine_shutdown_cleans_only_own_debug_log_across_dotenv_and_isolated_dirs() {
-    use crate::session::TurnStatus;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener};
+
+    use crate::session::TurnStatus;
 
     let _guard = crate::agent::provider::ENV_LOCK
         .lock()
@@ -887,8 +888,35 @@ async fn core_engine_shutdown_cleans_only_own_debug_log_across_dotenv_and_isolat
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            // 完整读取 HTTP 请求头与全部 Content-Length 请求体，避免未读缓冲区触发 Windows TCP RST。
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            while let Ok(n) = stream.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
             let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"调试日志已写入\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -896,6 +924,8 @@ async fn core_engine_shutdown_cleans_only_own_debug_log_across_dotenv_and_isolat
                 sse
             );
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
         }
     });
 
