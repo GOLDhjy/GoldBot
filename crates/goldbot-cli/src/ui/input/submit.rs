@@ -146,20 +146,27 @@ async fn try_submit_user_input(app: &mut App, screen: &mut Screen) -> Result<()>
         show_answer(app, screen, answer_text.clone());
         return Ok(());
     }
+    // 粘贴整条命令会绕过选择器。空闲时只接管独立的 /compact，待答文本仍按原样提交。
+    if let [HistoryEvent::User { text }] = events.as_slice()
+        && let Some(builtin) = command::match_builtin(text)
+        && (app.interjection_mode
+            || (builtin == command::BuiltinCommand::Compact
+                && !app.is_running()
+                && !app.answering_question
+                && !app.has_pending_question()))
+    {
+        app.interjection_mode = false;
+        screen.status.clear();
+        cancel_at_file_mode(app, screen);
+        clear_input_buffer(app, screen);
+        dispatch_builtin_command(app, screen, builtin).await;
+        screen.refresh();
+        return Ok(());
+    }
     if app.interjection_mode {
         let [HistoryEvent::User { text }] = events.as_slice() else {
             return Err(SessionError::Invalid("插话只接收文字"));
         };
-        // 允许在中断后的插话态直接输入 /undo、/model 等内置命令，避免清空撤销栈或当成普通文本发给模型。
-        if let Some(builtin) = command::match_builtin(text) {
-            app.interjection_mode = false;
-            screen.status.clear();
-            cancel_at_file_mode(app, screen);
-            clear_input_buffer(app, screen);
-            dispatch_builtin_command(app, screen, builtin).await;
-            screen.refresh();
-            return Ok(());
-        }
         let input = TurnInput::new(vec![HistoryEvent::user(text.clone())])?;
         if app.handle.snapshot().running {
             app.handle.interject_input(input).await?;
@@ -438,6 +445,28 @@ mod tests {
         handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE).await;
         assert!(!app.interjection_mode);
         assert!(!app.is_running());
+    }
+
+    #[tokio::test]
+    async fn pasted_compact_keeps_answers_arguments_and_attachments_literal() {
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        // 已关闭的句柄拒绝普通提交并保留草稿，可避免实际请求模型。
+        app.handle.close().await.unwrap();
+        for (text, answering) in [("/compact 例子", false), ("/compact", true)] {
+            app.answering_question = answering;
+            handle_paste(&mut app, &mut screen, text);
+            assert!(try_submit_user_input(&mut app, &mut screen).await.is_err());
+            assert_eq!(screen.input, text);
+            assert!(app.pending_compact.is_none());
+            clear_input_buffer(&mut app, &mut screen);
+        }
+        app.answering_question = false;
+        handle_paste(&mut app, &mut screen, "/compact");
+        attach_image(&mut screen, ImageInput::from_rgba(1, 1, &[255; 4]).unwrap()).unwrap();
+        assert!(try_submit_user_input(&mut app, &mut screen).await.is_err());
+        assert_eq!(screen.input_images.len(), 1);
+        assert!(app.pending_compact.is_none());
     }
 
     #[tokio::test]

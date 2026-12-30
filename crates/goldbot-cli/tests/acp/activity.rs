@@ -41,31 +41,70 @@ fn start_compaction() -> (Client, String, std::net::TcpStream, Value) {
         json!({"session":{"compaction":{}}}),
     );
     let id = c.session("compact");
-    for i in 1..=3 {
-        c.prompt(10 + i, &id, "较早消息");
-        c.answer("旧答复");
-        c.finished(10 + i, "旧答复");
+    // 首个任务和最近六条消息需要保留。让较早的答复有足够空间换成短摘要。
+    for i in 1..=4 {
+        let prompt = if i == 1 {
+            "首轮任务"
+        } else {
+            "较早消息"
+        };
+        let reply = if i == 1 {
+            "旧答复".repeat(100)
+        } else {
+            format!("近期答复 {i}")
+        };
+        c.prompt(10 + i, &id, prompt);
+        c.answer(&reply);
+        c.finished(10 + i, &reply);
     }
-    c.prompt(14, &id, "新任务");
+    c.prompt(15, &id, "新任务");
     let (stream, req) = c.accept();
     assert!(req.get("tools").is_none());
+    assert!(req["messages"].to_string().contains("旧答复"));
     let start = c.update("compaction_update");
     assert_eq!(start["status"], "in_progress");
+    assert!(!start.to_string().contains("旧答复"));
     (c, id, stream, start["compactionId"].clone())
 }
 
 #[test]
 fn compaction_starts_before_summary_and_replays_only_for_negotiated_clients() {
     let (mut c, id, stream, key) = start_compaction();
-    Client::reply(stream, "模型内部摘要");
+    Client::reply_message(
+        stream,
+        json!({"role":"assistant","content":"模型内部摘要","reasoning_content":"摘要私有推理"}),
+    );
     let done = c.update("compaction_update");
     assert_eq!(done["compactionId"], key);
     assert_eq!(done["status"], "completed");
     assert!(!done.to_string().contains("模型内部摘要"));
-    assert!(c.answer("继续").to_string().contains("模型内部摘要"));
-    c.finished(14, "继续");
+    assert!(!done.to_string().contains("旧答复"));
+    let messages = c.answer("继续").to_string();
+    assert_eq!(messages.matches("模型内部摘要").count(), 1);
+    assert!(!messages.contains("旧答复"));
+    assert!(!messages.contains("摘要私有推理"));
+    for preserved in [
+        "首轮任务",
+        "近期答复 2",
+        "近期答复 3",
+        "近期答复 4",
+        "新任务",
+    ] {
+        assert!(messages.contains(preserved), "{preserved}");
+    }
+    c.finished(15, "继续");
+    let saved = c.history(&id);
+    assert!(!saved.to_string().contains("摘要私有推理"));
+    assert!(!saved["history"].to_string().contains("模型内部摘要"));
+    assert!(saved["context"].to_string().contains("模型内部摘要"));
     let cwd = c.root.join("compact");
     let (_, updates) = c.reload(&id, &cwd);
+    assert!(
+        updates
+            .iter()
+            .all(|u| !u.to_string().contains("模型内部摘要"))
+    );
+    assert!(updates.iter().any(|u| u.to_string().contains("旧答复")));
     let states: Vec<_> = updates
         .iter()
         .filter(|u| u["compactionId"] == key)
@@ -74,12 +113,49 @@ fn compaction_starts_before_summary_and_replays_only_for_negotiated_clients() {
     assert_eq!(states, ["in_progress", "completed"]);
     let mut other = Client::with_memory(Some(c.root.join("home")));
     let (_, replay) = other.reload(&id, &cwd);
-    assert_eq!(replay.len(), 8);
+    assert_eq!(replay.len(), 10);
+    assert!(
+        replay
+            .iter()
+            .all(|u| !u.to_string().contains("模型内部摘要"))
+    );
     assert!(
         replay
             .iter()
             .all(|u| u["sessionUpdate"] != "compaction_update")
     );
+}
+
+#[test]
+fn compaction_without_gain_keeps_history_and_skips_duplicate_during_model_retry() {
+    let (mut c, id, stream, key) = start_compaction();
+    Client::reply(stream, &"无收益摘要".repeat(300));
+    let failed = c.update("compaction_update");
+    assert_eq!(failed["compactionId"], key);
+    assert_eq!(failed["status"], "failed");
+    let (stream, main) = c.accept();
+    assert!(main.get("tools").is_some());
+    assert!(main["messages"].to_string().contains("旧答复"));
+    assert!(!main.to_string().contains("无收益摘要"));
+    // 故意返回无效参数触发协议纠错，下一步必须直接请求主模型。
+    let mut invalid = super::function_call("read", json!({}));
+    invalid["function"]["arguments"] = json!("{");
+    reply_batch(stream, &[invalid]);
+    let (stream, retry) = c.accept();
+    assert!(retry.get("tools").is_some());
+    assert!(retry["messages"].to_string().contains("旧答复"));
+    Client::reply(stream, "继续");
+    c.finished(15, "继续");
+    let saved = c.history(&id);
+    assert!(!saved.to_string().contains("无收益摘要"));
+    assert!(saved["context"].to_string().contains("旧答复"));
+    let (_, updates) = c.reload(&id, &c.root.join("compact"));
+    let states: Vec<_> = updates
+        .iter()
+        .filter(|u| u["compactionId"] == key)
+        .map(|u| u["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["in_progress", "failed"]);
 }
 
 #[test]
@@ -89,10 +165,10 @@ fn cancellation_terminates_a_pending_compaction_without_replacing_the_context() 
     let cancelled = c.update("compaction_update");
     assert_eq!(cancelled["compactionId"], key);
     assert_eq!(cancelled["status"], "cancelled");
-    assert_eq!(c.result(14)["stopReason"], "cancelled");
-    let saved = c.history(&id).to_string();
+    assert_eq!(c.result(15)["stopReason"], "cancelled");
+    let saved = c.history(&id)["context"].to_string();
     assert!(!saved.contains("[Context compacted]"));
-    assert!(saved.contains("较早消息"));
+    assert!(saved.contains("首轮任务") && saved.contains("旧答复"));
 }
 
 fn spawn_worker(c: &mut Client, id: &str) -> (String, TcpStream, TcpStream) {

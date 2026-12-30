@@ -171,8 +171,18 @@ impl std::fmt::Debug for Reasoning {
     }
 }
 
+/// 仅随会话保存来源。模型请求使用 ApiMessage，用户输入无法伪造摘要预览。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SummarySource {
+    Model,
+    Local,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) compaction: Option<SummarySource>,
     pub role: Role,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -189,6 +199,7 @@ impl Message {
     fn new(role: Role, content: impl Into<String>) -> Self {
         Self {
             role,
+            compaction: None,
             content: content.into(),
             images: Vec::new(),
             tool_calls: Vec::new(),
@@ -220,6 +231,7 @@ impl Message {
     pub(crate) fn session_snapshot(&self) -> Self {
         Self {
             role: self.role.clone(),
+            compaction: self.compaction,
             content: self.content.clone(),
             images: self.images.clone(),
             tool_calls: self.tool_calls.clone(),

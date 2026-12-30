@@ -104,6 +104,7 @@ pub(super) struct TurnControl {
     pub(super) session: Session,
     pub(super) runtime: tokio::runtime::Handle,
     pub(super) snapshot: watch::Sender<SessionSnapshot>,
+    pub(super) summary_preview: Mutex<Option<String>>,
     pub(super) events_tx: mpsc::UnboundedSender<CoreEvent>,
     pub(super) closed: AtomicBool,
     pub(super) use_memory: AtomicBool,
@@ -564,6 +565,11 @@ impl SessionHandle {
             .send(SessionCommand::ToggleThinking { reply: tx })
             .map_err(|_| SessionError::NotFound)?;
         rx.await.map_err(|_| SessionError::NotFound)?
+    }
+
+    /// 本机按需读取最近的安全摘要预览，不进入历史、通知或协议事件。
+    pub fn context_summary_preview(&self) -> Option<String> {
+        self.control.summary_preview.lock().ok()?.clone()
     }
 
     pub async fn compact(&self) -> session::Result<Option<(String, usize)>> {

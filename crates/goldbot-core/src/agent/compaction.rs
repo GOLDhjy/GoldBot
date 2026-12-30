@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use tokio::{sync::oneshot, task::JoinHandle};
 
 use super::{
-    context::{Compaction, ContextBudget, MIN_RECENT_MESSAGES_AFTER_COMPACTION},
+    context::{self, Compaction, ContextBudget, Summary},
     events::EventSink,
-    provider::{LlmBackend, Message},
+    provider::{LlmBackend, Message, SummarySource},
     state::AgentState,
 };
 use crate::{
     session::{self, ActivityState, CompactionGuard, HistoryEvent, SessionError, TurnStatus},
-    types::AgentEvent,
+    types::{AgentEvent, CompactionDetails, CompactionReason},
 };
 
 pub fn sync_context_budget(app: &AgentState, out: &mut dyn EventSink) {
@@ -38,6 +38,7 @@ pub(super) fn report_context_budget(app: &mut AgentState, out: &mut dyn EventSin
     let usage = (
         budget.used_prompt_tokens,
         app.backend.context_window_tokens(),
+        budget.should_compact,
     );
     if let Some(run) = &mut app.client_run
         && run.usage.replace(usage) == Some(usage)
@@ -66,34 +67,45 @@ pub(super) fn should_auto_compact(app: &AgentState) -> bool {
     current_context_budget(app).should_compact
 }
 
-/// 手动触发压缩前的统一前置校验（同步会话配置、图片上下文校验、最小保留消息阈值）。
-/// 返回 `Ok(false)` 表示当前消息过少无需压缩。
-fn validate_manual(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    require_model_summary: bool,
-) -> session::Result<bool> {
-    app.sync_session_settings(out);
-    app.backend.check_image_context(&app.messages)?;
-    if app.messages.len() <= 1 + MIN_RECENT_MESSAGES_AFTER_COMPACTION {
-        if !require_model_summary {
-            app.emit(out, AgentEvent::Notice("当前消息较少，无需压缩。".into()));
-        }
-        return Ok(false);
-    }
-    Ok(true)
+const OVER_LIMIT: &str = "当前上下文估算仍超出限制，请缩短输入、减少图片或切换到更大窗口的模型。";
+
+fn no_gain(over_limit: bool) -> SessionError {
+    let hint = if over_limit {
+        OVER_LIMIT
+    } else {
+        "可切换模型后重试。"
+    };
+    SessionError::Operation(format!("未获得有效的短摘要，已保留原上下文。{hint}"))
 }
 
 /// 单次压缩生命周期共享状态：封装切分计划、独立写锁租约与活动事件收尾语义。
 struct CompactionSession {
     id: String,
     plan: Compaction,
+    details: CompactionDetails,
     standalone: Option<CompactionGuard>,
 }
 
 impl CompactionSession {
-    fn begin(app: &mut AgentState, out: &mut dyn EventSink) -> session::Result<Option<Self>> {
-        let Some(plan) = current_context_budget(app).plan(&app.messages, 1) else {
+    fn begin(
+        app: &mut AgentState,
+        out: &mut dyn EventSink,
+        reason: CompactionReason,
+    ) -> session::Result<Option<Self>> {
+        app.backend.check_image_context(&app.messages)?;
+        let budget = current_context_budget(app);
+        let Some(plan) = budget.plan(&app.messages, reason.manual()) else {
+            if budget.over_limit() {
+                if reason.manual() {
+                    return Err(SessionError::Operation(OVER_LIMIT.into()));
+                }
+                app.emit(out, AgentEvent::Notice(OVER_LIMIT.into()));
+            } else if reason == CompactionReason::Manual {
+                app.emit(
+                    out,
+                    AgentEvent::Notice("可整理的历史不足，已保留当前上下文。".into()),
+                );
+            }
             return Ok(None);
         };
         let standalone = if app.session.is_active() {
@@ -110,6 +122,13 @@ impl CompactionSession {
         let session = Self {
             id,
             plan,
+            details: CompactionDetails {
+                reason,
+                before: budget.used_prompt_tokens,
+                after: budget.used_prompt_tokens,
+                fallback: false,
+                over_limit: budget.over_limit(),
+            },
             standalone,
         };
         app.record_activity(out, session.activity(ActivityState::Running, 0));
@@ -126,52 +145,70 @@ impl CompactionSession {
             id: self.id.clone(),
             state,
             dropped,
+            details: Some(self.details),
         }
     }
 
-    fn try_commit(
-        &mut self,
+    fn stop(self, app: &mut AgentState, out: &mut dyn EventSink, state: ActivityState) {
+        if let Some(run) = &mut app.client_run {
+            run.compaction = None;
+        }
+        let activity = self.activity(state, 0);
+        if self.is_standalone() {
+            // 独立压缩未提交，释放租约时丢弃暂存记录。轮内记录必须有配对终态。
+            app.emit(out, AgentEvent::History(activity));
+        } else {
+            app.record_activity(out, activity);
+        }
+        app.emit(out, AgentEvent::Status(String::new()));
+    }
+
+    fn resolve(
+        mut self,
         app: &mut AgentState,
         out: &mut dyn EventSink,
-        summary: &str,
-    ) -> Option<usize> {
+        summary: Option<Summary>,
+    ) -> session::Result<Option<(String, usize)>> {
+        if app.turn_cancel.is_cancelled() {
+            let recovery = self.details.reason == CompactionReason::Recovery;
+            self.stop(app, out, ActivityState::Cancelled);
+            if recovery {
+                return Err(SessionError::Operation(
+                    "已取消压缩，原上下文已保留。".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        // 请求期间可能换模。重新同步并用同一份最新标尺估算替换前后。
         app.sync_session_settings(out);
         let budget = current_context_budget(app);
-        self.plan.commit(&mut app.messages, summary, budget)
-    }
-
-    fn cancel(self, app: &mut AgentState, out: &mut dyn EventSink) {
-        if let Some(run) = &mut app.client_run {
-            run.compaction = None;
-        }
-        let cancelled = self.activity(ActivityState::Cancelled, 0);
-        if self.standalone.is_some() {
-            app.emit(out, AgentEvent::History(cancelled));
-        } else {
-            app.record_activity(out, cancelled);
-        }
-        app.emit(out, AgentEvent::Status(String::new()));
-        drop(self.standalone);
-    }
-
-    fn fail(self, app: &mut AgentState, out: &mut dyn EventSink) {
-        if let Some(run) = &mut app.client_run {
-            run.compaction = None;
-        }
-        // 独立压缩未提交，释放租约时丢弃暂存的活动记录。界面只收到失败终态。
-        app.emit(
-            out,
-            AgentEvent::History(self.activity(ActivityState::Failed, 0)),
-        );
-        app.emit(out, AgentEvent::Status(String::new()));
-        drop(self.standalone);
+        self.details.before = budget.used_prompt_tokens;
+        self.details.after = budget.used_prompt_tokens;
+        self.details.over_limit = budget.over_limit();
+        self.details.fallback = summary
+            .as_ref()
+            .is_some_and(|s| s.source == SummarySource::Local);
+        let Some(dropped) = self.plan.commit(
+            &mut app.messages,
+            summary.as_ref(),
+            budget,
+            &mut app.engine.meter,
+        ) else {
+            let error = no_gain(self.details.over_limit);
+            self.stop(app, out, ActivityState::Failed);
+            return Err(error);
+        };
+        let after = current_context_budget(app);
+        self.details.after = after.used_prompt_tokens;
+        self.details.over_limit = after.over_limit();
+        self.finish(app, out, dropped)?;
+        Ok(summary.map(|s| (s.text, dropped)))
     }
 
     fn finish(
         mut self,
         app: &mut AgentState,
         out: &mut dyn EventSink,
-        summary: String,
         messages_dropped: usize,
     ) -> session::Result<()> {
         if let Some(run) = &mut app.client_run {
@@ -180,16 +217,13 @@ impl CompactionSession {
         // 压缩摘要是下一次模型调用的内部上下文，界面只需知道压缩结果。
         let completed = self.activity(ActivityState::Completed, messages_dropped);
         if self.standalone.is_some() {
-            if let Err(error) = app
-                .session
-                .record(completed.clone())
-                .and_then(|()| app.commit_context(TurnStatus::Completed))
-            {
-                app.emit(
-                    out,
-                    AgentEvent::History(self.activity(ActivityState::Failed, 0)),
-                );
-                app.emit(out, AgentEvent::Status(String::new()));
+            let result = match app.session.record(completed.clone()) {
+                Ok(()) => app.commit_context(TurnStatus::Completed),
+                Err(error) => app.restore_context().and(Err(error)),
+            };
+            if let Err(error) = result {
+                self.details.after = self.details.before;
+                self.stop(app, out, ActivityState::Failed);
                 return Err(error);
             }
             app.emit(out, AgentEvent::History(completed));
@@ -198,13 +232,18 @@ impl CompactionSession {
         }
         drop(self.standalone.take());
         report_context_budget(app, out);
-        app.task_event(
-            out,
-            AgentEvent::ConversationCompacted {
-                summary,
-                messages_dropped,
-            },
-        );
+        if self.details.over_limit {
+            app.emit(out, AgentEvent::Notice(OVER_LIMIT.into()));
+        }
+        if let Some(summary) = context::summary_preview(&app.messages) {
+            app.emit(
+                out,
+                AgentEvent::ConversationCompacted {
+                    summary,
+                    messages_dropped,
+                },
+            );
+        }
         app.emit(out, AgentEvent::Status("🧠 context compacted".into()));
         Ok(())
     }
@@ -214,79 +253,49 @@ impl CompactionSession {
 async fn run_async(
     app: &mut AgentState,
     out: &mut dyn EventSink,
-    require_model_summary: bool,
+    reason: CompactionReason,
 ) -> session::Result<Option<(String, usize)>> {
-    let Some(mut session) = CompactionSession::begin(app, out)? else {
+    let Some(session) = CompactionSession::begin(app, out, reason)? else {
         return Ok(None);
     };
     if session.is_standalone() {
-        // 本地摘要也给宿主一次在提交前取消的机会。
         tokio::task::yield_now().await;
     }
-    let debug_log_dir = app.session.manager.data_dir().to_path_buf();
+    let older = session.plan.slice(&app.messages);
     let meter = app.session.meter();
-    let (summary, messages_dropped) = loop {
-        let summary = tokio::select! {
-            biased;
-            _ = app.turn_cancel.cancelled() => {
-                session.cancel(app, out);
-                if require_model_summary {
-                    return Err(SessionError::Operation(
-                        "已取消压缩，原上下文已保留。".into(),
-                    ));
-                }
-                return Ok(None);
-            }
-            summary = async {
-                let client = app.http_client.as_ref();
-                if require_model_summary {
-                    session
-                        .plan
-                        .recovery_summary(&app.messages, client, &app.backend, Some(&debug_log_dir), &meter)
-                        .await
-                } else {
-                    Some(
-                        session
-                            .plan
-                            .summarize(&app.messages, client, &app.backend, Some(&debug_log_dir), &meter)
-                            .await,
-                    )
-                }
-            } => summary,
-        };
-        let Some(summary) = summary else {
-            session.fail(app, out);
-            return Err(SessionError::Operation(
-                "压缩失败，未获得有效的短摘要。原上下文已保留，可切换模型后重试。".into(),
-            ));
-        };
-        if let Some(dropped) = session.try_commit(app, out, &summary) {
-            break (summary, dropped);
-        }
+    let summary = tokio::select! {
+        biased;
+        _ = app.turn_cancel.cancelled() => None,
+        summary = context::summarize(
+            &older, app.http_client.as_ref(), &app.backend,
+            Some(app.session.manager.data_dir()), &meter, reason == CompactionReason::Recovery,
+        ) => summary,
     };
-    session.finish(app, out, summary.clone(), messages_dropped)?;
-    Ok(Some((summary, messages_dropped)))
+    drop(older);
+    session.resolve(app, out, summary)
 }
 
 pub(super) async fn maybe_compact_before_call(app: &mut AgentState, out: &mut dyn EventSink) {
-    if !should_auto_compact(app) {
-        return;
-    }
-    if let Err(error) = run_async(app, out, false).await {
-        app.report_session_error(out, &error);
+    if let Some(reason) = current_context_budget(app).auto_reason()
+        && let Err(error) = run_async(app, out, reason).await
+    {
+        // 未获益时继续使用原上下文，不能将这次尝试报告为整个任务失败。
+        app.emit(out, AgentEvent::Notice(error.to_string()));
     }
 }
 
-/// 用户手动触发 compact（`/compact` 命令或恢复动作）。
 pub(super) async fn perform_manual_compact(
     app: &mut AgentState,
     out: &mut dyn EventSink,
     require_model_summary: bool,
 ) -> session::Result<Option<(String, usize)>> {
-    if !validate_manual(app, out, require_model_summary)? {
-        return Ok(None);
-    }
-    run_async(app, out, require_model_summary).await
+    app.sync_session_settings(out);
+    let reason = if require_model_summary {
+        CompactionReason::Recovery
+    } else {
+        CompactionReason::Manual
+    };
+    run_async(app, out, reason).await
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -303,11 +312,18 @@ fn spawn_summary_worker(
     backend: LlmBackend,
     debug_log_dir: PathBuf,
     meter: crate::usage::Meter,
-) -> (oneshot::Receiver<String>, AbortOnDrop) {
+) -> (oneshot::Receiver<Option<Summary>>, AbortOnDrop) {
     let (tx, rx) = oneshot::channel();
     let worker = tokio::spawn(async move {
-        let summary =
-            Compaction::summarize_slice(older, client, backend, Some(&debug_log_dir), &meter).await;
+        let summary = context::summarize(
+            &older,
+            client.as_ref(),
+            &backend,
+            Some(&debug_log_dir),
+            &meter,
+            false,
+        )
+        .await;
         let _ = tx.send(summary);
     });
     (rx, AbortOnDrop(worker))
@@ -317,7 +333,7 @@ fn spawn_summary_worker(
 pub(super) struct PolledCompaction {
     session: CompactionSession,
     auto_then_llm: bool,
-    rx: oneshot::Receiver<String>,
+    rx: oneshot::Receiver<Option<Summary>>,
     worker: AbortOnDrop,
 }
 
@@ -327,20 +343,14 @@ impl PolledCompaction {
         out: &mut dyn EventSink,
         manual: bool,
     ) -> Option<Self> {
-        if manual {
+        app.sync_session_settings(out);
+        let reason = if manual {
             app.pending_manual_compact = false;
-            match validate_manual(app, out, false) {
-                Ok(true) => {}
-                Ok(false) => return None,
-                Err(error) => {
-                    app.report_session_error(out, &error);
-                    return None;
-                }
-            }
+            CompactionReason::Manual
         } else {
-            app.sync_session_settings(out);
-        }
-        let session = match CompactionSession::begin(app, out) {
+            current_context_budget(app).auto_reason()?
+        };
+        let session = match CompactionSession::begin(app, out, reason) {
             Ok(Some(session)) => session,
             Ok(None) => return None,
             Err(error) => {
@@ -349,7 +359,7 @@ impl PolledCompaction {
             }
         };
         app.compacting = true;
-        let older = session.plan.slice(&app.messages);
+        let older = session.plan.slice(&app.messages).into_owned();
         let (rx, worker) = spawn_summary_worker(
             older,
             app.http_client.clone(),
@@ -372,37 +382,14 @@ impl PolledCompaction {
         let summary = match pending.rx.try_recv() {
             Ok(summary) => summary,
             Err(oneshot::error::TryRecvError::Empty) => return,
-            Err(oneshot::error::TryRecvError::Closed) => {
-                let pending = slot.take().unwrap();
-                app.compacting = false;
-                app.emit(out, AgentEvent::Status(String::new()));
-                drop(pending);
-                return;
-            }
+            Err(oneshot::error::TryRecvError::Closed) => None,
         };
-        let mut pending = slot.take().unwrap();
-        let Some(messages_dropped) = pending.session.try_commit(app, out, &summary) else {
-            // 窗口变小需要扩大摘要范围时，继续以非阻塞方式再摘要一次。
-            let older = pending.session.plan.slice(&app.messages);
-            let (rx, worker) = spawn_summary_worker(
-                older,
-                app.http_client.clone(),
-                app.backend.clone(),
-                app.session.manager.data_dir().to_path_buf(),
-                app.session.meter(),
-            );
-            pending.rx = rx;
-            pending.worker = worker;
-            *slot = Some(pending);
-            return;
-        };
+        let pending = slot.take().unwrap();
         app.compacting = false;
-        let auto_then_llm = pending.auto_then_llm;
-        if let Err(error) = pending.session.finish(app, out, summary, messages_dropped) {
-            app.report_session_error(out, &error);
-            return;
+        if let Err(error) = pending.session.resolve(app, out, summary) {
+            app.emit(out, AgentEvent::Notice(error.to_string()));
         }
-        if auto_then_llm && !app.turn_cancel.is_cancelled() {
+        if pending.auto_then_llm && !app.turn_cancel.is_cancelled() {
             app.needs_agent_executor = true;
         }
     }
@@ -410,7 +397,7 @@ impl PolledCompaction {
     pub(super) fn interrupt(self, app: &mut AgentState, out: &mut dyn EventSink) {
         drop(self.worker);
         app.compacting = false;
-        self.session.cancel(app, out);
+        self.session.stop(app, out, ActivityState::Cancelled);
     }
 
     pub(super) fn abort(self, app: &mut AgentState) {
@@ -480,6 +467,10 @@ mod tests {
             Err(SessionError::Busy)
         ));
         app.client_run.as_mut().unwrap().pending = None;
+        // 刚生成的摘要与近期保留区不能再压，增加实质历史后才允许处理新片段。
+        assert!(app.compact(&mut events).await.unwrap().is_none());
+        app.messages
+            .extend((0..20).map(|i| Message::user(format!("新任务 {i}"))));
         assert!(app.compact(&mut events).await.unwrap().is_some());
         assert!(app.session.is_active() && !app.turn_cancel.is_cancelled());
         app.finish_turn(&mut events, TurnStatus::Completed).unwrap();

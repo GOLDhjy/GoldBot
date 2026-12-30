@@ -2,6 +2,8 @@
 mod activity;
 mod archive;
 mod attachments;
+#[cfg(windows)]
+mod compaction_native;
 mod composer;
 mod find;
 mod links;

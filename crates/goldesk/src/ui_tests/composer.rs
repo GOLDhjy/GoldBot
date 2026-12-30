@@ -193,6 +193,170 @@ fn slash_keyboard_click_and_submit_dispatch_locally(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn compact_command_updates_the_ring_without_sending_or_indexing_private_text(
+    cx: &mut TestAppContext,
+) {
+    use crate::timeline::Line;
+
+    let summary = "已核对蓝图，下一步整理表格";
+    let mut replies =
+        vec![json!({"role": "assistant", "content": "已完成本轮核对。".repeat(20)}); 5];
+    replies.push(json!({"role": "assistant", "content": summary}));
+    let model = TestModel::new(replies);
+    let host = Fixture::open(cx, Some(&model));
+    for i in 1..=5 {
+        host.window(cx, |w, cx| {
+            w.input(&format!("第 {i} 轮检查"), cx);
+            w.click("send", cx);
+        });
+        host.until(cx, |desk| {
+            let chat = desk.chat().unwrap();
+            !chat.busy() && chat.history.started.is_none() && chat.history.lines.len() == 2 * i
+        });
+    }
+    let before = cx.read(|cx| {
+        host.view
+            .read(cx)
+            .chat()
+            .unwrap()
+            .handle
+            .snapshot()
+            .context_usage
+            .unwrap()
+    });
+    assert!(!before.should_compact);
+    host.type_suggestion("/compact", cx);
+    host.window(cx, |w, cx| {
+        w.press("enter", cx);
+        assert!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .input
+                .read(cx)
+                .value()
+                .is_empty()
+        );
+        assert!(w.try_find("confirm-operation").is_none());
+    });
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        !chat.busy()
+            && chat
+                .history
+                .compaction_status()
+                .is_some_and(|s| s.contains("已压缩"))
+    });
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        let after = chat.handle.snapshot().context_usage.unwrap();
+        assert!(after.used < before.used);
+        let label = chat.history.compaction_status().unwrap();
+        assert!(
+            label.contains("手动压缩")
+                && label.contains(&format!("{} → {}", before.used, after.used)),
+            "{label}"
+        );
+        assert!(!label.contains(summary));
+        assert!(chat.history.notice.is_none());
+        assert_eq!(chat.history.lines.len(), 11);
+        assert!(matches!(
+            chat.history.lines.last(),
+            Some(Line::Compaction(_))
+        ));
+        assert_eq!(
+            chat.handle.context_summary_preview().as_deref(),
+            Some(summary)
+        );
+        assert!(w.try_find("context-summary-preview").is_none());
+        w.hover("context-status", cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("context-summary-preview").visible());
+        w.press("secondary-f", cx);
+        w.input(summary, cx);
+    });
+    host.until(cx, |desk| {
+        desk.chat().unwrap().find.as_ref().unwrap().label() == "无结果"
+    });
+    host.window(cx, |w, cx| {
+        w.press("escape", cx);
+        w.click("new", cx);
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.history.compaction_status().is_none());
+        assert!(chat.handle.context_summary_preview().is_none());
+        assert!(w.try_find("context-summary-preview").is_none());
+    });
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(requests.last().unwrap().get("tools").is_none());
+    assert!(!requests.iter().any(|r| {
+        r["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "/compact")
+    }));
+}
+
+#[gpui_kit::test]
+fn image_pressure_compacts_automatically_and_keeps_local_excerpts_private(cx: &mut TestAppContext) {
+    let mut replies =
+        vec![json!({"role": "assistant", "content": "处理图片的本地摘录标记"}); 8];
+    // 第九张图片触发压缩。摘要服务断线后应直接继续本轮。
+    replies.push(json!({"disconnect": true}));
+    replies.push(json!({"role": "assistant", "content": "图片已核对"}));
+    let model = TestModel::new(replies);
+    let host = Fixture::open(cx, Some(&model));
+    for i in 1..=9 {
+        paste_bitmap(&host, cx);
+        host.window(cx, |w, cx| {
+            w.input(&format!("请核对第 {i} 张图片"), cx);
+            w.press("enter", cx);
+        });
+        host.until(cx, |desk| {
+            let chat = desk.chat().unwrap();
+            !chat.busy() && chat.history.started.is_none() && chat.history.source_rows.len() == i
+        });
+        cx.read(|cx| {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert!(!chat.history.last_failed() && !chat.history.needs_attention());
+            assert_eq!(chat.history.compaction_status().is_some(), i == 9);
+        });
+    }
+    cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        let label = chat.history.compaction_status().unwrap();
+        for part in ["历史图片", "本地摘录", "估算", "→"] {
+            assert!(label.contains(part), "{label}");
+        }
+        assert!(!label.contains("标记"));
+        assert!(
+            chat.handle
+                .context_summary_preview()
+                .is_none_or(|s| !s.contains("标记"))
+        );
+        assert!(!chat.handle.snapshot().context_usage.unwrap().should_compact);
+    });
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 10);
+    assert!(requests[8].get("tools").is_none());
+    let wire = requests[9]["messages"].to_string();
+    assert_eq!(wire.matches("data:image/png;base64,").count(), 8);
+    assert!(wire.contains("请核对第 1 张图片") && wire.contains("请核对第 9 张图片"));
+}
+
+#[gpui_kit::test]
 fn new_command_keeps_the_committed_chat_and_starts_a_blank_one(cx: &mut TestAppContext) {
     let model = TestModel::new(vec![json!({"role":"assistant","content":"已完成"})]);
     let host = Fixture::open(cx, Some(&model));

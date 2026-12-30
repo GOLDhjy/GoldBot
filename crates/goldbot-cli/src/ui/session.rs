@@ -418,6 +418,7 @@ mod tests {
             id: "summary".into(),
             state: ActivityState::Completed,
             dropped: 12,
+            details: None,
         };
         assert!(matches!(
             display(compacted), Some(AgentEvent::PhaseSummary { text }) if text.contains("12 条")

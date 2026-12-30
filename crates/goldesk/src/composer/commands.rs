@@ -99,12 +99,11 @@ pub(super) fn toggle_memory(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
 
 pub(super) fn compact_context(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
     desk.request(cx, |h| async move {
-        let summary = h.compact().await?;
-        Ok(Some(
-            summary
-                .map(|(_, n)| format!("已压缩 {n} 条记录"))
-                .unwrap_or_else(|| "当前无需压缩".into()),
-        ))
+        // 完成和取消由同一条压缩活动展示，命令不回显模型摘要。
+        Ok(h.compact()
+            .await?
+            .is_none()
+            .then(|| "本次未压缩，上下文保持不变。".into()))
     });
 }
 

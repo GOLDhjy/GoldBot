@@ -2,6 +2,40 @@ use serde_json::Value;
 
 use crate::agent::provider::LlmBackend;
 
+/// 可回放的压缩信息仅包含原因和估算，不含任何模型消息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionReason {
+    Manual,
+    Recovery,
+    Budget,
+    Images,
+}
+
+impl CompactionReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "手动压缩",
+            Self::Recovery => "超限恢复",
+            Self::Budget => "接近上下文上限",
+            Self::Images => "历史图片过多",
+        }
+    }
+
+    pub(crate) fn manual(self) -> bool {
+        matches!(self, Self::Manual | Self::Recovery)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompactionDetails {
+    pub reason: CompactionReason,
+    pub before: u32,
+    pub after: u32,
+    pub fallback: bool,
+    pub over_limit: bool,
+}
+
 /// 项目级配置、指令与技能发现范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectScope {
@@ -323,7 +357,7 @@ pub enum AgentEvent {
     Final {
         summary: String,
     },
-    /// 上下文压缩完成后向交互宿主发出的持久事件。
+    /// 仅向本机宿主同步安全限长的预览，不可写入历史。
     ConversationCompacted {
         summary: String,
         messages_dropped: usize,

@@ -788,17 +788,18 @@ async fn apply_model_selection(
 
 #[cfg(test)]
 mod tests {
-    use goldbot_core::command::BuiltinCommand;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use goldbot_core::CoreEvent;
     use tokio::sync::oneshot;
 
     use super::{
-        REFRESHING_MODELS, cancel_model_picker, dispatch_builtin_command,
-        enter_model_picker_model_stage, poll_model_refresh, select_model_item,
-        submit_api_key_input,
+        REFRESHING_MODELS, cancel_model_picker, enter_model_picker_model_stage, poll_model_refresh,
+        select_model_item, submit_api_key_input,
     };
     use crate::App;
     use crate::ENGINE_TEST_LOCK;
     use crate::ModelPickerItem;
+    use crate::ui::input::{handle_key, handle_paste, poll_background_tasks};
     use crate::ui::screen::Screen;
 
     // 全程持锁：其他测试无法在此期间启动引擎并清空本测试声明的通用供应商。
@@ -965,12 +966,45 @@ context_window_tokens = 32000
     }
 
     #[tokio::test]
-    async fn compact_command_spawns_background_compaction_task() {
+    async fn typed_and_pasted_compact_run_in_background_without_submitting_a_turn() {
         let mut app = App::new().await;
         let mut screen = Screen::new_headless().expect("headless screen");
 
-        dispatch_builtin_command(&mut app, &mut screen, BuiltinCommand::Compact).await;
-        assert!(app.pending_compact.is_some());
+        for paste in [false, true] {
+            if paste {
+                handle_paste(&mut app, &mut screen, "/compact");
+                assert!(app.cmd_picker.query.is_none());
+            } else {
+                for c in "/compact".chars() {
+                    handle_key(&mut app, &mut screen, KeyCode::Char(c), KeyModifiers::NONE).await;
+                }
+                assert_eq!(app.cmd_picker.candidates[0], "compact");
+            }
+            handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE).await;
+            assert!(screen.input.is_empty() && app.cmd_picker.query.is_none());
+            assert!(app.pending_compact.is_some());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while app.pending_compact.is_some() {
+                    tokio::task::yield_now().await;
+                    poll_background_tasks(&mut app, &mut screen);
+                }
+            })
+            .await
+            .expect("独立压缩应返回空闲");
+            let mut notice = false;
+            while let Ok(event) = app.events.try_recv() {
+                match event {
+                    CoreEvent::Notice { message, .. } => notice |= message.contains("历史不足"),
+                    CoreEvent::ModelStarted | CoreEvent::TurnStarted { .. } => {
+                        panic!("/compact 不应启动模型对话")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(notice, "空会话应提示无需压缩");
+            assert!(!app.is_running() && !app.is_compacting());
+            assert!(app.handle.history().await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

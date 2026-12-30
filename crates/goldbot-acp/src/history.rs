@@ -118,7 +118,9 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
             let entries = acp_plan_entries(&items);
             json!({"sessionUpdate":"plan", "entries":entries})
         }
-        HistoryEvent::Compaction { id, state, dropped } => {
+        HistoryEvent::Compaction {
+            id, state, dropped, ..
+        } => {
             let status = match state {
                 ActivityState::Running => CompactionStatus::InProgress,
                 ActivityState::Completed => CompactionStatus::Completed,

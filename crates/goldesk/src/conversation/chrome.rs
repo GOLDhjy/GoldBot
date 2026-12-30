@@ -1,7 +1,7 @@
 //! 会话主区外框 chrome（空项目引导、顶部工具栏、新对话欢迎区、快捷提示与底部状态栏）。
 //! 全部采用接收 `&Goldesk` 与快照引用的无状态渲染函数，避免向 `Goldesk` 扩散额外 `impl` 块。
 
-use goldbot_core::SessionSnapshot;
+use goldbot_core::{ContextUsage, SessionSnapshot};
 use gpui_kit::{
     component::{Sizable, progress::ProgressCircle, tooltip::Tooltip},
     prelude::FluentBuilder,
@@ -216,6 +216,41 @@ pub(super) fn starter_hints(chat: &Chat, w: &Window, p: Palette, cx: &mut Contex
     hints
 }
 
+fn usage_label(usage: ContextUsage) -> String {
+    let pct = usage.used as f32 * 100. / usage.size.max(1) as f32;
+    format!(
+        "上下文估算 {pct:.0}%（{} / {} tokens）",
+        usage.used, usage.size
+    )
+}
+
+// 悬停时才读取当前会话的安全预览。切换会话或清空上下文后不沿用旧摘要。
+fn context_tip(view: &WeakEntity<Goldesk>, cx: &App) -> Div {
+    let Some(desk) = view.upgrade() else {
+        return div();
+    };
+    let Some(chat) = desk.read(cx).chat() else {
+        return div();
+    };
+    col()
+        .py_1()
+        .gap_1()
+        .when_some(chat.handle.snapshot().context_usage, |el, usage| {
+            el.child(usage_label(usage))
+        })
+        .when_some(chat.history.compaction_status(), |el, label| {
+            el.child(div().text_size(px(12.)).child(label.to_owned()))
+        })
+        .when_some(chat.handle.context_summary_preview(), |el, text| {
+            el.child(
+                div()
+                    .id("context-summary-preview")
+                    .child(format!("近期摘要 · {text}"))
+                    .test_support(),
+            )
+        })
+}
+
 pub(super) fn status_bar(
     desk: &Goldesk,
     chat: &Chat,
@@ -296,10 +331,7 @@ pub(super) fn status_bar(
         );
     if let Some(usage) = snapshot.context_usage {
         let pct = usage.used as f32 * 100. / usage.size.max(1) as f32;
-        let summary = format!(
-            "上下文已用 {pct:.0}%（{} / {} tokens）",
-            usage.used, usage.size
-        );
+        let view = cx.weak_entity();
         status = status.child(
             row()
                 .id("context-status")
@@ -309,15 +341,21 @@ pub(super) fn status_bar(
                 .child(
                     ProgressCircle::new("usage")
                         .with_size(px(15.))
-                        .value(pct)
+                        .value(pct.min(100.))
                         .color(if usage.should_compact {
                             p.warn
                         } else {
                             p.muted
                         })
-                        .accessibility_label(summary.clone()),
+                        .accessibility_label(usage_label(usage)),
                 )
-                .tooltip(move |w, cx| Tooltip::new(summary.clone()).build(w, cx)),
+                .tooltip(move |w, cx| {
+                    let view = view.clone();
+                    Tooltip::element(move |_, cx| context_tip(&view, cx))
+                        .max_w(px(400.))
+                        .build(w, cx)
+                })
+                .test_support(),
         );
     }
     status
