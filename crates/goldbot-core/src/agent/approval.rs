@@ -155,9 +155,8 @@ impl AgentState {
                 let (risk, reason) = assess_command_in(&self.workspace, command);
                 ensure!(risk != RiskLevel::Block, reason);
                 Some(if worker.is_none() && self.verification.is_running() {
-                    if self.verification.requires_confirmation(risk) {
-                        auto_approve = AutoApproval::None;
-                    }
+                    // 项目提供的命令始终使用独立审批范围，即使同名 Shell 命令已获准。
+                    auto_approve = AutoApproval::None;
                     ApprovalScope::Verification(command.clone())
                 } else {
                     let requires_confirm = match risk {

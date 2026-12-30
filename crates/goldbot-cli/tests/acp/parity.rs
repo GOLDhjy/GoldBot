@@ -6,7 +6,7 @@ use goldbot_core::{
     ApprovalDecision, CoreConfig, CoreEngine, CoreEvent, EventReceiver, HistoryItem, McpPolicy,
     OpenSessionRequest, ServerTransport, SessionError, TurnStatus, types::AssistMode,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     Client, function_call,
@@ -20,6 +20,27 @@ fn only_session(c: &mut Client, cwd: &Path) -> String {
     let sessions = listed["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 1);
     sessions[0]["sessionId"].as_str().unwrap().to_owned()
+}
+
+pub(super) fn assert_verification_prompt(messages: &Value, executable: bool) {
+    let system = messages[0]["content"].as_str().unwrap();
+    assert_eq!(
+        system.matches("## Verification").count(),
+        usize::from(executable)
+    );
+    assert!(system.contains("Text without calls is a final answer"));
+    if executable {
+        assert!(system.contains("inspect the output before your final answer"));
+        assert!(system.contains("rerun affected checks"));
+        assert!(system.contains("only evidence from this task"));
+    }
+}
+
+fn assert_no_pending_request(c: &Client) {
+    assert_eq!(
+        c.model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 async fn desktop_event(events: &mut EventReceiver) -> CoreEvent {
@@ -50,6 +71,7 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
     let mut c = Client::new();
     let cwd = c.root.join("desktop");
     fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("Cargo.toml"), "").unwrap();
     let data = c.root.join("home");
     let engine = CoreEngine::start(CoreConfig::with_data_dir(&data))
         .unwrap()
@@ -107,13 +129,14 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
         engine.open_session(id.clone(), request()).await,
         Err(SessionError::Busy)
     ));
-    let file = cwd.join("note.txt");
+    let file = cwd.join("note.rs");
     for (decision, allowed) in [
         (ApprovalDecision::RejectOnce, false),
         (ApprovalDecision::AllowOnce, true),
     ] {
         h.submit_text("desktop edit").await.unwrap();
-        let messages = c.tool("write", json!({"path":"note.txt","content":"desktop"}));
+        let messages = c.tool("write", json!({"path":"note.rs","content":"desktop"}));
+        assert_verification_prompt(&messages, true);
         assert_eq!(messages[2]["content"], "terminal answer");
         let approval = loop {
             if let CoreEvent::ApprovalRequested(req) = desktop_event(&mut opened.events).await {
@@ -131,6 +154,7 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
         assert_eq!(replies.as_array().unwrap().last().unwrap()["role"], "tool");
         desktop_finished(&mut opened.events, TurnStatus::Completed).await;
         assert_eq!(file.exists(), allowed);
+        assert!(!h.snapshot().verification_failed);
     }
     assert_eq!(fs::read_to_string(&file).unwrap(), "desktop");
     assert_eq!(h.undo_preview().await.unwrap().len(), 1);
@@ -303,6 +327,194 @@ async fn desktop_archive_hides_then_restores_the_same_conversation_across_hosts(
 }
 
 #[test]
+fn rust_edits_finish_without_implicit_commands_or_repair_requests() {
+    let mut c = Client::new();
+    for (folder, settings) in [
+        ("absent", None),
+        ("empty", Some("")),
+        (
+            "disabled",
+            Some("enabled = false\ncommands = ['echo disabled']"),
+        ),
+    ] {
+        let cwd = c.root.join(folder);
+        fs::create_dir_all(cwd.join(".goldbot")).unwrap();
+        fs::write(
+            cwd.join("Cargo.toml"),
+            "[package]\nname = 'demo'\nversion = '0.1.0'",
+        )
+        .unwrap();
+        if let Some(settings) = settings {
+            fs::write(cwd.join(".goldbot/verify.toml"), settings).unwrap();
+            fs::write(
+                cwd.join("AGENTS.md"),
+                "```goldbot-verify\ncommands = ['echo ignored']\n```",
+            )
+            .unwrap();
+        }
+        let terminal = c
+            .terminal(&cwd)
+            .args(["-p", "write only, skip tests"])
+            .spawn()
+            .unwrap();
+        let edit = json!({"path":"src/lib.rs","content":"pub fn f() {}"});
+        let initial = c.tool("write", edit.clone());
+        assert_verification_prompt(&initial, true);
+        let messages = c.answer("edited without tests");
+        assert_eq!(messages.as_array().unwrap().len(), 4);
+        assert_eq!(messages[3]["role"], "tool");
+        terminal_done(terminal, "edited without tests");
+        let id = only_session(&mut c, &cwd);
+        let (_, replay) = c.reload(&id, &cwd);
+        assert_eq!(
+            replay
+                .iter()
+                .filter(|e| e["sessionUpdate"] == "tool_call")
+                .count(),
+            1
+        );
+        assert_eq!(
+            replay.last().unwrap()["content"]["text"],
+            "edited without tests"
+        );
+        fs::remove_file(cwd.join("src/lib.rs")).unwrap();
+
+        c.prompt(3, &id, "repeat the edit");
+        assert_verification_prompt(&c.tool("write", edit), true);
+        let write = c.update("tool_call");
+        c.permission(&write, "allow");
+        c.status(&write, "in_progress");
+        c.status(&write, "completed");
+        c.answer("edited again");
+        c.finished(3, "edited again");
+        assert_eq!(
+            fs::read_to_string(cwd.join("src/lib.rs")).unwrap(),
+            "pub fn f() {}"
+        );
+        assert_no_pending_request(&c);
+    }
+}
+
+#[test]
+fn model_checks_receive_failure_then_success_before_the_final_answer() {
+    let c = Client::new();
+    let cwd = c.root.join("checks");
+    fs::create_dir(&cwd).unwrap();
+    let terminal = c
+        .terminal(&cwd)
+        .args(["-p", "write and check the answer"])
+        .spawn()
+        .unwrap();
+    let command = if cfg!(windows) {
+        "if ((Get-Content answer.txt) -ne '42') { echo mismatch; exit 7 }; echo matched"
+    } else {
+        "if [ \"$(cat answer.txt)\" != 42 ]; then echo mismatch; exit 7; fi; echo matched"
+    };
+    c.tool("write", json!({"path":"answer.txt","content":"41"}));
+    for (exit, expected) in [(7, "mismatch"), (0, "matched")] {
+        c.tool("shell", json!({"command":command}));
+        let (stream, request) = c.accept();
+        let messages = request["messages"].as_array().unwrap();
+        let result = messages.last().unwrap();
+        assert_eq!(result["role"], "tool");
+        let output = result["content"].as_str().unwrap();
+        assert!(
+            output.contains(&format!("exit={exit}")) && output.contains(expected),
+            "{output}"
+        );
+        if exit != 0 {
+            Client::reply_tool(
+                stream,
+                "update",
+                json!({
+                    "path":"answer.txt","edits":[{"oldText":"41","newText":"42"}]
+                }),
+            );
+        } else {
+            assert_eq!(messages.len(), 10);
+            Client::reply(stream, "answer.txt matched after the fix");
+        }
+    }
+    terminal_done(terminal, "answer.txt matched after the fix");
+    assert_eq!(fs::read_to_string(cwd.join("answer.txt")).unwrap(), "42");
+    assert_no_pending_request(&c);
+}
+
+#[test]
+fn explicit_agents_check_runs_once_after_approval_on_a_rust_edit() {
+    let mut c = Client::new();
+    let cwd = c.root.join("explicit");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join("Cargo.toml"), "").unwrap();
+    let command = if cfg!(windows) {
+        "Add-Content -Encoding ascii checks.txt checked"
+    } else {
+        "echo checked >> checks.txt"
+    };
+    fs::write(
+        cwd.join("AGENTS.md"),
+        format!("```toml goldbot-verify\ncommands = ['{command}']\n```"),
+    )
+    .unwrap();
+    let id = c.session("explicit");
+    c.prompt(3, &id, "write");
+    c.tool("write", json!({"path":"lib.rs","content":"pub fn f() {}"}));
+    let write = c.update("tool_call");
+    c.status(&write, "in_progress");
+    c.status(&write, "completed");
+    c.answer("edited");
+    let check = c.update("tool_call");
+    assert_eq!(check["rawInput"]["command"], command);
+    assert!(!cwd.join("checks.txt").exists());
+    c.permission(&check, "allow");
+    c.status(&check, "in_progress");
+    c.status(&check, "completed");
+    let answer = c.update("agent_message_chunk");
+    assert!(
+        answer["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("自动验证通过")
+    );
+    assert_eq!(c.result(3)["stopReason"], "end_turn");
+    assert_eq!(
+        fs::read_to_string(cwd.join("checks.txt")).unwrap().trim(),
+        "checked"
+    );
+    assert_no_pending_request(&c);
+}
+
+#[test]
+fn headless_project_verification_requires_separate_approval() {
+    let c = Client::new();
+    for yes in [false, true] {
+        let cwd = c.root.join(format!("headless-{yes}"));
+        fs::create_dir_all(cwd.join(".goldbot")).unwrap();
+        fs::write(
+            cwd.join(".goldbot/verify.toml"),
+            "commands = ['echo checked >> ran.txt']",
+        )
+        .unwrap();
+        let mut command = c.terminal(&cwd);
+        if yes {
+            command.arg("-y");
+        }
+        let child = command.args(["-p", "edit"]).spawn().unwrap();
+        c.tool("write", json!({"path":"note.txt","content":"done"}));
+        c.answer("edited");
+        let output = terminal_output(child);
+        assert!(cwd.join("note.txt").exists() && !cwd.join("ran.txt").exists());
+        assert!(!output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("自动验证未完成") && text.contains("需要确认"),
+            "{text}"
+        );
+        assert_no_pending_request(&c);
+    }
+}
+
+#[test]
 fn terminal_and_acp_plan_sessions_only_advertise_read_only_tools() {
     let mut c = Client::new();
     let id = c.session_with_mode("readonly", Some("plan"));
@@ -320,6 +532,7 @@ fn terminal_and_acp_plan_sessions_only_advertise_read_only_tools() {
     Client::reply(stream, "still read only");
     terminal_done(cli, "still read only");
     for request in [&terminal, &editor] {
+        assert_verification_prompt(&request["messages"], false);
         let system = request["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("MUST call question"));
         assert!(system.contains("confirmation with question"));

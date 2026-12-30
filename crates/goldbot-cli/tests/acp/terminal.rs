@@ -319,6 +319,7 @@ fn worker_without_subagent_support_uses_parent_permissions_and_never_replays_loc
     );
     let (wait, worker, initial) = c.wait_for_worker(&c.update("tool_call"));
     assert!(super::tool_schema(&initial, "shell").is_some());
+    super::parity::assert_verification_prompt(&initial["messages"], true);
     Client::reply_tool(worker, "shell", json!({"command":COMMAND}));
     let denied = c.recv();
     worker_permission(&mut c, &denied, &id, "reject");
