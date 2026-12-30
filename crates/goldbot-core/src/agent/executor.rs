@@ -4,7 +4,7 @@ use super::{
     approval::Reviewer,
     batch::ToolBatch,
     compaction::report_context_budget,
-    dispatch::{self, Observation, Scope, Tool},
+    dispatch::{self, DispatchScope, Observation, Tool},
     engine::{Policy, Step},
     events::EventSink,
     provider::{Message, Usage},
@@ -36,11 +36,11 @@ impl AgentState {
         )
     }
 
-    pub(super) fn file_scope(&self) -> Scope {
+    pub(super) fn file_scope(&self) -> DispatchScope {
         if self.profile.policy().restrict_files {
-            Scope::Workspace
+            DispatchScope::Workspace
         } else {
-            Scope::Main
+            DispatchScope::Main
         }
     }
 

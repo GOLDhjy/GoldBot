@@ -1,18 +1,14 @@
 //! 每次打开会话时由宿主提供。交互方式只决定输入输出，执行策略限定当前会话的权限上限。
 //! 两者均不从会话文件恢复，运行中仍须按最新模式、路径和审批结果复核操作。
 
+pub use crate::types::ProjectScope;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InteractionMode {
     #[cfg(test)]
     Interactive,
     Headless,
     Hosted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectScope {
-    GitRoot,
-    WorkspaceOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

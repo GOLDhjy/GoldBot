@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::history::{HistoryItem, ToolCallRecord};
 use crate::{
     agent::{
-        approval::{Choice, Scope},
+        approval::{ApprovalScope, Choice},
         provider::{LlmError, Usage},
         sub_agent::AgentView,
     },
@@ -53,21 +53,21 @@ pub enum ApprovalKind {
 }
 
 impl ApprovalKind {
-    pub(crate) fn from_scope(scope: &Scope) -> Self {
+    pub(crate) fn from_scope(scope: &ApprovalScope) -> Self {
         match scope {
-            Scope::Write(path) => Self::WriteFile(path.clone()),
-            Scope::Update(path) => Self::UpdateFile(path.clone()),
-            Scope::Shell(cmd) => Self::ShellCommand(cmd.clone()),
-            Scope::Verification(cmd) => Self::VerificationCommand(cmd.clone()),
-            Scope::Mcp(name, args) => Self::McpTool {
+            ApprovalScope::Write(path) => Self::WriteFile(path.clone()),
+            ApprovalScope::Update(path) => Self::UpdateFile(path.clone()),
+            ApprovalScope::Shell(cmd) => Self::ShellCommand(cmd.clone()),
+            ApprovalScope::Verification(cmd) => Self::VerificationCommand(cmd.clone()),
+            ApprovalScope::Mcp(name, args) => Self::McpTool {
                 name: name.clone(),
                 arguments: args.clone(),
             },
-            Scope::CreateMcp { summary, .. } => Self::CreateMcp {
+            ApprovalScope::CreateMcp { summary, .. } => Self::CreateMcp {
                 summary: summary.clone(),
             },
-            Scope::Search(query) => Self::WebSearch(query.clone()),
-            Scope::Memory(note) => Self::SaveMemory(note.clone()),
+            ApprovalScope::Search(query) => Self::WebSearch(query.clone()),
+            ApprovalScope::Memory(note) => Self::SaveMemory(note.clone()),
         }
     }
 

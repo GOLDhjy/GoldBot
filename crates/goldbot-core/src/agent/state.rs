@@ -25,65 +25,65 @@ use crate::{
 
 pub struct AgentState {
     /// 当前工作区会话。不同入口只持有各自的运行时和展示状态。
-    pub session: Session,
-    pub project: ProjectStore,
-    pub profile: HostProfile,
+    pub(crate) session: Session,
+    pub(super) project: ProjectStore,
+    pub(crate) profile: HostProfile,
     /// 外部客户端使用独立事件流和取消信号，不读写终端。
-    pub(crate) client_run: Option<ClientRun>,
+    pub(super) client_run: Option<ClientRun>,
     /// 只标识当前内存中的请求边界，不复制模型消息、附件或凭据。
     pub(crate) model_retry: Option<crate::ModelRetry>,
     /// 仅当前活动会话记住的工具授权，重新打开会话时重置。
-    pub(crate) approvals: agent::approval::Approvals,
+    pub(super) approvals: agent::approval::Approvals,
     /// 发给 LLM 的协议级对话轨迹。
     /// 这里保存用户/assistant 原始消息，以及 synthetic 的 tool result 回灌消息。
-    pub messages: Vec<Message>,
-    pub task: String,
-    pub(crate) engine: agent::engine::ReactEngine,
-    pub file_edits: tools::file_edits::FileEdits,
+    pub(crate) messages: Vec<Message>,
+    pub(super) task: String,
+    pub(super) engine: agent::engine::ReactEngine,
+    pub(super) file_edits: tools::file_edits::FileEdits,
     /// 审批、后台工具和子任务等待期间，保留同一条回复尚未执行的调用。
     pub(super) batch: agent::batch::ToolBatch,
-    pub(crate) verification: agent::verification::Verification,
+    pub(super) verification: agent::verification::Verification,
     /// 只有用户显式传入 -y 才允许无交互执行项目自定义验证命令。
-    pub explicit_yes: bool,
-    pub verification_failed: bool,
-    pub llm_calling: bool,
+    pub(super) explicit_yes: bool,
+    pub(crate) verification_failed: bool,
+    pub(super) llm_calling: bool,
     /// 当前模型请求的开始时间。
-    pub llm_call_started_at: Option<std::time::Instant>,
+    pub(super) llm_call_started_at: Option<std::time::Instant>,
     /// 当前任务的开始时间，跨多轮模型和工具调用。
-    pub task_started_at: Option<std::time::Instant>,
+    pub(super) task_started_at: Option<std::time::Instant>,
     /// 上一任务的总耗时。
-    pub last_task_elapsed: Option<std::time::Duration>,
-    pub needs_agent_executor: bool,
-    pub compacting: bool,
-    pub shell_task_running: bool,
-    pub(crate) shell_exec_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ShellExecResult>>,
-    pub(crate) buffered_shell: Option<ShellExecResult>,
-    pub(crate) shell_preview_rx: Option<tokio::sync::watch::Receiver<String>>,
-    pub(crate) buffered_preview: Option<String>,
-    pub web_search_pending: bool,
-    pub subagents: SubAgents,
+    pub(super) last_task_elapsed: Option<std::time::Duration>,
+    pub(super) needs_agent_executor: bool,
+    pub(super) compacting: bool,
+    pub(super) shell_task_running: bool,
+    pub(super) shell_exec_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ShellExecResult>>,
+    pub(super) buffered_shell: Option<ShellExecResult>,
+    pub(super) shell_preview_rx: Option<tokio::sync::watch::Receiver<String>>,
+    pub(super) buffered_preview: Option<String>,
+    pub(super) web_search_pending: bool,
+    pub(super) subagents: SubAgents,
     /// 当前轮次的工具和子任务只观察该会话的取消信号。
-    pub turn_cancel: TurnCancel,
+    pub(super) turn_cancel: TurnCancel,
     /// 下次轮询中断当前任务并丢弃已经排队的模型回复。
-    pub interrupt_llm_loop_requested: bool,
-    pub running: bool,
-    pub pending_confirm: Option<String>,
+    pub(super) interrupt_llm_loop_requested: bool,
+    pub(super) running: bool,
+    pub(super) pending_confirm: Option<String>,
     /// 等待本地用户批准的 MCP 启动配置，仅保存在内存中。
-    pub pending_mcp: Option<serde_json::Value>,
+    pub(super) pending_mcp: Option<serde_json::Value>,
     /// 当前阶段摘要，由运行时根据模型随工具调用附带的文字自动生成，仅用于中间进度展示。
-    pub current_phase_summary: Option<String>,
+    pub(super) current_phase_summary: Option<String>,
     /// 已完成的任务事件供宿主查看详情。
     /// 模型上下文只从独立消息记录恢复。
-    pub task_events: Vec<AgentEvent>,
-    pub final_summary: Option<String>,
+    pub(super) task_events: Vec<AgentEvent>,
+    pub(super) final_summary: Option<String>,
     /// 本轮最终答复末尾顺带预测的下一条用户输入，仅保存在当前活动会话内存中。
-    pub followup_suggestion: Option<String>,
-    pub show_thinking: bool,
+    pub(crate) followup_suggestion: Option<String>,
+    pub(crate) show_thinking: bool,
     /// 待回答的问题。
-    pub pending_question: Option<Question>,
+    pub(crate) pending_question: Option<Question>,
     pub(super) message_queue: VecDeque<String>,
-    pub pending_manual_compact: bool,
-    pub mcp_registry: crate::tools::mcp::McpRegistry,
+    pub(super) pending_manual_compact: bool,
+    pub(crate) mcp_registry: crate::tools::mcp::McpRegistry,
     pub(crate) discovery: tools::mcp::Discovery,
     pub(super) mcp_discovery_rx: Option<
         std::sync::mpsc::Receiver<(
@@ -91,31 +91,31 @@ pub struct AgentState {
             Vec<crate::tools::mcp::McpDiscoveryWarning>,
         )>,
     >,
-    pub skills: Vec<Skill>,
+    pub(crate) skills: Vec<Skill>,
     /// 工具定义独立于提示词，在工作区或后端变化时刷新。
-    pub llm_tools: Arc<[serde_json::Value]>,
+    pub(super) llm_tools: Arc<[serde_json::Value]>,
     /// 基础提示词包含当前可用的技能列表。
-    pub base_prompt: String,
-    pub assist_mode: AssistMode,
-    pub workspace: std::path::PathBuf,
-    pub additional_directories: tools::AdditionalDirectories,
-    pub(crate) system_prompt_append: String,
-    pub backend: LlmBackend,
-    pub todo_items: Vec<crate::types::TodoItem>,
+    pub(super) base_prompt: String,
+    pub(super) assist_mode: AssistMode,
+    pub(crate) workspace: std::path::PathBuf,
+    pub(crate) additional_directories: tools::AdditionalDirectories,
+    pub(super) system_prompt_append: String,
+    pub(super) backend: LlmBackend,
+    pub(crate) todo_items: Vec<crate::types::TodoItem>,
     /// 是否在用户消息中注入项目记忆。
-    pub use_memory: bool,
+    pub(crate) use_memory: bool,
 
     /// 用户通过 COMMAND.md 自定义的命令列表（启动时加载一次）。
-    pub user_commands: Vec<UserCommand>,
+    pub(crate) user_commands: Vec<UserCommand>,
     pub(super) previous_effort: Option<&'static str>,
 
-    pub total_usage: crate::agent::provider::Usage,
+    pub(crate) total_usage: crate::agent::provider::Usage,
     /// 主代理和所有子代理共享 HTTP 连接池。
-    pub http_client: Option<reqwest::Client>,
+    pub(super) http_client: Option<reqwest::Client>,
     /// 当前任务内已加载的 skill 完整内容列表。
     /// 新任务开始时清空，每次成功加载技能时追加，
     /// 派发 Sub-Agent 时注入到子代理初始上下文，确保 skill 上下文不丢失。
-    pub active_skill_contents: Vec<String>,
+    pub(super) active_skill_contents: Vec<String>,
 }
 impl AgentState {
     pub fn for_session(

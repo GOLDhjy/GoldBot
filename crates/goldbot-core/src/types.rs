@@ -2,6 +2,13 @@ use serde_json::Value;
 
 use crate::agent::provider::LlmBackend;
 
+/// 项目级配置、指令与技能发现范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectScope {
+    GitRoot,
+    WorkspaceOnly,
+}
+
 /// 所有入口共用的会话配置。单次模型请求使用开始时的快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSettings {

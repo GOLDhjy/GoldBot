@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     agent::{
-        approval::{Choice, Reviewer, Scope},
+        approval::{ApprovalScope, Choice, Reviewer},
         events::EventSink,
         runtime::{AgentRuntime, Host, Interjection, TurnStart},
         state::AgentState,
@@ -909,7 +909,12 @@ impl Drop for PendingQuestionGuard {
 impl Reviewer for ActorHost {
     type Error = SessionError;
 
-    async fn choose(&mut self, event: HistoryEvent, scope: &Scope, worker: Option<Uuid>) -> Choice {
+    async fn choose(
+        &mut self,
+        event: HistoryEvent,
+        scope: &ApprovalScope,
+        worker: Option<Uuid>,
+    ) -> Choice {
         if self.control.non_interactive {
             return Choice::NonInteractive;
         }

@@ -8,7 +8,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::sub_agent::{WorkerPermit, WorkerReview};
+use super::{
+    dispatch::action_denial,
+    sub_agent::{WorkerPermit, WorkerReview},
+};
 use crate::{
     agent::state::AgentState,
     session::{HistoryEvent, SessionError},
@@ -20,11 +23,11 @@ use crate::{
 };
 
 #[derive(Default)]
-pub(crate) struct Approvals(HashMap<Scope, bool>);
+pub(crate) struct Approvals(HashMap<ApprovalScope, bool>);
 
 // 命令包括所有参数，不做前缀匹配。不同来源的同名操作不能借用授权。
 #[derive(PartialEq, Eq, Hash)]
-pub enum Scope {
+pub enum ApprovalScope {
     Write(PathBuf),
     Update(PathBuf),
     Shell(String),
@@ -68,11 +71,11 @@ enum AutoApproval {
 struct Review {
     auto_approve: AutoApproval,
     pub change: Option<Change>,
-    pub scope: Option<Scope>,
+    pub scope: Option<ApprovalScope>,
 }
 
 impl Approvals {
-    fn remembered(&self, scope: &Scope) -> Option<Choice> {
+    fn remembered(&self, scope: &ApprovalScope) -> Option<Choice> {
         self.0.get(scope).map(|allowed| {
             if *allowed {
                 Choice::AllowOnce
@@ -104,7 +107,7 @@ impl AgentState {
         worker: Option<&mut FileEdits>,
     ) -> Result<Review> {
         let settings = self.session.settings();
-        if let Some(reason) = settings.action_denial(action) {
+        if let Some(reason) = action_denial(settings.mode, action) {
             bail!(reason);
         }
         let approval = self.profile.policy().approval;
@@ -143,9 +146,9 @@ impl AgentState {
                     auto_approve = AutoApproval::Policy;
                 }
                 Some(if matches!(action, LlmAction::WriteFile { .. }) {
-                    Scope::Write(target)
+                    ApprovalScope::Write(target)
                 } else {
-                    Scope::Update(target)
+                    ApprovalScope::Update(target)
                 })
             }
             LlmAction::Shell { command } => {
@@ -155,7 +158,7 @@ impl AgentState {
                     if self.verification.requires_confirmation(risk) {
                         auto_approve = AutoApproval::None;
                     }
-                    Scope::Verification(command.clone())
+                    ApprovalScope::Verification(command.clone())
                 } else {
                     let requires_confirm = match risk {
                         RiskLevel::Safe => approval.safe_shell,
@@ -165,20 +168,20 @@ impl AgentState {
                     if !requires_confirm {
                         auto_approve = AutoApproval::Policy;
                     }
-                    Scope::Shell(command.clone())
+                    ApprovalScope::Shell(command.clone())
                 })
             }
             LlmAction::WebSearch { query } => {
                 if !approval.web_search {
                     auto_approve = AutoApproval::Policy;
                 }
-                Some(Scope::Search(query.clone()))
+                Some(ApprovalScope::Search(query.clone()))
             }
             LlmAction::Memory { note } => {
                 if !approval.memory {
                     auto_approve = AutoApproval::Policy;
                 }
-                Some(Scope::Memory(note.clone()))
+                Some(ApprovalScope::Memory(note.clone()))
             }
             LlmAction::Mcp { tool, arguments } => {
                 let (spec, normalized) = self
@@ -189,7 +192,10 @@ impl AgentState {
                 if !approval.mcp {
                     auto_approve = AutoApproval::Policy;
                 }
-                Some(Scope::Mcp(spec.action_name.clone(), arguments.clone()))
+                Some(ApprovalScope::Mcp(
+                    spec.action_name.clone(),
+                    arguments.clone(),
+                ))
             }
             LlmAction::CreateMcp { config } => {
                 ensure!(
@@ -209,7 +215,7 @@ impl AgentState {
                     .map(ToString::to_string)
                     .unwrap_or_default();
                 let summary = format_mcp_setup_summary(config);
-                Some(Scope::CreateMcp {
+                Some(ApprovalScope::CreateMcp {
                     name,
                     command,
                     summary,
@@ -225,18 +231,23 @@ impl AgentState {
         })
     }
 
-    fn check_approval(&self, action: &LlmAction, scope: &Scope, choice: &Choice) -> Result<()> {
+    fn check_approval(
+        &self,
+        action: &LlmAction,
+        scope: &ApprovalScope,
+        choice: &Choice,
+    ) -> Result<()> {
         ensure!(!self.turn_cancel.is_cancelled(), "操作已取消");
         let settings = self.session.settings();
         ensure!(
-            settings.action_denial(action).is_none(),
+            action_denial(settings.mode, action).is_none(),
             "会话已切换到计划模式，操作已取消"
         );
         ensure!(
             !matches!(choice, Choice::Yolo) || settings.mode == AssistMode::Yolo,
             "已退出 Yolo 模式，自动批准已取消"
         );
-        if let Scope::Write(path) | Scope::Update(path) = scope {
+        if let ApprovalScope::Write(path) | ApprovalScope::Update(path) = scope {
             ensure!(!path.is_symlink(), "不能通过符号链接修改文件");
             let current = path.to_str().and_then(|p| {
                 if self.profile.policy().restrict_files {
@@ -282,10 +293,10 @@ impl AgentState {
         }
         if matches!(choice, Choice::NonInteractive) {
             match scope {
-                Scope::CreateMcp { .. } => {
+                ApprovalScope::CreateMcp { .. } => {
                     bail!("未保存 MCP 配置。启动命令需要用户在交互模式中审核。");
                 }
-                Scope::Shell(_) | Scope::Verification(_) => {
+                ApprovalScope::Shell(_) | ApprovalScope::Verification(_) => {
                     bail!("命令需要确认，未执行。请在交互模式中审核后重试。");
                 }
                 _ => bail!("未获得用户授权，请勿绕过或重复执行"),
@@ -295,7 +306,7 @@ impl AgentState {
             choice,
             Choice::Yolo | Choice::PolicyAuto | Choice::AllowOnce | Choice::AllowSession
         );
-        if allowed && let Scope::Write(path) | Scope::Update(path) = &scope {
+        if allowed && let ApprovalScope::Write(path) | ApprovalScope::Update(path) = &scope {
             let files = worker
                 .map(|(_, files)| files)
                 .unwrap_or(&mut self.file_edits);
@@ -423,7 +434,7 @@ pub trait Reviewer {
     async fn choose(
         &mut self,
         event: HistoryEvent,
-        scope: &Scope,
+        scope: &ApprovalScope,
         worker: Option<uuid::Uuid>,
     ) -> Choice;
     fn present_event(&mut self, event: AgentEvent) -> Result<(), Self::Error>;

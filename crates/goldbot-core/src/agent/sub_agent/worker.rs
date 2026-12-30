@@ -9,7 +9,7 @@ use super::{Activity, SubAgentResult, SubAgentStatus, WorkerPermit, WorkerReques
 use crate::agent::{
     batch::ToolBatch,
     context,
-    dispatch::{self, Scope, Tool},
+    dispatch::{self, DispatchScope, Tool},
     engine::{self, ModelRequest, Policy, ReactEngine, Step},
     profile::HostProfile,
     protocol,
@@ -159,7 +159,7 @@ impl WorkerConfig {
             &self.workspace,
             &self.additional_directories,
             &settings,
-            Scope::Worker(self.profile.policy()),
+            DispatchScope::Worker(self.profile.policy()),
             action,
         )
     }
@@ -492,7 +492,7 @@ async fn run_loop(
                             workspace: config.workspace.clone(),
                             directories: config.additional_directories.clone(),
                             settings: config.session_settings.clone(),
-                            scope: Scope::Worker(config.profile.policy()),
+                            scope: DispatchScope::Worker(config.profile.policy()),
                             reader: config.file_edits.reader(),
                             cancel: request.cancel.clone(),
                             on_scan: if matches!(read, dispatch::Read::File { .. }) {

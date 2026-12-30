@@ -997,7 +997,7 @@ mod tests {
         async fn choose(
             &mut self,
             _: session::HistoryEvent,
-            _: &crate::agent::approval::Scope,
+            _: &crate::agent::approval::ApprovalScope,
             _: Option<uuid::Uuid>,
         ) -> crate::agent::approval::Choice {
             crate::agent::approval::Choice::RejectOnce

@@ -67,10 +67,10 @@ impl Verification {
         Self::from_config(config::load(root))
     }
 
-    pub(super) fn for_project(root: &Path, scope: super::profile::ProjectScope) -> Self {
+    pub(super) fn for_project(root: &Path, scope: crate::types::ProjectScope) -> Self {
         match scope {
-            super::profile::ProjectScope::GitRoot => Self::new(root),
-            super::profile::ProjectScope::WorkspaceOnly => {
+            crate::types::ProjectScope::GitRoot => Self::new(root),
+            crate::types::ProjectScope::WorkspaceOnly => {
                 Self::from_config(config::load_for_client(root))
             }
         }

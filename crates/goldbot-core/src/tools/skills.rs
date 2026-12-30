@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::agent::profile::ProjectScope;
+use crate::types::ProjectScope;
 
 #[derive(Debug, Clone)]
 pub struct Skill {

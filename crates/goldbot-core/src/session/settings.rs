@@ -4,7 +4,7 @@ use super::{Result, SessionError, SessionInfo};
 use crate::{
     agent::provider::{LlmBackend, LlmError},
     credentials::resolve_key,
-    types::{AssistMode, LlmAction, SessionSettings},
+    types::{AssistMode, SessionSettings},
 };
 
 pub fn model_id(backend: &LlmBackend) -> String {
@@ -117,39 +117,6 @@ impl SessionSettings {
             "plan"
         } else {
             "agent"
-        }
-    }
-
-    /// 所有入口执行模型动作前的共同限制。客户端可以进一步限制工具和请求授权。
-    pub fn action_denial(&self, action: &LlmAction) -> Option<&'static str> {
-        if let LlmAction::SetMode { mode } = action
-            && *mode != self.mode
-            && (self.mode == AssistMode::Plan || *mode == AssistMode::Yolo)
-        {
-            return Some("提高权限需要用户在客户端手动切换模式");
-        }
-        if self.mode != AssistMode::Plan {
-            return None;
-        }
-        match action {
-            LlmAction::Shell { .. }
-            | LlmAction::WriteFile { .. }
-            | LlmAction::UpdateFile { .. }
-            | LlmAction::WebSearch { .. }
-            | LlmAction::Memory { .. }
-            | LlmAction::Mcp { .. }
-            | LlmAction::CreateMcp { .. } => Some("计划模式仅允许工作区内的只读分析"),
-            LlmAction::ReadFile { .. }
-            | LlmAction::SearchFiles { .. }
-            | LlmAction::GlobFiles { .. }
-            | LlmAction::Skill { .. }
-            | LlmAction::SubAgent { .. }
-            | LlmAction::Agent(_)
-            | LlmAction::SetMode { .. }
-            | LlmAction::Plan { .. }
-            | LlmAction::Question(_)
-            | LlmAction::Todo { .. }
-            | LlmAction::Final { .. } => None,
         }
     }
 

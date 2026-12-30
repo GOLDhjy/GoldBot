@@ -18,13 +18,13 @@ use crate::tools::{
 use crate::types::{AssistMode, LlmAction, SessionSettings, ToolName};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scope {
+pub(super) enum DispatchScope {
     Main,
     Workspace,
     Worker(ExecutionPolicy),
 }
 
-impl Scope {
+impl DispatchScope {
     fn restricts_files(self, mode: AssistMode) -> bool {
         mode == AssistMode::Plan
             || match self {
@@ -32,6 +32,39 @@ impl Scope {
                 Self::Workspace => true,
                 Self::Worker(policy) => policy.restrict_files,
             }
+    }
+}
+
+/// 所有入口执行模型动作前的共同权限限制。客户端可以进一步限制工具和请求授权。
+pub(super) fn action_denial(mode: AssistMode, action: &LlmAction) -> Option<&'static str> {
+    if let LlmAction::SetMode { mode: next } = action
+        && *next != mode
+        && (mode == AssistMode::Plan || *next == AssistMode::Yolo)
+    {
+        return Some("提高权限需要用户在客户端手动切换模式");
+    }
+    if mode != AssistMode::Plan {
+        return None;
+    }
+    match action {
+        LlmAction::Shell { .. }
+        | LlmAction::WriteFile { .. }
+        | LlmAction::UpdateFile { .. }
+        | LlmAction::WebSearch { .. }
+        | LlmAction::Memory { .. }
+        | LlmAction::Mcp { .. }
+        | LlmAction::CreateMcp { .. } => Some("计划模式仅允许工作区内的只读分析"),
+        LlmAction::ReadFile { .. }
+        | LlmAction::SearchFiles { .. }
+        | LlmAction::GlobFiles { .. }
+        | LlmAction::Skill { .. }
+        | LlmAction::SubAgent { .. }
+        | LlmAction::Agent(_)
+        | LlmAction::SetMode { .. }
+        | LlmAction::Plan { .. }
+        | LlmAction::Question(_)
+        | LlmAction::Todo { .. }
+        | LlmAction::Final { .. } => None,
     }
 }
 
@@ -72,10 +105,10 @@ pub(super) fn prepare<'a>(
     workspace: &Path,
     additional_directories: &AdditionalDirectories,
     settings: &SessionSettings,
-    scope: Scope,
+    scope: DispatchScope,
     action: &'a LlmAction,
 ) -> Result<Tool<'a>> {
-    if let Some(reason) = settings.action_denial(action) {
+    if let Some(reason) = action_denial(settings.mode, action) {
         bail!(reason);
     }
     let resolve = |path: &str| {
@@ -125,12 +158,12 @@ pub(super) fn prepare<'a>(
         LlmAction::WebSearch { query } => Tool::Web(query),
         LlmAction::Shell { command } => {
             let (risk, reason) = assess_command_in(workspace, command);
-            if matches!(scope, Scope::Worker(_)) {
+            if matches!(scope, DispatchScope::Worker(_)) {
                 ensure!(risk != RiskLevel::Block, reason);
             }
             Tool::Shell { command, risk }
         }
-        _ if !matches!(scope, Scope::Worker(_)) => Tool::MainOnly,
+        _ if !matches!(scope, DispatchScope::Worker(_)) => Tool::MainOnly,
         _ => bail!("子代理不支持该工具"),
     })
 }
@@ -257,7 +290,7 @@ pub(super) struct ReadContext {
     pub workspace: PathBuf,
     pub directories: AdditionalDirectories,
     pub settings: watch::Receiver<SessionSettings>,
-    pub scope: Scope,
+    pub scope: DispatchScope,
     pub reader: Option<TextFileReader>,
     pub cancel: TurnCancel,
     pub on_scan: Option<Box<dyn Fn(usize) + Send + Sync>>,
@@ -389,7 +422,7 @@ mod tests {
         let action = LlmAction::Shell {
             command: "git worktree remove --force .".into(),
         };
-        for scope in [Scope::Workspace, Scope::Main] {
+        for scope in [DispatchScope::Workspace, DispatchScope::Main] {
             assert!(matches!(
                 prepare(root, &dirs, &settings, scope, &action),
                 Ok(Tool::Shell {
@@ -398,7 +431,7 @@ mod tests {
                 })
             ));
         }
-        let worker = Scope::Worker(ExecutionPolicy::HOSTED);
+        let worker = DispatchScope::Worker(ExecutionPolicy::HOSTED);
         let error = prepare(root, &dirs, &settings, worker, &action)
             .err()
             .unwrap();
@@ -418,15 +451,15 @@ mod tests {
             path: path.into(),
             content: "data".into(),
         };
-        let writable_worker = Scope::Worker(ExecutionPolicy::HOSTED);
-        for scope in [Scope::Workspace, writable_worker] {
+        let writable_worker = DispatchScope::Worker(ExecutionPolicy::HOSTED);
+        for scope in [DispatchScope::Workspace, writable_worker] {
             assert!(allowed(scope, write("inside.txt")));
             assert!(!allowed(scope, write("../outside.txt")));
         }
         let plan = || LlmAction::Plan {
             content: "步骤".into(),
         };
-        assert!(allowed(Scope::Workspace, plan()));
+        assert!(allowed(DispatchScope::Workspace, plan()));
         assert!(!allowed(writable_worker, plan()));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -447,7 +480,7 @@ mod tests {
                 workspace: PathBuf::new(),
                 directories: Default::default(),
                 settings: watch::channel(SessionSettings::defaults()).1,
-                scope: Scope::Workspace,
+                scope: DispatchScope::Workspace,
                 reader: Some(reader),
                 cancel,
                 on_scan: None,
@@ -484,7 +517,7 @@ mod tests {
             .iter()
             .map(|action| {
                 let Tool::Read(read) =
-                    prepare(&cwd, &dirs, &current.borrow(), Scope::Main, action).unwrap()
+                    prepare(&cwd, &dirs, &current.borrow(), DispatchScope::Main, action).unwrap()
                 else {
                     unreachable!()
                 };
@@ -498,7 +531,7 @@ mod tests {
                     workspace: cwd.clone(),
                     directories: dirs.clone(),
                     settings: current.clone(),
-                    scope: Scope::Main,
+                    scope: DispatchScope::Main,
                     reader: None,
                     cancel: TurnCancel::default(),
                     on_scan: Some(Box::new(|_| panic!("路径校验前不能开始扫描"))),
