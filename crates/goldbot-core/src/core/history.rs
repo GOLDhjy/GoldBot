@@ -3,6 +3,7 @@
 
 use std::{path::PathBuf, time::Duration};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -228,8 +229,7 @@ pub(crate) fn parse_tool_call(id: &str, title: &str, extra: &Map<String, Value>)
         .unwrap_or(ToolStatus::InProgress);
     let category = extra
         .get("kind")
-        .and_then(Value::as_str)
-        .and_then(parse_category);
+        .and_then(|value| ToolCategory::deserialize(value).ok());
     let origin = match extra.get("origin").and_then(Value::as_str) {
         Some("mcp") => ToolOrigin::Mcp,
         Some("builtin") => ToolOrigin::Builtin,
@@ -436,21 +436,26 @@ fn parse_outputs(fields: &Map<String, Value>) -> Vec<ToolOutputPart> {
         .collect()
 }
 
-fn parse_category(raw: &str) -> Option<ToolCategory> {
-    match raw {
-        "read" => Some(ToolCategory::Read),
-        "edit" => Some(ToolCategory::Edit),
-        "search" => Some(ToolCategory::Search),
-        "execute" => Some(ToolCategory::Execute),
-        "fetch" => Some(ToolCategory::Fetch),
-        "other" => Some(ToolCategory::Other),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_tool_call_deserializes_kind_via_tool_category() {
+        for (raw, expected) in [
+            ("read", Some(ToolCategory::Read)),
+            ("edit", Some(ToolCategory::Edit)),
+            ("search", Some(ToolCategory::Search)),
+            ("execute", Some(ToolCategory::Execute)),
+            ("fetch", Some(ToolCategory::Fetch)),
+            ("other", Some(ToolCategory::Other)),
+            ("legacy_unknown", None),
+        ] {
+            let extra = Map::from_iter([("kind".into(), serde_json::json!(raw))]);
+            let record = parse_tool_call("id-1", "标题", &extra);
+            assert_eq!(record.category, expected, "kind={raw}");
+        }
+    }
 
     #[test]
     fn context_cleared_turn_uses_structured_item_and_normalizes_legacy_snapshot() {

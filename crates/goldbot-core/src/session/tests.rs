@@ -1156,3 +1156,41 @@ fn legacy_plan_history_event_deserializes_as_todo_and_latest_todos_tracks_turn_b
     reopened.clear_context().unwrap();
     assert!(reopened.latest_todos().unwrap().is_empty());
 }
+
+#[test]
+fn worker_tool_started_round_trips_category_and_accepts_legacy_json() {
+    use crate::types::{ToolCategory, ToolName};
+
+    let structured = WorkerEvent::ToolStarted {
+        call_id: "call-1".into(),
+        name: ToolName::READ.into(),
+        category: Some(ToolCategory::Read),
+        target: Some("lib.rs".into()),
+    };
+    let encoded = serde_json::to_string(&structured).unwrap();
+    assert!(encoded.contains(r#""category":"read""#), "{encoded}");
+    let decoded: WorkerEvent = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, structured);
+
+    let without_category = WorkerEvent::ToolStarted {
+        call_id: "call-2".into(),
+        name: ToolName::SHELL.into(),
+        category: None,
+        target: None,
+    };
+    let encoded_none = serde_json::to_string(&without_category).unwrap();
+    assert!(!encoded_none.contains("category"), "{encoded_none}");
+
+    let legacy_json =
+        r#"{"type":"tool_started","call_id":"legacy-1","name":"search","target":"main.rs"}"#;
+    let legacy: WorkerEvent = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(
+        legacy,
+        WorkerEvent::ToolStarted {
+            call_id: "legacy-1".into(),
+            name: ToolName::SEARCH.into(),
+            category: None,
+            target: Some("main.rs".into()),
+        }
+    );
+}

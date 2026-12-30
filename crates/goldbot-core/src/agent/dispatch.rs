@@ -15,7 +15,7 @@ use crate::tools::{
     skills::{Skill, skill_tool_result},
     walk::FileWalk,
 };
-use crate::types::{AssistMode, LlmAction, SessionSettings};
+use crate::types::{AssistMode, LlmAction, SessionSettings, ToolName};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -138,17 +138,17 @@ pub(super) fn prepare<'a>(
 impl Tool<'_> {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Read(Read::File { .. }) => "read",
+            Self::Read(Read::File { .. }) => ToolName::READ,
             Self::Local(Local::Edit {
                 edit: Edit::Write(_),
                 ..
-            }) => "write",
-            Self::Local(Local::Edit { .. }) => "update",
-            Self::Local(Local::Skill(_)) => "skill",
-            Self::Read(Read::Search { .. }) => "search",
-            Self::Read(Read::Glob { .. }) => "glob",
-            Self::Shell { .. } => "shell",
-            Self::Web(_) => "web_search",
+            }) => ToolName::WRITE,
+            Self::Local(Local::Edit { .. }) => ToolName::UPDATE,
+            Self::Local(Local::Skill(_)) => ToolName::SKILL,
+            Self::Read(Read::Search { .. }) => ToolName::SEARCH,
+            Self::Read(Read::Glob { .. }) => ToolName::GLOB,
+            Self::Shell { .. } => ToolName::SHELL,
+            Self::Web(_) => ToolName::WEB_SEARCH,
             Self::MainOnly => unreachable!("主代理专用操作不进入子代理活动记录"),
         }
     }

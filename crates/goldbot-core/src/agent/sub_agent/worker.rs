@@ -195,6 +195,7 @@ impl WorkerRequest {
         self.report(Activity::Detail(WorkerEvent::ToolStarted {
             call_id: call_id.clone(),
             name: action.tool_name().into(),
+            category: Some(action.tool_category()),
             target: activity_target(action),
         }));
         call_id
@@ -710,6 +711,83 @@ mod tests {
                 command: "echo test > report.txt".into(),
             };
             assert!(config.permit(&request, &shell, "test").await.is_err());
+        }
+    }
+
+    #[test]
+    fn tool_started_populates_structured_category_from_action() {
+        use crate::types::{ToolCategory, ToolName};
+
+        let (mut request, _) = request();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        request.events = events;
+
+        let actions = [
+            (
+                LlmAction::ReadFile {
+                    path: "src/main.rs".into(),
+                    offset: None,
+                    limit: None,
+                },
+                ToolName::READ,
+                ToolCategory::Read,
+            ),
+            (
+                LlmAction::WriteFile {
+                    path: "src/main.rs".into(),
+                    content: "fn main() {}".into(),
+                },
+                ToolName::WRITE,
+                ToolCategory::Edit,
+            ),
+            (
+                LlmAction::SearchFiles {
+                    pattern: "main".into(),
+                    path: "src".into(),
+                },
+                ToolName::SEARCH,
+                ToolCategory::Search,
+            ),
+            (
+                LlmAction::Shell {
+                    command: "cargo check".into(),
+                },
+                ToolName::SHELL,
+                ToolCategory::Execute,
+            ),
+            (
+                LlmAction::WebSearch {
+                    query: "rust".into(),
+                },
+                ToolName::WEB_SEARCH,
+                ToolCategory::Fetch,
+            ),
+            (
+                LlmAction::Skill {
+                    name: "review".into(),
+                },
+                ToolName::SKILL,
+                ToolCategory::Read,
+            ),
+        ];
+
+        for (action, expected_name, expected_category) in actions {
+            let call_id = request.tool_started(&action);
+            let (
+                _,
+                Activity::Detail(WorkerEvent::ToolStarted {
+                    call_id: got_id,
+                    name,
+                    category,
+                    ..
+                }),
+            ) = rx.try_recv().unwrap()
+            else {
+                panic!("应发出 WorkerEvent::ToolStarted");
+            };
+            assert_eq!(got_id, call_id);
+            assert_eq!(name, expected_name);
+            assert_eq!(category, Some(expected_category));
         }
     }
 }

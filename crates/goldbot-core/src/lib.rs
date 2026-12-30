@@ -48,7 +48,7 @@ pub use crate::tools::workspace_index::{
 pub use crate::tools::{command, git, terminal};
 pub use crate::types::{
     AgentEvent, AssistMode, CommandTiming, ModelRetry, Question, QuestionReply, SessionSettings,
-    TodoItem, TodoStatus, ToolCategory, ToolResult,
+    TodoItem, TodoStatus, ToolCategory, ToolName, ToolResult, tool_action_verb,
 };
 
 /// 检查指定工作区（或其上级目录）是否存在项目级 `AGENTS.md` 指令文件。

@@ -15,6 +15,7 @@ use super::{
     WorkerReview, worker,
 };
 use crate::session::{ActivityState, HistoryEvent, TurnCancel, WorkerEvent};
+use crate::types::{ToolName, tool_action_verb};
 
 const DEFAULT_PARALLEL_AGENTS: usize = 8;
 const MAX_PARALLEL_AGENTS: usize = 32;
@@ -122,18 +123,8 @@ impl AgentView {
 
     fn tool_line(&mut self, name: &str, target: Option<&str>) -> String {
         self.tools += 1;
-        self.commands += usize::from(name == "shell");
-        let verb = match name {
-            "shell" => "执行命令",
-            "read" => "读取文件",
-            "write" => "写入文件",
-            "update" => "修改文件",
-            "search" => "搜索内容",
-            "glob" => "查找文件",
-            "web_search" => "联网搜索",
-            "skill" => "加载技能",
-            _ => "调用工具",
-        };
+        self.commands += usize::from(name == ToolName::SHELL);
+        let verb = tool_action_verb(name).unwrap_or("调用工具");
         match target {
             Some(target) => format!("{verb} {target}"),
             None => verb.to_owned(),
@@ -769,6 +760,7 @@ mod tests {
             detail: WorkerEvent::ToolStarted {
                 call_id: name.into(),
                 name: name.into(),
+                category: crate::types::ToolCategory::from_tool_name(name),
                 target: Some("main\x1b.rs".into()),
             },
         };
@@ -814,7 +806,8 @@ mod tests {
             id,
             Activity::Detail(WorkerEvent::ToolStarted {
                 call_id: "find".into(),
-                name: "glob".into(),
+                name: ToolName::GLOB.into(),
+                category: Some(crate::types::ToolCategory::Search),
                 target: Some("Game".into()),
             }),
         );

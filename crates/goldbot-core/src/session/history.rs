@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     agent::provider::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits, Message, Role},
-    types::{Question, SessionSettings, TodoItem, TodoStatus},
+    types::{Question, SessionSettings, TodoItem, TodoStatus, ToolCategory},
 };
 
 pub(super) const FORMAT_VERSION: u32 = 1;
@@ -73,12 +73,14 @@ impl EmbeddedText {
 }
 
 /// 子任务拥有独立时间线。仅保留公开结果、工具摘要和预算，不保存子代理的提示、原始思考或文件内容。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerEvent {
     ToolStarted {
         call_id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<ToolCategory>,
         target: Option<String>,
     },
     ToolFinished {

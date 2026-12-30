@@ -1,5 +1,5 @@
 //! 一组相邻工具只占一条对话行。折叠时不创建明细控件，也不计算文件差异。
-use goldbot_core::{ToolCallRecord, ToolOutputPart, ToolStatus, types::ToolCategory};
+use goldbot_core::{ToolCallRecord, ToolCategory, ToolName, ToolOutputPart, ToolStatus};
 use gpui_kit::{
     component::{
         Sizable,
@@ -28,24 +28,20 @@ enum Kind {
 
 impl Kind {
     fn of(call: &ToolCallRecord) -> Self {
-        if call.is_mcp() || call.name.as_deref() == Some("skill") {
+        if call.is_mcp() || call.name.as_deref() == Some(ToolName::SKILL) {
             return Self::Other;
         }
-        match call.category {
+        // 终端产生的旧回放可能只有工具名，统一回退核心工具类别表。
+        let category = call
+            .category
+            .or_else(|| call.name.as_deref().and_then(ToolCategory::from_tool_name));
+        match category {
             Some(ToolCategory::Read) => Self::Read,
             Some(ToolCategory::Edit) => Self::Edit,
             Some(ToolCategory::Search) => Self::Search,
             Some(ToolCategory::Execute) => Self::Run,
             Some(ToolCategory::Fetch) => Self::Web,
-            // 终端产生的旧回放可能只有工具名。
-            _ => match call.name.as_deref() {
-                Some("read") => Self::Read,
-                Some("write" | "update") => Self::Edit,
-                Some("shell") => Self::Run,
-                Some("search" | "glob") => Self::Search,
-                Some("web_search") => Self::Web,
-                _ => Self::Other,
-            },
+            Some(ToolCategory::Other) | None => Self::Other,
         }
     }
 
@@ -605,5 +601,37 @@ mod tests {
             outputs: vec![],
         };
         assert_eq!(Kind::of(&builtin_call), Kind::Read);
+    }
+
+    #[test]
+    fn kind_keeps_skill_override_and_falls_back_via_core_tool_category() {
+        let legacy = |name: &str, category: Option<ToolCategory>| ToolCallRecord {
+            id: name.into(),
+            name: Some(name.into()),
+            title: name.into(),
+            status: ToolStatus::Completed,
+            category,
+            origin: ToolOrigin::Builtin,
+            input: None,
+            locations: vec![],
+            outputs: vec![],
+        };
+
+        // 桌面端保留对 skill 的展示覆写，无论是否带 ToolCategory::Read 均归为 Other。
+        assert_eq!(
+            Kind::of(&legacy("skill", Some(ToolCategory::Read))),
+            Kind::Other
+        );
+        assert_eq!(Kind::of(&legacy("skill", None)), Kind::Other);
+
+        // 旧回放 category == None 时回退到 ToolCategory::from_tool_name。
+        assert_eq!(Kind::of(&legacy("read", None)), Kind::Read);
+        assert_eq!(Kind::of(&legacy("write", None)), Kind::Edit);
+        assert_eq!(Kind::of(&legacy("update", None)), Kind::Edit);
+        assert_eq!(Kind::of(&legacy("shell", None)), Kind::Run);
+        assert_eq!(Kind::of(&legacy("search", None)), Kind::Search);
+        assert_eq!(Kind::of(&legacy("glob", None)), Kind::Search);
+        assert_eq!(Kind::of(&legacy("web_search", None)), Kind::Web);
+        assert_eq!(Kind::of(&legacy("memory", None)), Kind::Other);
     }
 }

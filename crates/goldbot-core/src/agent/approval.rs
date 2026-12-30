@@ -438,10 +438,12 @@ pub trait Reviewer {
 
 /// 生成一次展示信息，宿主审批、实时工具状态和会话回放沿用同一个调用标识和预览。
 fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> HistoryEvent {
-    let call = |kind, title: String| HistoryEvent::pending_tool(action.tool_name(), kind, title);
+    let call = |title: String| {
+        HistoryEvent::pending_tool(action.tool_name(), action.tool_category(), title)
+    };
     match action {
         LlmAction::Shell { command } => {
-            call(ToolCategory::Execute, command.clone()).with_input(json!({"command":command}))
+            call(command.clone()).with_input(json!({"command":command}))
         }
         LlmAction::ReadFile { path, .. }
         | LlmAction::SearchFiles { path, .. }
@@ -451,32 +453,24 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
             let path = Path::new(path);
             let display = path.strip_prefix(&app.workspace).unwrap_or(path).display();
             let tool = match action {
-                LlmAction::SearchFiles { pattern, .. } => {
-                    call(ToolCategory::Search, format!("搜索 {pattern}"))
-                }
-                LlmAction::GlobFiles { pattern, .. } => {
-                    call(ToolCategory::Search, format!("查找 {pattern}"))
-                }
-                LlmAction::WriteFile { .. } => call(ToolCategory::Edit, format!("写入 {display}")),
-                LlmAction::UpdateFile { edits, .. } => call(
-                    ToolCategory::Edit,
-                    if edits.len() == 1 {
-                        format!("修改 {display}")
-                    } else {
-                        format!("修改 {display}（{} 处）", edits.len())
-                    },
-                ),
-                _ => call(ToolCategory::Read, format!("读取 {display}")),
+                LlmAction::SearchFiles { pattern, .. } => call(format!("搜索 {pattern}")),
+                LlmAction::GlobFiles { pattern, .. } => call(format!("查找 {pattern}")),
+                LlmAction::WriteFile { .. } => call(format!("写入 {display}")),
+                LlmAction::UpdateFile { edits, .. } => call(if edits.len() == 1 {
+                    format!("修改 {display}")
+                } else {
+                    format!("修改 {display}（{} 处）", edits.len())
+                }),
+                _ => call(format!("读取 {display}")),
             };
             let Some(review) = review else { return tool };
             tool.with_target(path, review.change.as_ref())
         }
-        LlmAction::WebSearch { query } => call(ToolCategory::Fetch, format!("联网搜索 {query}")),
-        LlmAction::Skill { name } => call(ToolCategory::Read, format!("加载技能 {name}")),
+        LlmAction::WebSearch { query } => call(format!("联网搜索 {query}")),
+        LlmAction::Skill { name } => call(format!("加载技能 {name}")),
         LlmAction::Mcp { tool, arguments } => {
             let Some(spec) = app.mcp_registry.resolve_tool_spec(tool) else {
-                return call(ToolCategory::Other, tool.clone())
-                    .with_origin(crate::types::ToolOrigin::Mcp);
+                return call(tool.clone()).with_origin(crate::types::ToolOrigin::Mcp);
             };
             // 冲突时优先展示破坏性操作。注解只影响分类，不放宽审批或计划模式。
             let kind = if spec.destructive_hint == Some(true) {
@@ -486,7 +480,8 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
             } else {
                 ToolCategory::Execute
             };
-            call(
+            HistoryEvent::pending_tool(
+                action.tool_name(),
                 kind,
                 format!("MCP {} / {}", spec.server_name, spec.tool_name),
             )
@@ -496,13 +491,12 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
         LlmAction::CreateMcp { config } => {
             // 仅暴露不含密钥值的配置摘要，不将敏感环境变量写入历史。
             let summary = format_mcp_setup_summary(config);
-            call(ToolCategory::Other, "CreateMCP".into()).with_input(json!({ "summary": summary }))
+            call("CreateMCP".into()).with_input(json!({ "summary": summary }))
         }
-        LlmAction::Memory { note } => call(ToolCategory::Other, format!("保存项目记忆：{note}")),
-        LlmAction::SubAgent { graph } => call(
-            ToolCategory::Other,
-            format!("并行执行（{} 个子任务）", graph.nodes.len()),
-        ),
+        LlmAction::Memory { note } => call(format!("保存项目记忆：{note}")),
+        LlmAction::SubAgent { graph } => {
+            call(format!("并行执行（{} 个子任务）", graph.nodes.len()))
+        }
         LlmAction::Agent(action) => {
             let title = match action {
                 AgentAction::Spawn {
@@ -519,9 +513,9 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
                 AgentAction::Wait { agent_id: None, .. } => "等待任一子任务".into(),
                 AgentAction::Cancel { agent_id } => format!("取消子任务 #{agent_id}"),
             };
-            call(ToolCategory::Other, title)
+            call(title)
         }
-        _ => call(ToolCategory::Other, "不支持的操作".into()),
+        _ => call("不支持的操作".into()),
     }
 }
 

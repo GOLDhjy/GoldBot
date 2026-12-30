@@ -10,7 +10,7 @@ use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 use goldbot_core::{
     ActivityState, ApprovalId, ApprovalRequest, CoreEvent, HistoryItem, ImageInput, LlmError,
     McpConsentId, McpConsentRequest, NoticeKind, QuestionId, QuestionRequest, ToolCallRecord,
-    ToolStatus, TurnHistory, TurnStatus, WorkerEvent,
+    ToolStatus, TurnHistory, TurnStatus, WorkerEvent, tool_action_verb,
     types::{TodoItem, TodoStatus},
 };
 
@@ -646,17 +646,7 @@ impl Timeline {
                     }
                     details.push(match detail {
                         WorkerEvent::ToolStarted { name, target, .. } => {
-                            let verb = match name.as_str() {
-                                "read" => "读取文件",
-                                "write" => "写入文件",
-                                "update" => "修改文件",
-                                "shell" => "执行命令",
-                                "glob" => "查找文件",
-                                "search" => "搜索内容",
-                                "web_search" => "联网搜索",
-                                "skill" => "加载技能",
-                                name => name,
-                            };
+                            let verb = tool_action_verb(&name).unwrap_or(name.as_str());
                             match target {
                                 Some(target) => format!("{verb} {target}"),
                                 None => verb.to_owned(),
@@ -1025,6 +1015,7 @@ mod tests {
         let update = CoreEvent::HistoryAppended(detail(WorkerEvent::ToolStarted {
             call_id: "read".into(),
             name: "read".into(),
+            category: Some(goldbot_core::ToolCategory::Read),
             target: Some("test.rs".into()),
         }));
         assert_eq!(log.updated_row(&update), Some(0));

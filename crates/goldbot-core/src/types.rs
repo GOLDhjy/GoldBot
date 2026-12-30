@@ -156,7 +156,7 @@ impl ToolResult {
 }
 
 /// 工具展示类别不参与授权判定。
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCategory {
     Read,
@@ -165,6 +165,77 @@ pub enum ToolCategory {
     Execute,
     Fetch,
     Other,
+}
+
+/// 内置工具名单一真相来源；动态 MCP 工具继续使用运行时 `String`。
+pub struct ToolName;
+
+impl ToolName {
+    pub const READ: &'static str = "read";
+    pub const WRITE: &'static str = "write";
+    pub const UPDATE: &'static str = "update";
+    pub const SEARCH: &'static str = "search";
+    pub const GLOB: &'static str = "glob";
+    pub const SHELL: &'static str = "shell";
+    pub const WEB_SEARCH: &'static str = "web_search";
+    pub const MEMORY: &'static str = "memory";
+    pub const SKILL: &'static str = "skill";
+    pub const CREATE_MCP: &'static str = "create_mcp";
+    pub const SUB_AGENT: &'static str = "sub_agent";
+    pub const SPAWN_AGENT: &'static str = "spawn_agent";
+    pub const SEND_MESSAGE: &'static str = "send_message";
+    pub const RESUME_AGENT: &'static str = "resume_agent";
+    pub const LIST_AGENTS: &'static str = "list_agents";
+    pub const WAIT_AGENT: &'static str = "wait_agent";
+    pub const CANCEL_AGENT: &'static str = "cancel_agent";
+    pub const PLAN: &'static str = "plan";
+    pub const TODO: &'static str = "todo";
+    pub const SET_MODE: &'static str = "set_mode";
+    pub const QUESTION: &'static str = "question";
+    pub const FINAL: &'static str = "final";
+}
+
+impl ToolCategory {
+    /// 按内置工具名返回默认展示类别；动态 MCP 工具或未知工具返回 `None`。
+    pub fn from_tool_name(name: &str) -> Option<Self> {
+        match name {
+            ToolName::READ | ToolName::SKILL => Some(Self::Read),
+            ToolName::WRITE | ToolName::UPDATE => Some(Self::Edit),
+            ToolName::SEARCH | ToolName::GLOB => Some(Self::Search),
+            ToolName::SHELL => Some(Self::Execute),
+            ToolName::WEB_SEARCH => Some(Self::Fetch),
+            ToolName::MEMORY
+            | ToolName::CREATE_MCP
+            | ToolName::SUB_AGENT
+            | ToolName::SPAWN_AGENT
+            | ToolName::SEND_MESSAGE
+            | ToolName::RESUME_AGENT
+            | ToolName::LIST_AGENTS
+            | ToolName::WAIT_AGENT
+            | ToolName::CANCEL_AGENT
+            | ToolName::PLAN
+            | ToolName::TODO
+            | ToolName::SET_MODE
+            | ToolName::QUESTION
+            | ToolName::FINAL => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// 返回内置工具对应的中文展示动作动词，供子代理活动面板与前端时间线共用。
+pub fn tool_action_verb(name: &str) -> Option<&'static str> {
+    match name {
+        ToolName::SHELL => Some("执行命令"),
+        ToolName::READ => Some("读取文件"),
+        ToolName::WRITE => Some("写入文件"),
+        ToolName::UPDATE => Some("修改文件"),
+        ToolName::SEARCH => Some("搜索内容"),
+        ToolName::GLOB => Some("查找文件"),
+        ToolName::WEB_SEARCH => Some("联网搜索"),
+        ToolName::SKILL => Some("加载技能"),
+        _ => None,
+    }
 }
 
 /// 工具来源分类，区分内置工具与 MCP 外部工具，避免前端通过标题前缀猜测语义。
@@ -443,32 +514,37 @@ impl LlmAction {
     /// 跟随模型调用使用的函数名，供所有界面关联工具定义和执行事件。
     pub(crate) fn tool_name(&self) -> &str {
         match self {
-            Self::ReadFile { .. } => "read",
-            Self::WriteFile { .. } => "write",
-            Self::UpdateFile { .. } => "update",
-            Self::SearchFiles { .. } => "search",
-            Self::GlobFiles { .. } => "glob",
-            Self::Shell { .. } => "shell",
-            Self::WebSearch { .. } => "web_search",
-            Self::Memory { .. } => "memory",
-            Self::Skill { .. } => "skill",
+            Self::ReadFile { .. } => ToolName::READ,
+            Self::WriteFile { .. } => ToolName::WRITE,
+            Self::UpdateFile { .. } => ToolName::UPDATE,
+            Self::SearchFiles { .. } => ToolName::SEARCH,
+            Self::GlobFiles { .. } => ToolName::GLOB,
+            Self::Shell { .. } => ToolName::SHELL,
+            Self::WebSearch { .. } => ToolName::WEB_SEARCH,
+            Self::Memory { .. } => ToolName::MEMORY,
+            Self::Skill { .. } => ToolName::SKILL,
             Self::Mcp { tool, .. } => tool,
-            Self::CreateMcp { .. } => "create_mcp",
-            Self::SubAgent { .. } => "sub_agent",
+            Self::CreateMcp { .. } => ToolName::CREATE_MCP,
+            Self::SubAgent { .. } => ToolName::SUB_AGENT,
             Self::Agent(action) => match action {
-                AgentAction::Spawn { .. } => "spawn_agent",
-                AgentAction::Send { .. } => "send_message",
-                AgentAction::Resume { .. } => "resume_agent",
-                AgentAction::List => "list_agents",
-                AgentAction::Wait { .. } => "wait_agent",
-                AgentAction::Cancel { .. } => "cancel_agent",
+                AgentAction::Spawn { .. } => ToolName::SPAWN_AGENT,
+                AgentAction::Send { .. } => ToolName::SEND_MESSAGE,
+                AgentAction::Resume { .. } => ToolName::RESUME_AGENT,
+                AgentAction::List => ToolName::LIST_AGENTS,
+                AgentAction::Wait { .. } => ToolName::WAIT_AGENT,
+                AgentAction::Cancel { .. } => ToolName::CANCEL_AGENT,
             },
-            Self::Plan { .. } => "plan",
-            Self::Todo { .. } => "todo",
-            Self::SetMode { .. } => "set_mode",
-            Self::Question(_) => "question",
-            Self::Final { .. } => "final",
+            Self::Plan { .. } => ToolName::PLAN,
+            Self::Todo { .. } => ToolName::TODO,
+            Self::SetMode { .. } => ToolName::SET_MODE,
+            Self::Question(_) => ToolName::QUESTION,
+            Self::Final { .. } => ToolName::FINAL,
         }
+    }
+
+    /// 内置动作的默认展示类别；动态 MCP 动作按其服务元数据决定，默认回落为 `Other`。
+    pub(crate) fn tool_category(&self) -> ToolCategory {
+        ToolCategory::from_tool_name(self.tool_name()).unwrap_or(ToolCategory::Other)
     }
 
     pub(crate) fn is_file_edit(&self) -> bool {
@@ -478,7 +554,7 @@ impl LlmAction {
 
 #[cfg(test)]
 mod tests {
-    use super::AssistMode;
+    use super::{AssistMode, LlmAction, ToolCategory, ToolName, tool_action_verb};
 
     #[test]
     fn assist_mode_default_is_yolo() {
@@ -507,5 +583,89 @@ mod tests {
         assert_eq!(AssistMode::parse_llm_name("yolo"), Some(AssistMode::Yolo));
         assert_eq!(AssistMode::parse_llm_name("plan"), Some(AssistMode::Plan));
         assert_eq!(AssistMode::parse_llm_name("unknown"), None);
+    }
+
+    #[test]
+    fn tool_category_serde_round_trips_all_variants() {
+        let cases = [
+            (ToolCategory::Read, "\"read\""),
+            (ToolCategory::Edit, "\"edit\""),
+            (ToolCategory::Search, "\"search\""),
+            (ToolCategory::Execute, "\"execute\""),
+            (ToolCategory::Fetch, "\"fetch\""),
+            (ToolCategory::Other, "\"other\""),
+        ];
+        for (category, expected_json) in cases {
+            let encoded = serde_json::to_string(&category).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: ToolCategory = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, category);
+        }
+        assert!(serde_json::from_str::<ToolCategory>("\"unknown\"").is_err());
+    }
+
+    #[test]
+    fn tool_category_from_tool_name_and_action_verb_stay_consistent() {
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::READ),
+            Some(ToolCategory::Read)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::SKILL),
+            Some(ToolCategory::Read)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::WRITE),
+            Some(ToolCategory::Edit)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::UPDATE),
+            Some(ToolCategory::Edit)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::SEARCH),
+            Some(ToolCategory::Search)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::GLOB),
+            Some(ToolCategory::Search)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::SHELL),
+            Some(ToolCategory::Execute)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::WEB_SEARCH),
+            Some(ToolCategory::Fetch)
+        );
+        assert_eq!(
+            ToolCategory::from_tool_name(ToolName::MEMORY),
+            Some(ToolCategory::Other)
+        );
+        assert_eq!(ToolCategory::from_tool_name("mcp_custom_tool"), None);
+
+        let verbs = [
+            (ToolName::READ, "读取文件"),
+            (ToolName::WRITE, "写入文件"),
+            (ToolName::UPDATE, "修改文件"),
+            (ToolName::SEARCH, "搜索内容"),
+            (ToolName::GLOB, "查找文件"),
+            (ToolName::SHELL, "执行命令"),
+            (ToolName::WEB_SEARCH, "联网搜索"),
+            (ToolName::SKILL, "加载技能"),
+        ];
+        for (name, expected) in verbs {
+            assert_eq!(tool_action_verb(name), Some(expected));
+        }
+        assert_eq!(tool_action_verb(ToolName::MEMORY), None);
+        assert_eq!(tool_action_verb("mcp_custom"), None);
+
+        let read = LlmAction::ReadFile {
+            path: "src/lib.rs".into(),
+            offset: None,
+            limit: None,
+        };
+        assert_eq!(read.tool_name(), ToolName::READ);
+        assert_eq!(read.tool_category(), ToolCategory::Read);
     }
 }

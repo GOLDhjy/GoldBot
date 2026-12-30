@@ -22,7 +22,7 @@ use super::{
 };
 use crate::types::{
     AgentAction, AgentIdentity, ArgumentDiagnostic, ArgumentIssue, AssistMode, LlmAction, Question,
-    TextEdit, TodoItem,
+    TextEdit, TodoItem, ToolName,
 };
 
 const MODES: &[&str] = &["agent", "yolo", "plan"];
@@ -122,25 +122,25 @@ pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
     });
     let mut tools = vec![
         tool(
-            "read",
+            ToolName::READ,
             "Read a UTF-8 file with line numbers. Optional offset is one-based and limit counts lines.",
             json!({"path":string(),"offset":positive,"limit":positive}),
             &["path"],
         ),
         tool(
-            "search",
+            ToolName::SEARCH,
             "Search file contents by regex or literal text.",
             search.clone(),
             &["pattern"],
         ),
         tool(
-            "glob",
+            ToolName::GLOB,
             "Find files by glob (e.g. **/*.rs), respecting .gitignore and sorting by modification time.",
             search,
             &["pattern"],
         ),
         tool(
-            "skill",
+            ToolName::SKILL,
             "Load a listed skill by its exact name.",
             json!({"name":string()}),
             &["name"],
@@ -164,13 +164,13 @@ pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
     );
     tools.extend([
         tool(
-            "write",
+            ToolName::WRITE,
             "Write a whole file including trailing newlines. Use write for new files or complete rewrites; use read before overwriting an existing file.",
             json!({"path":string(),"content":{"type":"string"}}),
             &["path", "content"],
         ),
         tool(
-            "update",
+            ToolName::UPDATE,
             "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
             json!({
                 "path": {
@@ -188,13 +188,13 @@ pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
             &["path", "edits"],
         ),
         tool(
-            "shell",
+            ToolName::SHELL,
             "Run a shell command in the workspace. Prefer native file tools for file operations.",
             json!({"command":string()}),
             &["command"],
         ),
         tool(
-            "web_search",
+            ToolName::WEB_SEARCH,
             "Search the web for current or online information.",
             json!({"query":string()}),
             &["query"],
@@ -214,7 +214,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
     );
     if !read_only {
         tools.push(tool(
-            "memory",
+            ToolName::MEMORY,
             "Save one concise durable preference, rule or fact for future tasks.",
             json!({"note":string()}),
             &["note"],
@@ -222,13 +222,13 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
     }
     tools.extend([
         tool(
-            "plan",
+            ToolName::PLAN,
             "Present the full plan with numbered steps in Markdown.",
             json!({"content":string()}),
             &["content"],
         ),
         tool(
-            "question",
+            ToolName::QUESTION,
             "Ask for one user decision as the last call in a batch. Provide at least one option even when allow_custom is true for free text. When you have a clear recommendation, place it first in options and set recommended to true without writing a recommended tag inside the option text. Never request passwords, secrets, authentication codes or payment details.",
             json!({
                 "text":string(),"options":{"type":"array","items":string(),"minItems":1},
@@ -238,42 +238,42 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
             &["text","options"],
         ),
         tool(
-            "todo",
+            ToolName::TODO,
             "Replace the progress checklist with all current steps and statuses.",
             json!({"items":{"type":"array","items":item}}),
             &["items"],
         ),
         function(
-            "sub_agent",
+            ToolName::SUB_AGENT,
             "Delegate a DAG of self-contained tasks with unique IDs. Use depends_on for prerequisites.",
             graph_parameters(policy),
         ),
         tool(
-            "spawn_agent",
+            ToolName::SPAWN_AGENT,
             "Start a worker with a self-contained prompt. You can start multiple independent workers in one response. Use wait_agent to collect each result.",
             agent_fields(json!({"description":string(),"prompt":string()})),
             &["description","prompt"],
         ),
         tool(
-            "send_message",
+            ToolName::SEND_MESSAGE,
             "Send new instructions or context to a running worker.",
             json!({"agent_id":positive,"message":string()}),
             &["agent_id","message"],
         ),
         tool(
-            "resume_agent",
+            ToolName::RESUME_AGENT,
             "Give a finished worker a follow-up task using its existing context.",
             json!({"agent_id":positive,"message":string()}),
             &["agent_id","message"],
         ),
         tool(
-            "list_agents",
+            ToolName::LIST_AGENTS,
             "List background workers and their status in this turn.",
             json!({}),
             &[],
         ),
         tool(
-            "wait_agent",
+            ToolName::WAIT_AGENT,
             "Collect one worker result. Omit agent_id for any uncollected result. At the deadline, status 'waiting' returns progress without collecting a result or stopping the worker.",
             json!({
                 "agent_id":positive,
@@ -282,7 +282,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
             &[],
         ),
         tool(
-            "cancel_agent",
+            ToolName::CANCEL_AGENT,
             "Request cancellation of one background worker.",
             json!({"agent_id":positive}),
             &["agent_id"],
@@ -290,7 +290,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
     ]);
     if !read_only && policy.allow_model_mode_change {
         tools.push(tool(
-            "set_mode",
+            ToolName::SET_MODE,
             "Enter plan mode or reduce local permissions. Only the user can leave plan mode or enable Yolo.",
             json!({"mode":one_of(MODES)}),
             &["mode"],
@@ -298,7 +298,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
     }
     if !read_only && policy.allows_mcp_setup() {
         tools.push(tool(
-            "create_mcp",
+            ToolName::CREATE_MCP,
             "Configure a local MCP server only when requested. Restart GoldBot to activate.",
             json!({
                 "name":string(),
@@ -723,7 +723,7 @@ fn parse_update_edits(args: &mut Arguments) -> Result<Vec<TextEdit>> {
 
 fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
     let action = match name {
-        "read" => {
+        ToolName::READ => {
             let path = args.file_path()?;
             let offset = args.optional("offset")?;
             let limit = args.optional("limit")?;
@@ -737,40 +737,40 @@ fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
                 limit,
             }
         }
-        "write" => LlmAction::WriteFile {
+        ToolName::WRITE => LlmAction::WriteFile {
             path: args.file_path()?,
             content: args.required("content")?,
         },
-        "update" => {
+        ToolName::UPDATE => {
             let path = args.file_path()?;
             let edits = parse_update_edits(&mut args)?;
             LlmAction::UpdateFile { path, edits }
         }
-        "search" => LlmAction::SearchFiles {
+        ToolName::SEARCH => LlmAction::SearchFiles {
             pattern: args.text("pattern")?,
             path: args.search_path()?,
         },
-        "glob" => LlmAction::GlobFiles {
+        ToolName::GLOB => LlmAction::GlobFiles {
             pattern: args.text("pattern")?,
             path: args.search_path()?,
         },
-        "shell" => LlmAction::Shell {
+        ToolName::SHELL => LlmAction::Shell {
             command: args.text("command")?,
         },
-        "web_search" => LlmAction::WebSearch {
+        ToolName::WEB_SEARCH => LlmAction::WebSearch {
             query: args.text("query")?,
         },
-        "skill" => LlmAction::Skill {
+        ToolName::SKILL => LlmAction::Skill {
             name: args.text("name")?,
         },
-        "memory" => LlmAction::Memory {
+        ToolName::MEMORY => LlmAction::Memory {
             note: args.text("note")?,
         },
-        "plan" => LlmAction::Plan {
+        ToolName::PLAN => LlmAction::Plan {
             content: args.text("content")?,
         },
-        "question" => args.question()?,
-        "todo" => {
+        ToolName::QUESTION => args.question()?,
+        ToolName::TODO => {
             ensure!(
                 args.0
                     .get("items")
@@ -785,32 +785,32 @@ fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
             );
             LlmAction::Todo { items }
         }
-        "set_mode" => {
+        ToolName::SET_MODE => {
             let name = args.text("mode")?;
             ensure!(MODES.contains(&name.as_str()), "模式无效");
             let mode = AssistMode::parse_llm_name(&name).context("模式无效")?;
             LlmAction::SetMode { mode }
         }
-        "sub_agent" => {
+        ToolName::SUB_AGENT => {
             return Ok(LlmAction::SubAgent {
                 graph: parse_graph(Value::Object(args.0))?,
             });
         }
-        "spawn_agent" => LlmAction::Agent(AgentAction::Spawn {
+        ToolName::SPAWN_AGENT => LlmAction::Agent(AgentAction::Spawn {
             description: args.text("description")?,
             prompt: args.text("prompt")?,
             identity: args.identity()?,
         }),
-        "send_message" => LlmAction::Agent(AgentAction::Send {
+        ToolName::SEND_MESSAGE => LlmAction::Agent(AgentAction::Send {
             agent_id: args.agent_id()?,
             message: args.text("message")?,
         }),
-        "resume_agent" => LlmAction::Agent(AgentAction::Resume {
+        ToolName::RESUME_AGENT => LlmAction::Agent(AgentAction::Resume {
             agent_id: args.agent_id()?,
             message: args.text("message")?,
         }),
-        "list_agents" => LlmAction::Agent(AgentAction::List),
-        "wait_agent" => {
+        ToolName::LIST_AGENTS => LlmAction::Agent(AgentAction::List),
+        ToolName::WAIT_AGENT => {
             let agent_id = args
                 .optional::<NonZeroU64>("agent_id")?
                 .map(NonZeroU64::get);
@@ -824,10 +824,10 @@ fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
                 timeout_ms,
             })
         }
-        "cancel_agent" => LlmAction::Agent(AgentAction::Cancel {
+        ToolName::CANCEL_AGENT => LlmAction::Agent(AgentAction::Cancel {
             agent_id: args.agent_id()?,
         }),
-        "create_mcp" => args.create_mcp()?,
+        ToolName::CREATE_MCP => args.create_mcp()?,
         name if name.starts_with("mcp_") && name.len() > 4 => {
             return Ok(LlmAction::Mcp {
                 tool: name.to_owned(),

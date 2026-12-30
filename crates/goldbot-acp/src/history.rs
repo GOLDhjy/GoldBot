@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use goldbot_core::{
     ActivityState, CoreEngine, HistoryEvent, PageRequest, SessionFilter, TodoItem, TodoStatus,
-    Turn, TurnInput, WorkerEvent, workspace,
+    ToolCategory, Turn, TurnInput, WorkerEvent, workspace,
 };
 
 use super::{capabilities::Client, invalid, map_session_error, protocol_path};
@@ -136,16 +136,12 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
             WorkerEvent::ToolStarted {
                 call_id,
                 name,
+                category,
                 target,
             } => {
-                let kind = match name.as_str() {
-                    "read" | "skill" => "read",
-                    "search" | "glob" => "search",
-                    "write" | "update" => "edit",
-                    "web_search" => "fetch",
-                    "shell" => "execute",
-                    _ => "other",
-                };
+                let kind = category
+                    .or_else(|| ToolCategory::from_tool_name(&name))
+                    .unwrap_or(ToolCategory::Other);
                 let title =
                     target.map_or_else(|| name.clone(), |target| format!("{name} {target}"));
                 json!({"sessionUpdate":"tool_call","toolCallId":call_id,"title":title,
@@ -326,6 +322,54 @@ mod tests {
         for bad in ["", "0", "50", "v1:", "v1:0", "v1:-1", "v2:10", "abc"] {
             let err = parse_cursor(Some(bad)).unwrap_err();
             assert_eq!(err.code, agent_client_protocol::ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    #[test]
+    fn worker_tool_started_prefers_category_and_falls_back_for_legacy_replay() {
+        use agent_client_protocol::v1::schema::ToolKind;
+
+        let render = |detail: WorkerEvent| {
+            let update = update_for(HistoryEvent::WorkerDetail {
+                id: "worker-1".into(),
+                detail,
+            })
+            .unwrap();
+            let SessionUpdate::ToolCall(call) = update else {
+                panic!("应转换为 SessionUpdate::ToolCall");
+            };
+            call
+        };
+
+        // 结构化 category 优先于工具名回退。
+        let explicit = render(WorkerEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "custom_worker_tool".into(),
+            category: Some(ToolCategory::Edit),
+            target: Some("lib.rs".into()),
+        });
+        assert_eq!(explicit.kind, ToolKind::Edit);
+        assert_eq!(explicit.title, "custom_worker_tool lib.rs");
+
+        // 旧回放（category == None）回退 ToolCategory::from_tool_name。
+        for (name, expected_kind) in [
+            ("read", ToolKind::Read),
+            ("skill", ToolKind::Read),
+            ("search", ToolKind::Search),
+            ("glob", ToolKind::Search),
+            ("write", ToolKind::Edit),
+            ("update", ToolKind::Edit),
+            ("web_search", ToolKind::Fetch),
+            ("shell", ToolKind::Execute),
+            ("unknown_legacy_tool", ToolKind::Other),
+        ] {
+            let legacy = render(WorkerEvent::ToolStarted {
+                call_id: format!("legacy-{name}"),
+                name: name.into(),
+                category: None,
+                target: None,
+            });
+            assert_eq!(legacy.kind, expected_kind, "name={name}");
         }
     }
 }
