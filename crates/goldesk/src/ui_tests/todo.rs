@@ -81,6 +81,7 @@ fn docked_todo_panel_stays_fixed_above_composer_and_updates_in_place(cx: &mut Te
             desk.receive(
                 &id,
                 vec![CoreEvent::TurnFinished {
+                    final_reply: None,
                     status: TurnStatus::Completed,
                     duration_ms: Some(1500),
                 }],

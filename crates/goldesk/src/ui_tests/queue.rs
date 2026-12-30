@@ -612,6 +612,7 @@ fn late_enqueue_is_rejected_and_limit_event_preserves_duplicate_returns(cx: &mut
                     CoreEvent::QueuedMessagesReturned(vec!["相同".into(), "相同".into()]),
                     CoreEvent::QueueChanged(vec![]),
                     CoreEvent::TurnFinished {
+                        final_reply: None,
                         status: TurnStatus::LimitReached,
                         duration_ms: None,
                     },

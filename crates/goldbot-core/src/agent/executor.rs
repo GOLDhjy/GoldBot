@@ -514,7 +514,12 @@ fn apply_assist_mode_change(app: &mut AgentState, out: &mut dyn EventSink, mode:
     app.task_event(out, ev);
 }
 
-fn finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
+fn finish(
+    app: &mut AgentState,
+    out: &mut dyn EventSink,
+    reply: String,
+    with_report: Option<String>,
+) {
     app.last_task_elapsed = app.task_started_at.take().map(|t| t.elapsed());
     app.running = false;
     app.needs_agent_executor = false;
@@ -523,15 +528,22 @@ fn finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
     app.current_phase_summary = None;
     if let Some(run) = &app.client_run {
         // 异步驱动只补齐已发送正文的尾部，回收任务并提交后才返回终态。
-        let tail = summary.strip_prefix(&run.sent).unwrap_or(&summary);
+        let summary = with_report.as_deref().unwrap_or(&reply);
+        let tail = summary.strip_prefix(&run.sent).unwrap_or(summary);
         app.emit(
             out,
             AgentEvent::Final {
                 summary: tail.to_owned(),
             },
         );
+        // 仅保留最终采用的模型原文，验证器组装的命令和日志只进入对话。
+        app.final_summary = (!reply.trim().is_empty()).then_some(reply);
     } else {
-        app.finish_polled_turn(out, TurnStatus::Completed, Some(summary));
+        app.finish_polled_turn(
+            out,
+            TurnStatus::Completed,
+            Some(with_report.unwrap_or(reply)),
+        );
     }
 }
 
@@ -540,7 +552,7 @@ fn finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
 fn before_finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String) {
     let unverified = app.file_edits.has_unverified_editor_writes(&app.workspace);
     match app.verification.begin(&app.workspace, unverified, summary) {
-        StartOutcome::PassThrough(summary) => finish(app, out, summary),
+        StartOutcome::PassThrough(summary) => finish(app, out, summary, None),
         StartOutcome::Skip { draft, report } => report_and_finish(app, out, draft, report, false),
         StartOutcome::Started => {
             app.needs_agent_executor = false;
@@ -643,10 +655,10 @@ fn report_and_finish(
     if !passed {
         app.followup_suggestion = None;
     }
-    let (report, summary) = app.verification.format_report(draft, report, passed);
+    let (report, summary) = app.verification.format_report(&draft, report, passed);
     app.messages
         .push(Message::user(format!("[GoldBot 自动验证]\n{report}")));
-    finish(app, out, summary);
+    finish(app, out, draft, Some(summary));
 }
 
 #[cfg(test)]
@@ -832,6 +844,44 @@ mod tests {
         let (message, llm_error) = found.expect("hosted 模式下应发出 AgentEvent::Failed");
         assert!(!message.is_empty());
         assert_eq!(llm_error, Some(err));
+    }
+
+    #[test]
+    fn final_reply_excludes_verification_reports_and_does_not_survive_failure() {
+        use crate::session::TurnStatus;
+
+        let (_dir, mut app) = test_state();
+        app.client_run = Some(Default::default());
+        for passed in [true, false] {
+            let mut events = std::collections::VecDeque::new();
+            super::report_and_finish(
+                &mut app,
+                &mut events,
+                "最终答复".into(),
+                "检查日志".into(),
+                passed,
+            );
+            assert!(
+                matches!(events.back(), Some(AgentEvent::Final { summary }) if summary.contains("检查日志"))
+            );
+            assert_eq!(
+                app.take_final_reply(TurnStatus::Completed).as_deref(),
+                Some("最终答复")
+            );
+            assert!(app.take_final_reply(TurnStatus::Completed).is_none());
+        }
+        let mut events = std::collections::VecDeque::new();
+        super::report_and_finish(
+            &mut app,
+            &mut events,
+            String::new(),
+            "仅有检查日志".into(),
+            false,
+        );
+        assert!(app.take_final_reply(TurnStatus::Completed).is_none());
+        super::finish(&mut app, &mut events, "未提交".into(), None);
+        assert!(app.take_final_reply(TurnStatus::Failed).is_none());
+        assert!(app.take_final_reply(TurnStatus::Completed).is_none());
     }
 
     #[test]

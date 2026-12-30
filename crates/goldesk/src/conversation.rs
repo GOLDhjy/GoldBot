@@ -90,6 +90,14 @@ pub fn outputs(parts: &[ToolOutputPart]) -> String {
         .join("\n")
 }
 
+#[derive(Default)]
+struct BatchUpdates {
+    refresh: bool,
+    first_worker: bool,
+    alerts: Vec<crate::activity::Signal>,
+    final_reply: Option<String>,
+}
+
 impl Chat {
     pub fn close_blocker(&self, cx: &App) -> Option<&'static str> {
         // 核心可能已空闲，但退回队列和轮次结束事件还在等待界面消费。
@@ -126,36 +134,41 @@ impl Chat {
         }
         None
     }
-    pub fn apply_event_batch(
-        &mut self,
-        batch: Vec<CoreEvent>,
-    ) -> (bool, bool, Vec<crate::activity::Signal>) {
-        let mut alerts = Vec::new();
-        let mut refresh = false;
+
+    fn apply_event_batch(&mut self, batch: Vec<CoreEvent>) -> BatchUpdates {
+        let mut updates = BatchUpdates::default();
         let had_workers = !self.history.worker_rows.is_empty();
         let previous = self.history.rows.len();
         let mut unchanged = previous;
         let mut changes = find::Changes::default();
-        for event in batch {
+        for mut event in batch {
             if let CoreEvent::QueuedMessagesReturned(messages) = event {
                 self.drafts.return_messages(messages);
                 continue;
             }
-            if matches!(event, CoreEvent::TurnFinished { .. }) {
-                unchanged = unchanged.min(self.history.turn_row());
-            }
-            if matches!(
-                event,
-                CoreEvent::TurnFinished { .. } | CoreEvent::TitleChanged(_)
-            ) {
-                refresh = true;
-            }
-            if matches!(event, CoreEvent::TurnStarted { .. })
-                && !self.find.as_ref().is_some_and(find::Find::has_hits)
-            {
-                self.scroll.set_follow_mode(FollowMode::Tail);
-            }
             let was_running = self.history.started.is_some();
+            match &mut event {
+                CoreEvent::TurnStarted { .. } => {
+                    // Activity 在换轮时会丢弃上一轮提醒，同批的临时正文也必须一起清空。
+                    updates.final_reply = None;
+                    if !self.find.as_ref().is_some_and(find::Find::has_hits) {
+                        self.scroll.set_follow_mode(FollowMode::Tail);
+                    }
+                }
+                CoreEvent::TurnFinished {
+                    status,
+                    final_reply,
+                    ..
+                } => {
+                    unchanged = unchanged.min(self.history.turn_row());
+                    updates.refresh = true;
+                    if was_running && *status == goldbot_core::TurnStatus::Completed {
+                        updates.final_reply = final_reply.take();
+                    }
+                }
+                CoreEvent::TitleChanged(_) => updates.refresh = true,
+                _ => {}
+            }
             let active_question = self.history.question.as_ref().map(|q| q.id);
             let observation =
                 crate::activity::Observation::from_event(&event, was_running, active_question);
@@ -185,7 +198,7 @@ impl Chat {
                 *token = self.handle.model_retry();
             }
             if let Some(observation) = observation {
-                self.activity.observe(observation, &mut alerts);
+                self.activity.observe(observation, &mut updates.alerts);
             }
         }
         let count = self.history.rows.len();
@@ -197,8 +210,8 @@ impl Chat {
         if let Some(find) = &mut self.find {
             find.refresh(&mut self.history, &self.scroll, changes);
         }
-        let first_worker = !had_workers && self.history.active_workers() > 0;
-        (refresh, first_worker, alerts)
+        updates.first_worker = !had_workers && self.history.active_workers() > 0;
+        updates
     }
 }
 
@@ -207,11 +220,17 @@ impl Goldesk {
         let Some(chat) = self.chats.get_mut(id) else {
             return;
         };
-        let (refresh, first_worker, alerts) = chat.apply_event_batch(batch);
+        let BatchUpdates {
+            refresh,
+            first_worker,
+            alerts,
+            final_reply,
+        } = chat.apply_event_batch(batch);
         for signal in alerts {
             self.ui.notifications.show(
                 chat,
                 signal,
+                final_reply.as_deref(),
                 self.ui.foreground,
                 &self.workspace.prefs.notifications,
                 cx,

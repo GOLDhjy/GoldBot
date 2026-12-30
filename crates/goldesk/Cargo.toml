@@ -19,6 +19,9 @@ merman = { version = "0.14.0", default-features = false, features = [
 ] }
 percent-encoding = "2"
 portable-pty = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+unicode-segmentation = "1"
 vt100 = "0.16"
 async-channel = "2"
 uuid = { version = "1", features = ["v4"] }

@@ -708,6 +708,7 @@ fn sent_user_message_copies_selection_or_original_text(cx: &mut TestAppContext) 
                 }],
             },
             CoreEvent::TurnFinished {
+                final_reply: None,
                 duration_ms: None,
                 status: TurnStatus::Completed,
             },
@@ -755,6 +756,7 @@ fn long_conversation_tracks_the_tail_until_the_reader_scrolls_up(cx: &mut TestAp
                 text: "正文与 **Markdown**".into(),
             }));
             batch.push(CoreEvent::TurnFinished {
+                final_reply: None,
                 duration_ms: None,
                 status: TurnStatus::Completed,
             });

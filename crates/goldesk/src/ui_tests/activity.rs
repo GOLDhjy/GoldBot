@@ -1,5 +1,6 @@
 #[cfg(windows)]
 mod native;
+mod preview;
 use goldbot_core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, QuestionId, QuestionRequest,
     ToolCallRecord, ToolOrigin, ToolStatus,
@@ -26,7 +27,16 @@ fn start() -> CoreEvent {
 
 fn finish(status: TurnStatus) -> CoreEvent {
     CoreEvent::TurnFinished {
+        final_reply: None,
         status,
+        duration_ms: None,
+    }
+}
+
+fn completed(reply: &str) -> CoreEvent {
+    CoreEvent::TurnFinished {
+        status: TurnStatus::Completed,
+        final_reply: Some(reply.to_owned()),
         duration_ms: None,
     }
 }
@@ -401,11 +411,13 @@ fn focus_changes_replay_and_expired_targets_never_reissue_a_notification(cx: &mu
         ],
     );
     assert!(cx.shown_system_notifications().is_empty());
-    for _ in 0..2 {
-        emit(&host, cx, &id, vec![start(), finish(TurnStatus::Completed)]);
+    for reply in ["第一次完成", "第二次完成"] {
+        emit(&host, cx, &id, vec![start(), completed(reply)]);
     }
     let notices = cx.shown_system_notifications();
     assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].body.as_ref(), "第一次完成");
+    assert_eq!(notices[1].body.as_ref(), "第二次完成");
     assert_eq!(cx.delivered_system_notifications().len(), 1);
     let click = |i: usize| {
         cx.simulate_system_notification_response(SystemNotificationResponse {

@@ -267,6 +267,9 @@ pub enum CoreEvent {
     },
     TurnFinished {
         status: TurnStatus,
+        /// 仅成功提交的完成轮次可含最终模型正文。排除工具前言、验证报告和流式重复片段。
+        /// 仅供实时展示，不应再次追加到历史。
+        final_reply: Option<String>,
         /// 已完成轮次的总用时，与重新打开时的 TurnHistory 一致。
         duration_ms: Option<u64>,
     },

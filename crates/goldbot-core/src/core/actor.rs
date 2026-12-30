@@ -592,6 +592,7 @@ impl SessionActor {
             }
             self.control.emit(CoreEvent::TurnFinished {
                 status,
+                final_reply: self.state.take_final_reply(status),
                 duration_ms,
             });
         }

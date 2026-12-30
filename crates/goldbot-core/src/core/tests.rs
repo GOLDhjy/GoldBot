@@ -777,8 +777,13 @@ async fn interactive_session_streams_clean_answer_and_emits_transient_followup()
                 streamed.push_str(&text);
             }
             CoreEvent::FollowUpSuggestion(text) => followup = text,
-            CoreEvent::TurnFinished { status, .. } => {
+            CoreEvent::TurnFinished {
+                status,
+                final_reply,
+                ..
+            } => {
                 assert_eq!(status, TurnStatus::Completed);
+                assert_eq!(final_reply.as_deref(), Some("已完成重构。"));
                 break;
             }
             _ => {}

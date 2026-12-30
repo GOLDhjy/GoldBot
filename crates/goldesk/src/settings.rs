@@ -485,15 +485,15 @@ impl Goldesk {
                 }))
                 .test_support()
         };
-        let mut section = card(p).child(
-            entry("桌面通知", "窗口失焦或最小化时提醒，仅显示事件类型。", p).child(toggle(
+        let mut section = card(p).child(entry("桌面通知", "窗口失焦或最小化时提醒。", p).child(
+            toggle(
                 "notifications",
                 "桌面通知",
                 prefs.enabled,
                 |s| &mut s.enabled,
                 cx,
-            )),
-        );
+            ),
+        ));
         if prefs.enabled {
             for (label, button) in [
                 (
@@ -544,6 +544,22 @@ impl Goldesk {
                         .child(label)
                         .child(div().flex_1())
                         .child(button),
+                );
+            }
+            if prefs.completed {
+                section = section.child(
+                    entry(
+                        "显示最终回复预览",
+                        "任务完成时，系统通知可能显示回复的前 80 个字符。锁屏或共享屏幕时，其他人也可能看到。",
+                        p,
+                    )
+                    .child(toggle(
+                        "notify-preview",
+                        "显示最终回复预览",
+                        prefs.preview,
+                        |s| &mut s.preview,
+                        cx,
+                    )),
                 );
             }
         }

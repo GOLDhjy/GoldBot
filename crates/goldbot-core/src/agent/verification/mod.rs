@@ -359,7 +359,7 @@ impl Verification {
 
     pub(super) fn format_report(
         &self,
-        draft: String,
+        draft: &str,
         report: String,
         passed: bool,
     ) -> (String, String) {

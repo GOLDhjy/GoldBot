@@ -1,4 +1,6 @@
-//! Windows Toast 只带固定文案和随机标签。会话、请求与窗口的映射仅保留在原进程内。
+//! Windows Toast 仅在完成时允许展示回复预览。随机标签与会话、请求和窗口的映射只保留在原进程。
+mod preview;
+
 use std::collections::HashMap;
 
 use gpui_kit::*;
@@ -13,6 +15,7 @@ pub(crate) struct Preferences {
     pub approvals: bool,
     pub questions: bool,
     pub completed: bool,
+    pub preview: bool,
     pub failed: bool,
 }
 
@@ -23,6 +26,7 @@ impl Default for Preferences {
             approvals: true,
             questions: true,
             completed: true,
+            preview: true,
             failed: true,
         }
     }
@@ -44,14 +48,17 @@ struct Target {
     key: String,
     turn: uuid::Uuid,
     signal: Signal,
+    previewed: bool,
 }
 
 impl Target {
-    fn valid(&self, chats: &HashMap<String, Chat>) -> bool {
-        chats.get(&self.key).is_some_and(|c| {
-            (matches!(self.signal, Signal::Consent(_)) || c.activity.turn == self.turn)
-                && c.current_signal(self.signal)
-        })
+    fn valid(&self, chats: &HashMap<String, Chat>, prefs: &Preferences) -> bool {
+        prefs.allows(self.signal)
+            && (!self.previewed || prefs.preview)
+            && chats.get(&self.key).is_some_and(|c| {
+                (matches!(self.signal, Signal::Consent(_)) || c.activity.turn == self.turn)
+                    && c.current_signal(self.signal)
+            })
     }
 }
 
@@ -74,6 +81,7 @@ impl Notifications {
         &mut self,
         chat: &Chat,
         signal: Signal,
+        final_reply: Option<&str>,
         foreground: bool,
         prefs: &Preferences,
         cx: &App,
@@ -85,11 +93,17 @@ impl Notifications {
         {
             return;
         }
-        let body = match signal {
-            Signal::Approval(_) | Signal::Consent(_) => "有一项权限请求等待审批",
-            Signal::Question(_) | Signal::Waiting => "有一个问题等待回答",
-            Signal::Completed => "任务已完成",
-            Signal::Failed => "任务未能完成",
+        let preview = final_reply
+            .filter(|_| signal == Signal::Completed && prefs.preview)
+            .and_then(preview::text);
+        let (title, body) = match signal {
+            Signal::Completed => match preview.as_deref() {
+                Some(reply) => ("任务已完成", reply),
+                None => ("Goldesk", "任务已完成"),
+            },
+            Signal::Approval(_) | Signal::Consent(_) => ("Goldesk", "有一项权限请求等待审批"),
+            Signal::Question(_) | Signal::Waiting => ("Goldesk", "有一个问题等待回答"),
+            Signal::Failed => ("Goldesk", "任务未能完成"),
         };
         let tag = SharedString::from(uuid::Uuid::new_v4().to_string());
         self.routes.insert(
@@ -98,12 +112,13 @@ impl Notifications {
                 key: chat.handle.id().to_owned(),
                 turn: chat.activity.turn,
                 signal,
+                previewed: preview.is_some(),
             },
         );
         cx.show_system_notification(SystemNotification {
             tag,
-            title: "Goldesk".into(),
-            body: body.into(),
+            title: title.into(),
+            body: body.to_owned().into(),
             actions: Vec::new(),
         });
     }
@@ -153,7 +168,7 @@ impl Goldesk {
             return;
         };
         cx.dismiss_system_notification(tag).detach();
-        if !target.valid(&self.chats) || !self.workspace.prefs.notifications.allows(target.signal) {
+        if !target.valid(&self.chats, &self.workspace.prefs.notifications) {
             return;
         }
         self.ui.notifications.pending = Some(target);
@@ -164,8 +179,7 @@ impl Goldesk {
 
     pub(crate) fn dismiss_expired(&mut self, cx: &App) {
         self.ui.notifications.routes.retain(|tag, target| {
-            let valid = self.workspace.prefs.notifications.allows(target.signal)
-                && target.valid(&self.chats);
+            let valid = target.valid(&self.chats, &self.workspace.prefs.notifications);
             if !valid {
                 cx.dismiss_system_notification(tag).detach();
             }
@@ -190,7 +204,7 @@ impl Goldesk {
         let Some(target) = self.ui.notifications.pending.take() else {
             return;
         };
-        if !target.valid(&self.chats) || !self.workspace.prefs.notifications.allows(target.signal) {
+        if !target.valid(&self.chats, &self.workspace.prefs.notifications) {
             return;
         }
         self.ui.settings = None;
@@ -212,6 +226,12 @@ mod tests {
             Signal::Failed,
         ];
         assert!(signals.iter().all(|s| prefs.notifications.allows(*s)));
+        assert!(prefs.notifications.preview);
+        let legacy: crate::preferences::Preferences =
+            serde_json::from_str(r#"{"notifications":{"completed":false}}"#).unwrap();
+        assert!(legacy.notifications.preview);
+        assert!(!legacy.notifications.allows(Signal::Completed));
+        prefs.notifications.preview = false;
         prefs.notifications.approvals = false;
         prefs.notifications.failed = false;
         let mut saved: crate::preferences::Preferences =
@@ -220,6 +240,7 @@ mod tests {
             signals.map(|s| saved.notifications.allows(s)),
             [false, true, true, false]
         );
+        assert!(!saved.notifications.preview);
         saved.notifications.enabled = false;
         assert!(signals.iter().all(|s| !saved.notifications.allows(*s)));
     }

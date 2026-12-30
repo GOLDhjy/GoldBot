@@ -21,6 +21,7 @@ fn failed(text: &str, error: LlmError) -> Vec<CoreEvent> {
             llm_error: Some(error),
         },
         CoreEvent::TurnFinished {
+            final_reply: None,
             status: TurnStatus::Failed,
             duration_ms: None,
         },

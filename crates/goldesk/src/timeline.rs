@@ -710,6 +710,7 @@ impl Timeline {
             CoreEvent::TurnFinished {
                 status,
                 duration_ms,
+                ..
             } => {
                 if self.started.is_some() || status == TurnStatus::ContextCleared {
                     self.finish(status, duration_ms);
@@ -1025,6 +1026,7 @@ mod tests {
             size: 30,
         })));
         log.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             duration_ms: None,
             status: TurnStatus::Cancelled,
         });
@@ -1057,6 +1059,7 @@ mod tests {
             });
         }
         b.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             duration_ms: None,
             status: TurnStatus::Cancelled,
         });
@@ -1064,6 +1067,7 @@ mod tests {
             text: "成功".into(),
         }));
         a.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             duration_ms: None,
             status: TurnStatus::Completed,
         });
@@ -1079,6 +1083,7 @@ mod tests {
             text: "临时".into(),
         });
         log.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             duration_ms: None,
             status: TurnStatus::Completed,
         });
@@ -1137,6 +1142,7 @@ mod tests {
         });
         assert!(log.started.is_some());
         log.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             duration_ms: None,
             status: TurnStatus::Cancelled,
         });
@@ -1365,6 +1371,7 @@ mod tests {
 
         // 等待回答跨轮续聊时，待办清单保留。
         log.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             status: TurnStatus::WaitingForAnswer,
             duration_ms: None,
         });
@@ -1384,6 +1391,7 @@ mod tests {
         ]));
         assert!(done_log.todo_expanded);
         done_log.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             status: TurnStatus::Completed,
             duration_ms: Some(1200),
         });
@@ -1488,10 +1496,12 @@ mod tests {
         assert_eq!(log.question.as_ref().map(|q| q.id), Some(second_q.id));
 
         log.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             status: TurnStatus::Failed,
             duration_ms: None,
         });
         log.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             status: TurnStatus::Failed,
             duration_ms: None,
         });
@@ -1519,6 +1529,7 @@ mod tests {
         let mut live = Timeline::default();
         live.apply(CoreEvent::HistoryAppended(HistoryItem::ContextCleared));
         live.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             status: TurnStatus::ContextCleared,
             duration_ms: None,
         });
@@ -1526,6 +1537,7 @@ mod tests {
         assert!(matches!(&live.lines[0], Line::Note(text) if text == "上下文已清空"));
 
         live.apply(CoreEvent::TurnFinished {
+            final_reply: None,
             status: TurnStatus::ContextCleared,
             duration_ms: None,
         });

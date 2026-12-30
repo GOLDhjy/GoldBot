@@ -355,6 +355,13 @@ impl AgentState {
         result
     }
 
+    /// 异步宿主只在提交成功后取走一次，提交失败或取消也要丢弃暂存的正文。
+    pub(crate) fn take_final_reply(&mut self, status: TurnStatus) -> Option<String> {
+        self.final_summary
+            .take()
+            .filter(|_| status == TurnStatus::Completed)
+    }
+
     pub(crate) fn completed_duration_ms(&self, status: TurnStatus) -> Option<u64> {
         if status != TurnStatus::Completed {
             return None;

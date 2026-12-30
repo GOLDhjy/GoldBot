@@ -272,6 +272,7 @@ fn consecutive_tools_fold_into_one_row_and_expand_independently(cx: &mut TestApp
             text: "项目说明".into(),
         }));
         updates.push(CoreEvent::TurnFinished {
+            final_reply: None,
             duration_ms: None,
             status: TurnStatus::Completed,
         });
@@ -333,6 +334,7 @@ fn completed_turn_folds_progress_and_keeps_the_final_answer_visible(cx: &mut Tes
             desk.receive(
                 &id,
                 vec![CoreEvent::TurnFinished {
+                    final_reply: None,
                     duration_ms: Some(505_123),
                     status: TurnStatus::Completed,
                 }],
@@ -488,6 +490,7 @@ fn completed_new_file_diff_scrolls_and_copies_all_lines(cx: &mut TestAppContext)
             },
             CoreEvent::HistoryAppended(HistoryItem::ToolCall(call)),
             CoreEvent::TurnFinished {
+                final_reply: None,
                 duration_ms: None,
                 status: TurnStatus::Completed,
             },
@@ -543,6 +546,7 @@ fn opening_long_tool_history_keeps_the_clicked_row_in_place(cx: &mut TestAppCont
             batch.push(result(i, false));
         }
         batch.push(CoreEvent::TurnFinished {
+            final_reply: None,
             duration_ms: None,
             status: TurnStatus::Completed,
         });

@@ -103,6 +103,14 @@ macOS 可使用 ⌘ 作为主修饰键。`@` 在当前会话的主目录和附�
 
 内置终端在当前项目中启动独立 Shell，支持 Ctrl+Shift+V 粘贴单行文本。手动执行的命令直接以当前用户权限运行。
 
+### Windows 完成通知
+
+窗口失焦或最小化时，任务成功提交后会收到「任务已完成」通知。默认展示本轮最终回复开头的纯文本，最多取 80 个可见字符，超出追加「…」。工具进度、推理、自动验证日志、代码块和链接目标不会作为预览发送。点击有效通知可以回到原窗口中的对应会话。
+
+**锁屏或共享屏幕时，别人也可能看到回复。** 首次使用和升级后预览默认开启，原有通知总开关和分类开关保持不变。在「设置 → 通知」关闭「显示最终回复预览」即可只接收完成提醒。此选择保存在本机 `goldesk.json`，不保存预览文本。
+
+没有有效正文、检测到明显令牌或密钥、或者预览已关闭时，通知仍显示「Goldesk / 任务已完成」。过滤无法识别所有敏感信息，处理机密时建议关闭预览。审批、提问和失败通知只显示事件类型。
+
 ### 模型请求失败后
 
 点击当前对话最新错误下方的按钮，或按 `Alt+R` 执行按钮所示操作。切换模型、修正设置和压缩完成后，Goldesk 都会等你确认下一步。
@@ -243,6 +251,7 @@ Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/insta
 
 ### 回归检查
 
+- Windows 完成通知的回环、开关和点击测试位于 `crates/goldesk/src/ui_tests/activity/preview.rs`。交互桌面上仅为测试进程设置 `GOLDESK_TEST_COMPLETION_PREVIEW=1`，执行 `cargo +1.100.0 test --locked -p goldesk ui_tests::activity::native::windows_activity -- --ignored --exact --nocapture`，会用独立标识发送一条合成原生通知并保存 `target/verify-goldesk-completion-preview/settings.png`。可在测试退出前按输出的测试标识核对系统收到的标题和正文。
 - `crates/goldesk/src/ui_tests.rs` 使用 GPUI 测试窗口覆盖窄窗口、深色主题、中文输入、发送与审批、提问、撤销、重载和一万条消息的滚动。独立 PTY 测试检查真实 Shell 的输入输出、尺寸变化和结束回收。
 - `crates/goldesk/src/ui_tests/project_editor.rs` 检查多选与分批添加、主目录切换、附加目录读取与补全、重开和移除授权。`project_and_tools.rs` 检查项目移除与恢复、草稿保护、工具分组、逆序回执、长列表展开定位和计时结束。核心测试将工作区和会话存储放在独立临时目录中。
 - `crates/goldbot-cli/tests/acp/parity.rs` 用本地模拟模型和临时数据目录检查不同入口的续聊、审批、取消、回放、并行路由与写入冲突。模型调用不依赖真实用户密钥。需要测试项目 MCP 时，用 `CoreEngine::without_user_mcp()` 排除主目录和环境变量中的服务配置。其他界面测试使用 `McpPolicy::Disabled`。

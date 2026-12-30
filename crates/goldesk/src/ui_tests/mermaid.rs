@@ -53,6 +53,7 @@ fn mermaid_flowchart_renders_diagram_toggles_source_and_opens_preview(cx: &mut T
                         text: FLOWCHART_MARKDOWN.into(),
                     }),
                     CoreEvent::TurnFinished {
+                        final_reply: None,
                         status: TurnStatus::Completed,
                         duration_ms: Some(800),
                     },
@@ -125,6 +126,7 @@ fn unclosed_streaming_and_invalid_mermaid_fall_back_to_code_block(cx: &mut TestA
                         text: invalid.into(),
                     }),
                     CoreEvent::TurnFinished {
+                        final_reply: None,
                         status: TurnStatus::Completed,
                         duration_ms: None,
                     },

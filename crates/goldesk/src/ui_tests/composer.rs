@@ -31,6 +31,7 @@ fn recall_skips_attachments_and_restores_the_draft_and_caret(cx: &mut TestAppCon
                 text: latest.into(),
             }),
             CoreEvent::TurnFinished {
+                final_reply: None,
                 duration_ms: None,
                 status: TurnStatus::Completed,
             },

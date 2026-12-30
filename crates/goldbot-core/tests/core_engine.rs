@@ -270,7 +270,9 @@ fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
                 CoreEvent::TurnFinished {
                     status,
                     duration_ms,
+                    final_reply,
                 } => {
+                    assert_eq!(final_reply.as_deref(), Some("来自核心的回复"));
                     finished = Some((status, duration_ms));
                     break;
                 }
@@ -551,8 +553,13 @@ fn non_blocking_approval_undo_and_mid_wait_cancellation() {
         loop {
             match next_event(&mut opened.events).await {
                 CoreEvent::ApprovalCancelled { id } if id == second_id => cancelled_req = true,
-                CoreEvent::TurnFinished { status, .. } => {
+                CoreEvent::TurnFinished {
+                    status,
+                    final_reply,
+                    ..
+                } => {
                     assert_eq!(status, TurnStatus::Cancelled);
+                    assert!(final_reply.is_none());
                     break;
                 }
                 _ => {}
@@ -652,8 +659,13 @@ fn interjection_replaces_an_unfinished_stream_in_the_same_turn() {
                     }
                     live.push(item);
                 }
-                CoreEvent::TurnFinished { status, .. } => {
+                CoreEvent::TurnFinished {
+                    status,
+                    final_reply,
+                    ..
+                } => {
                     assert_eq!(status, TurnStatus::Completed);
+                    assert_eq!(final_reply.as_deref(), Some("测试通过"));
                     break;
                 }
                 _ => {}
@@ -836,8 +848,16 @@ fn queued_send_now_interrupts_once_and_old_actions_cannot_reach_the_next_turn() 
                         .respond_question(req.id, QuestionReply::Answer("继续".into()))
                         .unwrap();
                 }
-                CoreEvent::TurnFinished { status, .. } => {
+                CoreEvent::TurnFinished {
+                    status,
+                    final_reply,
+                    ..
+                } => {
                     assert_eq!(status, TurnStatus::Completed);
+                    assert_eq!(
+                        final_reply.as_deref(),
+                        Some(["完成", "收到回答", "完成"][finished])
+                    );
                     finished += 1;
                 }
                 CoreEvent::QueuedMessagesReturned(items) => panic!("{items:?}"),

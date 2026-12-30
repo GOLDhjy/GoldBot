@@ -637,6 +637,7 @@ mod tests {
             &mut app,
             &mut screen,
             CoreEvent::TurnFinished {
+                final_reply: None,
                 duration_ms: None,
                 status: TurnStatus::Failed,
             },
@@ -727,6 +728,7 @@ mod tests {
             &mut app,
             &mut screen,
             CoreEvent::TurnFinished {
+                final_reply: None,
                 duration_ms: None,
                 status: TurnStatus::Completed,
             },

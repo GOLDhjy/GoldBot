@@ -20,6 +20,7 @@ fn assistant(text: &str) -> CoreEvent {
 
 fn finish() -> CoreEvent {
     CoreEvent::TurnFinished {
+        final_reply: None,
         duration_ms: None,
         status: TurnStatus::Completed,
     }
