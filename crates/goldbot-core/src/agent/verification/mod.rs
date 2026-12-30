@@ -7,9 +7,9 @@ mod tests;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::agent::compaction::report_context_budget;
 use crate::agent::executor::{
-    emit_shell_result, emit_tool_result_event, execute_command, finish, report_context_budget,
-    tail_chars,
+    emit_shell_result, emit_tool_result_event, execute_command, finish, tail_chars,
 };
 use crate::agent::provider::Message;
 use crate::agent::{events::EventSink, state::AgentState};

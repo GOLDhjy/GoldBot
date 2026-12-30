@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use super::{events::EventSink, executor, provider::Message, state::AgentState};
+use super::{compaction, events::EventSink, executor, provider::Message, state::AgentState};
 use crate::{
     session::{HistoryEvent, Result, SessionError, TurnStatus},
     types::AgentEvent,
@@ -116,7 +116,7 @@ impl AgentState {
             return Err(SessionError::Busy);
         }
         self.pending_manual_compact = false;
-        executor::perform_manual_compact(self, out, require_model_summary).await
+        compaction::perform_manual_compact(self, out, require_model_summary).await
     }
 
     pub(super) async fn process_pending_operations(&mut self, out: &mut dyn EventSink) {
@@ -170,7 +170,7 @@ impl AgentState {
             "[GoldBot /undo] {notice} 后续编辑前请重新读取磁盘上的文件。"
         )));
         self.commit_context(status)?;
-        executor::sync_context_budget(self, out);
+        compaction::sync_context_budget(self, out);
         result
     }
 }

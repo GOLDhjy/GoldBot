@@ -1,7 +1,7 @@
 //! 所有交互入口在此处启动、结束和恢复 Agent 轮次。网络传输和界面渲染不参与快照。
 
 use super::{
-    executor, provider::Message, react::reply_to_tool, runtime::ClientRun,
+    compaction, executor, provider::Message, react::reply_to_tool, runtime::ClientRun,
     verification::Verification,
 };
 use crate::{
@@ -65,7 +65,7 @@ impl AgentState {
         }
         self.running = true;
         self.needs_agent_executor = true;
-        executor::report_context_budget(self, out);
+        compaction::report_context_budget(self, out);
     }
 
     /// 同轮回答和下轮补答共享消息配对与上下文更新。同轮回答保留原租约、文件版本和步数。
@@ -182,7 +182,7 @@ impl AgentState {
         self.check_retry(token)?;
         self.start_turn(out, vec![], Some(token))?;
         self.messages.truncate(token.message_count);
-        executor::report_context_budget(self, out);
+        compaction::report_context_budget(self, out);
         Ok(())
     }
 
@@ -267,7 +267,7 @@ impl AgentState {
         self.followup_suggestion = None;
         self.engine.clear_retry();
         self.messages.push(message);
-        executor::report_context_budget(self, out);
+        compaction::report_context_budget(self, out);
     }
 
     /// 所有入口直接提交有序的用户事件，由同一份输入生成模型正文和可回放历史。
@@ -424,7 +424,7 @@ impl AgentState {
                 }
             } else if self.message_queue.is_empty() {
                 self.final_summary = Some(summary.clone());
-                executor::report_context_budget(self, out);
+                compaction::report_context_budget(self, out);
                 self.emit(out, AgentEvent::Final { summary });
             } else {
                 self.running = true;

@@ -260,23 +260,17 @@ impl Compaction {
         older: Vec<Message>,
         client: Option<reqwest::Client>,
         backend: LlmBackend,
+        debug_log_dir: Option<&Path>,
     ) -> String {
         match client {
-            Some(client) => llm_summarize_for_compaction(&older, &client, &backend, None).await,
+            Some(client) => {
+                llm_summarize_for_compaction(&older, &client, &backend, debug_log_dir).await
+            }
             None => summarize_for_compaction_fallback(&older),
         }
     }
 
     pub async fn summarize(
-        &self,
-        messages: &[Message],
-        client: Option<&reqwest::Client>,
-        backend: &LlmBackend,
-    ) -> String {
-        self.summarize_in(messages, client, backend, None).await
-    }
-
-    pub async fn summarize_in(
         &self,
         messages: &[Message],
         client: Option<&reqwest::Client>,
@@ -299,10 +293,13 @@ impl Compaction {
         messages: &[Message],
         client: Option<&reqwest::Client>,
         backend: &LlmBackend,
+        debug_log_dir: Option<&Path>,
     ) -> Option<String> {
         self.split = self.max_split;
         let older = &messages[self.prefix_end..self.split];
-        let summary = model_summary(older, client?, backend, None).await.ok()??;
+        let summary = model_summary(older, client?, backend, debug_log_dir)
+            .await
+            .ok()??;
         let replacement = Message::user(format!("[Context compacted]\n{summary}"));
         (estimate_prompt_tokens_raw(&[replacement]) < estimate_prompt_tokens_raw(older))
             .then_some(summary)
@@ -363,7 +360,7 @@ pub(super) async fn compact_worker(
     };
     loop {
         let summary = plan
-            .summarize_in(messages, Some(client), backend, debug_log_dir)
+            .summarize(messages, Some(client), backend, debug_log_dir)
             .await;
         if plan.commit(messages, &summary, budget).is_some() {
             return true;
@@ -730,7 +727,7 @@ mod tests {
             messages.push(Message::user("继续检查"));
             let budget = meter.budget(&messages, 200_000, None);
             let mut plan = budget.plan(&messages, prefix).unwrap();
-            let summary = plan.summarize(&messages, None, &backend).await;
+            let summary = plan.summarize(&messages, None, &backend, None).await;
             assert!(summary.contains("read") && summary.contains("检测结果"));
             assert!(plan.commit(&mut messages, &summary, budget).is_some());
             assert_eq!(worker_prefix(&messages), prefix);

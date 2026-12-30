@@ -1,5 +1,6 @@
 pub mod approval;
 mod batch;
+pub(crate) mod compaction;
 pub(crate) mod context;
 pub mod dag;
 mod dispatch;

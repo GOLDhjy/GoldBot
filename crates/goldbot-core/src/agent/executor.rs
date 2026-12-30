@@ -2,9 +2,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{batch::ToolBatch, events::EventSink, state::AgentState};
+use super::{
+    batch::ToolBatch,
+    compaction::{maybe_compact_before_call, report_context_budget},
+    events::EventSink,
+    state::AgentState,
+};
 use crate::agent::approval::Reviewer;
-use crate::agent::context::{ContextBudget, MIN_RECENT_MESSAGES_AFTER_COMPACTION};
 use crate::agent::dispatch::{self, Local, Observation, Read, ReadOutput, Scope, Tool};
 use crate::agent::engine::{self, ModelRequest, Policy, Step};
 use crate::agent::provider::{Message, ThinkingDelta, Usage};
@@ -13,7 +17,7 @@ use crate::agent::sub_agent::WorkerConfig;
 #[cfg(test)]
 use crate::agent::sub_agent::WorkerPermit;
 use crate::agent::verification;
-use crate::session::{ActivityState, HistoryEvent, TurnStatus};
+use crate::session::{HistoryEvent, TurnStatus};
 use crate::tools::safety::RiskLevel;
 #[cfg(test)]
 use crate::types::CommandReply;
@@ -1191,189 +1195,6 @@ pub(super) fn tail_chars(s: &str, max_chars: usize) -> String {
     s.chars().skip(count - max_chars).collect()
 }
 
-pub fn sync_context_budget(app: &AgentState, out: &mut dyn EventSink) {
-    emit_budget(app, out, current_context_budget(app));
-}
-
-fn emit_budget(app: &AgentState, out: &mut dyn EventSink, budget: ContextBudget) {
-    app.emit(
-        out,
-        AgentEvent::Usage {
-            used: budget.used_prompt_tokens,
-            size: app.backend.context_window_tokens(),
-            left: budget.hard_left_tokens,
-            compact: budget.should_compact,
-        },
-    );
-}
-
-pub(super) fn report_context_budget(app: &mut AgentState, out: &mut dyn EventSink) {
-    let budget = current_context_budget(app);
-    let usage = (
-        budget.used_prompt_tokens,
-        app.backend.context_window_tokens(),
-    );
-    if let Some(run) = &mut app.client_run
-        && run.usage.replace(usage) == Some(usage)
-    {
-        return;
-    }
-    emit_budget(app, out, budget);
-}
-
-pub(super) fn current_context_budget(app: &AgentState) -> ContextBudget {
-    app.engine.meter.budget_for(&app.messages, &app.backend)
-}
-
-/// 供核心门面构造实时上下文占用快照，避免向 `agent` 外部暴露内部预算类型。
-pub(crate) fn current_context_usage(app: &AgentState) -> (u32, u32, u32, bool) {
-    let budget = current_context_budget(app);
-    (
-        budget.used_prompt_tokens,
-        app.backend.context_window_tokens(),
-        budget.hard_left_tokens,
-        budget.should_compact,
-    )
-}
-
-pub(super) fn should_auto_compact(app: &AgentState) -> bool {
-    current_context_budget(app).should_compact
-}
-
-/// 轮内压缩由原轮次提交。空闲时单独持锁，只有摘要保存成功后才报告完成。
-async fn do_compact(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    require_model_summary: bool,
-) -> crate::session::Result<Option<(String, usize)>> {
-    let Some(mut plan) = current_context_budget(app).plan(&app.messages, 1) else {
-        return Ok(None);
-    };
-    let standalone = if app.session.is_active() {
-        None
-    } else {
-        let guard = app.session.begin_compaction(app.http_client.is_some())?;
-        app.turn_cancel = guard.cancel.clone();
-        Some(guard)
-    };
-    let id = uuid::Uuid::new_v4().to_string();
-    let activity = |state, dropped| HistoryEvent::Compaction {
-        id: id.clone(),
-        state,
-        dropped,
-    };
-    if let Some(run) = &mut app.client_run {
-        run.compaction = Some(id.clone());
-    }
-    app.record_activity(out, activity(ActivityState::Running, 0));
-    app.emit(out, AgentEvent::Status("🧠 compacting context...".into()));
-
-    if standalone.is_some() {
-        // 本地摘要也给宿主一次在提交前取消的机会。
-        tokio::task::yield_now().await;
-    }
-    let (summary, messages_dropped) = loop {
-        let summary = tokio::select! {
-            biased;
-            _ = app.turn_cancel.cancelled() => {
-                if let Some(run) = &mut app.client_run {
-                    run.compaction = None;
-                }
-                let cancelled = activity(ActivityState::Cancelled, 0);
-                if standalone.is_some() {
-                    app.emit(out, AgentEvent::History(cancelled));
-                } else {
-                    app.record_activity(out, cancelled);
-                }
-                app.emit(out, AgentEvent::Status(String::new()));
-                if require_model_summary {
-                    return Err(crate::session::SessionError::Operation(
-                        "已取消压缩，原上下文已保留。".into(),
-                    ));
-                }
-                return Ok(None);
-            }
-            summary = async {
-                let client = app.http_client.as_ref();
-                if require_model_summary {
-                    plan.recovery_summary(&app.messages, client, &app.backend).await
-                } else {
-                    Some(plan.summarize(&app.messages, client, &app.backend).await)
-                }
-            } => summary,
-        };
-        let Some(summary) = summary else {
-            // 独立压缩未提交，释放租约时丢弃暂存的活动记录。界面只收到失败终态。
-            app.emit(out, AgentEvent::History(activity(ActivityState::Failed, 0)));
-            app.emit(out, AgentEvent::Status(String::new()));
-            return Err(crate::session::SessionError::Operation(
-                "压缩失败，未获得有效的短摘要。原上下文已保留，可切换模型后重试。".into(),
-            ));
-        };
-        app.sync_session_settings(out);
-        let budget = current_context_budget(app);
-        if let Some(dropped) = plan.commit(&mut app.messages, &summary, budget) {
-            break (summary, dropped);
-        }
-    };
-    if let Some(run) = &mut app.client_run {
-        run.compaction = None;
-    }
-    // 压缩摘要是下一次模型调用的内部上下文，界面只需知道压缩结果。
-    let completed = activity(ActivityState::Completed, messages_dropped);
-    if standalone.is_some() {
-        app.session.record(completed.clone())?;
-        if let Err(error) = app.commit_context(TurnStatus::Completed) {
-            app.emit(out, AgentEvent::History(activity(ActivityState::Failed, 0)));
-            app.emit(out, AgentEvent::Status(String::new()));
-            return Err(error);
-        }
-        app.emit(out, AgentEvent::History(completed));
-    } else {
-        app.record_activity(out, completed);
-    }
-    report_context_budget(app, out);
-    let ev = AgentEvent::ConversationCompacted {
-        summary: summary.clone(),
-        messages_dropped,
-    };
-    app.task_event(out, ev);
-
-    app.emit(out, AgentEvent::Status("🧠 context compacted".into()));
-
-    Ok(Some((summary, messages_dropped)))
-}
-
-pub(crate) async fn maybe_flush_and_compact_before_call(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-) {
-    let budget = current_context_budget(app);
-    if !budget.should_compact {
-        return;
-    }
-    if let Err(error) = do_compact(app, out, false).await {
-        app.report_session_error(out, &error);
-    }
-}
-
-/// 用户手动触发 compact（/compact 命令）
-pub(super) async fn perform_manual_compact(
-    app: &mut AgentState,
-    out: &mut dyn EventSink,
-    require_model_summary: bool,
-) -> crate::session::Result<Option<(String, usize)>> {
-    app.sync_session_settings(out);
-    app.backend.check_image_context(&app.messages)?;
-    if app.messages.len() <= 1 + MIN_RECENT_MESSAGES_AFTER_COMPACTION {
-        if !require_model_summary {
-            app.emit(out, AgentEvent::Notice("当前消息较少，无需压缩。".into()));
-        }
-        return Ok(None);
-    }
-    do_compact(app, out, require_model_summary).await
-}
-
 // ── LLM 重试策略 ──────────────────────────────────────────────────────────────
 
 pub(crate) enum LlmWorkerEvent {
@@ -1393,7 +1214,7 @@ pub(super) async fn spawn_llm_worker(
     let manual_recovery = app.engine.manual_recovery;
     let recovery = app.client_run.as_ref().and_then(|run| run.retry);
     if app.profile.is_hosted() && recovery.is_none() {
-        maybe_flush_and_compact_before_call(app, out).await;
+        maybe_compact_before_call(app, out).await;
     }
     if app.turn_cancel.is_cancelled() {
         app.needs_agent_executor = false;
@@ -1956,136 +1777,13 @@ mod tests {
         assert!(out.len() <= 60);
     }
 
-    fn compactable_session() -> AgentState {
-        use crate::{agent::profile::HostProfile, session::SessionManager, types::SessionSettings};
-
-        let root = std::env::temp_dir().join(format!("goldbot-compact-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
-        let session = SessionManager::new(root.clone())
-            .create(root, SessionSettings::defaults())
-            .unwrap();
-        let mut app =
-            AgentState::for_session(session, Default::default(), HostProfile::hosted("", ""))
-                .unwrap();
-        app.session
-            .begin_edit(vec![super::HistoryEvent::user("任务")])
-            .unwrap();
-        app.messages
-            .extend((0..32).map(|i| Message::user(format!("消息 {i}"))));
-        app.finish_turn(
-            &mut std::collections::VecDeque::new(),
-            super::TurnStatus::Completed,
-        )
-        .unwrap();
-        app
-    }
-
-    #[tokio::test]
-    async fn hosted_manual_compaction_commits_only_its_own_turn() {
-        let mut app = compactable_session();
-        let mut events = std::collections::VecDeque::new();
-        assert!(app.request_compaction());
-        assert!(!app.request_compaction());
-        let (_, dropped) = app.compact(&mut events).await.unwrap().unwrap();
-        assert!(!app.pending_manual_compact);
-        assert!(dropped > 0);
-        app.session.check_idle().unwrap();
-        let saved = app
-            .session
-            .manager
-            .inspect(&app.workspace, app.session.id())
-            .unwrap();
-        assert_eq!(saved.history().unwrap().len(), 1);
-        assert_eq!(saved.context().unwrap().messages.len(), 33 - dropped);
-
-        app.turn_cancel = app.session.begin_edit(vec![]).unwrap();
-        app.running = true;
-        app.client_run = Some(Default::default());
-        app.interrupt_llm_loop_requested = true;
-        assert!(!can_update_context(&app));
-        app.interrupt_llm_loop_requested = false;
-        app.client_run.as_mut().unwrap().pending = Some(super::LlmAction::Shell {
-            command: "echo test".into(),
-        });
-        assert!(matches!(
-            app.compact(&mut events).await,
-            Err(crate::session::SessionError::Busy)
-        ));
-        app.client_run.as_mut().unwrap().pending = None;
-        assert!(app.compact(&mut events).await.unwrap().is_some());
-        assert!(app.session.is_active() && !app.turn_cancel.is_cancelled());
-        app.finish_turn(&mut events, super::TurnStatus::Completed)
-            .unwrap();
-        std::fs::remove_dir_all(app.session.manager.data_dir()).unwrap();
-    }
-
-    #[tokio::test]
-    async fn aborted_manual_compaction_keeps_the_snapshot_and_releases_the_lease() {
-        use crate::session::{ActivityState, HistoryEvent, SessionError};
-
-        struct CancelOnStart;
-        impl super::EventSink for CancelOnStart {
-            fn on_event(&mut self, app: &AgentState, event: AgentEvent) {
-                if matches!(
-                    event,
-                    AgentEvent::History(HistoryEvent::Compaction {
-                        state: ActivityState::Running,
-                        ..
-                    })
-                ) {
-                    app.turn_cancel.cancel();
-                }
-            }
-        }
-
-        let mut app = compactable_session();
-        let mut events = std::collections::VecDeque::new();
-        let other = app
-            .session
-            .manager
-            .inspect(&app.workspace, app.session.id())
-            .unwrap();
-        // 丢弃等待中的请求也必须释放跨进程锁，不能依赖调用方再次驱动。
-        {
-            let mut operation = Box::pin(app.compact(&mut events));
-            tokio::select! {
-                biased;
-                _ = &mut operation => panic!("摘要提交前应允许取消"),
-                _ = std::future::ready(()) => {}
-            }
-            assert!(matches!(other.check_idle(), Err(SessionError::Busy)));
-        }
-        other.check_idle().unwrap();
-        assert!(app.compact(&mut CancelOnStart).await.unwrap().is_none());
-        assert_eq!(app.messages.len(), 33);
-        other.check_idle().unwrap();
-
-        // 未配对的工具回执会令快照提交失败，原有上下文应当恢复。
-        app.messages.push(Message::tool("unknown", "无效回执"));
-        assert!(matches!(
-            app.compact(&mut events).await,
-            Err(SessionError::Corrupt)
-        ));
-        assert_eq!(app.messages.len(), 33);
-        assert_eq!(app.messages[1].content, "消息 0");
-        assert_eq!(app.session.history().unwrap()[0].events.len(), 1);
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, AgentEvent::ConversationCompacted { .. }))
-        );
-        app.session.check_idle().unwrap();
-        other.check_idle().unwrap();
-        std::fs::remove_dir_all(app.session.manager.data_dir()).unwrap();
-    }
-
     #[test]
     fn process_llm_result_preserves_structured_llm_error_with_retry_after_and_request_id() {
         use std::time::Duration;
 
         use crate::agent::provider::LlmError;
 
-        let mut app = compactable_session();
+        let (_dir, mut app) = test_state();
         app.profile = crate::agent::profile::HostProfile::hosted("img", "no-img");
         let mut events = std::collections::VecDeque::new();
         let err = LlmError::RateLimited {
@@ -2101,6 +1799,5 @@ mod tests {
         let (message, llm_error) = found.expect("hosted 模式下应发出 AgentEvent::Failed");
         assert!(!message.is_empty());
         assert_eq!(llm_error, Some(err));
-        std::fs::remove_dir_all(app.session.manager.data_dir()).unwrap();
     }
 }

@@ -111,7 +111,7 @@ pub(super) struct ActorConfig {
 }
 
 fn compute_context_usage(state: &AgentState) -> ContextUsage {
-    let (used, size, left, should_compact) = crate::agent::executor::current_context_usage(state);
+    let (used, size, left, should_compact) = crate::agent::compaction::current_context_usage(state);
     ContextUsage {
         used,
         size,
