@@ -29,6 +29,8 @@ pub struct AgentState {
     pub profile: HostProfile,
     /// 外部客户端使用独立事件流和取消信号，不读写终端。
     pub(crate) client_run: Option<ClientRun>,
+    /// 只标识当前内存中的请求边界，不复制模型消息、附件或凭据。
+    pub(crate) model_retry: Option<crate::ModelRetry>,
     /// 仅当前活动会话记住的工具授权，重新打开会话时重置。
     pub(crate) approvals: agent::approval::Approvals,
     /// 发给 LLM 的协议级对话轨迹。
@@ -135,6 +137,7 @@ impl AgentState {
             project,
             profile,
             client_run: None,
+            model_retry: None,
             approvals: Default::default(),
             // 先预留系统消息，入口确定工作区的读取范围后再加载项目指令。
             messages: vec![Message::system(String::new())],

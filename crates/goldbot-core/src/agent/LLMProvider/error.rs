@@ -9,8 +9,6 @@ use serde_json::Value;
 
 /// 响应体摘录上限。超过部分截断，避免把整页 HTML 或长 JSON 塞进错误链。
 const MAX_DETAIL_BYTES: usize = 2048;
-/// `Retry-After` 的等待上限。更长的等待按此封顶，避免单次退避卡住整轮。
-pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
@@ -84,6 +82,11 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// 仅连接、传输和读取失败属于网络中断。协议或工具参数错误不在此列。
+    pub fn is_network_error(&self) -> bool {
+        matches!(self, Self::Transport { .. } | Self::StreamRead { .. })
+    }
+
     /// 传输层重试的依据：限流、瞬时服务端故障与连接类错误可在尚未流出内容时重试。
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -380,8 +383,8 @@ pub(crate) fn parse_retry_after(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Duration> {
     let value = value.trim();
-    let wait = if let Ok(secs) = value.parse::<u64>() {
-        Duration::from_secs(secs)
+    let wait = if value.bytes().all(|b| b.is_ascii_digit()) {
+        Duration::from_secs(value.parse().ok()?)
     } else {
         let until = chrono::DateTime::parse_from_rfc2822(value)
             .map(chrono::DateTime::<chrono::Utc>::from)
@@ -389,7 +392,8 @@ pub(crate) fn parse_retry_after(
             .ok()?;
         (until - now).to_std().unwrap_or_default()
     };
-    Some(wait.min(MAX_RETRY_AFTER))
+    // 只有自动退避受本地上限约束，交互端需要服务端给出的完整等候时间。
+    Some(wait)
 }
 
 fn request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -521,7 +525,10 @@ pub(super) fn classify(
     let code = status.as_u16();
     let detail = redact_detail(&message_of(body), secret);
     let lower = body.to_ascii_lowercase();
-    let request_id = request_id(headers);
+    let request_id = request_id(headers).filter(|id| {
+        !secret.is_some_and(|key| !key.is_empty() && id.contains(key))
+            && !id.to_ascii_lowercase().starts_with("bearer ")
+    });
     if code == 401 || (code == 403 && credential_rejected(&lower)) {
         return LlmError::InvalidCredential {
             provider: provider.to_owned(),
@@ -658,10 +665,14 @@ mod tests {
         let now = chrono::Utc::now();
         assert_eq!(parse_retry_after("30", now), Some(Duration::from_secs(30)));
         assert_eq!(parse_retry_after(" 7 ", now), Some(Duration::from_secs(7)));
-        // 过长的等待封顶，避免单次退避卡住整轮。
-        assert_eq!(parse_retry_after("3600", now), Some(MAX_RETRY_AFTER));
+        // 保留完整等待信息，只有自动退避使用上限。
+        assert_eq!(
+            parse_retry_after("3600", now),
+            Some(Duration::from_secs(3600))
+        );
         assert_eq!(parse_retry_after("soon", now), None);
         assert_eq!(parse_retry_after("-5", now), None);
+        assert_eq!(parse_retry_after("+5", now), None);
         let date = (now + chrono::Duration::seconds(45))
             .to_rfc2822()
             .replace("+0000", "GMT");
@@ -688,6 +699,15 @@ mod tests {
             "kimi-k2.5",
         );
         assert_eq!(error.retry_after(), Some(Duration::from_secs(12)));
+        let echoed = classify(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &headers(&[("x-request-id", "prefix-test-secret")]),
+            "",
+            Some("test-secret"),
+            "Kimi",
+            "kimi-k2.5",
+        );
+        assert_eq!(echoed.request_id(), None);
         let text = error.to_string();
         assert!(
             text.contains("req-123") && text.contains("slow down") && text.contains("12"),

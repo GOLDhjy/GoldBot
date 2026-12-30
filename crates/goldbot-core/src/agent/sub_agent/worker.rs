@@ -407,6 +407,8 @@ async fn run_loop(
                 }
                 report_budget(&request.events,request.id,&engine,messages,backend.context_window_tokens(),&mut last_usage);
                 let call = ModelRequest {
+                    manual_recovery: false,
+                    resuming: false,
                     backend: &backend, client: &config.http_client, messages, tools: &tools,
                     retry: engine.retry.as_ref(), retry_log: &config.retry_log, worker_id: Some(request.id),
                     step_instruction: step_instruction.as_ref(),

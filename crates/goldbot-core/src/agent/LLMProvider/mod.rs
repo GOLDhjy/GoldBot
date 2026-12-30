@@ -580,22 +580,32 @@ impl LlmBackend {
                 for (name, value) in (spec.extra_headers)(spec) {
                     request = request.header(name, value);
                 }
+                let manual_recovery = options.manual_recovery;
                 let body = ApiRequest::new(self, messages, tools, options);
                 let resp = request.json(&body).send().await.map_err(error::transport)?;
                 if !resp.status().is_success() {
-                    return Err(response::read_error(
-                        spec.protocol,
-                        resp,
-                        spec,
-                        &self.model,
-                        &api_key,
-                    )
-                    .await
-                    .into());
+                    let mut failure =
+                        response::read_error(spec.protocol, resp, spec, &self.model, &api_key)
+                            .await;
+                    // 旧宿主自动退避沿用 60 秒上限。手动恢复必须知道完整的服务端等待时间。
+                    if !manual_recovery
+                        && let LlmError::RateLimited {
+                            retry_after: Some(wait),
+                            ..
+                        } = &mut failure
+                    {
+                        *wait = (*wait).min(std::time::Duration::from_secs(60));
+                    }
+                    return Err(failure.into());
                 }
-                let (mut message, usage) =
-                    response::read_response(spec.protocol, resp, on_delta, on_thinking_delta)
-                        .await?;
+                let (mut message, usage) = response::read_response(
+                    spec.protocol,
+                    resp,
+                    manual_recovery,
+                    on_delta,
+                    on_thinking_delta,
+                )
+                .await?;
                 // 仅为当前后端需要的多轮工具对话保留思考数据。
                 if tools.is_empty()
                     || (spec.reasoning_replay != ReasoningReplay::AllAssistant

@@ -76,7 +76,10 @@ impl Chat {
                         files: std::mem::take(&mut self.files),
                     });
                 }
-                self.report(err);
+                // 预检失败已通过核心事件定位到服务商，不在输入框上重复显示旧的重启提示。
+                if !matches!(err, goldbot_core::SessionError::NotReady(_)) {
+                    self.report(err);
+                }
             }
         }
     }

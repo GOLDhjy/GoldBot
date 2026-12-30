@@ -615,6 +615,19 @@ impl Goldesk {
             return;
         }
         let m = ev.keystroke.modifiers;
+        if m.alt
+            && !ev.is_held
+            && !ev.prefer_character_input
+            && !m.shift
+            && !m.control
+            && !m.platform
+            && ev.keystroke.key == "r"
+            && self.recovery_key(w, cx)
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.ui.settings.is_some() {
             if ev.keystroke.key == "escape" {
                 if self

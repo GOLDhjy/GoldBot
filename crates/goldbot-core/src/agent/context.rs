@@ -278,6 +278,22 @@ impl Compaction {
         }
     }
 
+    /// 错误恢复不能用本地截断替代模型摘要。一次请求覆盖可压缩的完整批次，
+    /// 保留近期消息，避免服务端窗口比本地估计更小时反复请求相同的长上下文。
+    pub async fn recovery_summary(
+        &mut self,
+        messages: &[Message],
+        client: Option<&reqwest::Client>,
+        backend: &LlmBackend,
+    ) -> Option<String> {
+        self.split = self.max_split;
+        let older = &messages[self.prefix_end..self.split];
+        let summary = model_summary(older, client?, backend).await.ok()??;
+        let replacement = Message::user(format!("[Context compacted]\n{summary}"));
+        (estimate_prompt_tokens_raw(&[replacement]) < estimate_prompt_tokens_raw(older))
+            .then_some(summary)
+    }
+
     /// 摘要期间模型或上下文窗口可能已变。放不下时先扩大摘要范围，最多再试一次。
     /// 成功提交前原消息保持不变，取消时可以继续使用完整上下文。
     pub fn commit(
@@ -364,13 +380,28 @@ async fn llm_summarize_for_compaction(
     client: &reqwest::Client,
     backend: &LlmBackend,
 ) -> String {
+    match model_summary(messages, client, backend).await {
+        Ok(Some(summary)) => summary,
+        Ok(None) => summarize_for_compaction_fallback(messages),
+        Err(_) => format!(
+            "[context compaction failed, messages truncated]\n{}",
+            summarize_for_compaction_fallback(messages)
+        ),
+    }
+}
+
+async fn model_summary(
+    messages: &[Message],
+    client: &reqwest::Client,
+    backend: &LlmBackend,
+) -> anyhow::Result<Option<String>> {
     // 会话序列化保留工具参数和回执，自动排除后端私有的思考内容。
     let prompt_messages = vec![
         Message::system(COMPACTION_SYSTEM_PROMPT),
         summary_input(messages),
     ];
 
-    match backend
+    let (summary, _) = backend
         .chat_with(
             client,
             &prompt_messages,
@@ -379,23 +410,9 @@ async fn llm_summarize_for_compaction(
             |_| {},
             |_| {},
         )
-        .await
-    {
-        Ok((summary, _)) => {
-            let s = summary.content.trim().to_string();
-            if s.is_empty() || !summary.tool_calls.is_empty() {
-                summarize_for_compaction_fallback(messages)
-            } else {
-                s
-            }
-        }
-        Err(_) => {
-            format!(
-                "[context compaction failed, messages truncated]\n{}",
-                summarize_for_compaction_fallback(messages)
-            )
-        }
-    }
+        .await?;
+    let text = summary.content.trim();
+    Ok((!text.is_empty() && summary.tool_calls.is_empty()).then(|| text.to_owned()))
 }
 
 /// 本地摘要保留用户目标、工具名称和结果，避免把参数中的大段文件内容再次塞入上下文。

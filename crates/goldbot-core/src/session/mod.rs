@@ -549,8 +549,12 @@ impl Session {
     }
 
     /// 预检本轮输入、图片模型兼容性、密钥配置及会话空闲状态（不修改状态或获取写锁）。
-    pub fn check_turn_ready(&self, input: &TurnInput) -> Result<()> {
-        if input.is_blank() {
+    pub fn check_turn_ready(
+        &self,
+        input: Option<&TurnInput>,
+        report: impl FnOnce(crate::LlmError),
+    ) -> Result<()> {
+        if input.is_some_and(TurnInput::is_blank) {
             return Err(SessionError::Invalid("请输入任务内容"));
         }
         let state = self.state()?;
@@ -559,8 +563,8 @@ impl Session {
         state
             .record
             .context
-            .check_images(&settings, input.events())?;
-        settings.check_ready()?;
+            .check_images(&settings, input.map_or(&[], TurnInput::events))?;
+        settings.check_model(report)?;
         self.manager.store.checkout(&self.id, &state.revision)?;
         Ok(())
     }

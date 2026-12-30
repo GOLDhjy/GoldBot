@@ -268,7 +268,7 @@ fn answer(
             if handle.snapshot().pending_question.as_ref() != Some(&expected) {
                 return Err(goldbot_core::SessionError::Stale);
             }
-            handle.submit_turn(input).await?;
+            handle.submit_turn_with_recovery(input).await?;
             Ok(None)
         });
     } else if chat.respond_question(id, reply) {

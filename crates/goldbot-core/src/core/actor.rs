@@ -27,7 +27,7 @@ use crate::{
     agent::{
         approval::{Choice, Reviewer, Scope},
         events::EventSink,
-        runtime::{AgentRuntime, Host, Interjection},
+        runtime::{AgentRuntime, Host, Interjection, TurnStart},
         state::AgentState,
     },
     session::{self, HistoryEvent, SessionError, TitleGuard, TurnInput, TurnStatus},
@@ -137,6 +137,7 @@ pub(super) fn spawn_session_actor(
     let info = state.session.info().ok();
     let settings = state.session.settings();
     let snapshot = SessionSnapshot {
+        model_retry: None,
         id: state.session.id().to_owned(),
         cwd: state.workspace.clone(),
         additional_directories: state.additional_directories.paths().to_vec(),
@@ -294,6 +295,23 @@ impl SessionActor {
     }
 
     async fn handle_command(&mut self, cmd: SessionCommand) -> bool {
+        // 被新操作替代的请求不能套用另一个模型、权限或上下文。
+        if self.state.model_retry.is_some()
+            && matches!(
+                cmd,
+                SessionCommand::SyncSettings
+                    | SessionCommand::RefreshCredentials
+                    | SessionCommand::ToggleThinking { .. }
+                    | SessionCommand::MergeProjectMcp(_)
+                    | SessionCommand::ClearContext { .. }
+                    | SessionCommand::Undo { .. }
+                    | SessionCommand::Compact { .. }
+                    | SessionCommand::SetUseMemory { .. }
+            )
+        {
+            self.state.model_retry = None;
+            self.control.update_snapshot(|s| s.model_retry = None);
+        }
         match cmd {
             SessionCommand::SubmitTurn {
                 input,
@@ -351,6 +369,7 @@ impl SessionActor {
                 }
             }
             SessionCommand::Compact {
+                require_model_summary,
                 mut cancel_rx,
                 reply,
             } => {
@@ -372,8 +391,15 @@ impl SessionActor {
                 };
                 let (res, aborted) = tokio::select! {
                     biased;
-                    _ = cancelled => (Ok(None), true),
-                    res = self.state.compact(&mut sink) => (res, false),
+                    _ = cancelled => {
+                        let result = if require_model_summary {
+                            Err(SessionError::Operation("已取消压缩，原上下文已保留。".into()))
+                        } else {
+                            Ok(None)
+                        };
+                        (result, true)
+                    }
+                    res = self.state.compact_with_policy(&mut sink, require_model_summary) => (res, false),
                 };
                 if aborted && let Some(id) = sink.running_compaction.take() {
                     self.control
@@ -509,7 +535,7 @@ impl SessionActor {
 
     async fn handle_submit(
         &mut self,
-        input: TurnInput,
+        input: TurnStart,
         cancel_rx: watch::Receiver<()>,
         ack: oneshot::Sender<session::Result<()>>,
     ) {
@@ -517,6 +543,9 @@ impl SessionActor {
         self.sync_settings_from_session();
         self.state
             .set_use_memory(self.control.use_memory.load(Ordering::Acquire));
+        if !matches!(input, TurnStart::Retry(_)) {
+            self.state.model_retry = None;
+        }
         if let Err(error) = self.preflight_turn(&input) {
             let mut state = self
                 .control
@@ -530,6 +559,7 @@ impl SessionActor {
             let _ = ack.send(Err(error));
             return;
         }
+        let manual_recovery = !matches!(input, TurnStart::Submit(_));
         let mut ack = Some(ack);
         let mut next = Some((input, cancel_rx));
         while let Some((current_input, current_cancel_rx)) = next.take() {
@@ -621,7 +651,12 @@ impl SessionActor {
                         status,
                         duration_ms,
                     });
-                    next = Some((prepared, cancel_rx));
+                    let input = if manual_recovery {
+                        TurnStart::Interactive(prepared)
+                    } else {
+                        TurnStart::Submit(prepared)
+                    };
+                    next = Some((input, cancel_rx));
                 }
                 StepOutcome::Stop {
                     unsent,
@@ -654,19 +689,35 @@ impl SessionActor {
         }
     }
 
-    fn preflight_turn(&self, input: &TurnInput) -> session::Result<()> {
-        self.state.session.check_turn_ready(input)
+    fn preflight_turn(&self, input: &TurnStart) -> session::Result<()> {
+        if let TurnStart::Retry(token) = input {
+            self.state.check_retry(*token)?;
+        }
+        self.state.session.check_turn_ready(input.input(), |error| {
+            if !matches!(input, TurnStart::Submit(_)) {
+                self.control.emit(CoreEvent::Failed {
+                    message: error.user_message(),
+                    llm_error: Some(error),
+                });
+            }
+        })
     }
 
     async fn execute_turn(
         &mut self,
-        input: TurnInput,
+        input: TurnStart,
         mut cancel_rx: watch::Receiver<()>,
         inbox: mpsc::Receiver<Interjection>,
     ) -> TurnStatus {
-        let items: Vec<HistoryItem> = input.events().iter().map(HistoryItem::from_event).collect();
-        let clear_todos = self.state.pending_question.is_none();
+        let items = input
+            .input()
+            .into_iter()
+            .flat_map(TurnInput::events)
+            .map(HistoryItem::from_event)
+            .collect();
+        let clear_todos = input.input().is_some() && self.state.pending_question.is_none();
         self.control.update_snapshot(|s| {
+            s.model_retry = None;
             s.running = true;
             if clear_todos {
                 s.todos.clear();
@@ -699,6 +750,7 @@ impl SessionActor {
         {
             Ok(status) => status,
             Err(error) => {
+                self.state.model_retry = None;
                 self.control.emit(CoreEvent::Failed {
                     message: error.to_string(),
                     llm_error: None,
@@ -747,6 +799,11 @@ impl SessionActor {
             s.supports_images = settings.backend.supports_images();
             s.settings = settings;
             s.running = running;
+            s.model_retry = if running {
+                None
+            } else {
+                self.state.model_retry
+            };
             s.compacting = compacting;
             s.show_thinking = show_thinking;
             s.message_count = message_count;

@@ -126,8 +126,78 @@ impl AgentState {
 
     /// 先取得本轮租约，再替换临时状态。补答属于原任务，保留此前的文件版本和待验证改动。
     fn begin_turn(&mut self, out: &mut dyn EventSink, events: Vec<HistoryEvent>) -> Result<()> {
+        self.start_turn(out, events, None)
+    }
+
+    /// 只有主请求失败且没有已展示的半段答复、待审操作或未收取的子任务时才保留恢复点。
+    pub(super) fn retry_candidate(
+        &self,
+        error: &crate::LlmError,
+        text_only: bool,
+    ) -> Option<crate::ModelRetry> {
+        let run = self.client_run.as_ref()?;
+        if !self.engine.manual_recovery
+            || !error.is_network_error()
+            || !run.sent.is_empty()
+            || self.engine.retry.is_some()
+            || !self.batch.is_empty()
+            || self.has_pending_review()
+            || self.subagents.busy()
+            || self.subagents.manager.has_unclaimed()
+            || self.shell_task_running
+            || self.pending_question.is_some()
+            || self.turn_cancel.is_cancelled()
+            || self.session.settings().backend != self.backend
+        {
+            return None;
+        }
+        Some(crate::ModelRetry {
+            id: uuid::Uuid::new_v4(),
+            message_count: self.messages.len(),
+            // 本轮首个请求之前尚未调度任何工具。补答和多步进度都只接受文字。
+            text_only: text_only || self.engine.steps > 1 || run.answering,
+        })
+    }
+
+    pub(crate) fn check_retry(&self, token: crate::ModelRetry) -> Result<()> {
+        self.ensure_idle()?;
+        // 失败提交只可在已配对的请求尾部追加一个中断标记，不能按文字猜测或删除用户输入。
+        if self.model_retry != Some(token)
+            || self.pending_question.is_some()
+            || self.messages.len() != token.message_count + 1
+            || self.backend != self.session.settings().backend
+        {
+            return Err(SessionError::Invalid(
+                "此请求已失效，请核对会话中的最新进度。",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume_model(
+        &mut self,
+        out: &mut dyn EventSink,
+        token: crate::ModelRetry,
+    ) -> Result<()> {
+        self.check_retry(token)?;
+        self.start_turn(out, vec![], Some(token))?;
+        self.messages.truncate(token.message_count);
+        executor::report_context_budget(self, out);
+        Ok(())
+    }
+
+    fn start_turn(
+        &mut self,
+        out: &mut dyn EventSink,
+        events: Vec<HistoryEvent>,
+        retry: Option<crate::ModelRetry>,
+    ) -> Result<()> {
         self.turn_cancel = self.session.begin(events)?;
-        self.client_run = self.profile.is_hosted().then(ClientRun::default);
+        self.model_retry = None;
+        self.client_run = self.profile.is_hosted().then(|| ClientRun {
+            retry,
+            ..Default::default()
+        });
         self.subagents = Default::default();
         self.emit(out, AgentEvent::Agents(Vec::new()));
         self.engine.begin_turn();
@@ -144,12 +214,14 @@ impl AgentState {
         self.interrupt_llm_loop_requested = false;
         self.running = true;
         self.needs_agent_executor = true;
-        if self.pending_question.is_none() {
-            self.file_edits = Default::default();
+        if self.pending_question.is_none() && !retry.is_some_and(crate::ModelRetry::text_only) {
+            if retry.is_none() {
+                self.file_edits = Default::default();
+                self.active_skill_contents.clear();
+            }
             self.verification_failed = false;
             self.verification =
                 Verification::for_project(&self.workspace, self.profile.policy().project_scope);
-            self.active_skill_contents.clear();
         }
         self.sync_session_settings(out);
         self.rebuild_system_message();
@@ -266,6 +338,14 @@ impl AgentState {
             self.last_task_elapsed = Some(started.elapsed());
         }
         let result = self.save_context(status, self.completed_duration_ms(status));
+        if result.is_err()
+            || status != TurnStatus::Failed
+            || self
+                .model_retry
+                .is_some_and(|t| self.messages.len() != t.message_count + 1)
+        {
+            self.model_retry = None;
+        }
         if result.is_err() || status.interruption().is_some() {
             self.pending_manual_compact = false;
         }
@@ -284,6 +364,7 @@ impl AgentState {
 
     /// 撤销和独立压缩只提交快照，不沿用上一轮的计时。
     pub(super) fn commit_context(&mut self, status: TurnStatus) -> Result<()> {
+        self.model_retry = None;
         self.save_context(status, None)
     }
 

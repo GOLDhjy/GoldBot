@@ -16,6 +16,22 @@ use goldbot_core::{
 
 pub use goldbot_core::FailureSeverity as FailureLevel;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Configure(String),
+    SelectModel,
+    Compact,
+    Network(Option<goldbot_core::ModelRetry>),
+}
+
+/// 只有活动时间线保留一个恢复入口。行号用于虚拟列表，随机标识区分重开后的同名会话。
+pub struct Recovery {
+    pub id: uuid::Uuid,
+    pub line: usize,
+    pub action: RecoveryAction,
+    pub input: Option<usize>,
+}
+
 // 核心保存压缩图片。只有进入可见范围的附件才需要解码，重复渲染复用同一个句柄。
 pub struct Picture {
     source: ImageInput,
@@ -47,6 +63,7 @@ pub struct FailureDisplay {
     pub message: String,
     pub retry_after_secs: Option<u64>,
     pub request_id: Option<String>,
+    retry_at: Option<String>,
 }
 
 impl FailureDisplay {
@@ -57,25 +74,52 @@ impl FailureDisplay {
                 message,
                 retry_after_secs: None,
                 request_id: None,
+                retry_at: None,
             };
         };
-        let text = err.user_message();
+        let wait = err.retry_after();
+        let retry_at = wait
+            .and_then(|d| chrono::TimeDelta::from_std(d).ok())
+            .and_then(|d| chrono::Local::now().checked_add_signed(d))
+            .map(|at| at.format("%m 月 %d 日 %H:%M:%S").to_string());
+        // 服务端可能回显整个请求。恢复卡只引用本机登记的服务商名和可验证的元数据。
+        let text = match &err {
+            LlmError::MissingCredential { provider, .. } => {
+                format!("{provider} 尚未配置 API Key。")
+            }
+            LlmError::InvalidCredential { provider, .. } => {
+                format!("{provider} 拒绝了当前 API Key，请检查密钥。")
+            }
+            LlmError::UnknownModel { .. } => "当前模型不可用，请为此对话选择其他模型。".into(),
+            LlmError::ContextWindowExceeded { .. } => {
+                "对话超出模型的上下文上限。可将较早的消息压缩为摘要。".into()
+            }
+            LlmError::RateLimited { .. } if retry_at.is_some() => {
+                "请求过于频繁，服务商暂时限制了访问。".into()
+            }
+            LlmError::RateLimited { .. } => "请求过于频繁，请稍后重试。".into(),
+            LlmError::Transport { kind, .. } => format!("{}，未收到完整答复。", kind.as_str()),
+            LlmError::StreamRead { .. } => "网络连接中断，未收到完整答复。".into(),
+            _ => err.user_message(),
+        };
         Self {
             level: err.severity(),
             message: if text.is_empty() { message } else { text },
-            retry_after_secs: err.retry_after().map(|d| d.as_secs()),
+            retry_after_secs: wait
+                .map(|d| d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))),
             request_id: err.request_id().map(str::to_owned),
+            retry_at,
         }
     }
 
     /// 展示结构化诊断元数据（如 `retry_after` 与 `request_id`）。
     pub fn metadata_line(&self) -> Option<String> {
         let mut parts = Vec::new();
-        if let Some(secs) = self.retry_after_secs {
+        if let (Some(secs), Some(at)) = (self.retry_after_secs, &self.retry_at) {
             if secs == 0 {
                 parts.push("服务端建议可立即重试".to_owned());
             } else {
-                parts.push(format!("建议 {secs} 秒后重试"));
+                parts.push(format!("预计 {at} 可重试（服务端建议等待 {secs} 秒）"));
             }
         }
         if let Some(id) = &self.request_id {
@@ -178,6 +222,9 @@ pub enum Row {
 
 #[derive(Default)]
 pub struct Timeline {
+    pub recovery: Option<Recovery>,
+    last_input: Option<usize>,
+    retrying: bool,
     pub lines: Vec<Line>,
     pub rows: Vec<Row>,
     turn_start: usize,
@@ -334,6 +381,7 @@ impl Timeline {
     }
 
     fn start_turn(&mut self) {
+        self.recovery = None;
         self.turn_start = self.lines.len();
         self.turn_context_cleared = false;
         self.calls.clear();
@@ -344,7 +392,7 @@ impl Timeline {
         self.notice = None;
         self.notice_kind = NoticeKind::General;
         self.followup = None;
-        if self.last_status != Some(TurnStatus::WaitingForAnswer) {
+        if !self.retrying && self.last_status != Some(TurnStatus::WaitingForAnswer) {
             self.clear_todos();
         }
     }
@@ -424,6 +472,10 @@ impl Timeline {
     }
 
     fn finish(&mut self, status: TurnStatus, duration_ms: Option<u64>) {
+        self.retrying = false;
+        if status != TurnStatus::Failed {
+            self.recovery = None;
+        }
         for &(row, step) in self.calls.values() {
             if let Line::Tools(steps) = &mut self.lines[row] {
                 let item = &mut steps[step];
@@ -500,7 +552,10 @@ impl Timeline {
 
     fn append(&mut self, item: HistoryItem) {
         match item {
-            HistoryItem::UserText { text } => self.push(Line::User(text)),
+            HistoryItem::UserText { text } => {
+                self.last_input = Some(self.lines.len());
+                self.push(Line::User(text));
+            }
             HistoryItem::UserImage { image } => {
                 self.source_rows.push((self.lines.len(), "图片附件".into()));
                 self.push(Line::Picture(Picture {
@@ -616,6 +671,9 @@ impl Timeline {
                 }
             }
             HistoryItem::Compaction { state, dropped, .. } => {
+                if matches!(state, ActivityState::Completed) {
+                    self.recovery = None;
+                }
                 let label = match state {
                     ActivityState::Running => "正在压缩上下文".to_owned(),
                     ActivityState::Completed => format!("已压缩 {dropped} 条记录"),
@@ -625,6 +683,8 @@ impl Timeline {
                 self.push(Line::Compaction(label));
             }
             HistoryItem::ContextCleared => {
+                self.recovery = None;
+                self.last_input = None;
                 self.turn_context_cleared = true;
                 self.push(Line::Note("上下文已清空".into()));
             }
@@ -634,6 +694,11 @@ impl Timeline {
     pub fn apply(&mut self, event: CoreEvent) {
         match event {
             CoreEvent::TurnStarted { input } => {
+                self.retrying = input.is_empty() && self.last_input.is_some();
+                // 手动重试携带空输入，仍指向同一份原文。纯附件新任务不能借用上一轮文字。
+                if !input.is_empty() {
+                    self.last_input = None;
+                }
                 self.start_turn();
                 self.started = Some(Instant::now());
                 for item in input {
@@ -675,6 +740,26 @@ impl Timeline {
                 }
             }
             CoreEvent::Failed { message, llm_error } => {
+                let action = match llm_error.as_ref() {
+                    Some(
+                        LlmError::MissingCredential { provider, .. }
+                        | LlmError::InvalidCredential { provider, .. },
+                    ) => Some(RecoveryAction::Configure(provider.clone())),
+                    Some(LlmError::UnknownModel { .. } | LlmError::RateLimited { .. }) => {
+                        Some(RecoveryAction::SelectModel)
+                    }
+                    Some(LlmError::ContextWindowExceeded { .. }) => Some(RecoveryAction::Compact),
+                    Some(err) if err.is_network_error() => Some(RecoveryAction::Network(None)),
+                    // 例如纯文字重试被服务端再次返回的工具调用阻断，只提供手动取回。
+                    None if self.retrying => Some(RecoveryAction::Network(None)),
+                    _ => None,
+                };
+                self.recovery = action.map(|action| Recovery {
+                    id: uuid::Uuid::new_v4(),
+                    line: self.lines.len(),
+                    action,
+                    input: self.last_input,
+                });
                 self.push(Line::Error(FailureDisplay::from_event(message, llm_error)));
             }
             // 连接失败已经由快照的 mcp_status 逐项呈现。不要把服务启动命令和参数回显到输入区。
@@ -717,12 +802,12 @@ impl Timeline {
             }
             // 队列从快照展示，退回的草稿由所属 Chat 接收，不写入时间线。
             CoreEvent::QueuedMessagesReturned(_) | CoreEvent::QueueChanged(_) => {}
+            CoreEvent::SettingsChanged(_) => self.recovery = None,
             // 设置、模型用量、实时状态与 MCP 状态以核心快照为准。
             CoreEvent::ModelStarted
             | CoreEvent::ModelProgress(_)
             | CoreEvent::Status(_)
             | CoreEvent::AgentsChanged(_)
-            | CoreEvent::SettingsChanged(_)
             | CoreEvent::TitleChanged(_)
             | CoreEvent::ContextUsage(_)
             | CoreEvent::McpStatusChanged(_) => {}

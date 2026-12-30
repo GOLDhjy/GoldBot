@@ -153,11 +153,18 @@ pub fn process_llm_result(
         app.total_usage.completion_tokens += usage.completion_tokens;
         app.total_usage.total_tokens += usage.total_tokens;
     }
-    let policy = Policy::Main {
-        sent: app.client_run.as_ref().map_or("", |run| &run.sent),
-        unclaimed: app.subagents.manager.has_unclaimed(),
-        mcp: &app.mcp_registry,
-        suggest_followup: app.profile.policy().suggest_followup,
+    let recovery = app.client_run.as_mut().and_then(|run| run.retry.take());
+    let text_only = recovery.is_some_and(crate::ModelRetry::text_only);
+    let policy = if text_only {
+        // 沿用引擎的纯文字策略，服务端忽略工具列表、返回新调用 ID 也不能分派。
+        Policy::Summary
+    } else {
+        Policy::Main {
+            sent: app.client_run.as_ref().map_or("", |run| &run.sent),
+            unclaimed: app.subagents.manager.has_unclaimed(),
+            mcp: &app.mcp_registry,
+            suggest_followup: app.profile.policy().suggest_followup,
+        }
     };
     let (actions, followup, content) = match app.engine.advance(&mut app.messages, result, policy) {
         Ok(Step::Actions {
@@ -165,6 +172,13 @@ pub fn process_llm_result(
             followup,
             content,
         }) => (actions, followup, content),
+        Ok(Step::Retry { .. }) if recovery.is_some() => {
+            return stop_invalid_response(
+                app,
+                out,
+                "重试未获得有效答复，未执行本次回复中的操作。".into(),
+            );
+        }
         Ok(Step::Retry { preface_tail }) => {
             if let Some(run) = &mut app.client_run {
                 run.sent.clear();
@@ -180,7 +194,15 @@ pub fn process_llm_result(
 
             return;
         }
-        Ok(Step::Failed(reason)) => return stop_invalid_response(app, out, reason),
+        Ok(Step::Failed(reason)) => {
+            let reason = if text_only {
+                "已有工具结果保留在对话中。未获得有效文字答复，未执行新的工具。请先核对进度再继续。"
+                    .into()
+            } else {
+                reason
+            };
+            return stop_invalid_response(app, out, reason);
+        }
         Ok(Step::Defer) => {
             app.subagents.collect_before_finish();
             app.needs_agent_executor = false;
@@ -193,6 +215,9 @@ pub fn process_llm_result(
             stop_progress(app, out);
             let llm_error = e.downcast_ref::<super::provider::LlmError>().cloned();
             if app.profile.is_hosted() {
+                app.model_retry = llm_error
+                    .as_ref()
+                    .and_then(|error| app.retry_candidate(error, text_only));
                 app.emit(
                     out,
                     AgentEvent::Failed {
@@ -1219,6 +1244,7 @@ pub(super) fn should_auto_compact(app: &AgentState) -> bool {
 async fn do_compact(
     app: &mut AgentState,
     out: &mut dyn EventSink,
+    require_model_summary: bool,
 ) -> crate::session::Result<Option<(String, usize)>> {
     let Some(mut plan) = current_context_budget(app).plan(&app.messages, 1) else {
         return Ok(None);
@@ -1260,9 +1286,29 @@ async fn do_compact(
                     app.record_activity(out, cancelled);
                 }
                 app.emit(out, AgentEvent::Status(String::new()));
+                if require_model_summary {
+                    return Err(crate::session::SessionError::Operation(
+                        "已取消压缩，原上下文已保留。".into(),
+                    ));
+                }
                 return Ok(None);
             }
-            summary = plan.summarize(&app.messages, app.http_client.as_ref(), &app.backend) => summary,
+            summary = async {
+                let client = app.http_client.as_ref();
+                if require_model_summary {
+                    plan.recovery_summary(&app.messages, client, &app.backend).await
+                } else {
+                    Some(plan.summarize(&app.messages, client, &app.backend).await)
+                }
+            } => summary,
+        };
+        let Some(summary) = summary else {
+            // 独立压缩未提交，释放租约时丢弃暂存的活动记录。界面只收到失败终态。
+            app.emit(out, AgentEvent::History(activity(ActivityState::Failed, 0)));
+            app.emit(out, AgentEvent::Status(String::new()));
+            return Err(crate::session::SessionError::Operation(
+                "压缩失败，未获得有效的短摘要。原上下文已保留，可切换模型后重试。".into(),
+            ));
         };
         app.sync_session_settings(out);
         let budget = current_context_budget(app);
@@ -1306,7 +1352,7 @@ pub(crate) async fn maybe_flush_and_compact_before_call(
     if !budget.should_compact {
         return;
     }
-    if let Err(error) = do_compact(app, out).await {
+    if let Err(error) = do_compact(app, out, false).await {
         app.report_session_error(out, &error);
     }
 }
@@ -1315,14 +1361,17 @@ pub(crate) async fn maybe_flush_and_compact_before_call(
 pub(super) async fn perform_manual_compact(
     app: &mut AgentState,
     out: &mut dyn EventSink,
+    require_model_summary: bool,
 ) -> crate::session::Result<Option<(String, usize)>> {
     app.sync_session_settings(out);
     app.backend.check_image_context(&app.messages)?;
     if app.messages.len() <= 1 + MIN_RECENT_MESSAGES_AFTER_COMPACTION {
-        app.emit(out, AgentEvent::Notice("当前消息较少，无需压缩。".into()));
+        if !require_model_summary {
+            app.emit(out, AgentEvent::Notice("当前消息较少，无需压缩。".into()));
+        }
         return Ok(None);
     }
-    do_compact(app, out).await
+    do_compact(app, out, require_model_summary).await
 }
 
 // ── LLM 重试策略 ──────────────────────────────────────────────────────────────
@@ -1341,7 +1390,9 @@ pub(super) async fn spawn_llm_worker(
     http_client: &reqwest::Client,
 ) -> Option<tokio::task::JoinHandle<()>> {
     app.sync_session_settings(out);
-    if app.profile.is_hosted() {
+    let manual_recovery = app.engine.manual_recovery;
+    let recovery = app.client_run.as_ref().and_then(|run| run.retry);
+    if app.profile.is_hosted() && recovery.is_none() {
         maybe_flush_and_compact_before_call(app, out).await;
     }
     if app.turn_cancel.is_cancelled() {
@@ -1360,10 +1411,12 @@ pub(super) async fn spawn_llm_worker(
     let messages = app.messages.clone();
     let tools = Arc::clone(&app.llm_tools);
     let show_thinking = app.show_thinking;
-    let suggest_followup = app.profile.policy().suggest_followup;
+    let text_only = recovery.is_some_and(crate::ModelRetry::text_only);
+    let suggest_followup = app.profile.policy().suggest_followup && !text_only;
     let preview = !app.profile.is_hosted();
-    let mut forward_text =
-        !app.subagents.manager.has_unclaimed() && (preview || app.verification.can_stream_answer());
+    let mut forward_text = !text_only
+        && !app.subagents.manager.has_unclaimed()
+        && (preview || app.verification.can_stream_answer());
     if let Some(run) = &mut app.client_run {
         run.sent.clear();
     }
@@ -1372,15 +1425,22 @@ pub(super) async fn spawn_llm_worker(
     let retry_log = engine::RetryLog::new(&app.session);
 
     tokio::spawn(async move {
+        let instruction = text_only.then(|| {
+            Message::user(
+                "请根据已有进度和工具回执直接用文字答复，说明尚未完成的部分，不要再次调用工具。",
+            )
+        });
         let request = ModelRequest {
+            manual_recovery,
+            resuming: recovery.is_some(),
             backend: &backend,
             client: &client,
             messages: &messages,
-            tools: &tools,
+            tools: if text_only { &[] } else { &tools },
             retry: retry.as_ref(),
             retry_log: &retry_log,
             worker_id: None,
-            step_instruction: None,
+            step_instruction: instruction.as_ref(),
         };
         let mut pending_summary = String::new();
         let mut followup_filter = suggest_followup.then(super::react::FollowUpFilter::new);

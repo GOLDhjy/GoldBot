@@ -321,7 +321,7 @@ impl Goldesk {
                     "任务已停止或轮次已结束，消息未发送。",
                 )),
                 Ok(input) if guidance => handle.interject_input(input).await,
-                Ok(input) => handle.submit_turn(input).await,
+                Ok(input) => handle.submit_turn_with_recovery(input).await,
                 Err(err) => Err(err),
             };
             let _ = this.update_in(cx, |desk, w, cx| {

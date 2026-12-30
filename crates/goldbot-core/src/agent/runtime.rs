@@ -20,12 +20,30 @@ use crate::{
 
 #[derive(Default)]
 pub(crate) struct ClientRun {
+    pub(super) answering: bool,
+    pub(super) retry: Option<crate::ModelRetry>,
     pub(super) terminal: Option<crate::tools::terminal::Terminal>,
     pub(super) usage: Option<(u32, u32)>,
     pub(super) compaction: Option<String>,
     pub(super) pending: Option<LlmAction>,
     /// 已流式发给编辑器的正文前缀，最终只补齐未发送的尾部。
     pub(super) sent: String,
+}
+
+/// 恢复已提交的请求不创建第二条用户消息。
+pub(crate) enum TurnStart {
+    Submit(session::TurnInput),
+    Interactive(session::TurnInput),
+    Retry(crate::ModelRetry),
+}
+
+impl TurnStart {
+    pub(crate) fn input(&self) -> Option<&session::TurnInput> {
+        match self {
+            Self::Submit(input) | Self::Interactive(input) => Some(input),
+            Self::Retry(_) => None,
+        }
+    }
 }
 
 impl AgentState {
@@ -188,7 +206,7 @@ pub struct AgentRuntime {
 impl AgentRuntime {
     pub(crate) async fn run_turn_with_interjections<H: Host + Send>(
         state: &mut AgentState,
-        input: session::TurnInput,
+        input: TurnStart,
         host: &mut H,
         http: &reqwest::Client,
         cancelled: impl Future<Output = ()>,
@@ -201,7 +219,18 @@ impl AgentRuntime {
             return Err(session::SessionError::Invalid("异步轮次要求使用外部宿主").into());
         }
         let mut events = VecDeque::new();
-        state.submit_turn(&mut events, input)?;
+        let manual_recovery = !matches!(input, TurnStart::Submit(_));
+        let answering = state.pending_question.is_some();
+        match input {
+            TurnStart::Submit(input) | TurnStart::Interactive(input) => {
+                state.submit_turn(&mut events, input)?
+            }
+            TurnStart::Retry(token) => state.resume_model(&mut events, token)?,
+        }
+        state.engine.manual_recovery = manual_recovery;
+        if let Some(run) = &mut state.client_run {
+            run.answering = answering;
+        }
         state.http_client = Some(http.clone());
         state.file_edits.set_host(host.files());
         Self::new()

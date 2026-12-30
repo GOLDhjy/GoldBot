@@ -220,6 +220,8 @@ impl McpStatusSummary {
 /// 供界面零锁读取的会话运行态快照。
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
+    /// 只有失败轮次成功提交并释放占用后才可用。
+    pub model_retry: Option<crate::ModelRetry>,
     pub id: String,
     pub cwd: PathBuf,
     pub additional_directories: Vec<PathBuf>,

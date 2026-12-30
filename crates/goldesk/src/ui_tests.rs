@@ -40,6 +40,7 @@ use crate::{Goldesk, Launch};
 mod project_and_tools;
 mod question;
 mod queue;
+mod recovery;
 
 const MOVE_TO_END: &str = if cfg!(target_os = "macos") {
     "cmd-down"
@@ -827,6 +828,10 @@ impl TestModel {
                 let mut data = vec![0; length];
                 stream.read_exact(&mut data).unwrap();
                 requests.push(serde_json::from_slice(&data).unwrap());
+                if reply.get("disconnect") == Some(&Value::Bool(true)) {
+                    // 模拟服务端读完请求后、响应前断开。
+                    continue;
+                }
                 let reason = if reply.get("tool_calls").is_some() {
                     "tool_calls"
                 } else {

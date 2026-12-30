@@ -1,5 +1,6 @@
 mod chrome;
 pub(crate) mod find;
+mod recovery;
 mod scrollbar;
 mod todo;
 mod tools;
@@ -17,7 +18,7 @@ use crate::{
     Chat, Goldesk,
     overlay::Overlay,
     style::*,
-    timeline::{FailureLevel, Line, Row, Timeline},
+    timeline::{FailureLevel, Line, RecoveryAction, Row, Timeline},
 };
 
 fn format_elapsed(duration: Duration) -> String {
@@ -163,7 +164,20 @@ impl Chat {
             {
                 self.scroll.remeasure_items(row..row + 1);
             }
+            let failed = matches!(
+                event,
+                CoreEvent::TurnFinished {
+                    status: goldbot_core::TurnStatus::Failed,
+                    ..
+                }
+            );
             self.history.apply(event);
+            if failed
+                && let Some(card) = &mut self.history.recovery
+                && let RecoveryAction::Network(token) = &mut card.action
+            {
+                *token = self.handle.model_retry();
+            }
             if let Some(observation) = observation {
                 self.activity.observe(observation, &mut alerts);
             }
@@ -557,6 +571,11 @@ impl Goldesk {
                 if let Some(meta) = failure.metadata_line() {
                     content =
                         content.child(div().text_size(px(12.)).text_color(p.muted).child(meta));
+                }
+                if let Some(card) = history.recovery.as_ref().filter(|card| card.line == i)
+                    && let Some(actions) = self.recovery_controls(id, card, p, cx)
+                {
+                    content = content.child(actions);
                 }
                 block.py_2().child(
                     row()

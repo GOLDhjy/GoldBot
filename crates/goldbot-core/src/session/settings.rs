@@ -2,7 +2,10 @@
 
 use super::{Result, SessionError, SessionInfo};
 use crate::{
-    agent::{credentials::resolve_key, provider::LlmBackend},
+    agent::{
+        credentials::resolve_key,
+        provider::{LlmBackend, LlmError},
+    },
     types::{AssistMode, LlmAction, SessionSettings},
 };
 
@@ -79,7 +82,16 @@ impl SessionSettings {
     }
 
     pub fn check_ready(&self) -> Result<()> {
+        self.check_model(|_| {})
+    }
+
+    /// 在产生原有会话错误的同一处提供模型诊断，避免宿主再次读取可能已经改变的配置。
+    pub(super) fn check_model(&self, report: impl FnOnce(LlmError)) -> Result<()> {
         if !configured(&self.backend) {
+            report(LlmError::MissingCredential {
+                provider: self.backend.backend_label().into(),
+                env_var: self.backend.required_key_name().into(),
+            });
             return Err(SessionError::NotReady(format!(
                 "请在 GoldBot 本机配置中设置 {} 并重启 Agent，或切换到已配置的模型",
                 self.backend.required_key_name()
@@ -90,6 +102,11 @@ impl SessionSettings {
             .iter()
             .any(|m| model_id(m) == current)
         {
+            report(LlmError::UnknownModel {
+                provider: self.backend.backend_label().into(),
+                model: self.backend.model_name().into(),
+                detail: String::new(),
+            });
             return Err(SessionError::Invalid(
                 "历史模型已不在本机配置中，请先切换到可用模型",
             ));

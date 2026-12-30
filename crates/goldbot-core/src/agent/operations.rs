@@ -101,11 +101,22 @@ impl AgentState {
     }
 
     pub async fn compact(&mut self, out: &mut dyn EventSink) -> Result<Option<(String, usize)>> {
-        if !executor::can_update_context(self) {
+        self.compact_with_policy(out, false).await
+    }
+
+    pub(crate) async fn compact_with_policy(
+        &mut self,
+        out: &mut dyn EventSink,
+        require_model_summary: bool,
+    ) -> Result<Option<(String, usize)>> {
+        if !executor::can_update_context(self)
+            || (require_model_summary
+                && (self.session.is_active() || self.pending_question.is_some()))
+        {
             return Err(SessionError::Busy);
         }
         self.pending_manual_compact = false;
-        executor::perform_manual_compact(self, out).await
+        executor::perform_manual_compact(self, out, require_model_summary).await
     }
 
     pub(super) async fn process_pending_operations(&mut self, out: &mut dyn EventSink) {
@@ -175,6 +186,83 @@ mod tests {
         tools::{AdditionalDirectories, file_edits::Edit},
         types::{AssistMode, CommandReply, Question, SessionSettings},
     };
+
+    #[tokio::test]
+    async fn recovery_compaction_requires_a_summary_and_preserves_the_failed_turn() {
+        use crate::{agent::provider::LlmBackend, session::ActivityState};
+
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().join("data"));
+        let settings = SessionSettings {
+            mode: AssistMode::Plan,
+            backend: LlmBackend::from_label("GLM", "glm-5.4").unwrap(),
+        };
+        let session = manager
+            .create(workspace(root.path()).unwrap(), settings)
+            .unwrap();
+        let mut state =
+            AgentState::for_session(session, Default::default(), HostProfile::hosted("", ""))
+                .unwrap();
+        let mut events = VecDeque::new();
+        assert!(
+            state
+                .compact_with_policy(&mut events, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        state
+            .session
+            .begin_edit(vec![HistoryEvent::user("任务")])
+            .unwrap();
+        state
+            .messages
+            .extend((0..24).map(|i| Message::user(format!("消息 {i}"))));
+        state.finish_turn(&mut events, TurnStatus::Failed).unwrap();
+        let before = serde_json::to_value(&state.messages).unwrap();
+        let saved = serde_json::to_value(state.session.context().unwrap()).unwrap();
+
+        state.pending_question = Some(Question {
+            text: "选择方案".into(),
+            options: vec!["继续".into()],
+            allow_custom: false,
+            recommended: false,
+        });
+        assert!(matches!(
+            state.compact_with_policy(&mut events, true).await,
+            Err(SessionError::Busy)
+        ));
+        assert!(state.pending_question.take().is_some());
+
+        // 不提供 HTTP 客户端。普通压缩可以按本地规则提取，恢复压缩必须拒绝替换。
+        let error = state
+            .compact_with_policy(&mut events, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SessionError::Operation(_)));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::History(HistoryEvent::Compaction {
+                state: ActivityState::Failed,
+                ..
+            })
+        )));
+        assert_eq!(serde_json::to_value(&state.messages).unwrap(), before);
+        state.session.check_idle().unwrap();
+        let reopened = manager
+            .inspect(&state.workspace, state.session.id())
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(reopened.context().unwrap()).unwrap(),
+            saved
+        );
+        let history = reopened.history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, TurnStatus::Failed);
+        assert_eq!(history[0].events.len(), 1);
+        assert!(state.compact(&mut events).await.unwrap().is_some());
+    }
 
     #[test]
     fn clearing_context_keeps_current_grants_but_reopening_rebuilds_them() {

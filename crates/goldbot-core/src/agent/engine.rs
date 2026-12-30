@@ -39,6 +39,8 @@ const STREAMED_PREFACE_NOTE: &str =
 
 #[derive(Default)]
 pub(crate) struct ReactEngine {
+    /// 启用时把传输中断交由宿主处理，不走协议纠错重试。
+    pub(super) manual_recovery: bool,
     pub steps: usize,
     pub(super) retry: Option<Retry>,
     /// 纠错重试期间已向宿主展示、尚未合并进 `messages` 的流式前言正文。
@@ -184,6 +186,7 @@ pub(super) enum Step {
 impl ReactEngine {
     pub(super) fn begin_turn(&mut self) {
         self.steps = 0;
+        self.manual_recovery = false;
         self.clear_retry();
     }
 
@@ -213,6 +216,14 @@ impl ReactEngine {
             Ok(pair) => pair,
             Err(error) if error.downcast_ref::<ArgumentError>().is_some() => {
                 return Ok(self.retry_validation(policy, error, None));
+            }
+            Err(error)
+                if self.manual_recovery
+                    && error
+                        .downcast_ref::<LlmError>()
+                        .is_some_and(LlmError::is_network_error) =>
+            {
+                return Err(error);
             }
             Err(error) => match incomplete_reason(&error) {
                 Some(reason) => {
@@ -385,6 +396,9 @@ pub(super) fn observe(messages: &mut Vec<Message>, header: &str, body: &str) {
 
 /// 请求由宿主在可取消的任务中驱动。流式响应一旦开始就不能透明重放。
 pub(super) struct ModelRequest<'a> {
+    /// 交互宿主可把网络与限流恢复交给用户，避免点击一次又在后台重发。
+    pub manual_recovery: bool,
+    pub resuming: bool,
     pub backend: &'a LlmBackend,
     pub client: &'a reqwest::Client,
     pub messages: &'a [Message],
@@ -420,6 +434,7 @@ impl ModelRequest<'_> {
                     self.messages,
                     self.tools,
                     ChatOptions {
+                        manual_recovery: self.manual_recovery,
                         show_thinking,
                         retry_preface: preface.as_ref(),
                         retry_instruction: instruction.as_ref(),
@@ -438,8 +453,13 @@ impl ModelRequest<'_> {
                 .await;
             match result {
                 Err(error)
-                    if retries < LLM_MAX_RETRIES
-                        && should_retry_llm_error(&error, streamed.load(Ordering::Relaxed)) =>
+                    if !self.resuming
+                        && retries < LLM_MAX_RETRIES
+                        && should_retry_llm_error(&error, streamed.load(Ordering::Relaxed))
+                        && !(self.manual_recovery
+                            && error.downcast_ref::<LlmError>().is_some_and(|e| {
+                                e.is_network_error() || matches!(e, LlmError::RateLimited { .. })
+                            })) =>
                 {
                     retries += 1;
                     // 限流时遵守服务端的 Retry-After，其余按本地指数退避。

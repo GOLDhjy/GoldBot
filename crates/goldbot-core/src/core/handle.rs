@@ -18,7 +18,7 @@ use super::{
     history::TurnHistory,
 };
 use crate::{
-    agent::runtime::Interjection,
+    agent::runtime::{Interjection, TurnStart},
     session::{self, HistoryEvent, Session, SessionError, TitleGuard, Turn, TurnInput},
     tools::mcp::{ProjectMcpBundle, trust_project_mcp},
     types::{AssistMode, QuestionReply, SessionSettings},
@@ -50,7 +50,7 @@ impl EventReceiver {
 
 pub(super) enum SessionCommand {
     SubmitTurn {
-        input: TurnInput,
+        input: TurnStart,
         cancel_rx: watch::Receiver<()>,
         ack: oneshot::Sender<session::Result<()>>,
     },
@@ -64,6 +64,7 @@ pub(super) enum SessionCommand {
     },
     MergeProjectMcp(ProjectMcpBundle),
     Compact {
+        require_model_summary: bool,
         cancel_rx: watch::Receiver<()>,
         reply: oneshot::Sender<session::Result<Option<(String, usize)>>>,
     },
@@ -290,6 +291,29 @@ impl SessionHandle {
 
     /// 提交一轮已校验的输入。校验通过并接受后立即返回 `Ok(())`，过程与结果通过 `EventReceiver` 推送。
     pub async fn submit_turn(&self, input: TurnInput) -> session::Result<()> {
+        self.start(TurnStart::Submit(input)).await
+    }
+
+    /// 同时向事件流报告结构化预检错误，把网络中断和限流交给用户处理。
+    pub async fn submit_turn_with_recovery(&self, input: TurnInput) -> session::Result<()> {
+        self.start(TurnStart::Interactive(input)).await
+    }
+
+    pub fn model_retry(&self) -> Option<crate::ModelRetry> {
+        self.control.snapshot.borrow().model_retry
+    }
+
+    /// 单次恢复最后失败的模型请求，不重发用户输入。Actor 持有最终校验权。
+    pub async fn retry_model(&self, token: crate::ModelRetry) -> session::Result<()> {
+        if self.model_retry() != Some(token) {
+            return Err(SessionError::Invalid(
+                "此请求已失效，请核对会话中的最新进度。",
+            ));
+        }
+        self.start(TurnStart::Retry(token)).await
+    }
+
+    async fn start(&self, input: TurnStart) -> session::Result<()> {
         if self.control.closed.load(Ordering::Acquire) {
             return Err(SessionError::NotFound);
         }
@@ -318,10 +342,8 @@ impl SessionHandle {
         }
         match ack_rx.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
-                self.reset_run_state();
-                Err(error)
-            }
+            // Actor 已在发送预检错误之前释放占用。迟到的回执不能清除下一轮的运行态。
+            Ok(Err(error)) => Err(error),
             Err(_) => {
                 self.reset_run_state();
                 Err(SessionError::NotFound)
@@ -543,6 +565,7 @@ impl SessionHandle {
             .await
             .map_err(super::map_join_error)??;
         self.control.update_snapshot(|s| {
+            s.model_retry = None;
             s.supports_images = updated.backend.supports_images();
             s.settings = updated.clone();
         });
@@ -579,6 +602,18 @@ impl SessionHandle {
     }
 
     pub async fn compact(&self) -> session::Result<Option<(String, usize)>> {
+        self.request_compaction(false).await
+    }
+
+    /// 从上下文超限恢复。没有可压缩的历史时返回 None，摘要失败时保留原消息。
+    pub async fn compact_for_recovery(&self) -> session::Result<Option<(String, usize)>> {
+        self.request_compaction(true).await
+    }
+
+    async fn request_compaction(
+        &self,
+        require_model_summary: bool,
+    ) -> session::Result<Option<(String, usize)>> {
         if self.control.closed.load(Ordering::Acquire) {
             return Err(SessionError::NotFound);
         }
@@ -596,6 +631,7 @@ impl SessionHandle {
         if self
             .cmd_tx
             .send(SessionCommand::Compact {
+                require_model_summary,
                 cancel_rx,
                 reply: tx,
             })

@@ -9,6 +9,21 @@ pub struct SessionSettings {
     pub backend: LlmBackend,
 }
 
+/// 仅在当前打开的会话内有效，调用方不能构造或持久化重试许可。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelRetry {
+    pub(crate) id: uuid::Uuid,
+    pub(crate) message_count: usize,
+    pub(crate) text_only: bool,
+}
+
+impl ModelRetry {
+    /// 已有工具或多步进度时，仅允许取回文字答复。
+    pub fn text_only(self) -> bool {
+        self.text_only
+    }
+}
+
 /// 仅保留参数解析失败的位置和已声明的名称，不保存原始调用或比较用的指纹。
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct ArgumentDiagnostic {

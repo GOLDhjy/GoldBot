@@ -421,18 +421,20 @@ impl Stream {
 pub(super) async fn read_response(
     protocol: WireProtocol,
     resp: reqwest::Response,
+    manual_recovery: bool,
     on_delta: impl FnMut(&str),
     on_thinking: impl FnMut(ThinkingDelta<'_>),
 ) -> Result<(Message, Usage)> {
     match protocol {
         WireProtocol::OpenAiChatCompletions => {
-            read_chat_completions(resp, on_delta, on_thinking).await
+            read_chat_completions(resp, manual_recovery, on_delta, on_thinking).await
         }
     }
 }
 
 async fn read_chat_completions(
     mut resp: reqwest::Response,
+    manual_recovery: bool,
     mut on_delta: impl FnMut(&str),
     mut on_thinking: impl FnMut(ThinkingDelta<'_>),
 ) -> Result<(Message, Usage)> {
@@ -445,9 +447,15 @@ async fn read_chat_completions(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
     if !streaming {
-        return resp
-            .json::<Response>()
-            .await
+        // 分开处理读取与 JSON 解析，避免把断线当作无效响应触发协议纠错。
+        let bytes = resp.bytes().await.map_err(|error| {
+            if manual_recovery {
+                super::error::stream_read(error)
+            } else {
+                LlmError::Incomplete("无法解析接口回复")
+            }
+        })?;
+        return serde_json::from_slice::<Response>(&bytes)
             .map_err(|_| LlmError::Incomplete("无法解析接口回复"))?
             .into_message(&mut on_thinking);
     }
@@ -471,6 +479,13 @@ async fn read_chat_completions(
         return Err(LlmError::Incomplete("流在 UTF-8 字符中途截断").into());
     }
     stream.consume(&pending, &mut on_delta, &mut on_thinking)?;
+    // 未声明长度的 SSE 在 EOF 时未必返回读取错误，按协议结束标志区分截断和正常结束。
+    if manual_recovery && !stream.finished {
+        return Err(LlmError::StreamRead {
+            message: "连接提前关闭".into(),
+        }
+        .into());
+    }
     stream.finish()
 }
 

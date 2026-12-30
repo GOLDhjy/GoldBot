@@ -114,6 +114,7 @@ pub(super) struct ApiRequest<'a> {
 
 #[derive(Default)]
 pub(crate) struct ChatOptions<'a> {
+    pub manual_recovery: bool,
     pub show_thinking: bool,
     pub retry_preface: Option<&'a Message>,
     pub retry_instruction: Option<&'a Message>,
@@ -391,6 +392,7 @@ mod tests {
             &messages,
             &tools(),
             ChatOptions {
+                manual_recovery: false,
                 show_thinking: true,
                 retry_preface: Some(&preface),
                 retry_instruction: Some(&instruction),
