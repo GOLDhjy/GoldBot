@@ -96,7 +96,7 @@ GoldBot/
 ### 4.3 非阻塞控制句柄：`SessionHandle`（`crates/goldbot-core/src/core/handle.rs`）
 
 - 只读与历史：`id()`、`cwd()`、`snapshot()`、`subscribe_snapshot()`、`history()`、`raw_history()`
-- 轮次控制包括 `submit_turn(TurnInput)`、`submit_text(text)`、`interject_input(TurnInput)`、`interject(text)`、`enqueue_followup(text)` 和 `cancel_turn()`。
+- 轮次控制包括 `submit_turn(TurnInput)`、`submit_text(text)`、`interject_input(TurnInput)`、`interject(text)`、`enqueue_followup(text)`、`send_queued_now(&QueuedMessage)` 和 `cancel_turn()`。从当前快照的 `queued_followups` 选择条目，立即发送复用本轮插话通道。请求入通道后由 Core 确认受理或退回，换轮后旧操作失效。只展示文本的宿主仍可使用 `queued_messages` 和 `QueueChanged`。
 - `interject_input` 在当前轮次接收有序的文字和附件，纯文本也可以使用 `interject`。接收后按顺序推送 `HistoryAppended`。等待期间宿主应继续消费事件和处理审批。轮次先结束时返回错误，未接收的内容不会转入下一轮。
 - 交互回包：`respond_approval(ApprovalId, ApprovalDecision)`、`respond_question(QuestionId, QuestionReply)`、`respond_mcp_consent(McpConsentId, approved, remember)`
 - 会话配置与维护：`set_mode`、`set_model`、`set_thought_level`、`set_option`、`set_title`、`set_use_memory`、`compact()`、`clear_context()`、`undo_preview()`、`undo()`、`archive()`、`delete()`、`close()`

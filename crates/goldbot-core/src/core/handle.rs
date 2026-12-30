@@ -18,11 +18,13 @@ use super::{
     history::TurnHistory,
 };
 use crate::{
-    agent::runtime::{Interjection, TurnStart},
+    agent::runtime::{Interjection, InterjectionReply, TurnStart},
     session::{self, HistoryEvent, Session, SessionError, TitleGuard, Turn, TurnInput},
     tools::mcp::{ProjectMcpBundle, trust_project_mcp},
     types::{AssistMode, QuestionReply, SessionSettings},
 };
+
+mod followups;
 
 /// 宿主消费核心事件的接收端。支持异步等待与单帧批量 `try_recv` 合并。
 pub struct EventReceiver {
@@ -93,7 +95,7 @@ pub(super) struct RunState {
     pub(super) active: ActiveWork,
     pub(super) cancel: Option<watch::Sender<()>>,
     pub(super) interjections: Option<mpsc::Sender<Interjection>>,
-    pub(super) followups: VecDeque<String>,
+    pub(super) followups: VecDeque<super::QueuedMessage>,
 }
 
 pub(super) struct TurnControl {
@@ -149,11 +151,12 @@ impl TurnControl {
     }
 
     fn cancel_active(&self) {
-        let guard = self
+        let mut guard = self
             .run
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tx) = guard.cancel.as_ref() {
+        // 模型可能已经返回，仍在提交本轮。记住此时的停止请求，避免继续自动出队。
+        if let Some(tx) = guard.cancel.take() {
             tx.send_replace(());
         }
     }
@@ -195,22 +198,6 @@ impl TurnControl {
             let _ = rx.await;
         }
         Ok(())
-    }
-
-    pub(super) fn drain_followups(&self) {
-        let unsent: Vec<String> = {
-            let mut state = self
-                .run
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.followups.is_empty() {
-                return;
-            }
-            state.followups.drain(..).collect()
-        };
-        self.update_snapshot(|s| s.queued_messages.clear());
-        self.emit(CoreEvent::QueuedMessagesReturned(unsent));
-        self.emit(CoreEvent::QueueChanged(Vec::new()));
     }
 }
 
@@ -386,37 +373,15 @@ impl SessionHandle {
             let state = self.control.run.lock().map_err(|_| SessionError::Storage)?;
             let sender = state.interjections.as_ref().ok_or(SessionError::Busy)?;
             sender
-                .try_send(Interjection { input, accepted })
+                .try_send(Interjection {
+                    input,
+                    accepted: InterjectionReply::Direct(accepted),
+                })
                 .map_err(|_| SessionError::Busy)?;
         }
         reply
             .await
             .map_err(|_| SessionError::Invalid("当前轮次已结束，补充信息未发送"))?
-    }
-
-    /// 在任务运行期间排队追问；当前轮次成功提交 `Completed` 后自动继续执行。
-    /// 独立压缩期间不允许排队追问（避免压缩结束后队列孤立滞留）。
-    pub fn enqueue_followup(&self, text: impl Into<String>) -> session::Result<usize> {
-        if self.control.closed.load(Ordering::Acquire) {
-            return Err(SessionError::NotFound);
-        }
-        let text = text.into();
-        if text.trim().is_empty() {
-            return Err(SessionError::Invalid("请输入追问内容"));
-        }
-        let list = {
-            let mut state = self.control.run.lock().map_err(|_| SessionError::Storage)?;
-            if state.active != ActiveWork::Turn {
-                return Err(SessionError::Busy);
-            }
-            state.followups.push_back(text);
-            state.followups.iter().cloned().collect::<Vec<_>>()
-        };
-        let len = list.len();
-        self.control
-            .update_snapshot(|s| s.queued_messages = list.clone());
-        self.control.emit(CoreEvent::QueueChanged(list));
-        Ok(len)
     }
 
     /// 响应 `CoreEvent::ApprovalRequested`，轮次执行期间亦可随时无阻塞调用。

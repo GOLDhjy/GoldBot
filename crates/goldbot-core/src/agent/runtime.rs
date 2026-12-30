@@ -144,7 +144,24 @@ const MAX_TURN_REQUESTS: usize = 128;
 
 pub(crate) struct Interjection {
     pub input: session::TurnInput,
-    pub accepted: oneshot::Sender<session::Result<()>>,
+    pub accepted: InterjectionReply,
+}
+
+pub(crate) enum InterjectionReply {
+    Direct(oneshot::Sender<session::Result<()>>),
+    // 排队消息的受理必须在轮次结束、自动出队之前同步确认。
+    Queued(Box<dyn FnOnce(session::Result<()>) + Send>),
+}
+
+impl InterjectionReply {
+    fn send(self, result: session::Result<()>) {
+        match self {
+            Self::Direct(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::Queued(complete) => complete(result),
+        }
+    }
 }
 
 /// 可异步询问和授权的交互宿主。循环、取消与会话提交由运行时统一负责。
@@ -392,18 +409,20 @@ impl AgentRuntime {
         request: Interjection,
     ) -> Result<bool, H::Error> {
         let Interjection { input, accepted } = request;
-        if accepted.is_closed() || state.turn_cancel.is_cancelled() {
+        if matches!(&accepted, InterjectionReply::Direct(tx) if tx.is_closed())
+            || state.turn_cancel.is_cancelled()
+        {
             return Ok(false);
         }
         if state.engine.steps + usize::from(state.llm_calling) >= MAX_TURN_REQUESTS {
-            let _ = accepted.send(Err(session::SessionError::Invalid(
+            accepted.send(Err(session::SessionError::Invalid(
                 "本轮请求次数已达上限，消息未发送",
             )));
             return Ok(false);
         }
         // 拒绝不兼容的附件时保留原请求。记录、切换上下文和确认接收之间不挂起。
         if let Err(error) = state.session.record_interjection(&input) {
-            let _ = accepted.send(Err(error));
+            accepted.send(Err(error));
             return Ok(false);
         }
         let sent = if state.llm_calling {
@@ -435,7 +454,7 @@ impl AgentRuntime {
         for item in items {
             host.present_event(AgentEvent::History(item))?;
         }
-        let _ = accepted.send(Ok(()));
+        accepted.send(Ok(()));
         if let Some(worker) = self.worker.take() {
             let _ = worker.await;
         }
@@ -1181,7 +1200,10 @@ mod tests {
             state.llm_calling = true;
             let (accepted, reply) = oneshot::channel();
             let input = session::TurnInput::new(vec![HistoryEvent::user(text)]).unwrap();
-            let request = Interjection { input, accepted };
+            let request = Interjection {
+                input,
+                accepted: InterjectionReply::Direct(accepted),
+            };
             let applied = runtime
                 .interject(&mut state, &mut events, &mut host, request)
                 .await

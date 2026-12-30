@@ -59,6 +59,10 @@ fn windows_queue_themes() {
                         "empty-dark",
                         "queue-dark",
                         "queue-light",
+                        "narrow-light",
+                        "narrow-dark",
+                        "sending-dark",
+                        "sending-light",
                         "returned-light",
                         "returned-dark",
                     ] {
@@ -80,7 +84,7 @@ fn windows_queue_themes() {
                                             .enqueue_followup("核对两种布局在窄屏上的差异")
                                             .unwrap();
                                         chat.handle
-                                            .enqueue_followup("整理测试结果，补充到设计说明")
+                                            .enqueue_followup("整理测试结果，补充到设计说明，并逐一核对每个窄屏场景下的文字截断、左右间距和操作区域是否清晰可见")
                                             .unwrap();
                                     } else {
                                         if stage.starts_with("returned") {
@@ -89,6 +93,10 @@ fn windows_queue_themes() {
                                             }
                                         } else {
                                             assert!(chat.history.started.is_some());
+                                            assert_eq!(
+                                                chat.handle.snapshot().queued_followups[0].sending,
+                                                stage.starts_with("sending")
+                                            );
                                             assert_eq!(
                                                 input.read(cx).value().is_empty(),
                                                 stage.starts_with("empty")
@@ -102,7 +110,12 @@ fn windows_queue_themes() {
                                             "empty-dark" => input.update(cx, |s, cx| {
                                                 s.set_value("请保留原有的键盘操作", w, cx)
                                             }),
-                                            "queue-light" => desk.stop_sending(cx),
+                                            "queue-light" => w.resize(size(px(620.), px(600.))),
+                                            "narrow-dark" => {
+                                                let queue = chat.handle.snapshot().queued_followups;
+                                                chat.handle.send_queued_now(&queue[0]).unwrap();
+                                            }
+                                            "sending-light" => desk.stop_sending(cx),
                                             "returned-dark" => (),
                                             _ => desk.switch_theme(w, cx),
                                         }

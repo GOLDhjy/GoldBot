@@ -25,10 +25,10 @@ pub use crate::core::{
     McpConsentId, McpConsentRequest, McpPolicy, McpStatusSummary, ModelCatalog, ModelEntry,
     ModelRefreshError, NoticeKind, NoticeLevel, OpenSessionRequest, OpenedSession, PageRequest,
     PreparedSession, ProjectConfiguration, ProjectScope, ProviderSettings, QuestionId,
-    QuestionRequest, RuntimeHandle, ServerSetting, ServerTransport, SessionFileHostFactory,
-    SessionFilter, SessionHandle, SessionPage, SessionPolicy, SessionSnapshot,
-    SessionTerminalFactory, SettingsOverride, TerminalFactory, ToolCallRecord, ToolOrigin,
-    ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory, automation,
+    QuestionRequest, QueuedMessage, RuntimeHandle, ServerSetting, ServerTransport,
+    SessionFileHostFactory, SessionFilter, SessionHandle, SessionPage, SessionPolicy,
+    SessionSnapshot, SessionTerminalFactory, SettingsOverride, TerminalFactory, ToolCallRecord,
+    ToolOrigin, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory, automation,
     load_and_validate_attachments, load_attachment, refresh_failure_notice, validate_attachments,
 };
 pub use crate::credentials::{

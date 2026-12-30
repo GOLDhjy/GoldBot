@@ -575,7 +575,7 @@ impl Goldesk {
                     )),
             );
         }
-        panel = panel.children(queue::panel(self, &snapshot.queued_messages, p, cx));
+        panel = panel.children(queue::panel(self, &snapshot.queued_followups, p, cx));
         let mut toolbar = row()
             .gap(px(2.))
             .w_full()

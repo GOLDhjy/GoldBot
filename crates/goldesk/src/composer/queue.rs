@@ -1,5 +1,5 @@
 //! 排队顺序和执行完全交给 Core。桌面只保存本窗口中尚未取回的草稿。
-use goldbot_core::{NoticeKind, SessionResult};
+use goldbot_core::{NoticeKind, QueuedMessage, SessionError, SessionResult};
 use gpui_kit::{component::tooltip::Tooltip, *};
 
 use crate::{Chat, Goldesk, attachments::Attachment, style::*};
@@ -140,9 +140,56 @@ fn take_back(desk: &mut Goldesk, index: usize, w: &mut Window, cx: &mut Context<
     }
 }
 
+fn send_now(
+    chat: &Chat,
+    item: &QueuedMessage,
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> impl IntoElement + use<> {
+    let session = chat.handle.id().to_owned();
+    let turn = chat.activity.turn;
+    let item = item.clone();
+    hit(item.request)
+        .role(Role::Button)
+        .aria_label("立即发送")
+        .size(px(26.))
+        .rounded_full()
+        .p_0()
+        .justify_center()
+        .bg(p.accent.opacity(0.09))
+        .text_color(p.accent)
+        .hover(move |el| el.bg(p.accent.opacity(0.18)))
+        .child(icon("arrow-up", 16.))
+        .tooltip(|w, cx| Tooltip::new("立即发送").build(w, cx))
+        .on_click(cx.listener(move |desk, ev: &ClickEvent, _, cx| {
+            // 受理后下一条可能移到原按钮的位置。双击的第二下不能发送它。
+            let Some(chat) = desk.chat() else { return };
+            if ev.click_count() > 1
+                || chat.handle.id() != session
+                || chat.activity.turn != turn
+                || chat.history.started.is_none()
+                || desk.workspace.loading
+                || desk.ui.has_modal()
+                || chat.stale
+            {
+                return;
+            }
+            if chat.updating() || desk.git_writing(chat.handle.cwd()) {
+                desk.ui.notice = Some("当前操作尚未结束，请稍后再试。".into());
+            } else if let Err(error) = chat.handle.send_queued_now(&item) {
+                desk.ui.notice = Some(match error {
+                    SessionError::Busy => "正在处理其他消息，请稍后再试。".into(),
+                    _ => error.to_string(),
+                });
+            }
+            cx.notify();
+        }))
+        .test_support()
+}
+
 pub(super) fn panel(
     desk: &Goldesk,
-    queued: &[String],
+    queued: &[QueuedMessage],
     p: Palette,
     cx: &mut Context<Goldesk>,
 ) -> Option<Stateful<Div>> {
@@ -164,17 +211,24 @@ pub(super) fn panel(
         .px_3()
         .py_1()
         .text_color(p.text);
-    for (i, text) in queued.iter().enumerate() {
-        panel = panel.child(
-            message_row(text)
-                .id(("queued", i))
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .child(format!("排队中 · {}", i + 1)),
-                )
-                .test_support(),
-        );
+    for (i, item) in queued.iter().enumerate() {
+        let line = message_row(&item.text).id(("queued", i));
+        let status = row().flex_shrink_0().gap_2().text_color(p.muted);
+        let status = if item.sending {
+            status.child("发送中").child(
+                hit(item.id)
+                    .size(px(26.))
+                    .p_0()
+                    .cursor_default()
+                    .justify_center()
+                    .child(icon("clock", 15.)),
+            )
+        } else {
+            status
+                .child(format!("排队中 · {}", i + 1))
+                .child(send_now(chat, item, p, cx))
+        };
+        panel = panel.child(line.child(status).test_support());
     }
     for (i, draft) in returned.iter().enumerate() {
         let id = chat.handle.id().to_owned();

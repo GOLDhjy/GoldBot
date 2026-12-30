@@ -155,6 +155,7 @@ pub(super) fn spawn_session_actor(
         pending_question: state.pending_question.clone(),
         todos: state.todo_items.clone(),
         queued_messages: Vec::new(),
+        queued_followups: Arc::default(),
         context_usage: Some(compute_context_usage(&state)),
         skills: state.skills.iter().map(|s| s.name.clone()).collect(),
         commands: state.user_commands.clone(),
@@ -409,15 +410,6 @@ impl SessionActor {
                             dropped: 0,
                         }));
                 }
-                {
-                    let mut state = self
-                        .control
-                        .run
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.active = ActiveWork::Idle;
-                    state.cancel = None;
-                }
                 self.control.drain_followups();
                 self.sync_snapshot();
                 let _ = reply.send(res);
@@ -548,14 +540,7 @@ impl SessionActor {
             self.state.model_retry = None;
         }
         if let Err(error) = self.preflight_turn(&input) {
-            let mut state = self
-                .control
-                .run
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.active = ActiveWork::Idle;
-            state.cancel = None;
-            drop(state);
+            self.control.drain_followups();
             self.sync_snapshot();
             let _ = ack.send(Err(error));
             return;
@@ -583,110 +568,32 @@ impl SessionActor {
             let duration_ms = self.state.completed_duration_ms(status);
             self.bridge_pending_mcp_rx();
 
-            let can_continue = status == TurnStatus::Completed
-                && !self.control.closed.load(Ordering::Acquire)
-                && !self.control.events_tx.is_closed();
-
-            enum StepOutcome {
-                Continue {
-                    prepared: TurnInput,
-                    cancel_rx: watch::Receiver<()>,
-                    remaining: Vec<String>,
-                },
-                Stop {
-                    unsent: Vec<String>,
-                    invalid_followup: Option<String>,
-                },
+            let followup = self
+                .control
+                .finish_followups(status == TurnStatus::Completed);
+            if followup.is_some() {
+                self.state.followup_suggestion = None;
             }
-
-            let outcome = {
-                let mut state = self
-                    .control
-                    .run
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.interjections = None;
-                if can_continue && let Some(followup) = state.followups.pop_front() {
-                    match TurnInput::new(vec![HistoryEvent::user(followup)]) {
-                        Ok(prepared) => {
-                            let (next_tx, next_rx) = watch::channel(());
-                            state.cancel = Some(next_tx);
-                            let remaining = state.followups.iter().cloned().collect();
-                            StepOutcome::Continue {
-                                prepared,
-                                cancel_rx: next_rx,
-                                remaining,
-                            }
-                        }
-                        Err(error) => {
-                            let unsent = state.followups.drain(..).collect();
-                            state.active = ActiveWork::Idle;
-                            state.cancel = None;
-                            StepOutcome::Stop {
-                                unsent,
-                                invalid_followup: Some(format!("排队追问无效，{error}")),
-                            }
-                        }
-                    }
+            self.sync_snapshot();
+            if let Some((prepared, cancel_rx)) = followup {
+                let input = if manual_recovery {
+                    TurnStart::Interactive(prepared)
                 } else {
-                    let unsent = state.followups.drain(..).collect();
-                    state.active = ActiveWork::Idle;
-                    state.cancel = None;
-                    StepOutcome::Stop {
-                        unsent,
-                        invalid_followup: None,
-                    }
-                }
-            };
-
-            match outcome {
-                StepOutcome::Continue {
-                    prepared,
-                    cancel_rx,
-                    remaining,
-                } => {
-                    self.state.followup_suggestion = None;
-                    self.sync_snapshot();
-                    self.control.emit(CoreEvent::QueueChanged(remaining));
-                    self.control.emit(CoreEvent::TurnFinished {
-                        status,
-                        duration_ms,
-                    });
-                    let input = if manual_recovery {
-                        TurnStart::Interactive(prepared)
-                    } else {
-                        TurnStart::Submit(prepared)
-                    };
-                    next = Some((input, cancel_rx));
-                }
-                StepOutcome::Stop {
-                    unsent,
-                    invalid_followup,
-                } => {
-                    let suggestion = if status == TurnStatus::Completed {
-                        self.state.followup_suggestion.clone()
-                    } else {
-                        None
-                    };
-                    self.sync_snapshot();
-                    if let Some(message) = invalid_followup {
-                        self.control.emit(CoreEvent::Notice {
-                            level: NoticeLevel::Warning,
-                            kind: NoticeKind::General,
-                            message,
-                        });
-                    }
-                    if !unsent.is_empty() {
-                        self.control.emit(CoreEvent::QueuedMessagesReturned(unsent));
-                        self.control.emit(CoreEvent::QueueChanged(Vec::new()));
-                    }
-                    self.control.emit(CoreEvent::FollowUpSuggestion(suggestion));
-                    self.control.emit(CoreEvent::TurnFinished {
-                        status,
-                        duration_ms,
-                    });
-                }
+                    TurnStart::Submit(prepared)
+                };
+                next = Some((input, cancel_rx));
+            } else {
+                let suggestion = if status == TurnStatus::Completed {
+                    self.state.followup_suggestion.clone()
+                } else {
+                    None
+                };
+                self.control.emit(CoreEvent::FollowUpSuggestion(suggestion));
             }
+            self.control.emit(CoreEvent::TurnFinished {
+                status,
+                duration_ms,
+            });
         }
     }
 
@@ -764,7 +671,7 @@ impl SessionActor {
     fn sync_snapshot(&self) {
         let info = self.state.session.info().ok();
         let settings = self.state.session.settings();
-        let (running, compacting, queued_messages) = {
+        let (running, compacting) = {
             let state = self
                 .control
                 .run
@@ -773,7 +680,6 @@ impl SessionActor {
             (
                 state.active != ActiveWork::Idle,
                 state.active == ActiveWork::Compacting,
-                state.followups.iter().cloned().collect::<Vec<_>>(),
             )
         };
         let use_memory = self.control.use_memory.load(Ordering::Acquire);
@@ -814,7 +720,6 @@ impl SessionActor {
             s.use_memory = use_memory;
             s.pending_question = self.state.pending_question.clone();
             s.todos = self.state.todo_items.clone();
-            s.queued_messages = queued_messages;
             s.mcp_status = mcp_status;
         });
         if let Some(title) = new_title {

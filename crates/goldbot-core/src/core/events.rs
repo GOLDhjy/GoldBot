@@ -217,6 +217,16 @@ impl McpStatusSummary {
     }
 }
 
+/// 仅在当前会话中有效。自动开始下一轮时保留条目标识，更新操作凭据。
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    pub id: Uuid,
+    pub text: Arc<str>,
+    pub sending: bool,
+    /// 用于绑定该条的立即发送按钮，换轮后旧操作自动失效。
+    pub request: Uuid,
+}
+
 /// 供界面零锁读取的会话运行态快照。
 #[derive(Debug, Clone)]
 pub struct SessionSnapshot {
@@ -238,6 +248,8 @@ pub struct SessionSnapshot {
     pub pending_question: Option<Question>,
     pub todos: Vec<TodoItem>,
     pub queued_messages: Vec<String>,
+    /// 与文本队列一同发布，供需要操作单条消息的宿主使用。
+    pub queued_followups: Arc<[QueuedMessage]>,
     pub context_usage: Option<ContextUsage>,
     pub skills: Vec<String>,
     pub commands: Vec<crate::tools::command::Command>,

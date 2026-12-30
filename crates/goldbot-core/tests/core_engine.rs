@@ -766,6 +766,245 @@ fn interjection_ends_the_wait_and_lets_the_parent_cancel_a_silent_worker() {
 }
 
 #[test]
+fn queued_send_now_interrupts_once_and_old_actions_cannot_reach_the_next_turn() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let server = thread::spawn(move || {
+        let (mut first, _) = model.accept();
+        let delta = json!({"choices":[{"delta":{"content":"开始检查"}}]});
+        // 保持流未结束，只有同轮补充才能触发第二个请求。
+        write!(first, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n").unwrap();
+        for (i, expected) in ["同文", "同文", "收尾"].into_iter().enumerate() {
+            let (stream, request) = model.accept();
+            let messages = request["messages"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            assert_eq!(last["role"], "user");
+            assert_eq!(last["content"], expected);
+            if i == 1 {
+                MockModel::reply_tool(
+                    stream,
+                    "question",
+                    json!({"text":"继续吗？","options":["继续","停止"]}),
+                );
+                let (after, _) = model.accept();
+                MockModel::reply_text(after, "收到回答");
+            } else {
+                MockModel::reply_text(stream, "完成");
+            }
+        }
+    });
+    drive_interjection(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        let handle = &opened.handle;
+        handle.submit_text("任务").await.unwrap();
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::HistoryAppended(HistoryItem::AssistantText { .. }) => break,
+                CoreEvent::TurnFinished { status, .. } => panic!("{status:?}"),
+                _ => {}
+            }
+        }
+        for text in ["同文", "同文", "收尾"] {
+            handle.enqueue_followup(text).unwrap();
+        }
+        let original = handle.snapshot().queued_followups;
+        assert_ne!(original[0].id, original[1].id);
+        thread::scope(|scope| {
+            let a = scope.spawn(|| handle.send_queued_now(&original[1]));
+            let b = scope.spawn(|| handle.send_queued_now(&original[1]));
+            assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
+        });
+        let mut finished = 0;
+        let mut saw_question = false;
+        while finished < 3 {
+            match next_event(&mut opened.events).await {
+                CoreEvent::QuestionRequested(req) => {
+                    assert_eq!(finished, 1);
+                    saw_question = true;
+                    let now = handle.snapshot();
+                    assert_eq!(now.queued_messages, ["收尾"]);
+                    assert_eq!(now.queued_followups[0].id, original[2].id);
+                    // 上一帧操作对应的队首已出队，队尾还在，但都不能再打断新一轮。
+                    for stale in original.iter() {
+                        assert!(handle.send_queued_now(stale).is_err());
+                    }
+                    handle
+                        .respond_question(req.id, QuestionReply::Answer("继续".into()))
+                        .unwrap();
+                }
+                CoreEvent::TurnFinished { status, .. } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    finished += 1;
+                }
+                CoreEvent::QueuedMessagesReturned(items) => panic!("{items:?}"),
+                _ => {}
+            }
+        }
+        assert!(saw_question && handle.snapshot().queued_followups.is_empty());
+        let turns = handle.history().await.unwrap();
+        assert_eq!(turns.len(), 3);
+        let users = |i: usize| {
+            turns[i]
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    HistoryItem::UserText { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(users(0), ["任务", "同文"]);
+        assert_eq!(users(1)[0], "同文");
+        assert_eq!(users(2), ["收尾"]);
+        handle.close().await.unwrap();
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn queued_send_now_racing_a_final_reply_is_sent_or_returned_exactly_once() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let (release, finish) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut first, _) = model.accept();
+        let delta = json!({"choices":[{"delta":{"content":"正在结束"}}]});
+        write!(first, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n").unwrap();
+        finish.recv_timeout(Duration::from_secs(5)).unwrap();
+        // 插话先到时连接会被客户端主动关闭。
+        let _ = write!(first, "data: [DONE]\n\n");
+        drop(first);
+        let mut sent = 0;
+        loop {
+            let (stream, request) = model.accept();
+            let last = request["messages"].as_array().unwrap().last().unwrap();
+            MockModel::reply_text(stream, "完成");
+            if last["content"] == "尾部" {
+                break;
+            }
+            assert_eq!(last["content"], "竞争条目");
+            sent += 1;
+        }
+        sent
+    });
+    drive_interjection(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        let handle = &opened.handle;
+        handle.submit_text("原任务").await.unwrap();
+        while !matches!(
+            next_event(&mut opened.events).await,
+            CoreEvent::HistoryAppended(HistoryItem::AssistantText { .. })
+        ) {}
+        handle.enqueue_followup("竞争条目").unwrap();
+        handle.enqueue_followup("尾部").unwrap();
+        let queue = handle.snapshot().queued_followups;
+        release.send(()).unwrap();
+        let promoted = handle.send_queued_now(&queue[0]).is_ok();
+        let mut returned = Vec::new();
+        let mut starts = Vec::new();
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::TurnStarted { input } => {
+                    let [HistoryItem::UserText { text }] = input.as_slice() else {
+                        panic!()
+                    };
+                    starts.push(text.clone());
+                }
+                CoreEvent::QueuedMessagesReturned(items) => returned.extend(items),
+                CoreEvent::TurnFinished { status, .. } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    if starts.last().is_some_and(|text| text == "尾部") {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if promoted {
+            assert_eq!(starts, ["尾部"]);
+        } else {
+            assert_eq!(starts, ["竞争条目", "尾部"]);
+        }
+        assert!(returned.iter().all(|text| text == "竞争条目"));
+        assert_eq!(server.join().unwrap() + returned.len(), 1);
+        assert!(handle.snapshot().queued_followups.is_empty());
+        handle.close().await.unwrap();
+    });
+}
+
+#[test]
+fn queued_send_now_waits_for_the_question_and_returns_in_place_if_deferred() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let server = thread::spawn(move || {
+        let (stream, _) = model.accept();
+        MockModel::reply_tool(
+            stream,
+            "question",
+            json!({"text":"选择方案","options":["甲","乙"]}),
+        );
+    });
+    drive_interjection(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        let handle = &opened.handle;
+        handle.submit_text("确认方案").await.unwrap();
+        let id = loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::QuestionRequested(req) => break req.id,
+                CoreEvent::TurnFinished { status, .. } => panic!("{status:?}"),
+                _ => {}
+            }
+        };
+        let texts = ["原文", "原文", "尾部"];
+        for text in texts {
+            handle.enqueue_followup(text).unwrap();
+        }
+        let queue = handle.snapshot().queued_followups;
+        handle.send_queued_now(&queue[1]).unwrap();
+        assert!(handle.send_queued_now(&queue[1]).is_err());
+        assert!(matches!(
+            handle.send_queued_now(&queue[2]),
+            Err(SessionError::Busy)
+        ));
+        let pending = handle.snapshot();
+        assert_eq!(pending.queued_messages, texts);
+        assert!(!pending.queued_followups[0].sending && pending.queued_followups[1].sending);
+        assert!(!pending.queued_followups[2].sending);
+        handle
+            .respond_question(id, QuestionReply::AwaitText)
+            .unwrap();
+        let mut returned = Vec::new();
+        loop {
+            match next_event(&mut opened.events).await {
+                CoreEvent::QueuedMessagesReturned(items) => returned.extend(items),
+                CoreEvent::TurnFinished { status, .. } => {
+                    assert_eq!(status, TurnStatus::WaitingForAnswer);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(returned, texts);
+        assert!(handle.snapshot().queued_followups.is_empty());
+        assert!(handle.send_queued_now(&queue[1]).is_err());
+        handle.close().await.unwrap();
+    });
+    server.join().unwrap();
+}
+
+#[test]
 fn question_elicitation_and_followup_queue_run_cleanly() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);

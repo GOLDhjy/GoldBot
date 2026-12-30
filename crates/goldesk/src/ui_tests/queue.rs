@@ -3,7 +3,7 @@
 mod native;
 
 use goldbot_core::types::QuestionReply;
-use gpui_kit::{ElementInputHandler, test::TestInput};
+use gpui_kit::{ElementInputHandler, Focusable, MouseButton, VisualTestContext, test::TestInput};
 
 use super::{project_and_tools::awaiting_write, *};
 use crate::timeline::Line;
@@ -208,9 +208,153 @@ fn switching_sessions_and_answering_runs_each_followup_once_in_order(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn queued_arrow_sends_only_the_middle_item_and_keeps_the_composer(cx: &mut TestAppContext) {
+    let done = json!({"role":"assistant","content":"完成"});
+    let model = TestModel::new(vec![question(), done.clone(), done.clone(), done]);
+    let host = waiting(cx, &model);
+    let selected = format!("请先核对这条很长的消息\n{}保留结尾", "检查项目".repeat(42));
+    let handle = host.window(cx, |w, cx| {
+        for text in ["排在前面", selected.as_str(), "排在后面"] {
+            w.input(text, cx);
+            w.press("alt-enter", cx);
+        }
+        host.view.read(cx).chat().unwrap().handle.clone()
+    });
+    let image = paste_bitmap(&host, cx);
+    cx.simulate_window_resize(host.handle.into(), size(px(620.), px(760.)));
+    host.window(cx, |w, cx| {
+        w.input("保留草稿", cx);
+        w.render_frame(cx);
+        let input = host.view.read(cx).chat().unwrap().input.clone();
+        let cursor = input.read(cx).selected_range();
+        let queue = handle.snapshot().queued_followups;
+        assert_eq!(queue.len(), 3);
+        for (i, item) in queue.iter().enumerate() {
+            let action = w.find(item.request);
+            assert!(action.visible() && action.bounds().right() <= px(620.));
+            assert!(
+                w.find(("queued", i))
+                    .bounds()
+                    .contains(&action.bounds().center())
+            );
+        }
+        assert!(input.focus_handle(cx).is_focused(w));
+        w.double_click(queue[1].request, cx);
+        w.render_frame(cx);
+        let pending = handle.snapshot().queued_followups;
+        assert!(!pending[0].sending && pending[1].sending && !pending[2].sending);
+        assert!(w.try_find(queue[1].request).is_none());
+        assert!(w.find(queue[0].request).visible() && w.find(queue[2].request).visible());
+        let chat = host.view.read(cx).chat().unwrap();
+        assert!(chat.history.question.is_some() && !chat.history.submitting);
+        assert!(input.focus_handle(cx).is_focused(w));
+        assert_eq!(input.read(cx).selected_range(), cursor);
+        assert_eq!(input.read(cx).value().as_str(), "保留草稿");
+        assert_eq!(chat.files.len(), 1);
+        w.click(("answer", 0usize), cx);
+    });
+    host.until(cx, |desk| {
+        let chat = desk.chat().unwrap();
+        !chat.busy() && chat.history.started.is_none()
+    });
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.input.read(cx).value().as_str(), "保留草稿");
+        assert_eq!(chat.files.len(), 1);
+        assert!(chat.drafts.returned.is_empty());
+        assert!(w.try_find(("queued", 0usize)).is_none());
+    });
+    let turns = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(handle.history())
+        .unwrap();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(
+        turns[0]
+            .items
+            .iter()
+            .filter(|item| matches!(item, HistoryItem::UserText { text } if text == &selected))
+            .count(),
+        1
+    );
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    for (req, text) in requests[1..]
+        .iter()
+        .zip([selected.as_str(), "排在前面", "排在后面"])
+    {
+        let last = req["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"], text);
+        assert!(!req.to_string().contains("保留草稿") && !req.to_string().contains(&image));
+    }
+}
+
+#[gpui_kit::test]
+fn queued_arrow_does_not_cross_sessions_or_bypass_approval(cx: &mut TestAppContext) {
+    let (host, model, handle) =
+        awaiting_write(cx, Some(json!({"role":"assistant","content":"收到"})));
+    host.window(cx, |w, cx| {
+        w.input("不要写入", cx);
+        w.press("alt-enter", cx);
+        w.click("new", cx);
+    });
+    host.ready(cx);
+    let other = host.window(cx, |w, cx| {
+        let id = host.view.read(cx).active.clone().unwrap();
+        w.input("另一会话的内容", cx);
+        w.click("back", cx);
+        id
+    });
+    let request = handle.snapshot().queued_followups[0].request;
+    let mut win = VisualTestContext::from_window(host.handle.into(), cx);
+    let point = win.update(|w, _| w.find(request).bounds().center());
+    win.simulate_mouse_down(point, MouseButton::Left, Default::default());
+    win.update(|w, cx| {
+        host.view
+            .update(cx, |desk, cx| desk.select(other.clone(), true, w, cx));
+        w.render_frame(cx);
+    });
+    win.simulate_mouse_up(point, MouseButton::Left, Default::default());
+    host.window(cx, |w, cx| {
+        assert!(!handle.snapshot().queued_followups[0].sending);
+        assert!(w.try_find(request).is_none());
+        w.click("back", cx);
+        w.click(request, cx);
+        assert!(handle.snapshot().queued_followups[0].sending);
+        assert_eq!(
+            host.view.read(cx).chat().unwrap().history.approvals.len(),
+            1
+        );
+        assert!(w.find("stop").visible());
+        w.click(("decision", 2usize), cx);
+    });
+    host.until(cx, |desk| !desk.chat().unwrap().busy());
+    cx.read(|cx| {
+        let chat = &host.view.read(cx).chats[&other];
+        assert_eq!(chat.input.read(cx).value().as_str(), "另一会话的内容");
+        assert!(chat.history.lines.is_empty());
+    });
+    assert!(!handle.cwd().join("pending.txt").exists());
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["messages"].as_array().unwrap().last().unwrap()["content"],
+        "不要写入"
+    );
+}
+
+#[gpui_kit::test]
 fn escape_with_a_draft_returns_each_message_without_overwriting(cx: &mut TestAppContext) {
     let (host, model, handle) = awaiting_write(cx, None);
     queue_two(&host, cx);
+    host.window(cx, |w, cx| {
+        w.click(handle.snapshot().queued_followups[1].request, cx);
+        assert!(handle.snapshot().queued_followups[1].sending);
+    });
     let draft = "新草稿\n下一行\n保留内容\n四\n五\n六\n七\n八";
     cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
     host.window(cx, |w, cx| w.input(draft, cx));
@@ -275,7 +419,14 @@ fn failed_model_returns_the_queue_without_a_followup_request(cx: &mut TestAppCon
     let model = TestModel::new(vec![question(), Value::Null, Value::Null, Value::Null]);
     let host = waiting(cx, &model);
     queue_two(&host, cx);
-    host.window(cx, |w, cx| w.click(("answer", 0usize), cx));
+    host.window(cx, |w, cx| {
+        w.input("本轮的补充", cx);
+        w.press("alt-enter", cx);
+        let handle = host.view.read(cx).chat().unwrap().handle.clone();
+        w.click(handle.snapshot().queued_followups[2].request, cx);
+        assert!(handle.snapshot().queued_followups[2].sending);
+        w.click(("answer", 0usize), cx);
+    });
     host.until(cx, |desk| {
         let chat = desk.chat().unwrap();
         chat.history.last_failed() && chat.drafts.returned.len() == 2
@@ -283,12 +434,15 @@ fn failed_model_returns_the_queue_without_a_followup_request(cx: &mut TestAppCon
     host.window(cx, |w, cx| {
         let chat = host.view.read(cx).chat().unwrap();
         assert!(chat.handle.snapshot().queued_messages.is_empty());
+        assert_eq!(chat.drafts.returned[0].text, "核对修改\n列出风险");
+        assert_eq!(chat.drafts.returned[1].text, "补充测试");
         assert!(w.find(("take-back", 1usize)).visible());
     });
     host.close(cx);
+    let requests = model.requests();
+    assert!(requests[1].to_string().contains("本轮的补充"));
     assert!(
-        model
-            .requests()
+        requests
             .iter()
             .all(|req| !req.to_string().contains("核对修改"))
     );
@@ -301,6 +455,9 @@ fn deferred_answer_keeps_returned_messages_after_reload(cx: &mut TestAppContext)
     queue_two(&host, cx);
     let source = host.window(cx, |w, cx| {
         let key = host.view.read(cx).active.clone().unwrap();
+        let handle = host.view.read(cx).chat().unwrap().handle.clone();
+        w.click(handle.snapshot().queued_followups[0].request, cx);
+        assert!(handle.snapshot().queued_followups[0].sending);
         w.click("new", cx);
         key
     });
