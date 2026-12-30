@@ -77,6 +77,7 @@ impl<'a> Member<'a> {
     fn row(
         &self,
         id: &str,
+        single: bool,
         p: Palette,
         w: &mut Window,
         cx: &mut Context<Goldesk>,
@@ -122,20 +123,27 @@ impl<'a> Member<'a> {
             .aria_label(format!("查看子任务 {} · {label}", self.title))
             .child(div().size(px(6.)).rounded_full().bg(color).flex_shrink_0())
             .child(
-                col().flex_1().min_w_0().child(head).child(
-                    div()
-                        .w_full()
-                        .h(px(20.))
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child(if note.is_empty() {
-                            "暂无公开步骤".to_owned()
-                        } else {
-                            note
-                        }),
-                ),
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .when(!single, |el| el.child(head))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(20.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(if note.is_empty() {
+                                "暂无公开步骤".to_owned()
+                            } else {
+                                note
+                            }),
+                    ),
             )
+            .when(single, |el| {
+                el.child(icon("chevron-right", 13.).text_color(p.muted))
+            })
             .on_click(cx.listener(move |desk, _, w, cx| reveal(desk, &key, index, w, cx)))
             .test_support()
             .track_focus(&focus(("worker-link-focus", index), w, cx))
@@ -286,7 +294,7 @@ pub(super) fn render(
             .flex_1();
         for member in members {
             if linked {
-                body = body.child(member.row(id, p, w, cx));
+                body = body.child(member.row(id, group.len() == 1, p, w, cx));
             } else {
                 // 只读工作树预览没有关联的侧栏，保留查看历史明细的能力。
                 body = body

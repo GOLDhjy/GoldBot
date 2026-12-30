@@ -1,4 +1,4 @@
-//! 仅向隔离的 Atlas 会话注入公开事件，截图取自本测试窗口的原生帧缓冲。
+//! 并行场景注入公开事件，单任务由本机回环模型驱动并重开。仅截取隔离测试窗口的原生帧缓冲。
 use std::path::PathBuf;
 
 use goldbot_core::{
@@ -174,6 +174,69 @@ fn windows_worker_chat() {
     };
     let regular = session("验证订单导入去重");
     let large = session("并发导入压测");
+    // 另用一个真实 Core 会话执行读工具，确认历史中的调度命令和私有任务正文未进入展示。
+    fs::write(
+        project.join("orders.sql"),
+        "CREATE UNIQUE INDEX orders_no ON orders(order_no);",
+    )
+    .unwrap();
+    let model = TestModel::new(vec![
+        tool(
+            "sub_agent",
+            json!({"nodes":[{"id":"检查订单号索引","task":"内部任务指令：只读检查 orders.sql"}]}),
+        ),
+        tool("read", json!({"path":"orders.sql"})),
+        json!({"role":"assistant","content":"订单号字段设置了唯一索引。"}),
+        json!({"role":"assistant","content":"是的，orders.sql 在 order_no 上创建了唯一索引 orders_no。"}),
+    ]);
+    model.configure(&engine);
+    let (reopened, history) = runtime.block_on(async {
+        let mut request = OpenSessionRequest::interactive_local(&project);
+        request.policy.mcp = McpPolicy::Disabled;
+        let mut run = engine.create_session(request.clone()).await.unwrap();
+        let key = run.handle.id().to_owned();
+        run.handle.set_title("核对订单表结构").await.unwrap();
+        run.handle
+            .submit_text("订单表里有防止订单号重复的约束吗？")
+            .await
+            .unwrap();
+        loop {
+            match run.events.recv().await.unwrap() {
+                CoreEvent::TurnFinished { status, .. } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    break;
+                }
+                CoreEvent::Failed { message, .. } => panic!("{message}"),
+                CoreEvent::ApprovalRequested(_) | CoreEvent::QuestionRequested(_) => {
+                    panic!("只读检查不应等待输入")
+                }
+                _ => {}
+            }
+        }
+        run.handle.close().await.unwrap();
+        let reopened = engine.open_session(key, request).await.unwrap();
+        let history = Timeline::replay(reopened.handle.history().await.unwrap());
+        (reopened, history)
+    });
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].to_string().contains("CREATE UNIQUE INDEX"));
+    assert!(
+        !history
+            .lines
+            .iter()
+            .any(|line| matches!(line, Line::Tools(_)))
+    );
+    let [index] = history.worker_rows[..] else {
+        panic!("应只展示一个任务")
+    };
+    let Line::Worker { view, details, .. } = &history.lines[index] else {
+        unreachable!()
+    };
+    assert!(!details.join("").contains("内部任务指令"));
+    let report = view.report.as_ref().unwrap();
+    assert_eq!(report.phase, WorkerPhase::Completed);
+    assert_eq!((report.usage.missing, report.usage.reported), (2, 0));
     let closing = engine.clone();
     let saved = shots.clone();
     const FRAMES: [&str; 7] = [
@@ -201,6 +264,7 @@ fn windows_worker_chat() {
                 Theme::change(ThemeMode::Light, Some(w), cx);
                 let id = desk.mount_chat(regular, Default::default(), None, w, cx);
                 let other = desk.mount_chat(large, Default::default(), None, w, cx);
+                let single = desk.mount_chat(reopened, history, None, w, cx);
                 desk.select(id.clone(), true, w, cx);
                 let (running, mut finished) = scenario(false);
                 desk.receive(&id, running, cx);
@@ -255,7 +319,11 @@ fn windows_worker_chat() {
                                     w.click(header, cx);
                                     w.resize(narrow);
                                 }
-                                _ => cx.quit(),
+                                "timeout-narrow-dark" => {
+                                    Theme::change(ThemeMode::Light, Some(w), cx);
+                                    w.resize(wide);
+                                }
+                                _ => unreachable!(),
                             }
                         })
                         .unwrap();
@@ -274,6 +342,45 @@ fn windows_worker_chat() {
                             .unwrap();
                         }
                     }
+                    this.update_in(cx, |desk, w, cx| desk.select(single, true, w, cx))
+                        .unwrap();
+                    for frame in ["single-light", "expand", "single-linked"] {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(650))
+                            .await;
+                        cx.update(|w, cx| {
+                            if frame == "expand" {
+                                w.click(("worker-link", index), cx);
+                                return;
+                            }
+                            let header = ("detail", index);
+                            assert!(
+                                w.find(header)
+                                    .label()
+                                    .unwrap()
+                                    .contains("检查订单号索引 · 已完成")
+                            );
+                            if frame == "single-linked" {
+                                assert!(w.find(("worker-details", index)).visible());
+                                assert!(
+                                    w.find(("worker", index))
+                                        .label()
+                                        .unwrap()
+                                        .contains("用量缺报 2 次")
+                                );
+                            }
+                            w.render_to_image()
+                                .unwrap()
+                                .save(shots.join(format!("{frame}.png")))
+                                .unwrap();
+                            if frame == "single-light" {
+                                w.click(header, cx);
+                            } else {
+                                cx.quit();
+                            }
+                        })
+                        .unwrap();
+                    }
                 })
                 .detach();
                 desk
@@ -283,7 +390,7 @@ fn windows_worker_chat() {
     });
     runtime.block_on(closing.shutdown());
     fs::remove_dir_all(root).unwrap();
-    for stage in FRAMES {
+    for stage in FRAMES.into_iter().chain(["single-light", "single-linked"]) {
         assert!(saved.join(format!("{stage}.png")).is_file());
     }
 }

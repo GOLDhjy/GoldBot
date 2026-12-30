@@ -8,7 +8,7 @@
 - ACP 用量隔离回环 4 项通过。同批同名任务甲收到 503 回执 9 和重试终值 11，重复尾帧只计一次，继续执行再计 7。乙有一次缺报。重开后新任务复用短编号，独立收到真零。日历含主代理共 363 Token、12 次已报、1 次缺报。另用桌面 Core 会话在静默请求中途取消，核对实时 ID、缺报一次和重开后的相同终态。
 - Goldesk 子任务相关测试 13 项通过。覆盖入口和收起、键盘展开、流式更新不抢阅读位置、切换会话、远处任务定位、跨轮重放和缺少终态时显示未知。
 - `cargo +1.100.0 fmt --all --check`、`cargo +1.100.0 check --locked --workspace --all-targets`、`cargo +1.100.0 test --locked --workspace`、`cargo +1.100.0 clippy --locked --workspace --all-targets --all-features` 通过。工作区 990 项通过、9 项默认忽略。Clippy 仍有原有的 Core 17 条和 CLI 1 条警告。单项和全部 OpenSpec 严格校验通过。
-- 两个默认忽略的 Windows 原生测试另行执行通过。使用独立临时项目、合成公开事件、真实 GPUI 渲染与点击。未以截图替代模型回环检查，也未验证真实供应商的计价、网络延迟或其他操作系统。
+- 两个默认忽略的 Windows 原生测试另行执行通过。使用独立临时项目、真实 GPUI 渲染与点击。批次和多节点场景注入合成公开事件。集成后增加单节点回环，实际读取临时 SQL 文件再关闭、重开会话。四次本机请求中两次属于该节点，服务未返回用量，侧栏显示缺报两次。未验证真实供应商的计价、网络延迟或其他操作系统。
 
 ## 复现
 
@@ -30,6 +30,8 @@ openspec validate --all --strict
 
 | 场景 | 文件 |
 | --- | --- |
+| 单节点回环，重开后收起 | target/verify-worker-chat/single-light.png |
+| 单节点回环，定位实际读取步骤与缺报统计 | target/verify-worker-chat/single-linked.png |
 | 运行中，聊天折叠 | target/verify-worker-chat/running-light.png |
 | 展开任务图，核对等待依赖 | target/verify-worker-chat/expanded-light.png |
 | 点击并发导入，定位并展开侧栏 | target/verify-worker-chat/linked-light.png |

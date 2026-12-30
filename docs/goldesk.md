@@ -271,7 +271,7 @@ Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/insta
 ### 回归检查
 
 - 在 Windows 桌面运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::workers::native::windows_worker_panel -- --ignored --exact`，用合成事件检查子智能体侧栏的浅色、深色、展开、窄窗和结束状态。截图保存到 `target/verify-worker-panel/`，只取测试窗口的帧缓冲。
-- 在 PowerShell 设置 `$env:GOLDESK_WORKER_CHAT_SHOTS="$PWD/target/verify-worker-chat"` 后运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::worker_chat::native::windows_worker_chat -- --ignored --exact`，使用两个隔离会话核对聊天折叠、展开、侧栏定位、完成和超时。
+- 在 PowerShell 设置 `$env:GOLDESK_WORKER_CHAT_SHOTS="$PWD/target/verify-worker-chat"` 后运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::worker_chat::native::windows_worker_chat -- --ignored --exact`，使用两个合成会话核对聊天折叠、展开、侧栏定位、完成和超时，另用本地回环模型检查单任务读取临时文件并重开后的展示。
 - Windows 完成通知的回环、开关和点击测试位于 `crates/goldesk/src/ui_tests/activity/preview.rs`。交互桌面上仅为测试进程设置 `GOLDESK_TEST_COMPLETION_PREVIEW=1`，执行 `cargo +1.100.0 test --locked -p goldesk ui_tests::activity::native::windows_activity -- --ignored --exact --nocapture`，会用独立标识发送一条合成原生通知并保存 `target/verify-goldesk-completion-preview/settings.png`。可在测试退出前按输出的测试标识核对系统收到的标题和正文。
 - `crates/goldesk/src/ui_tests.rs` 使用 GPUI 测试窗口覆盖窄窗口、深色主题、中文输入、发送与审批、提问、撤销、重载和一万条消息的滚动。独立 PTY 测试检查真实 Shell 的输入输出、尺寸变化和结束回收。
 - `crates/goldesk/src/ui_tests/project_editor.rs` 检查多选与分批添加、主目录切换、附加目录读取与补全、重开和移除授权。`project_and_tools.rs` 检查项目移除与恢复、草稿保护、工具分组、逆序回执、长列表展开定位和计时结束。核心测试将工作区和会话存储放在独立临时目录中。
