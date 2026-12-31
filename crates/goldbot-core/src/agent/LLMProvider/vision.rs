@@ -318,8 +318,8 @@ impl LlmBackend {
         if let Some(images) = self.profile.images {
             return images;
         }
-        // 内置判定来自 spec；通用供应商未声明图片能力，默认关闭。
-        (self.provider.spec().supports_images)(&self.model)
+        // 内置判定来自版本目录；通用供应商未声明图片能力，默认关闭。
+        self.builtin().is_some_and(|m| m.images)
     }
 
     pub(crate) fn check_image_context(&self, messages: &[Message]) -> Result<(), ImageError> {

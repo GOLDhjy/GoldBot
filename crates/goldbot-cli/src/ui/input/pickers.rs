@@ -4,16 +4,14 @@ use goldbot_core::{
     command::{
         BuiltinCommand, Command, CommandAction, all_commands, command_count, filter_commands,
     },
-    normalize_api_key_value, refresh_failure_notice,
+    normalize_api_key_value,
 };
 use tokio::sync::oneshot;
 
 use super::submit::clear_input_buffer;
 use crate::ui::screen::Screen;
 use crate::ui::session;
-use crate::{App, AtFileChunk, ModelPickerItem, ModelPickerStage};
-
-const REFRESHING_MODELS: &str = "正在刷新模型列表…";
+use crate::{App, AtFileChunk, ModelPickerStage};
 
 pub(super) fn submit_api_key_input(app: &mut App, screen: &mut Screen, raw: String) {
     let Some(key_name) = app.pending_api_key_name.clone() else {
@@ -487,39 +485,23 @@ pub(super) fn enter_model_picker_backend_stage(app: &mut App, screen: &mut Scree
     app.model_picker.stage = ModelPickerStage::Backend;
     app.model_picker.pending_backend = None;
     app.model_picker.sel = 0;
-    app.model_picker.values = providers
-        .iter()
-        .map(|p| ModelPickerItem::Choice(p.name.to_string()))
-        .collect();
-    update_backend_labels(app, screen);
-    screen.model_picker_sel = 0;
-    clear_input_buffer(app, screen);
-    screen.refresh();
-}
-
-fn update_backend_labels(app: &mut App, screen: &mut Screen) {
-    let providers = app.engine.provider_settings();
+    app.model_picker.values = providers.iter().map(|p| p.name.to_string()).collect();
     app.model_picker.labels = providers
         .iter()
         .map(|p| format!("{}  ({} 个模型)", p.name, p.models.len()))
         .collect();
     screen.model_picker_labels = app.model_picker.labels.clone();
+    screen.model_picker_sel = 0;
+    clear_input_buffer(app, screen);
+    screen.refresh();
 }
 
 pub(super) fn enter_model_picker_model_stage(app: &mut App, screen: &mut Screen, backend: &str) {
     app.model_picker.stage = ModelPickerStage::Model;
     app.model_picker.pending_backend = Some(backend.to_string());
     app.model_picker.pending_model = None;
-    update_model_choices(app, screen, backend, None);
+    update_model_choices(app, screen, backend);
     screen.refresh();
-}
-
-fn provider_can_refresh(app: &App, backend: &str) -> bool {
-    app.engine
-        .provider_settings()
-        .into_iter()
-        .find(|p| p.name == backend)
-        .is_some_and(|p| p.can_refresh)
 }
 
 fn model_choice_label(entry: &ModelEntry, current_model: &str) -> String {
@@ -533,12 +515,7 @@ fn model_choice_label(entry: &ModelEntry, current_model: &str) -> String {
     label
 }
 
-fn update_model_choices(
-    app: &mut App,
-    screen: &mut Screen,
-    backend: &str,
-    cursor: Option<ModelPickerItem>,
-) {
+fn update_model_choices(app: &mut App, screen: &mut Screen, backend: &str) {
     let catalog = app.engine.catalog();
     let entries: Vec<ModelEntry> = catalog
         .models
@@ -559,88 +536,14 @@ fn update_model_choices(
         .iter()
         .map(|m| model_choice_label(m, &current_model))
         .collect();
-    let can_refresh = provider_can_refresh(app, backend);
-    let refreshing = app.model_refresh.is_some();
     let picker = &mut app.model_picker;
     picker.sel = entries
         .iter()
         .position(|m| m.model == current_model)
         .unwrap_or(0);
-    picker.values = entries
-        .into_iter()
-        .map(|m| ModelPickerItem::Choice(m.model))
-        .collect();
-    if can_refresh {
-        let label = if refreshing {
-            REFRESHING_MODELS
-        } else {
-            "刷新模型列表"
-        };
-        picker.labels.insert(0, label.into());
-        picker.values.insert(0, ModelPickerItem::Refresh);
-        picker.sel += 1;
-    }
-    // 刷新期间用户仍可移动光标，按模型 ID 保持高亮，避免新结果改变回车的目标。
-    if let Some(item) = cursor
-        && let Some(index) = picker.values.iter().position(|value| *value == item)
-    {
-        picker.sel = index;
-    }
+    picker.values = entries.into_iter().map(|m| m.model).collect();
     screen.model_picker_labels = picker.labels.clone();
     screen.model_picker_sel = picker.sel;
-}
-
-fn start_model_refresh(app: &mut App, screen: &mut Screen) {
-    if app.model_refresh.is_some() {
-        return;
-    }
-    let Some(backend) = app.model_picker.pending_backend.clone() else {
-        return;
-    };
-    let engine = app.engine.clone();
-    let (tx, rx) = oneshot::channel();
-    tokio::spawn(async move {
-        let result = engine.refresh_models(&backend).await;
-        let _ = tx.send((backend, result));
-    });
-    app.model_refresh = Some(rx);
-    app.model_picker.labels[app.model_picker.sel] = REFRESHING_MODELS.into();
-    screen.model_picker_labels = app.model_picker.labels.clone();
-    screen.refresh();
-}
-
-fn format_refresh_failure_line(backend: &str, error: &anyhow::Error) -> String {
-    match refresh_failure_notice(error) {
-        Some((_, detail)) => format!("  刷新 {backend} 模型目录失败（内置目录仍可用）：{detail}"),
-        None => format!("  刷新 {backend} 模型失败，{error:#}"),
-    }
-}
-
-pub(super) fn poll_model_refresh(app: &mut App, screen: &mut Screen) {
-    let Some(rx) = app.model_refresh.as_mut() else {
-        return;
-    };
-    let result = match rx.try_recv() {
-        Ok(res) => Ok(res),
-        Err(oneshot::error::TryRecvError::Empty) => return,
-        Err(oneshot::error::TryRecvError::Closed) => Err(()),
-    };
-    app.model_refresh = None;
-    let note = match result {
-        Ok((backend, Ok(count))) => format!("  {backend} 模型列表已刷新，发现 {count} 个模型。"),
-        Ok((backend, Err(error))) => format_refresh_failure_line(&backend, &error),
-        Err(()) => "  刷新模型列表的任务意外中止。".into(),
-    };
-    if app.model_picker.stage == ModelPickerStage::Backend && !app.model_picker.labels.is_empty() {
-        update_backend_labels(app, screen);
-    } else if app.model_picker.stage == ModelPickerStage::Model
-        && let Some(backend) = app.model_picker.pending_backend.clone()
-        && provider_can_refresh(app, &backend)
-    {
-        let cursor = app.model_picker.values.get(app.model_picker.sel).cloned();
-        update_model_choices(app, screen, &backend, cursor);
-    }
-    screen.emit(&[note]);
 }
 
 pub(super) fn cancel_model_picker(app: &mut App, screen: &mut Screen) {
@@ -679,10 +582,7 @@ fn enter_effort_stage(app: &mut App, screen: &mut Screen, entry: &ModelEntry) {
             }
         })
         .collect();
-    app.model_picker.values = levels
-        .iter()
-        .map(|l| ModelPickerItem::Choice(l.to_string()))
-        .collect();
+    app.model_picker.values = levels.iter().map(|l| l.to_string()).collect();
     app.model_picker.sel = levels
         .iter()
         .position(|&level| Some(level) == current)
@@ -694,12 +594,8 @@ fn enter_effort_stage(app: &mut App, screen: &mut Screen, entry: &ModelEntry) {
 
 pub(super) async fn select_model_item(app: &mut App, screen: &mut Screen) {
     let sel = app.model_picker.sel;
-    let Some(item) = app.model_picker.values.get(sel).cloned() else {
+    let Some(value) = app.model_picker.values.get(sel).cloned() else {
         cancel_model_picker(app, screen);
-        return;
-    };
-    let ModelPickerItem::Choice(value) = item else {
-        start_model_refresh(app, screen);
         return;
     };
     match app.model_picker.stage {
@@ -790,15 +686,10 @@ async fn apply_model_selection(
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
     use goldbot_core::CoreEvent;
-    use tokio::sync::oneshot;
 
-    use super::{
-        REFRESHING_MODELS, cancel_model_picker, enter_model_picker_model_stage, poll_model_refresh,
-        select_model_item, submit_api_key_input,
-    };
+    use super::{enter_model_picker_model_stage, select_model_item, submit_api_key_input};
     use crate::App;
     use crate::ENGINE_TEST_LOCK;
-    use crate::ModelPickerItem;
     use crate::ui::input::{handle_key, handle_paste, poll_background_tasks};
     use crate::ui::screen::Screen;
 
@@ -834,11 +725,7 @@ context_window_tokens = 32000
             "{:?}",
             app.model_picker.labels
         );
-        assert!(
-            app.model_picker
-                .values
-                .contains(&ModelPickerItem::Choice("my-gateway".into()))
-        );
+        assert!(app.model_picker.values.contains(&"my-gateway".into()));
         enter_model_picker_model_stage(&mut app, &mut screen, "my-gateway");
         assert_eq!(screen.model_picker_labels, ["model-a", "model-b"]);
         assert_eq!(screen.model_picker_sel, 0, "通用供应商没有刷新入口");
@@ -849,33 +736,9 @@ context_window_tokens = 32000
         assert!(app.model_picker.values.is_empty(), "选中后关闭选择器");
     }
 
-    // 全程持锁：避免其他测试覆盖进程级 models-dev.json 缓存。
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test(flavor = "current_thread")]
     async fn model_picker_marks_deprecated_models_without_hiding_them() {
-        let _guard = ENGINE_TEST_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!(
-            "goldbot-ui-test-deprecated-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let data = dir.join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(
-            data.join("models-dev.json"),
-            r#"{
-  "providers": {
-    "minimax-cn": {
-      "api": "https://api.minimaxi.com/v1",
-      "models": {
-        "MiniMax-M2.5": { "tool_call": true, "deprecated": true },
-        "MiniMax-M2.7": { "tool_call": true, "deprecated": false }
-      }
-    }
-  }
-}"#,
-        )
-        .unwrap();
-        let mut app = App::with_dir(dir).await;
+        let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
         enter_model_picker_model_stage(&mut app, &mut screen, "MiniMax");
 
@@ -883,22 +746,10 @@ context_window_tokens = 32000
             .model_picker
             .values
             .iter()
-            .position(|v| *v == ModelPickerItem::Choice("MiniMax-M2.5".into()))
+            .position(|v| v == "MiniMax-M2.5")
             .expect("已废弃模型仍应保留在列表中可选");
         assert!(
             app.model_picker.labels[deprecated_pos].contains("(已废弃)"),
-            "{:?}",
-            app.model_picker.labels
-        );
-
-        let active_pos = app
-            .model_picker
-            .values
-            .iter()
-            .position(|v| *v == ModelPickerItem::Choice("MiniMax-M2.7".into()))
-            .expect("未废弃模型应正常列出");
-        assert!(
-            !app.model_picker.labels[active_pos].contains("(已废弃)"),
             "{:?}",
             app.model_picker.labels
         );
@@ -910,43 +761,13 @@ context_window_tokens = 32000
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn model_refresh_is_single_flight_and_does_not_reopen_a_closed_picker() {
+    async fn model_picker_opens_directly_on_the_local_model() {
         let mut app = App::new().await;
         let mut screen = Screen::new_headless().unwrap();
-        let original = app.snapshot.settings.model_id();
-        // models.dev 覆盖全部内置供应商，MiMo 之外的选择器也提供刷新入口。
-        enter_model_picker_model_stage(&mut app, &mut screen, "GLM");
-        assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
-        assert_ne!(screen.model_picker_sel, 0);
-        enter_model_picker_model_stage(&mut app, &mut screen, "Mimo");
-        assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
-        assert_ne!(screen.model_picker_sel, 0);
-
-        // 单线程运行时在首次让出执行权前仅启动一次刷新任务。
-        app.model_picker.sel = 0;
-        select_model_item(&mut app, &mut screen).await;
-        select_model_item(&mut app, &mut screen).await;
-        assert!(app.model_refresh.is_some());
-        assert_eq!(screen.model_picker_labels[0], REFRESHING_MODELS);
-        app.model_refresh = None;
-
-        for closed in [false, true] {
-            let (tx, rx) = oneshot::channel();
-            tx.send(("Mimo".into(), Ok(3))).unwrap();
-            app.model_refresh = Some(rx);
-            if closed {
-                cancel_model_picker(&mut app, &mut screen);
-            } else {
-                app.model_picker.sel = 2;
-            }
-            poll_model_refresh(&mut app, &mut screen);
-            assert!(app.model_refresh.is_none());
-            assert_eq!(screen.model_picker_labels.is_empty(), closed);
-            if !closed {
-                assert_eq!(screen.model_picker_labels[0], "刷新模型列表");
-                assert_eq!(screen.model_picker_sel, 2);
-            }
-            assert_eq!(app.snapshot.settings.model_id(), original);
+        for provider in app.engine.provider_settings() {
+            enter_model_picker_model_stage(&mut app, &mut screen, provider.name);
+            assert_eq!(app.model_picker.values, provider.models);
+            assert_eq!(screen.model_picker_labels.len(), provider.models.len());
         }
     }
 
@@ -1044,23 +865,5 @@ context_window_tokens = 32000
 
         app.at_file_search = None;
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn refresh_failure_uses_core_structured_notice_and_preserves_error_chain() {
-        let typed = anyhow::Error::new(goldbot_core::ModelRefreshError::Status(503))
-            .context("请求上游目录超时");
-        let line = super::format_refresh_failure_line("GLM", &typed);
-        assert!(line.contains("内置目录仍可用"), "{line}");
-        assert!(line.contains("请求上游目录超时"), "{line}");
-        assert!(line.contains("503"), "{line}");
-
-        let generic = anyhow::anyhow!("未注册供应商").context("配置检查失败");
-        let line = super::format_refresh_failure_line("Demo", &generic);
-        assert!(!line.contains("内置目录仍可用"), "{line}");
-        assert!(
-            line.contains("配置检查失败") && line.contains("未注册供应商"),
-            "{line}"
-        );
     }
 }

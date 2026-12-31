@@ -1,18 +1,13 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use super::{
-    ProviderSpec, ReasoningReplay, RefreshSource, RequestThinking, WireProtocol,
+    ProviderSpec, ReasoningReplay, RequestThinking, WireProtocol, builtin,
     request::{GenerationParams, ThinkingParam},
-    spec::{
-        declared_presets, fixed_context_window, identity, keep_model, no_extra_headers,
-        no_extra_models, no_unknown_thinking,
-    },
+    spec::{declared_presets, keep_model, no_extra_headers, no_extra_models},
 };
 
 const DEFAULT_BASE_URL: &str = "https://open.bigmodel.cn/api/coding/paas/v4";
 const DEFAULT_MODEL: &str = "glm-5.4";
-const CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
-pub(super) const PRESETS: &[&str] = &[DEFAULT_MODEL];
 
 /// GLM-5.4 禁止关闭思考，终端开关仅影响本地显示。
 pub(super) fn request_params(model: &str, thinking: RequestThinking) -> GenerationParams {
@@ -37,11 +32,7 @@ fn resolve_base_url(_spec: &ProviderSpec) -> String {
 
 pub(super) fn normalize_glm_model_name(model: &str) -> Option<String> {
     let model = model.trim();
-    if model.eq_ignore_ascii_case(DEFAULT_MODEL) {
-        Some(DEFAULT_MODEL.to_string())
-    } else {
-        super::valid_model_id(model).then(|| model.to_owned())
-    }
+    super::valid_model_id(model).then(|| builtin::canonical("GLM", model).to_owned())
 }
 
 pub(super) fn default_glm_model() -> String {
@@ -73,24 +64,21 @@ pub(super) fn spec() -> &'static ProviderSpec {
             "BIGMODEL_CONTEXT_WINDOW_TOKENS",
             "BIGMODEL_CODING_CONTEXT_WINDOW_TOKENS",
         ],
-        builtin_context_window_tokens: Some(CONTEXT_WINDOW_TOKENS),
+        declared_context_window_tokens: None,
         default_base_url: DEFAULT_BASE_URL.to_string(),
         protocol: WireProtocol::OpenAiChatCompletions,
         reasoning_replay: ReasoningReplay::Originating,
-        refresh_source: RefreshSource::ModelsDev,
         default_thinking: super::ThinkingMode::Effort,
         fixed_thinking_is_server: false,
-        presets: Arc::from(PRESETS.iter().map(|m| m.to_string()).collect::<Vec<_>>()),
+        presets: builtin::presets("GLM").into(),
         fallback_model: None,
         resolve_base_url,
         default_model,
         session_presets: declared_presets,
         prepare_session_model: keep_model,
-        normalize_model: identity,
-        context_window_tokens: fixed_context_window,
-        supports_images: |model| model == DEFAULT_MODEL,
-        unknown_model_thinking: no_unknown_thinking,
+        unknown_model_thinking: |_, _| None,
         extra_models: no_extra_models,
+        output_field: super::request::OutputField::MaxTokens,
         generation_params: request_params,
         extra_headers: no_extra_headers,
     })

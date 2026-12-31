@@ -362,10 +362,14 @@ fn report_budget(
     id: u64,
     engine: &ReactEngine,
     messages: &[Message],
-    size: u32,
+    backend: &LlmBackend,
     last: &mut Option<(u32, u32)>,
 ) {
-    let used = engine.meter.budget(messages, size, None).used_prompt_tokens;
+    let size = backend.context_window_tokens();
+    let used = engine
+        .meter
+        .budget_for(messages, backend, false)
+        .used_prompt_tokens;
     if last.replace((used, size)) != Some((used, size)) {
         let _ = events.send((id, Activity::Detail(WorkerEvent::Usage { used, size })));
     }
@@ -378,7 +382,7 @@ async fn compact_worker(
     backend: &LlmBackend,
     engine: &mut ReactEngine,
 ) -> Option<String> {
-    let budget = engine.meter.budget_for(messages, backend);
+    let budget = engine.meter.budget_for(messages, backend, false);
     let reason = budget.auto_reason()?;
     let mut text = if let Some(plan) = budget.plan(messages, false) {
         let summary = context::summarize(
@@ -400,7 +404,7 @@ async fn compact_worker(
             } else {
                 "模型摘要"
             };
-            let after = engine.meter.budget_for(messages, backend);
+            let after = engine.meter.budget_for(messages, backend, false);
             format!(
                 "{}，已压缩（{source}）· 估算 {} → {} tokens",
                 reason.label(),
@@ -415,7 +419,11 @@ async fn compact_worker(
     } else {
         return None;
     };
-    if engine.meter.budget_for(messages, backend).over_limit() {
+    if engine
+        .meter
+        .budget_for(messages, backend, false)
+        .over_limit()
+    {
         text.push_str("，估算仍超限，请缩短输入或切换模型");
     }
     Some(text)
@@ -491,13 +499,13 @@ async fn run_loop(
                 if config.session_settings.has_changed().unwrap_or(false) {
                     return None;
                 }
-                report_budget(&request.events,request.id,&engine,messages,backend.context_window_tokens(),&mut last_usage);
+                report_budget(&request.events,request.id,&engine,messages,&backend,&mut last_usage);
                 let call = ModelRequest {
                     manual_recovery: false,
                     resuming: false,
                     backend: &backend, client: &config.http_client, messages, tools: &tools,
                     retry: engine.retry.as_ref(), retry_log: &config.retry_log, worker_id: Some(request.id),
-                    meter: &config.meter,
+                    meter: &config.meter, token_meter: engine.meter,
                     step_instruction: step_instruction.as_ref(),
                 };
                 Some(call.send(false, |_| {}, |_| {}, || {
@@ -535,7 +543,7 @@ async fn run_loop(
             request.id,
             &engine,
             messages,
-            backend.context_window_tokens(),
+            &backend,
             &mut last_usage,
         );
         let actions = match step {

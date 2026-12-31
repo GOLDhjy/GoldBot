@@ -609,11 +609,14 @@ fn terminal_and_acp_compact_worker_batches_once_without_replaying_tools() {
         );
         for call in &calls {
             let (stream, request) = c.accept();
+            // 总窗口缩至 100 后，输入本身已超限，子任务和摘要都只保留协议允许的最小输出。
+            assert_eq!(request["max_tokens"], 1);
             assert!(tool_schema(&request, "read").is_some());
             assert_verification_prompt(&request["messages"], true);
             reply_batch(stream, std::slice::from_ref(call));
         }
         let (stream, summary) = c.accept();
+        assert_eq!(summary["max_tokens"], 1);
         assert!(summary.get("tools").is_none());
         let older: serde_json::Value =
             serde_json::from_str(summary["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -629,6 +632,7 @@ fn terminal_and_acp_compact_worker_batches_once_without_replaying_tools() {
             }),
         );
         let (stream, worker) = c.accept();
+        assert_eq!(worker["max_tokens"], 1);
         assert!(tool_schema(&worker, "read").is_some());
         assert_verification_prompt(&worker["messages"], true);
         let messages = worker["messages"].as_array().unwrap();

@@ -1,20 +1,14 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use super::{
-    ProviderSpec, ReasoningReplay, RefreshSource, RequestThinking, ThinkingMode, WireProtocol,
+    ProviderSpec, ReasoningReplay, RequestThinking, ThinkingMode, WireProtocol, builtin,
     request::{GenerationParams, ThinkingParam},
-    spec::{
-        env_or_default_base_url, fixed_context_window, identity, keep_model, no_extra_headers,
-        no_extra_models, no_unknown_thinking,
-    },
+    spec::{env_or_default_base_url, keep_model, no_extra_headers, no_extra_models},
     valid_model_id,
 };
 
 pub(super) const DEFAULT_MODEL: &str = "deepseek-flash";
-pub(super) const PRO_MODEL: &str = "deepseek-v4-pro";
-pub(super) const PRESETS: &[&str] = &[DEFAULT_MODEL, PRO_MODEL];
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
-const CONTEXT_WINDOW_TOKENS: u32 = 1_000_000;
 
 pub(super) fn request_params(model: &str, thinking: RequestThinking) -> GenerationParams {
     // 沿用默认采样参数，思考关闭时不发送强度。
@@ -28,11 +22,7 @@ pub(super) fn request_params(model: &str, thinking: RequestThinking) -> Generati
 
 pub(super) fn normalize_deepseek_model_name(model: &str) -> Option<String> {
     let model = model.trim();
-    match model.to_ascii_lowercase().as_str() {
-        DEFAULT_MODEL | "deepseek-v4-flash" => Some(DEFAULT_MODEL.to_string()),
-        PRO_MODEL => Some(PRO_MODEL.to_string()),
-        _ => valid_model_id(model).then(|| model.to_owned()),
-    }
+    valid_model_id(model).then(|| builtin::canonical("DeepSeek", model).to_owned())
 }
 
 /// `DEEPSEEK_MODEL` 或最新版 Flash。
@@ -60,25 +50,22 @@ pub(super) fn spec() -> &'static ProviderSpec {
         model_env: Some("DEEPSEEK_MODEL"),
         effort_env: Some("DEEPSEEK_EFFORT"),
         context_window_env: &["DEEPSEEK_CONTEXT_WINDOW_TOKENS"],
-        builtin_context_window_tokens: Some(CONTEXT_WINDOW_TOKENS),
+        declared_context_window_tokens: None,
         default_base_url: DEFAULT_BASE_URL.to_string(),
         protocol: WireProtocol::OpenAiChatCompletions,
         // 思考模式下 DeepSeek 要求所有助手消息都带 reasoning_content。
         reasoning_replay: ReasoningReplay::AllAssistant,
-        refresh_source: RefreshSource::ModelsDev,
         default_thinking: ThinkingMode::EffortWithOff,
         fixed_thinking_is_server: false,
-        presets: Arc::from(PRESETS.iter().map(|m| m.to_string()).collect::<Vec<_>>()),
+        presets: builtin::presets("DeepSeek").into(),
         fallback_model: None,
         resolve_base_url: env_or_default_base_url,
         default_model,
         session_presets: super::spec::declared_presets,
         prepare_session_model: keep_model,
-        normalize_model: identity,
-        context_window_tokens: fixed_context_window,
-        supports_images: |model| model == DEFAULT_MODEL,
-        unknown_model_thinking: no_unknown_thinking,
+        unknown_model_thinking: |_, _| None,
         extra_models: no_extra_models,
+        output_field: super::request::OutputField::MaxTokens,
         generation_params: request_params,
         extra_headers: no_extra_headers,
     })

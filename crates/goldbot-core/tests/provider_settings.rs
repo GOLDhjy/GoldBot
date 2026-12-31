@@ -64,7 +64,7 @@ context_window_tokens = 32000
         .iter()
         .find(|p| p.name == "my-gateway")
         .expect("models.toml 声明的供应商应出现在目录中");
-    assert!(!gateway.editable && !gateway.can_refresh && !gateway.configured);
+    assert!(!gateway.editable && !gateway.configured);
     assert!(!gateway.is_default);
     assert_eq!(gateway.base_url, "https://gateway.invalid/v1");
     assert_eq!(gateway.model, "model-a");
@@ -72,7 +72,7 @@ context_window_tokens = 32000
     assert!(
         list.iter()
             .filter(|p| p.name != "my-gateway")
-            .all(|p| p.editable && p.can_refresh)
+            .all(|p| p.editable)
     );
     // 通用供应商没有环境变量表单，保存时明确指向 models.toml。
     let error = engine

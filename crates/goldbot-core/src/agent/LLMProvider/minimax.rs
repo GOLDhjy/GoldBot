@@ -1,24 +1,15 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use super::{
-    ProviderSpec, ReasoningReplay, RefreshSource, RequestThinking, ThinkingMode, WireProtocol,
+    ProviderSpec, ReasoningReplay, RequestThinking, ThinkingMode, WireProtocol, builtin,
     request::GenerationParams,
     spec::{
-        declared_presets, env_or_default_base_url, fixed_context_window, identity, keep_model,
-        never, no_extra_headers, no_extra_models, no_unknown_thinking,
+        declared_presets, env_or_default_base_url, keep_model, no_extra_headers, no_extra_models,
     },
 };
 
 const DEFAULT_BASE_URL: &str = "https://api.minimaxi.com/v1";
-/// 未指定模型时使用 M2.5；预设列表按从新到旧排列。
 const DEFAULT_MODEL: &str = "MiniMax-M2.5";
-const CONTEXT_WINDOW_TOKENS: u32 = 204_800;
-pub(super) const PRESETS: &[&str] = &[
-    "MiniMax-M2.7",
-    "MiniMax-M2.7-highspeed",
-    DEFAULT_MODEL,
-    "MiniMax-M2.5-highspeed",
-];
 
 pub(super) fn request_params(model: &str, _thinking: RequestThinking) -> GenerationParams {
     GenerationParams {
@@ -44,25 +35,22 @@ pub(super) fn spec() -> &'static ProviderSpec {
         model_env: Some("MINIMAX_MODEL"),
         effort_env: None,
         context_window_env: &["MINIMAX_CONTEXT_WINDOW_TOKENS"],
-        builtin_context_window_tokens: Some(CONTEXT_WINDOW_TOKENS),
+        declared_context_window_tokens: None,
         default_base_url: DEFAULT_BASE_URL.to_string(),
         protocol: WireProtocol::OpenAiChatCompletions,
         reasoning_replay: ReasoningReplay::Originating,
-        refresh_source: RefreshSource::ModelsDev,
         // 思考开关仅控制是否分流，客户端总是将它与正文分开。
         default_thinking: ThinkingMode::Server,
         fixed_thinking_is_server: false,
-        presets: Arc::from(PRESETS.iter().map(|m| m.to_string()).collect::<Vec<_>>()),
+        presets: builtin::presets("MiniMax").into(),
         fallback_model: Some(DEFAULT_MODEL.to_string()),
         resolve_base_url: env_or_default_base_url,
         default_model,
         session_presets: declared_presets,
         prepare_session_model: keep_model,
-        normalize_model: identity,
-        context_window_tokens: fixed_context_window,
-        supports_images: never,
-        unknown_model_thinking: no_unknown_thinking,
+        unknown_model_thinking: |_, _| None,
         extra_models: no_extra_models,
+        output_field: super::request::OutputField::MaxCompletionTokens,
         generation_params: request_params,
         extra_headers: no_extra_headers,
     })

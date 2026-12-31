@@ -1,0 +1,243 @@
+{
+  "GLM": [
+    {
+      "id": "glm-5.4",
+      "default_output_tokens": 65536,
+      "price_cny_per_million": {
+        "input": 8,
+        "cached_input": 2,
+        "output": 28
+      },
+      "images": true,
+      "context_window_tokens": 1000000,
+      "max_input_tokens": null,
+      "max_output_tokens": 131072,
+      "source": "glm"
+    }
+  ],
+  "Kimi": [
+    {
+      "id": "kimi-for-coding",
+      "coding_aliases": [
+        "kimi-k2.5",
+        "k2p5",
+        "kimi-latest",
+        "kimi-thinking-preview",
+        "kimi-k2-0711-preview",
+        "kimi-k2-0905-preview",
+        "kimi-k2-turbo-preview"
+      ],
+      "images": true,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "kimi"
+    },
+    {
+      "id": "kimi-k2.5",
+      "deprecated": true,
+      "images": true,
+      "context_window_tokens": 262144,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "kimi"
+    }
+  ],
+  "Mimo": [
+    {
+      "id": "mimo-v2.6-pro",
+      "aliases": [
+        "mimo-v2-6-pro"
+      ],
+      "default_output_tokens": 131072,
+      "price_cny_per_million": {
+        "input": 3,
+        "cached_input": 0.025,
+        "output": 6
+      },
+      "images": true,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": 131072,
+      "source": "mimo"
+    },
+    {
+      "id": "mimo-v2.6-flash",
+      "aliases": [
+        "mimo-v2-6-flash"
+      ],
+      "default_output_tokens": 131072,
+      "price_cny_per_million": {
+        "input": 1,
+        "cached_input": 0.02,
+        "output": 2
+      },
+      "images": true,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": 131072,
+      "source": "mimo"
+    },
+    {
+      "id": "mimo-v2.6-pro-ultraspeed",
+      "aliases": [
+        "mimo-v2-6-pro-ultraspeed"
+      ],
+      "default_output_tokens": 131072,
+      "price_cny_per_million": {
+        "input": 30,
+        "cached_input": 0.25,
+        "output": 60
+      },
+      "images": true,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": 131072,
+      "source": "mimo"
+    },
+    {
+      "id": "mimo-v2.5-pro",
+      "aliases": [
+        "mimo-v2-5-pro"
+      ],
+      "deprecated": true,
+      "legacy": true,
+      "images": false,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "mimo-legacy"
+    },
+    {
+      "id": "mimo-v2.5",
+      "aliases": [
+        "mimo-v2-5"
+      ],
+      "deprecated": true,
+      "legacy": true,
+      "images": false,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "mimo-legacy"
+    },
+    {
+      "id": "mimo-v2-pro",
+      "deprecated": true,
+      "legacy": true,
+      "images": false,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "mimo-legacy"
+    },
+    {
+      "id": "mimo-v2-flash",
+      "deprecated": true,
+      "legacy": true,
+      "images": false,
+      "context_window_tokens": 262144,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "mimo-legacy"
+    },
+    {
+      "id": "mimo-v2-omni",
+      "deprecated": true,
+      "legacy": true,
+      "images": false,
+      "context_window_tokens": 262144,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "mimo-legacy"
+    }
+  ],
+  "DeepSeek": [
+    {
+      "id": "deepseek-flash",
+      "display_name": "DeepSeek-V4.1-Flash",
+      "aliases": [
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp"
+      ],
+      "default_output_tokens": 8192,
+      "thinking_output_tokens": 65536,
+      "max_effort_output_tokens": 131072,
+      "price_cny_per_million": {
+        "input": 1,
+        "cached_input": 0.02,
+        "output": 4
+      },
+      "peak_price_cny_per_million": {
+        "input": 2,
+        "cached_input": 0.04,
+        "output": 8
+      },
+      "images": true,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": 393216,
+      "source": "deepseek"
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "display_name": "DeepSeek-V4-Pro",
+      "default_output_tokens": 8192,
+      "thinking_output_tokens": 65536,
+      "max_effort_output_tokens": 131072,
+      "price_cny_per_million": {
+        "input": 4.5,
+        "cached_input": 0.15,
+        "output": 13.5
+      },
+      "peak_price_cny_per_million": {
+        "input": 9,
+        "cached_input": 0.3,
+        "output": 27
+      },
+      "images": false,
+      "context_window_tokens": 1048576,
+      "max_input_tokens": null,
+      "max_output_tokens": 393216,
+      "source": "deepseek"
+    }
+  ],
+  "MiniMax": [
+    {
+      "id": "MiniMax-M2.7",
+      "deprecated": true,
+      "images": false,
+      "context_window_tokens": 204800,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "minimax"
+    },
+    {
+      "id": "MiniMax-M2.7-highspeed",
+      "deprecated": true,
+      "images": false,
+      "context_window_tokens": 204800,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "minimax"
+    },
+    {
+      "id": "MiniMax-M2.5",
+      "deprecated": true,
+      "images": false,
+      "context_window_tokens": 204800,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "minimax"
+    },
+    {
+      "id": "MiniMax-M2.5-highspeed",
+      "deprecated": true,
+      "images": false,
+      "context_window_tokens": 204800,
+      "max_input_tokens": null,
+      "max_output_tokens": null,
+      "source": "minimax"
+    }
+  ]
+}

@@ -79,17 +79,16 @@ cargo build --locked --release --workspace
 
 MiMo 默认使用 `mimo-v2.6-pro`，也可选 `mimo-v2.6-flash` 和需单独开通的 `mimo-v2.6-pro-ultraspeed`。三款都支持图片和 1M 上下文。[小米聊天接口](https://mimo.mi.com/docs/zh-CN/api/chat/openai-api-post)支持关闭思考和深度思考。新会话默认关闭，可在 `~/.goldbot/.env` 设置 `MIMO_EFFORT=on`。若以前指定了已下线的 `MIMO_MODEL`，请更新或删除该行。旧会话要在模型菜单里切换。
 
-在终端 `/model → <供应商> → 刷新模型列表` 或 Goldesk 设置页「模型与凭据」中点击「刷新模型列表」，即可从 [models.dev](https://models.dev) 公共目录更新全部内置供应商（GLM、Kimi、MiMo、DeepSeek、MiniMax）的模型列表。启动不联网，只在用户手动刷新时拉取 `https://models.dev/api.json`，筛选后写入数据目录的 `models-dev.json`，其他入口重启后读取同一缓存。MiMo 也可用 `MIMO_MODELS=Team/Chat,Team/Fast` 手动追加网关型号。
+Goldesk「设置 → 模型与凭据」、终端 `/model` 和 ACP 共享 GoldBot 随版本内置的[离线目录](docs/model-catalog.md)。目录无需联网，旧版本下载的 `models-dev.json` 不再读取。若曾使用仅在旧缓存中的型号，请在 Goldesk 手动填写模型 ID，点击「保存并设为默认」，或用本机配置添加。MiMo 仍支持 `MIMO_MODELS=Team/Chat,Team/Fast` 批量追加网关 ID。
 
-**models.dev 目录叠加**　叠加顺序为：内置预设 → `models-dev.json` → `models.toml` → 环境变量。远端只补充上下文窗口、最大输出、废弃状态和当前端点的新模型（支持工具调用且未废弃）；内置预设始终保留，历史会话可继续选回。思考模式、密钥变量名和图片能力不从远端推导。刷新失败时保留上一次缓存或内置目录，并按 `ModelRefreshError` 与 `NoticeKind::ModelCatalogRefreshFailed` 给出结构化提示。同一厂商的编码套餐与通用端点在 models.dev 中是不同条目，GoldBot 按当前 `*_BASE_URL` 自动匹配。
-
-新发现的未知型号默认由服务端控制思考，按 256000 token 估算上下文，图片输入默认关闭。确认网关能力后，可在数据目录的 `models.toml` 中按完整 ID 添加或覆盖模型，重启生效。下面的示例适用于**已确认支持分档推理的自定义网关**。
+未识别的模型默认按 128,000 Token 窗口估算，图片默认关闭，未知输出上限不套用同厂其他模型的值。通过 `MIMO_MODELS` 追加的未知 ID 默认由服务端控制思考。确认网关能力后，可在数据目录的 `models.toml` 中按完整 ID 添加或覆盖模型，重启生效。下面的示例适用于**已确认支持分档推理的自定义网关**。
 
 ```toml
 ["mimo/Team/Chat"]
 thinking = "graded"
-context_window_tokens = 128000
-max_output_tokens = 32000
+context_window_tokens = 128000  # 输入和输出合计
+max_input_tokens = 100000       # 仅当供应商另有独立输入限制时填写
+max_output_tokens = 32000       # 单次最大输出
 images = true
 ```
 
@@ -119,7 +118,7 @@ thinking = "toggle"
 images = true
 ```
 
-名称只允许字母、数字、`-` 和 `_`，不能与内置供应商重名（不区分大小写）。通用供应商不参与 models.dev 刷新，`images` 默认关闭，需在模型条目中显式开启。
+名称只允许字母、数字、`-` 和 `_`，不能与内置供应商重名（不区分大小写）。通用供应商的 `images` 默认关闭，需在模型条目中显式开启。
 
 ## 终端与跨端续聊
 

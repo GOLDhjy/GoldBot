@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use super::RequestThinking;
 use super::catalog::ThinkingMode;
-use super::request::GenerationParams;
+use super::request::{GenerationParams, OutputField};
 use super::valid_model_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,17 +35,9 @@ pub(crate) enum ReasoningReplay {
     ToolCalls,
 }
 
-/// 刷新模型列表的来源。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefreshSource {
-    None,
-    /// models.dev 公共目录。
-    ModelsDev,
-}
-
 /// 单个供应商的全部事实与行为。字符串字段均为常量或已驻留的名称。
 ///
-/// 对 crate 内可见：`core` 门面读取环境变量名与刷新来源，宿主不直接接触。
+/// 对 crate 内可见：`core` 门面读取环境变量名，宿主不直接接触。
 pub(crate) struct ProviderSpec {
     pub id: &'static str,
     /// `LLM_PROVIDER` 的小写别名。
@@ -56,12 +48,11 @@ pub(crate) struct ProviderSpec {
     pub effort_env: Option<&'static str>,
     /// 按顺序探测的上下文窗口环境变量。
     pub context_window_env: &'static [&'static str],
-    /// 没有模型级覆盖时的窗口常量；按模型变化的供应商留空。
-    pub builtin_context_window_tokens: Option<u32>,
+    /// 通用供应商在 models.toml 声明的窗口。
+    pub declared_context_window_tokens: Option<u32>,
     pub default_base_url: String,
     pub protocol: WireProtocol,
     pub reasoning_replay: ReasoningReplay,
-    pub refresh_source: RefreshSource,
     pub default_thinking: ThinkingMode,
     /// 思考由端点固定时按服务端模式处理（Kimi coding 端点）。
     pub fixed_thinking_is_server: bool,
@@ -74,15 +65,11 @@ pub(crate) struct ProviderSpec {
     pub session_presets: fn(&ProviderSpec) -> Vec<String>,
     /// 会话建立时按端点整理模型；返回值第二项表示思考由服务端固定。
     pub prepare_session_model: fn(&ProviderSpec, String) -> (String, bool),
-    /// 构造后端时归一化模型 ID；大多数供应商原样保留。
-    pub normalize_model: fn(&str) -> String,
-    pub context_window_tokens: fn(&ProviderSpec, &str) -> u32,
-    /// 内置的图片支持判定；`models.toml` 与 `GOLDBOT_IMAGE_MODELS` 仍优先。
-    pub supports_images: fn(&str) -> bool,
     /// 未在 `models.toml` 中声明思考方式的模型是否按服务端模式处理。
-    pub unknown_model_thinking: fn(&ProviderSpec, &str, bool) -> Option<ThinkingMode>,
-    /// 供应商私有的额外模型来源（环境变量或端点列表缓存）。
+    pub unknown_model_thinking: fn(&str, bool) -> Option<ThinkingMode>,
+    /// 供应商私有的额外模型来源（环境变量或本地配置）。
     pub extra_models: fn(&ProviderSpec) -> Vec<String>,
+    pub output_field: OutputField,
     pub generation_params: fn(&str, RequestThinking) -> GenerationParams,
     /// 随请求发送的额外头，按当前基础地址决定。
     pub extra_headers: fn(&ProviderSpec) -> Vec<(&'static str, String)>,
@@ -230,7 +217,7 @@ impl Provider {
         matches!(self, Self::Custom(_))
     }
 
-    /// 当前生效的基础地址，不含 `/chat/completions`。目录叠加也按它匹配远端条目。
+    /// 当前生效的基础地址，不含 `/chat/completions`。
     pub(crate) fn base_url(&self) -> String {
         let spec = self.spec();
         (spec.resolve_base_url)(spec)
@@ -239,15 +226,7 @@ impl Provider {
 
 // ── 通用行为 ─────────────────────────────────────────────────────────────────
 
-const FALLBACK_CONTEXT_WINDOW_TOKENS: u32 = 128_000;
-
-pub(super) fn identity(model: &str) -> String {
-    model.to_owned()
-}
-
-pub(super) fn never(_model: &str) -> bool {
-    false
-}
+pub(super) const FALLBACK_CONTEXT_WINDOW_TOKENS: u32 = 128_000;
 
 pub(super) fn no_extra_headers(_spec: &ProviderSpec) -> Vec<(&'static str, String)> {
     Vec::new()
@@ -255,14 +234,6 @@ pub(super) fn no_extra_headers(_spec: &ProviderSpec) -> Vec<(&'static str, Strin
 
 pub(super) fn no_extra_models(_spec: &ProviderSpec) -> Vec<String> {
     Vec::new()
-}
-
-pub(super) fn no_unknown_thinking(
-    _spec: &ProviderSpec,
-    _model: &str,
-    _configured: bool,
-) -> Option<ThinkingMode> {
-    None
 }
 
 pub(super) fn keep_model(_spec: &ProviderSpec, model: String) -> (String, bool) {
@@ -292,11 +263,6 @@ pub(super) fn env_model_or_fallback(spec: &ProviderSpec) -> String {
 
 pub(super) fn declared_presets(spec: &ProviderSpec) -> Vec<String> {
     spec.presets.to_vec()
-}
-
-pub(super) fn fixed_context_window(spec: &ProviderSpec, _model: &str) -> u32 {
-    spec.builtin_context_window_tokens
-        .unwrap_or(FALLBACK_CONTEXT_WINDOW_TOKENS)
 }
 
 // ── 通用 OpenAI 兼容供应商 ────────────────────────────────────────────────────
@@ -386,10 +352,9 @@ fn validate(decls: &BTreeMap<String, CustomProviderDecl>) -> Result<()> {
     let mut lowered = BTreeSet::new();
     for (name, decl) in decls {
         // `model_id` 以小写名称为前缀，因此重名检查不区分大小写。
-        let builtin = ["GLM", "Kimi", "Mimo", "DeepSeek", "MiniMax"];
         ensure!(
             valid_name(name)
-                && !builtin.iter().any(|b| b.eq_ignore_ascii_case(name))
+                && !super::builtin::providers().any(|b| b.eq_ignore_ascii_case(name))
                 && lowered.insert(name.to_ascii_lowercase()),
             "models.toml 中的通用供应商名称无效或与内置供应商重复"
         );
@@ -446,11 +411,10 @@ pub(crate) fn prepare_custom_providers(
                     model_env: None,
                     effort_env: None,
                     context_window_env: &[],
-                    builtin_context_window_tokens: Some(decl.context_window_tokens),
+                    declared_context_window_tokens: Some(decl.context_window_tokens),
                     default_base_url: validate_base_url(&decl.base_url)?,
                     protocol: WireProtocol::OpenAiChatCompletions,
                     reasoning_replay: ReasoningReplay::Originating,
-                    refresh_source: RefreshSource::None,
                     default_thinking: decl.thinking.unwrap_or(ThinkingMode::Server),
                     fixed_thinking_is_server: false,
                     presets: decl.models.clone().into(),
@@ -459,11 +423,9 @@ pub(crate) fn prepare_custom_providers(
                     default_model: declared_default_model,
                     session_presets: declared_presets,
                     prepare_session_model: keep_model,
-                    normalize_model: identity,
-                    context_window_tokens: fixed_context_window,
-                    supports_images: never,
-                    unknown_model_thinking: no_unknown_thinking,
+                    unknown_model_thinking: |_, _| None,
                     extra_models: no_extra_models,
+                    output_field: OutputField::MaxTokens,
                     generation_params: openai_compatible_params,
                     extra_headers: no_extra_headers,
                 }),

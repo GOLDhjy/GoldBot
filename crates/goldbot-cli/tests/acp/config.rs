@@ -510,6 +510,8 @@ fn mimo_gateway_levels_follow_the_model_profile_and_do_not_leak_to_official_mode
         ["mimo/Team/Chat"]
         thinking = "graded"
         context_window_tokens = 128000
+        max_input_tokens = 100000
+        max_output_tokens = 24000
         images = false
     "#,
     )
@@ -529,6 +531,8 @@ fn mimo_gateway_levels_follow_the_model_profile_and_do_not_leak_to_official_mode
         c.select(&id, "thought_level", level);
         let body = c.ask_and_capture(&id);
         assert_eq!(body["model"], "Team/Chat");
+        assert_eq!(body["max_completion_tokens"], 24000);
+        assert!(body.get("max_tokens").is_none());
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["reasoning_effort"], level);
     }
@@ -536,6 +540,7 @@ fn mimo_gateway_levels_follow_the_model_profile_and_do_not_leak_to_official_mode
     assert_eq!(current(&picked, "thought_level"), "off");
     let body = c.ask_and_capture(&id);
     assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body.get("max_completion_tokens").is_none());
     assert!(body.get("reasoning_effort").is_none());
     drop(c);
     fs::remove_dir_all(home).unwrap();

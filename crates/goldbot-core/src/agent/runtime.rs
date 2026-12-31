@@ -5,7 +5,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::compaction::{PolledCompaction, report_context_budget, should_auto_compact};
+use super::compaction::{PolledCompaction, report_context_budget};
 use super::executor::{execute_batch, process_llm_result};
 use super::llm_worker::{
     LlmWorkerEvent, can_update_context, interrupt_active_llm_loop, shutdown_background_work,
@@ -24,7 +24,7 @@ pub(crate) struct ClientRun {
     pub(super) answering: bool,
     pub(super) retry: Option<crate::ModelRetry>,
     pub(super) terminal: Option<crate::tools::terminal::Terminal>,
-    pub(super) usage: Option<(u32, u32, bool)>,
+    pub(super) usage: Option<(u32, u32, u32, bool)>,
     pub(super) compaction: Option<String>,
     pub(super) pending: Option<LlmAction>,
     /// 已流式发给编辑器的正文前缀，最终只补齐未发送的尾部。
@@ -131,8 +131,9 @@ impl AgentState {
                 } else {
                     needs_mcp_discovery = self.prepare_model_tools_refresh();
                 }
-                report_context_budget(self, out);
             }
+            // 同一模型的思考等级也可能改变服务端默认输出预算。
+            report_context_budget(self, out);
         }
         if self.assist_mode != mode {
             self.assist_mode = mode;
@@ -713,10 +714,8 @@ impl AgentRuntime {
             }
             return Some(status);
         }
-        if !app.profile.is_hosted()
-            && should_auto_compact(app)
-            && self.start_polled_compaction(app, out, false)
-        {
+        // 轮询路径先同步会话设置，再由 PolledCompaction 按当前模型检查阈值。
+        if !app.profile.is_hosted() && self.start_polled_compaction(app, out, false) {
             return None;
         }
         self.worker = spawn_llm_worker(app, out, &self.tx, http).await;

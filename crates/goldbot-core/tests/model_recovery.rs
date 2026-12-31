@@ -419,7 +419,7 @@ async fn check_retry(session: &mut OpenedSession, name: &str) {
 
 #[tokio::test]
 async fn isolated_model_recovery() {
-    // 和 model_refresh 一样使用独立子进程，避免真实环境变量覆盖测试配置。
+    // 使用独立子进程，避免真实环境变量覆盖测试配置。
     let Some(root) = env::var_os("GOLDBOT_TEST_RECOVERY_DIR") else {
         let temp = tempfile::tempdir().unwrap();
         let mut child = Command::new(env::current_exe().unwrap());

@@ -2,6 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod builtin;
 mod catalog;
 mod deepseek;
 mod error;
@@ -9,21 +10,19 @@ mod glm;
 mod kimi;
 mod mimo;
 mod minimax;
-mod models_dev;
 pub(crate) mod receipt;
 mod request;
 mod response;
 mod spec;
 mod vision;
 
+pub use catalog::load_model_config;
 use catalog::{ModelProfile, ThinkingMode};
-pub use catalog::{ModelRefreshError, can_refresh_models, load_model_cache, refresh_models};
 pub use error::{FailureSeverity, LlmError, TransportKind};
-use models_dev::DiscoveredModel;
 use request::ApiRequest;
 pub(super) use request::ChatOptions;
 pub(crate) use spec::{Provider, ProviderSpec, validate_base_url};
-use spec::{ReasoningReplay, RefreshSource, WireProtocol};
+use spec::{ReasoningReplay, WireProtocol};
 pub use vision::{IMAGE_LABEL, ImageError, ImageInput, ImageLimits};
 
 // ── Debug context logger ──────────────────────────────────────────────────────
@@ -336,24 +335,16 @@ pub fn build_http_client() -> Result<reqwest::Client> {
 
 // ── Backend / model presets ───────────────────────────────────────────────────
 
-/// 所有内置后端及其模型列表，用于终端的后端选择器。通用供应商由 `models.toml` 声明，
-/// 经 `session_models()` 出现，不在此常量中。
-/// 格式：(backend_label, &[model_name, ...])
-pub const BACKEND_PRESETS: &[(&str, &[&str])] = &[
-    ("GLM", glm::PRESETS),
-    ("Kimi", kimi::PRESETS),
-    ("Mimo", mimo::PRESETS),
-    ("DeepSeek", deepseek::PRESETS),
-    ("MiniMax", minimax::PRESETS),
-];
+#[cfg(test)]
+fn backend_presets() -> impl Iterator<Item = (&'static str, Vec<String>)> {
+    builtin::providers().map(|label| (label, builtin::presets(label)))
+}
 
 /// 面向界面的模型展示名称映射（TUI 与 GUI 共用同一真相来源；协议请求仍使用原始 `model_name()`）。
 pub fn model_display_name<'a>(backend_label: &str, model_name: &'a str) -> &'a str {
-    match (backend_label, model_name) {
-        ("DeepSeek", "deepseek-flash") => "DeepSeek-V4.1-Flash",
-        ("DeepSeek", "deepseek-v4-pro") => "DeepSeek-V4-Pro",
-        _ => model_name,
-    }
+    builtin::lookup(backend_label, model_name)
+        .and_then(|m| m.display_name.as_deref())
+        .unwrap_or(model_name)
 }
 
 /// DeepSeek 的当前基础地址。联网搜索固定走它的端点。
@@ -393,20 +384,28 @@ pub struct LlmBackend {
     model: String,
     thinking: Thinking,
     profile: ModelProfile,
-    /// models.dev 缓存中当前端点的条目。只补充窗口、输出上限和废弃状态。
-    discovered: Option<DiscoveredModel>,
 }
 
 impl LlmBackend {
     fn new(provider: Provider, model: String) -> Self {
         let spec = provider.spec();
-        let model = (spec.normalize_model)(&model);
+        let id = model.trim();
+        let id = if id.is_empty() {
+            spec.fallback_model.as_deref().unwrap_or(id)
+        } else {
+            id
+        };
+        let canonical = builtin::canonical(spec.id, id);
+        let (model, fixed) = (spec.prepare_session_model)(spec, canonical.to_owned());
         Self {
             profile: catalog::profile(&provider, &model),
-            discovered: catalog::discovered(&provider, &model),
             model,
             provider,
-            thinking: Thinking::Terminal,
+            thinking: if fixed {
+                Thinking::Fixed
+            } else {
+                Thinking::Terminal
+            },
         }
     }
 
@@ -460,18 +459,6 @@ impl LlmBackend {
 
     pub(crate) fn use_session_defaults(&mut self) {
         let spec = self.provider.spec();
-        self.model = if self.model.trim().is_empty()
-            && let Some(fallback) = &spec.fallback_model
-        {
-            fallback.clone()
-        } else {
-            self.model.trim().to_owned()
-        };
-        let (model, fixed) = (spec.prepare_session_model)(spec, std::mem::take(&mut self.model));
-        self.model = model;
-        if fixed {
-            self.thinking = Thinking::Fixed;
-        }
         let mode = self.thinking_mode();
         let levels = mode.levels();
         let configured = spec
@@ -578,21 +565,29 @@ impl LlmBackend {
                     .iter()
                     .find_map(|name| env_u32(name))
             })
-            // models.dev 缓存排在 models.toml 和厂商环境变量之后、内置常量之前。
-            .or_else(|| self.discovered.and_then(|d| d.context_window_tokens))
-            .unwrap_or_else(|| (spec.context_window_tokens)(spec, &self.model))
+            .or_else(|| self.builtin()?.context_window_tokens)
+            .or(spec.declared_context_window_tokens)
+            .unwrap_or(spec::FALLBACK_CONTEXT_WINDOW_TOKENS)
     }
 
-    /// 单次回复的输出上限。`models.toml` 优先于 models.dev 缓存，未知时为空。
+    fn builtin(&self) -> Option<&'static builtin::Model> {
+        builtin::lookup(self.backend_label(), &self.model)
+    }
+
+    pub(super) fn max_input_tokens(&self) -> Option<u32> {
+        self.profile
+            .max_input_tokens
+            .or_else(|| self.builtin()?.max_input_tokens)
+    }
+
     pub fn max_output_tokens(&self) -> Option<u32> {
         self.profile
             .max_output_tokens
-            .or_else(|| self.discovered.and_then(|d| d.max_output_tokens))
+            .or_else(|| self.builtin()?.max_output_tokens)
     }
 
-    /// models.dev 已将此模型标为废弃。内置预设仍然可选，便于历史会话恢复。
     pub fn is_deprecated(&self) -> bool {
-        self.discovered.is_some_and(|d| d.deprecated)
+        self.builtin().is_some_and(|m| m.deprecated)
     }
 
     /// 工具定义由调用方按本轮权限提供，摘要等纯文本请求传空切片。
@@ -724,6 +719,7 @@ fn env_u32(name: &str) -> Option<u32> {
         .trim()
         .parse::<u32>()
         .ok()
+        .filter(|n| *n > 0)
 }
 
 pub(super) fn effort_from_env(name: &str, allow_off: bool) -> Option<&'static str> {
@@ -755,7 +751,7 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod tests {
     use super::LlmError;
     use super::glm::default_glm_model;
-    use super::{BACKEND_PRESETS, LlmBackend, Provider, Utf8StreamDecoder};
+    use super::{LlmBackend, Provider, Utf8StreamDecoder, backend_presets};
 
     use super::ENV_LOCK;
 
@@ -804,7 +800,7 @@ mod tests {
             assert!(!backend.model_name().is_empty());
             assert!(unique.insert((backend.backend_label(), backend.model_name())));
         }
-        for &(label, presets) in BACKEND_PRESETS {
+        for (label, presets) in backend_presets() {
             let provider = Provider::from_label(label).unwrap();
             let spec = provider.spec();
             let mut configured = LlmBackend::new(provider.clone(), (spec.default_model)(spec));
@@ -817,7 +813,7 @@ mod tests {
                 assert!(
                     presets
                         .iter()
-                        .all(|model| unique.contains(&(label, *model)))
+                        .all(|model| unique.contains(&(label, model.as_str())))
                 );
             }
         }
@@ -883,11 +879,7 @@ mod tests {
             std::env::remove_var("BIGMODEL_MODEL");
             std::env::remove_var("BIGMODEL_CODING_MODEL");
         }
-        let glm_models = BACKEND_PRESETS
-            .iter()
-            .find(|(label, _)| *label == "GLM")
-            .map(|(_, models)| *models)
-            .expect("GLM backend preset should exist");
+        let glm_models = super::builtin::presets("GLM");
 
         assert_eq!(glm_models.len(), 1);
         assert_eq!(glm_models[0], "glm-5.4");
@@ -909,23 +901,14 @@ mod tests {
 
     #[test]
     fn kimi_backend_presets_include_selectable_models() {
-        let kimi_models = BACKEND_PRESETS
-            .iter()
-            .find(|(label, _)| *label == "Kimi")
-            .map(|(_, models)| *models)
-            .expect("Kimi backend preset should exist");
+        let kimi_models = super::builtin::presets("Kimi");
 
-        assert_eq!(kimi_models.len(), 1);
-        assert!(kimi_models.contains(&"kimi-for-coding"));
+        assert_eq!(kimi_models, ["kimi-for-coding", "kimi-k2.5"]);
     }
 
     #[test]
     fn deepseek_backend_presets_only_include_latest_flash_and_pro() {
-        let models = BACKEND_PRESETS
-            .iter()
-            .find(|(label, _)| *label == "DeepSeek")
-            .map(|(_, models)| *models)
-            .expect("DeepSeek backend preset should exist");
+        let models = super::builtin::presets("DeepSeek");
 
         assert_eq!(models, &["deepseek-flash", "deepseek-v4-pro"]);
     }
@@ -976,28 +959,32 @@ mod tests {
 
     #[test]
     fn minimax_backend_presets_include_current_models() {
-        let minimax_models = BACKEND_PRESETS
-            .iter()
-            .find(|(label, _)| *label == "MiniMax")
-            .map(|(_, models)| *models)
-            .expect("MiniMax backend preset should exist");
+        let minimax_models = super::builtin::presets("MiniMax");
 
-        assert!(minimax_models.contains(&"MiniMax-M2.7"));
-        assert!(minimax_models.contains(&"MiniMax-M2.7-highspeed"));
-        assert!(minimax_models.contains(&"MiniMax-M2.5"));
-        assert!(minimax_models.contains(&"MiniMax-M2.5-highspeed"));
-        assert!(!minimax_models.contains(&"MiniMax-M2.1"));
-        assert!(!minimax_models.contains(&"MiniMax-M2.1-highspeed"));
-        assert!(!minimax_models.contains(&"MiniMax-M2"));
+        assert!(minimax_models.iter().any(|id| id == "MiniMax-M2.7"));
+        assert!(
+            minimax_models
+                .iter()
+                .any(|id| id == "MiniMax-M2.7-highspeed")
+        );
+        assert!(minimax_models.iter().any(|id| id == "MiniMax-M2.5"));
+        assert!(
+            minimax_models
+                .iter()
+                .any(|id| id == "MiniMax-M2.5-highspeed")
+        );
+        assert!(!minimax_models.iter().any(|id| id == "MiniMax-M2.1"));
+        assert!(
+            !minimax_models
+                .iter()
+                .any(|id| id == "MiniMax-M2.1-highspeed")
+        );
+        assert!(!minimax_models.iter().any(|id| id == "MiniMax-M2"));
     }
 
     #[test]
     fn mimo_backend_presets_include_current_models() {
-        let mimo_models = BACKEND_PRESETS
-            .iter()
-            .find(|(label, _)| *label == "Mimo")
-            .map(|(_, models)| *models)
-            .expect("Mimo backend preset should exist");
+        let mimo_models = super::builtin::presets("Mimo");
 
         assert_eq!(
             mimo_models,

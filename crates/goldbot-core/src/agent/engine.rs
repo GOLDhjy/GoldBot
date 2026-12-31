@@ -398,6 +398,7 @@ pub(super) struct ModelRequest<'a> {
     pub retry: Option<&'a Retry>,
     pub retry_log: &'a RetryLog,
     pub meter: &'a crate::usage::Meter,
+    pub token_meter: TokenMeter,
     pub worker_id: Option<u64>,
     pub step_instruction: Option<&'a Message>,
 }
@@ -420,6 +421,14 @@ impl ModelRequest<'_> {
             } else {
                 (None, None)
             };
+        let input_tokens = self.token_meter.request_input(
+            self.messages
+                .iter()
+                .chain(preface.as_ref())
+                .chain(instruction.as_ref())
+                .chain(self.step_instruction),
+            !self.tools.is_empty(),
+        );
         loop {
             let result = self
                 .backend
@@ -429,6 +438,7 @@ impl ModelRequest<'_> {
                     self.tools,
                     ChatOptions {
                         meter: self.meter.clone(),
+                        input_tokens,
                         manual_recovery: self.manual_recovery,
                         show_thinking,
                         retry_preface: preface.as_ref(),

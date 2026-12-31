@@ -20,7 +20,6 @@ pub(crate) use self::submit::handle_paste;
 
 pub(crate) fn poll_background_tasks(app: &mut App, screen: &mut Screen) {
     pickers::poll_at_file_results(app, screen);
-    pickers::poll_model_refresh(app, screen);
     pickers::poll_compaction(app, screen);
 }
 

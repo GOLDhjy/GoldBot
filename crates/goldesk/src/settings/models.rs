@@ -1,9 +1,5 @@
-use goldbot_core::{NoticeKind, refresh_failure_notice};
 use gpui_kit::{
-    component::{
-        input::{Input, InputState},
-        tooltip::Tooltip,
-    },
+    component::input::{Input, InputState},
     prelude::FluentBuilder,
     *,
 };
@@ -79,15 +75,6 @@ impl Settings {
             .child(provider.name)
             .when(provider.is_default, |el| el.child(hint("默认", p)))
             .child(div().flex_1())
-            .when(provider.can_refresh, |el| {
-                el.child(refresh_models_button(
-                    self.provider,
-                    provider.name,
-                    self.refreshing.is_some(),
-                    p,
-                    cx,
-                ))
-            })
             .child(
                 div()
                     .text_color(if provider.configured { p.good } else { p.warn })
@@ -147,86 +134,6 @@ impl Settings {
     }
 }
 
-fn refresh_models_button(
-    i: usize,
-    name: &'static str,
-    refreshing: bool,
-    p: Palette,
-    cx: &mut Context<Goldesk>,
-) -> impl IntoElement + use<> {
-    control(("refresh-models", i), p)
-        .child(icon("refresh-cw", 14.))
-        .child(if refreshing {
-            "正在刷新模型列表…"
-        } else {
-            "刷新模型列表"
-        })
-        .tooltip(|w, cx| {
-            Tooltip::new(
-                "从 models.dev 拉取最新模型目录，按已保存的服务地址匹配端点并同步全部内置供应商。",
-            )
-            .build(w, cx)
-        })
-        .on_click(cx.listener(move |this, _, _, cx| refresh_models(this, name, cx)))
-        .test_support()
-}
-
-fn format_refresh_failure(
-    name: &str,
-    structured: Option<(NoticeKind, String)>,
-    fallback: &str,
-) -> (NoticeKind, String) {
-    match structured {
-        Some((kind, detail)) => (
-            kind,
-            format!("刷新 {name} 模型目录失败（内置目录仍可用）：{detail}"),
-        ),
-        None => (
-            NoticeKind::General,
-            format!("刷新 {name} 模型失败，{fallback}"),
-        ),
-    }
-}
-
-fn refresh_models(desk: &mut Goldesk, name: &'static str, cx: &mut Context<Goldesk>) {
-    let Some(s) = &mut desk.ui.settings else {
-        return;
-    };
-    if s.busy || s.refreshing.is_some() {
-        return;
-    }
-    s.notice = Some(format!("正在从 models.dev 刷新 {name} 模型列表…"));
-    let engine = desk.engine.clone();
-    let task = cx.spawn(async move |this, cx| {
-        let result = engine.refresh_models(name).await;
-        let _ = this.update(cx, |desk, cx| {
-            let (_, notice) = match result {
-                Ok(count) => (
-                    NoticeKind::General,
-                    format!("已刷新 {name} 模型列表，发现 {count} 个模型。"),
-                ),
-                Err(ref e) => {
-                    let fallback = format!("{e:#}");
-                    format_refresh_failure(name, refresh_failure_notice(e), &fallback)
-                }
-            };
-            if let Some(s) = &mut desk.ui.settings
-                && s.page == super::Page::Models
-            {
-                s.refreshing = None;
-                if result.is_ok() {
-                    // 不重填表单，保留尚未保存的地址、模型和密钥。
-                    s.providers = desk.engine.provider_settings();
-                }
-                s.notice = Some(notice);
-            }
-            cx.notify();
-        });
-    });
-    s.refreshing = Some(task);
-    cx.notify();
-}
-
 pub(super) fn setup_model(
     desk: &mut Goldesk,
     name: &str,
@@ -256,11 +163,6 @@ pub(super) fn save_provider(
         return;
     };
     if s.busy {
-        return;
-    }
-    if s.refreshing.is_some() {
-        s.notice = Some("请等模型列表刷新完成后再保存配置。".into());
-        cx.notify();
         return;
     }
     if updating_automation || any_running {
@@ -320,32 +222,4 @@ pub(super) fn save_provider(
     })
     .detach();
     cx.notify();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use goldbot_core::{CoreConfig, CoreEngine};
-
-    #[tokio::test]
-    async fn refresh_failure_routes_typed_error_to_model_catalog_refresh_failed() {
-        let dir =
-            std::env::temp_dir().join(format!("goldesk-refresh-notice-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let engine = CoreEngine::start(CoreConfig::with_data_dir(&dir)).unwrap();
-        let err = engine.refresh_models("unknown-provider").await.unwrap_err();
-        let fallback = format!("{err:#}");
-        let (kind, message) =
-            format_refresh_failure("unknown-provider", refresh_failure_notice(&err), &fallback);
-        assert_eq!(kind, NoticeKind::ModelCatalogRefreshFailed);
-        assert!(message.contains("内置目录仍可用"), "{message}");
-
-        // 非 ModelRefreshError 仍回落到 General。
-        let (plain_kind, plain_msg) = format_refresh_failure("GLM", None, "任务中止");
-        assert_eq!(plain_kind, NoticeKind::General);
-        assert!(plain_msg.contains("任务中止"), "{plain_msg}");
-
-        engine.shutdown().await;
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

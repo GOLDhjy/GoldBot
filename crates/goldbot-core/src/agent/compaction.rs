@@ -38,6 +38,7 @@ pub(super) fn report_context_budget(app: &mut AgentState, out: &mut dyn EventSin
     let usage = (
         budget.used_prompt_tokens,
         app.backend.context_window_tokens(),
+        budget.hard_left_tokens,
         budget.should_compact,
     );
     if let Some(run) = &mut app.client_run
@@ -49,7 +50,9 @@ pub(super) fn report_context_budget(app: &mut AgentState, out: &mut dyn EventSin
 }
 
 pub(super) fn current_context_budget(app: &AgentState) -> ContextBudget {
-    app.engine.meter.budget_for(&app.messages, &app.backend)
+    app.engine
+        .meter
+        .budget_for(&app.messages, &app.backend, app.show_thinking)
 }
 
 /// 供核心门面构造实时上下文占用快照，避免向 `agent` 外部暴露内部预算类型。
@@ -61,10 +64,6 @@ pub(crate) fn current_context_usage(app: &AgentState) -> (u32, u32, u32, bool) {
         budget.hard_left_tokens,
         budget.should_compact,
     )
-}
-
-pub(super) fn should_auto_compact(app: &AgentState) -> bool {
-    current_context_budget(app).should_compact
 }
 
 const OVER_LIMIT: &str = "当前上下文估算仍超出限制，请缩短输入、减少图片或切换到更大窗口的模型。";

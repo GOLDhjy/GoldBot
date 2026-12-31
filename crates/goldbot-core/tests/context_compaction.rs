@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 const SUMMARY: &str = "已核对目录，接下来整理输出。";
 const PRIVATE: &str = "隐藏推理测试标记";
 
-fn serve(listener: TcpListener) -> Vec<Value> {
+fn serve(listener: TcpListener, reject_first_two: bool) -> Vec<Value> {
     let mut requests = Vec::new();
-    let mut summaries = 0;
+    let mut summaries = if reject_first_two { 0 } else { 2 };
     for stream in listener.incoming() {
         let mut stream = stream.unwrap();
         stream
@@ -183,8 +183,104 @@ async fn exercise(engine: &CoreEngine, root: &Path) {
     );
 }
 
+async fn exercise_model_switches(engine: &CoreEngine, root: &Path) {
+    let request = || {
+        let mut request = OpenSessionRequest::interactive_local(root);
+        request.policy.mcp = McpPolicy::Disabled;
+        request
+    };
+    let mut session = engine.create_session(request()).await.unwrap();
+    session
+        .handle
+        .set_model("deepseek/Team/Wide")
+        .await
+        .unwrap();
+    for i in 0..6 {
+        turn(&mut session, &format!("检查目录 {i} {}", "a".repeat(8_000))).await;
+    }
+    let unknown = engine
+        .save_provider(
+            "DeepSeek",
+            "Team/Next",
+            &env::var("DEEPSEEK_BASE_URL").unwrap(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(unknown, "deepseek/Team/Next");
+    // 用同一份已提交历史换模，检查运行中的快照和从磁盘重开的首份快照。
+    let mut original = None;
+    for (model, window, input, compact) in [
+        ("Team/Tight", 64_000, 64_000, true),
+        ("Team/Wide", 128_000, 128_000, false),
+        ("Team/SmallOutput", 64_000, 64_000, false),
+        ("Team/SoftCap", 64_000, 53_000, false),
+        ("Team/InputCap", 64_000, 14_000, true),
+        ("Team/Tight", 64_000, 64_000, true),
+        ("Team/Next", 128_000, 128_000, false),
+        ("Team/Tight", 64_000, 64_000, true),
+    ] {
+        let key = format!("deepseek/{model}");
+        session.handle.set_model(key.clone()).await.unwrap();
+        loop {
+            let usage = session.handle.snapshot().context_usage.unwrap();
+            if (usage.size, usage.should_compact) == (window, compact)
+                && usage.left == u32::saturating_sub(input, usage.used)
+            {
+                break;
+            }
+            session.events.recv().await.unwrap();
+        }
+        let id = session.handle.id().to_owned();
+        session.handle.close().await.unwrap();
+        session = engine.open_session(id, request()).await.unwrap();
+        assert_eq!(session.snapshot.settings.model_id(), key);
+        let usage = session.snapshot.context_usage.unwrap();
+        assert_eq!((usage.size, usage.should_compact), (window, compact));
+        assert_eq!(usage.left, input.saturating_sub(usage.used));
+        assert_eq!(*original.get_or_insert(usage.used), usage.used);
+        if model == "Team/Next" {
+            assert_eq!(session.snapshot.settings.backend.max_output_tokens(), None);
+        }
+    }
+    turn(&mut session, "继续").await;
+    assert_eq!(
+        session.handle.context_summary_preview().as_deref(),
+        Some(SUMMARY)
+    );
+    assert!(session.handle.history().await.unwrap().iter().flat_map(|turn| &turn.items).any(|item| matches!(
+        item, HistoryItem::Compaction { state: ActivityState::Completed, details: Some(d), .. }
+            if d.reason == CompactionReason::Budget && !d.fallback && d.after < d.before
+    )));
+    session.handle.close().await.unwrap();
+}
+
 #[tokio::test]
-async fn manual_compaction_preserves_context_and_meters_each_response() {
+async fn model_switch_and_restore_apply_output_limits_before_real_requests() {
+    let requests = run_case(
+        "model_switch_and_restore_apply_output_limits_before_real_requests",
+        false,
+    )
+    .await;
+    let Some(requests) = requests else { return };
+    assert_eq!(requests.len(), 8);
+    for request in &requests[..6] {
+        assert_eq!(request["model"], "Team/Wide");
+        assert_eq!(request["max_tokens"], 50_000);
+        assert!(request.get("tools").is_some());
+    }
+    for request in &requests[6..] {
+        assert_eq!(request["model"], "Team/Tight");
+        assert!((1..=50_000).contains(&request["max_tokens"].as_u64().unwrap()));
+        assert!(request.get("max_completion_tokens").is_none());
+    }
+    // 首任务和近期六条消息受保护，压缩后仍超过 14,000 的目标，必须降低输出。
+    assert!(requests[7]["max_tokens"].as_u64().unwrap() < 50_000);
+    assert!(requests[6].get("tools").is_none());
+    assert!(requests[7].get("tools").is_some());
+    assert!(requests[7]["messages"].to_string().contains(SUMMARY));
+}
+
+async fn run_case(name: &str, manual: bool) -> Option<Vec<Value>> {
     if let Some(root) = env::var_os("GOLDBOT_TEST_COMPACTION_DIR") {
         assert_eq!(env::var("LLM_PROVIDER").unwrap(), "deepseek");
         assert!(
@@ -193,31 +289,60 @@ async fn manual_compaction_preserves_context_and_meters_each_response() {
                 .starts_with("http://127.0.0.1:")
         );
         let root = Path::new(&root);
+        if !manual {
+            fs::create_dir_all(root.join("data")).unwrap();
+            fs::write(
+                root.join("data/models.toml"),
+                r#"
+                ["deepseek/Team/Wide"]
+                context_window_tokens = 128000
+                max_output_tokens = 50000
+                ["deepseek/Team/Tight"]
+                context_window_tokens = 64000
+                max_output_tokens = 50000
+                ["deepseek/Team/SmallOutput"]
+                context_window_tokens = 64000
+                max_output_tokens = 10000
+                ["deepseek/Team/SoftCap"]
+                context_window_tokens = 64000
+                max_input_tokens = 53000
+                max_output_tokens = 10000
+                ["deepseek/Team/InputCap"]
+                context_window_tokens = 64000
+                max_input_tokens = 14000
+                max_output_tokens = 10000
+            "#,
+            )
+            .unwrap();
+        }
         let mut config = CoreConfig::with_data_dir(root.join("data"));
         config.http_client = Some(HttpClient::builder().no_proxy().build().unwrap());
         let engine = CoreEngine::with_runtime(config, RuntimeHandle::current())
             .unwrap()
             .without_user_mcp();
-        tokio::time::timeout(Duration::from_secs(30), exercise(&engine, root))
-            .await
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            if manual {
+                exercise(&engine, root).await
+            } else {
+                exercise_model_switches(&engine, root).await
+            }
+        })
+        .await
+        .unwrap();
         engine.shutdown().await;
-        return;
+        return None;
     }
     // 独立进程避免继承用户凭据、代理和配置。所有模型调用都指向本机监听端口。
     let temp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || serve(listener));
+    let server = thread::spawn(move || serve(listener, manual));
     let mut child = Command::new(env::current_exe().unwrap());
     child.env_clear();
     #[cfg(windows)]
     child.env("SystemRoot", env::var_os("SystemRoot").unwrap());
     let status = child
-        .args([
-            "--exact",
-            "manual_compaction_preserves_context_and_meters_each_response",
-        ])
+        .args(["--exact", name])
         .current_dir(temp.path())
         .env("HOME", temp.path())
         .env("GOLDBOT_TEST_COMPACTION_DIR", temp.path())
@@ -230,6 +355,19 @@ async fn manual_compaction_preserves_context_and_meters_each_response() {
     drop(TcpStream::connect(addr).unwrap());
     let requests = server.join().unwrap();
     assert!(status.success());
+    Some(requests)
+}
+
+#[tokio::test]
+async fn manual_compaction_preserves_context_and_meters_each_response() {
+    let Some(requests) = run_case(
+        "manual_compaction_preserves_context_and_meters_each_response",
+        true,
+    )
+    .await
+    else {
+        return;
+    };
     assert_eq!(requests.len(), 10);
     let input = &requests[6]["messages"];
     assert_eq!(input, &requests[7]["messages"]);

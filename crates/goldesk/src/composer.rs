@@ -526,13 +526,7 @@ impl Goldesk {
                 true
             });
         if let Some(msg) = &chat.history.notice {
-            let soft =
-                chat.history.notice_kind == goldbot_core::NoticeKind::ModelCatalogRefreshFailed;
-            let (bg, tone) = if soft {
-                (p.accent.opacity(0.08), p.accent)
-            } else {
-                (p.warn.opacity(0.08), p.warn)
-            };
+            let (bg, tone) = (p.warn.opacity(0.08), p.warn);
             panel = panel.child(
                 row()
                     .w_full()

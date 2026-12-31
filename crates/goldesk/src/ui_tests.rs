@@ -274,7 +274,7 @@ fn popup_menus_follow_their_buttons_without_moving_the_composer(cx: &mut TestApp
                     assert!(footer.bottom() <= popup.bottom() && footer.top() >= popup.top());
                     assert!(
                         w.try_find(("refresh-models", 0usize)).is_none(),
-                        "模型下拉菜单不再包含刷新按钮，刷新入口统一收口在模型与凭据页"
+                        "模型下拉菜单不应包含刷新按钮"
                     );
                 }
                 if matches!(menu, Menu::Mode | Menu::Thinking) {
@@ -316,9 +316,8 @@ fn model_id_allows_typing_and_preset_selection(cx: &mut TestAppContext) {
         let providers = host.view.read(cx).engine.provider_settings();
         for (i, provider) in providers.iter().enumerate() {
             w.click(("provider", i), cx);
-            assert_eq!(
-                w.try_find(("refresh-models", i)).is_some(),
-                provider.can_refresh,
+            assert!(
+                w.try_find(("refresh-models", i)).is_none(),
                 "{}",
                 provider.name
             );

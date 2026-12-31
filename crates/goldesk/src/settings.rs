@@ -63,7 +63,6 @@ pub struct Settings {
     catalog: bool,
     skill_error: Option<String>,
     busy: bool,
-    refreshing: Option<Task<()>>,
     notice: Option<String>,
     confirm: Option<Confirmation>,
 }
@@ -213,7 +212,6 @@ impl Goldesk {
             catalog: false,
             skill_error: None,
             busy: false,
-            refreshing: None,
             notice: None,
             confirm: None,
         };

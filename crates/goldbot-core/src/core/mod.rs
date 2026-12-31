@@ -10,7 +10,7 @@ pub use attachments::{
     MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, load_and_validate_attachments,
     load_attachment, validate_attachments,
 };
-pub use configuration::{ProviderSettings, refresh_failure_notice};
+pub use configuration::ProviderSettings;
 mod events;
 mod handle;
 mod history;
@@ -46,7 +46,6 @@ pub use reqwest::Client as HttpClient;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
 pub use crate::agent::profile::{ApprovalPolicy, ProjectScope};
-pub use crate::agent::provider::ModelRefreshError;
 pub use crate::tools::mcp::CodexServerInfo;
 pub use crate::types::{Question, ToolOrigin};
 use crate::{
@@ -140,7 +139,7 @@ impl ModelEntry {
         crate::agent::provider::model_display_name(self.provider, &self.model)
     }
 
-    /// 远端目录是否已将此模型标为废弃。选择器仍保留可选，仅向用户标注。
+    /// 内置目录是否已将此模型标为废弃。选择器仍保留可选，仅向用户标注。
     pub fn is_deprecated(&self) -> bool {
         self.deprecated
     }
@@ -250,7 +249,7 @@ impl CoreEngine {
         if config.load_dot_env {
             crate::credentials::load_dotenv(&config.data_dir.join(".env"));
         }
-        crate::agent::provider::load_model_cache(&config.data_dir)?;
+        crate::agent::provider::load_model_config(&config.data_dir)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("goldbot-core")
@@ -280,7 +279,7 @@ impl CoreEngine {
         if config.load_dot_env {
             crate::credentials::load_dotenv(&config.data_dir.join(".env"));
         }
-        crate::agent::provider::load_model_cache(&config.data_dir)?;
+        crate::agent::provider::load_model_config(&config.data_dir)?;
         let http = match config.http_client {
             Some(client) => client,
             None => build_http_client()?,

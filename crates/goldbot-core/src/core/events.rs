@@ -135,8 +135,6 @@ pub enum NoticeKind {
     #[default]
     General,
     McpDiscoveryFailed,
-    /// 模型目录刷新失败。内置目录仍然可用，宿主可据此降低提示级别。
-    ModelCatalogRefreshFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

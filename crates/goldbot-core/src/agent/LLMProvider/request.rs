@@ -19,11 +19,20 @@ impl ThinkingParam {
     }
 }
 
+/// 各端点接受的输出限制字段，两个字段不能同时发送。
+#[derive(Clone, Copy)]
+pub(crate) enum OutputField {
+    MaxTokens,
+    MaxCompletionTokens,
+}
+
 #[derive(Serialize, Default)]
 pub(crate) struct GenerationParams {
     pub model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingParam>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +131,7 @@ struct StreamOptions {
 #[derive(Default)]
 pub(crate) struct ChatOptions<'a> {
     pub meter: crate::usage::Meter,
+    pub input_tokens: u32,
     pub manual_recovery: bool,
     pub show_thinking: bool,
     pub retry_preface: Option<&'a Message>,
@@ -129,6 +139,81 @@ pub(crate) struct ChatOptions<'a> {
     pub step_instruction: Option<&'a Message>,
     pub non_streaming: bool,
     pub debug_log_dir: Option<&'a std::path::Path>,
+}
+
+impl LlmBackend {
+    /// 预算和序列化共用同一套生成参数，包含最终的思考开关与强度。
+    fn generation_params(
+        &self,
+        show_thinking: bool,
+        input_tokens: u32,
+    ) -> (GenerationParams, Option<u32>) {
+        let spec = self.provider.spec();
+        let thinking = self.request_thinking(show_thinking);
+        let model = &self.model;
+        let mut params = (spec.generation_params)(model, thinking);
+        let mode = self.thinking_mode();
+        // 内置供应商的请求构造器已固定各自的思考字段，只在 models.toml 明确指定模式时覆盖；
+        // 通用供应商没有专属构造器，思考参数一律按声明的模式生成。
+        if self.profile.thinking.is_some() || self.provider.is_custom() {
+            let level = self.thought_level();
+            let enabled =
+                mode == ThinkingMode::Effort || level.map_or(show_thinking, |level| level != "off");
+            params.thinking = (mode != ThinkingMode::Server).then(|| ThinkingParam::new(enabled));
+            let graded = matches!(
+                mode,
+                ThinkingMode::Effort | ThinkingMode::EffortWithOff | ThinkingMode::Graded
+            );
+            params.reasoning_effort =
+                (enabled && graded).then(|| level.unwrap_or("high").to_owned());
+        }
+        let output = self.apply_output_limit(&mut params, input_tokens);
+        (params, output)
+    }
+
+    pub(in crate::agent) fn request_output_tokens(&self, show_thinking: bool) -> Option<u32> {
+        self.generation_params(show_thinking, 0).1
+    }
+
+    fn apply_output_limit(&self, params: &mut GenerationParams, input_tokens: u32) -> Option<u32> {
+        let requested = params.max_completion_tokens.or(params.max_tokens);
+        let default = self.builtin().and_then(|m| {
+            // 服务端控制思考时取保守值。DeepSeek 默认开启思考。
+            if params
+                .thinking
+                .as_ref()
+                .is_some_and(|t| t.kind == "disabled")
+            {
+                return m.default_output_tokens;
+            }
+            if params.reasoning_effort.as_deref() == Some("max")
+                && m.max_effort_output_tokens.is_some()
+            {
+                return m.max_effort_output_tokens;
+            }
+            m.thinking_output_tokens.or(m.default_output_tokens)
+        });
+        let limit = self.max_output_tokens();
+        let planned = requested.or(default).or(limit)?;
+        let mut output = planned.min(limit.unwrap_or(u32::MAX));
+        let window = self.context_window_tokens();
+        // 显式缩小窗口后，若原预算连最小输入区都放不下，沿用小窗口四分之一保护。
+        // 同步降低请求参数，不能只减预留而仍发出原来的大请求。
+        if output > window.saturating_sub(1_024) {
+            output = output.min((window / 4).max(1));
+        }
+        // 历史不可再压缩或重试临时增加内容时，只对最终请求收窄预算。
+        // 自动压缩检查必须使用收窄前的值，否则恰好占满窗口的历史会掩盖输出需求。
+        output = output.min(window.saturating_sub(input_tokens).max(1));
+        // 未调整的服务端默认值继续省略，避免给兼容网关增加非必需字段。
+        if requested.is_some() || output != planned || self.profile.max_output_tokens.is_some() {
+            match self.provider.spec().output_field {
+                OutputField::MaxTokens => params.max_tokens = Some(output),
+                OutputField::MaxCompletionTokens => params.max_completion_tokens = Some(output),
+            }
+        }
+        Some(output)
+    }
 }
 
 impl<'a> ApiRequest<'a> {
@@ -141,24 +226,7 @@ impl<'a> ApiRequest<'a> {
         options: ChatOptions<'a>,
     ) -> Self {
         let spec = backend.provider.spec();
-        let thinking = backend.request_thinking(options.show_thinking);
-        let model = &backend.model;
-        let mut params = (spec.generation_params)(model, thinking);
-        let mode = backend.thinking_mode();
-        // 内置供应商的请求构造器已固定各自的思考字段，只在 models.toml 明确指定模式时覆盖；
-        // 通用供应商没有专属构造器，思考参数一律按声明的模式生成。
-        if backend.profile.thinking.is_some() || backend.provider.is_custom() {
-            let level = backend.thought_level();
-            let enabled = mode == ThinkingMode::Effort
-                || level.map_or(options.show_thinking, |level| level != "off");
-            params.thinking = (mode != ThinkingMode::Server).then(|| ThinkingParam::new(enabled));
-            let graded = matches!(
-                mode,
-                ThinkingMode::Effort | ThinkingMode::EffortWithOff | ThinkingMode::Graded
-            );
-            params.reasoning_effort =
-                (enabled && graded).then(|| level.unwrap_or("high").to_owned());
-        }
+        let (params, _) = backend.generation_params(options.show_thinking, options.input_tokens);
         let replay =
             !tools.is_empty() && params.thinking.as_ref().is_none_or(|p| p.kind == "enabled");
         let same_origin = |message: &Message| {
@@ -236,7 +304,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::agent::provider::{BACKEND_PRESETS, ENV_LOCK, Provider};
+    use crate::agent::provider::{ENV_LOCK, Provider, backend_presets};
 
     fn options(show_thinking: bool) -> ChatOptions<'static> {
         ChatOptions {
@@ -294,10 +362,53 @@ mod tests {
     }
 
     #[test]
+    fn wire_limits_and_reservations_follow_the_same_request() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let body = |b: &LlmBackend| {
+            serde_json::to_value(ApiRequest::new(b, &[], &[], options(false))).unwrap()
+        };
+        let mut kimi = LlmBackend::from_label("Kimi", "kimi-for-coding").unwrap();
+        for (limit, expected) in [(None, 32768), (Some(131072), 32768), (Some(12000), 12000)] {
+            kimi.profile.max_output_tokens = limit;
+            assert_eq!(kimi.request_output_tokens(false), Some(expected));
+            assert_eq!(body(&kimi)["max_completion_tokens"], expected);
+            assert!(body(&kimi).get("max_tokens").is_none());
+        }
+        let mut deepseek = LlmBackend::from_label("DeepSeek", "deepseek-v4-flash").unwrap();
+        assert_eq!(deepseek.max_output_tokens(), Some(393_216));
+        for (level, default) in [("off", 8192), ("high", 65536), ("max", 131072)] {
+            assert!(deepseek.set_thought_level(level));
+            assert_eq!(deepseek.request_output_tokens(false), Some(default));
+            let json = body(&deepseek);
+            assert_eq!(json["model"], "deepseek-flash");
+            assert!(
+                json.get("max_tokens").is_none() && json.get("max_completion_tokens").is_none()
+            );
+        }
+        deepseek.profile.max_output_tokens = Some(24000);
+        assert_eq!(body(&deepseek)["max_tokens"], 24000);
+        assert_eq!(deepseek.request_output_tokens(true), Some(24000));
+        let mut mimo = LlmBackend::from_label("Mimo", "mimo-v2-6-pro").unwrap();
+        assert_eq!(mimo.request_output_tokens(false), Some(131072));
+        assert!(body(&mimo).get("max_completion_tokens").is_none());
+        mimo.profile.context_window_tokens = Some(32768);
+        assert_eq!(body(&mimo)["max_completion_tokens"], 8192);
+        assert_eq!(mimo.request_output_tokens(false), Some(8192));
+        let unknown = mimo.with_model("Team/Next");
+        assert_eq!(unknown.request_output_tokens(false), None);
+        assert_eq!(body(&unknown)["model"], "Team/Next");
+        assert!(body(&unknown).get("max_completion_tokens").is_none());
+        assert!(body(&unknown).get("thinking").is_some());
+        let future = mimo.with_model("mimo-v9-pro");
+        assert!(body(&future).get("thinking").is_none());
+        assert_eq!(future.max_output_tokens(), None);
+    }
+
+    #[test]
     fn every_provider_preserves_the_custom_model_id_in_requests() {
         let _guard = ENV_LOCK.lock().unwrap();
         let custom = "Gateway/Next-Model:V2";
-        for &(label, _) in BACKEND_PRESETS {
+        for (label, _) in backend_presets() {
             let mut backend = LlmBackend::from_label(label, custom).unwrap();
             backend.use_session_defaults();
             let request = ApiRequest::new(&backend, &[], &[], options(false));
@@ -316,8 +427,8 @@ mod tests {
             call_message(),
             Message::tool("call_1", "main.rs"),
         ];
-        for &(label, models) in BACKEND_PRESETS {
-            let backend = LlmBackend::from_label(label, models[0]).unwrap();
+        for (label, models) in backend_presets() {
+            let backend = LlmBackend::from_label(label, &models[0]).unwrap();
             let body =
                 serde_json::to_value(ApiRequest::new(&backend, &messages, &tools, options(false)))
                     .unwrap();
@@ -457,6 +568,7 @@ mod tests {
             &tools(),
             ChatOptions {
                 meter: Default::default(),
+                input_tokens: 1_040_000,
                 manual_recovery: false,
                 show_thinking: true,
                 retry_preface: Some(&preface),
@@ -468,6 +580,7 @@ mod tests {
         ))
         .unwrap();
         let wire = body["messages"].as_array().unwrap();
+        assert_eq!(body["max_tokens"], 8576);
         assert_eq!(wire.len(), 3);
         assert_eq!(wire[0]["role"], "user");
         assert_eq!(wire[1]["role"], "assistant");

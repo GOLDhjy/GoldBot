@@ -1069,14 +1069,6 @@ impl Timeline {
                 kind: NoticeKind::McpDiscoveryFailed,
                 ..
             } => {}
-            CoreEvent::Notice {
-                kind: NoticeKind::ModelCatalogRefreshFailed,
-                message,
-                ..
-            } => {
-                self.notice_kind = NoticeKind::ModelCatalogRefreshFailed;
-                self.notice = Some(message);
-            }
             CoreEvent::Notice { kind, message, .. } => {
                 self.notice_kind = kind;
                 self.notice = Some(message);
@@ -1601,21 +1593,6 @@ mod tests {
             Some("Failed to load MCP tools from `demo`")
         );
         assert_eq!(log.notice_kind, NoticeKind::General);
-    }
-
-    #[test]
-    fn model_catalog_refresh_failure_notice_routes_to_structured_kind() {
-        let mut log = Timeline::default();
-        log.apply(CoreEvent::Notice {
-            level: NoticeLevel::Warning,
-            kind: NoticeKind::ModelCatalogRefreshFailed,
-            message: "刷新 GLM 模型目录失败，内置目录仍可用".into(),
-        });
-        assert_eq!(log.notice_kind, NoticeKind::ModelCatalogRefreshFailed);
-        assert_eq!(
-            log.notice.as_deref(),
-            Some("刷新 GLM 模型目录失败，内置目录仍可用")
-        );
     }
 
     #[test]

@@ -1,8 +1,8 @@
-//! 模型目录只在启动时读取本机配置。用户主动刷新时，只允许远端补充 ID 与能力。
+//! 启动时加载本机 models.toml，覆盖内置目录。
 
 use std::{
     collections::BTreeMap,
-    fmt, fs,
+    fs,
     io::ErrorKind,
     path::Path,
     sync::{Arc, RwLock},
@@ -11,35 +11,9 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
-use super::models_dev::{self, DiscoveredModel};
-use super::spec::{self, CustomProvider, CustomProviderDecl, Provider, RefreshSource};
-use super::{BACKEND_PRESETS, valid_model_id};
-
-/// 刷新失败的原因。内置目录始终可用，宿主按类型分流，无需匹配文案。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModelRefreshError {
-    Unsupported,
-    Network,
-    Status(u16),
-    InvalidResponse,
-    TooLarge,
-    Storage,
-}
-
-impl fmt::Display for ModelRefreshError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Unsupported => "此供应商不支持刷新模型列表",
-            Self::Network => "请求 models.dev 模型目录失败，请检查网络；已保留内置目录",
-            Self::Status(status) => return write!(f, "获取模型列表失败，HTTP {status}"),
-            Self::InvalidResponse => "无法解析模型列表；已保留内置目录",
-            Self::TooLarge => "模型列表过大；已保留内置目录",
-            Self::Storage => "无法保存模型列表，请检查数据目录权限",
-        })
-    }
-}
-
-impl std::error::Error for ModelRefreshError {}
+use super::builtin;
+use super::spec::{self, CustomProvider, CustomProviderDecl, Provider};
+use super::valid_model_id;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +42,7 @@ impl ThinkingMode {
 pub(super) struct ModelProfile {
     pub thinking: Option<ThinkingMode>,
     pub context_window_tokens: Option<u32>,
+    pub max_input_tokens: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub images: Option<bool>,
 }
@@ -109,7 +84,7 @@ fn parse_models_toml(
         let profile: ModelProfile = value.clone().try_into().map_err(|_| {
             anyhow!(
                 "models.toml 的 {key} 配置无效，允许的键为 thinking、context_window_tokens、\
-                 max_output_tokens、images"
+                 max_input_tokens、max_output_tokens、images"
             )
         })?;
         let (provider, model) = key
@@ -123,10 +98,19 @@ fn parse_models_toml(
                 && !provider.is_empty()
                 && valid_model_id(model)
                 && profile.context_window_tokens != Some(0)
+                && profile.max_input_tokens != Some(0)
                 && profile.max_output_tokens != Some(0),
             "models.toml 的供应商、模型 ID 或上下文长度无效"
         );
-        profiles.insert(key.clone(), profile);
+        let id = builtin::providers()
+            .find(|p| p.eq_ignore_ascii_case(provider))
+            .map_or(model, |name| builtin::canonical(name, model));
+        ensure!(
+            profiles
+                .insert(format!("{provider}/{id}"), profile)
+                .is_none(),
+            "models.toml 重复配置了同一模型的别名"
+        );
     }
     Ok((profiles, providers))
 }
@@ -138,9 +122,7 @@ fn validate_profile_providers(
 ) -> Result<()> {
     for key in profiles.keys() {
         let provider = key.split('/').next().unwrap_or_default();
-        let known = BACKEND_PRESETS
-            .iter()
-            .any(|(name, _)| name.to_ascii_lowercase() == provider)
+        let known = builtin::providers().any(|name| name.to_ascii_lowercase() == provider)
             || custom
                 .iter()
                 .any(|c| c.name.to_ascii_lowercase() == provider);
@@ -149,9 +131,9 @@ fn validate_profile_providers(
     Ok(())
 }
 
-/// 只从用户数据目录加载能力配置。缓存可重建，损坏或缺失时仍可离线使用预设。
+/// 只从用户数据目录加载能力配置。
 /// 任何一处校验失败都不会改动进程内目录。
-pub fn load_model_cache(data_dir: &Path) -> Result<()> {
+pub fn load_model_config(data_dir: &Path) -> Result<()> {
     let (profiles, providers) = match fs::read_to_string(data_dir.join("models.toml")) {
         Ok(text) => parse_models_toml(&text)?,
         Err(e) if e.kind() == ErrorKind::NotFound => (BTreeMap::new(), BTreeMap::new()),
@@ -159,7 +141,6 @@ pub fn load_model_cache(data_dir: &Path) -> Result<()> {
     };
     let custom = spec::prepare_custom_providers(providers)?;
     validate_profile_providers(&profiles, &custom)?;
-    models_dev::load(data_dir);
     spec::install_custom_providers(custom);
     *PROFILES.write().unwrap_or_else(|e| e.into_inner()) = profiles;
     Ok(())
@@ -168,25 +149,28 @@ pub fn load_model_cache(data_dir: &Path) -> Result<()> {
 pub(super) fn profile(provider: &Provider, model: &str) -> ModelProfile {
     let spec = provider.spec();
     let id = format!("{}/{model}", spec.id.to_ascii_lowercase());
-    let configured = PROFILES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+    let profiles = PROFILES.read().unwrap_or_else(|e| e.into_inner());
+    let builtin = builtin::lookup(spec.id, model);
+    let configured = profiles
         .get(&id)
+        .or_else(|| {
+            // Coding 专属别名的配置也适用于重开后的规范 ID。通用端点的独立型号保持隔离。
+            let aliases = &builtin?.coding_aliases;
+            aliases
+                .iter()
+                .filter(|alias| builtin::lookup(spec.id, alias).is_none())
+                .filter(|alias| (spec.prepare_session_model)(spec, alias.to_string()).0 == model)
+                .find_map(|alias| {
+                    profiles.get(&format!("{}/{alias}", spec.id.to_ascii_lowercase()))
+                })
+        })
         .copied();
     let mut profile = configured.unwrap_or_default();
-    // 列表接口不提供能力。不能从版本号或同厂商的另一款模型推测思考协议。
-    if profile.thinking.is_none()
-        && let Some(mode) = (spec.unknown_model_thinking)(spec, model, configured.is_some())
-    {
-        profile.thinking = Some(mode);
+    // 未知 ID 的思考方式沿用供应商的网关兼容策略。
+    if profile.thinking.is_none() && builtin.is_none() {
+        profile.thinking = (spec.unknown_model_thinking)(model, configured.is_some());
     }
     profile
-}
-
-/// models.dev 缓存中当前端点的条目。只补充窗口、输出上限和废弃状态，不推导思考模式。
-pub(super) fn discovered(provider: &Provider, model: &str) -> Option<DiscoveredModel> {
-    let spec = provider.spec();
-    models_dev::discovered(spec.id, model, &(spec.resolve_base_url)(spec))
 }
 
 pub(super) fn extra_models(provider: &Provider) -> Vec<String> {
@@ -198,41 +182,8 @@ pub(super) fn extra_models(provider: &Provider) -> Vec<String> {
         .keys()
         .filter_map(|id| id.strip_prefix(&prefix).map(str::to_owned))
         .collect::<Vec<_>>();
-    // 远端目录只补充不在内置预设中的模型；内置列表保证历史会话始终能选回。
-    let presets = BACKEND_PRESETS
-        .iter()
-        .find(|(name, _)| *name == spec.id)
-        .map(|(_, presets)| *presets)
-        .unwrap_or(&[] as &[&str]);
-    ids.extend(models_dev::extra_models(
-        spec.id,
-        &(spec.resolve_base_url)(spec),
-        presets,
-    ));
     ids.extend((spec.extra_models)(spec));
     ids
-}
-
-/// 内置供应商从 models.dev 刷新，通用供应商不参与刷新。
-pub fn can_refresh_models(label: &str) -> bool {
-    Provider::from_label(label).is_some_and(|p| p.spec().refresh_source != RefreshSource::None)
-}
-
-/// 从 models.dev 拉取公共目录，校验和落盘均成功后才更新选择器。
-/// 失败时内存与磁盘都保留上一次结果。
-pub async fn refresh_models(
-    label: &str,
-    client: &reqwest::Client,
-    data_dir: &Path,
-) -> Result<usize> {
-    let provider = Provider::from_label(label).ok_or(ModelRefreshError::Unsupported)?;
-    let spec = provider.spec();
-    match spec.refresh_source {
-        RefreshSource::None => Err(ModelRefreshError::Unsupported.into()),
-        RefreshSource::ModelsDev => {
-            models_dev::refresh(spec.id, &provider.base_url(), client, data_dir).await
-        }
-    }
 }
 
 #[cfg(test)]
@@ -258,6 +209,7 @@ mod tests {
             r#"
             ["mimo/Team/Next"]
             thinking = "graded"
+            max_input_tokens = 100000
             context_window_tokens = 128000
             max_output_tokens = 32000
             images = true
@@ -272,6 +224,7 @@ mod tests {
             ["off", "low", "medium", "high"]
         );
         assert_eq!(mimo.context_window_tokens, Some(128_000));
+        assert_eq!(mimo.max_input_tokens, Some(100_000));
         assert_eq!(mimo.max_output_tokens, Some(32_000));
         assert_eq!(mimo.images, Some(true));
         assert!(
@@ -285,6 +238,7 @@ mod tests {
             "[\"mimo/Team/Next\"]\nthinking = 'private-value'",
             "[\"mimo/Team/Next\"]\ncontext_window_tokens = 0",
             "[\"mimo/Team/Next\"]\nmax_output_tokens = 0",
+            "[\"mimo/Team/Next\"]\nmax_input_tokens = 0",
             "[\"mimo/Team/Next\"]\nbase_url = 'private-value'",
             "[\"unknown/Next\"]",
             "[\"mimo/bad id\"]",
@@ -324,9 +278,8 @@ mod tests {
         assert_eq!(spec.default_base_url, "https://gateway.invalid/v1");
         assert_eq!(spec.key_env, "MY_GATEWAY_KEY");
         assert_eq!(spec.presets.as_ref(), ["model-a", "model-b"]);
-        assert_eq!(spec.builtin_context_window_tokens, Some(200_000));
+        assert_eq!(spec.declared_context_window_tokens, Some(200_000));
         assert_eq!(spec.default_thinking, ThinkingMode::Server);
-        assert_eq!(spec.refresh_source, RefreshSource::None);
 
         for invalid in [
             // 未知键、缺少必填项、非法地址、非法变量名、空列表或重复模型。
@@ -409,7 +362,6 @@ mod tests {
         assert_eq!(gateway[0].thought_levels(), &["low", "high", "max"]);
         assert_eq!(gateway[0].thought_level(), Some("high"));
         assert!(!gateway[0].supports_images());
-        assert!(!can_refresh_models("My-Gateway"));
         assert_eq!(gateway[0].display_info().1, "https://gateway.invalid/v1");
         let request = serde_json::to_value(crate::agent::provider::request::ApiRequest::new(
             gateway[0],
@@ -470,8 +422,60 @@ mod tests {
     }
 
     #[test]
+    fn model_alias_and_qualified_local_overrides_use_the_canonical_id() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _catalog = CatalogGuard::install(
+            r#"
+            ["mimo/MiMo-V2-6-Pro"]
+            context_window_tokens = 124000
+            max_input_tokens = 104000
+            max_output_tokens = 12000
+            images = false
+        "#,
+        );
+        let m = LlmBackend::from_label("Mimo", "mimo-v2.6-pro").unwrap();
+        assert_eq!(m.context_window_tokens(), 124_000);
+        assert_eq!(m.max_input_tokens(), Some(104_000));
+        assert_eq!(m.max_output_tokens(), Some(12_000));
+        assert!(!m.supports_images());
+        let custom = m.with_model("Team/mimo-v2.6-pro");
+        assert_eq!(custom.context_window_tokens(), 128_000);
+        assert_eq!(custom.max_output_tokens(), None);
+        assert!(!custom.supports_images());
+    }
+
+    #[test]
+    fn coding_only_alias_overrides_survive_canonical_restore() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _catalog = CatalogGuard::install(
+            r#"
+            ["kimi/k2p5"]
+            max_output_tokens = 12000
+            ["kimi/kimi-k2.5"]
+            max_output_tokens = 18000
+        "#,
+        );
+        let previous = std::env::var_os("KIMI_BASE_URL");
+        unsafe { std::env::set_var("KIMI_BASE_URL", "https://api.kimi.com/coding/v1") };
+        let coding = LlmBackend::from_label("Kimi", "k2p5").unwrap();
+        let restored = coding.with_model("kimi-for-coding");
+        unsafe { std::env::set_var("KIMI_BASE_URL", "https://gateway.invalid/v1") };
+        let general = coding.with_model("kimi-k2.5");
+        unsafe {
+            match previous {
+                Some(v) => std::env::set_var("KIMI_BASE_URL", v),
+                None => std::env::remove_var("KIMI_BASE_URL"),
+            }
+        }
+        assert_eq!(coding.model_name(), "kimi-for-coding");
+        assert_eq!(coding.request_output_tokens(false), Some(12_000));
+        assert_eq!(restored.request_output_tokens(false), Some(12_000));
+        assert_eq!(general.request_output_tokens(false), Some(18_000));
+    }
+
+    #[test]
     fn backend_presets_match_registered_specs() {
-        for &(label, presets) in BACKEND_PRESETS {
+        for (label, presets) in super::super::backend_presets() {
             let provider = Provider::from_label(label).unwrap();
             assert_eq!(provider.spec().presets.as_ref(), presets, "{label}");
         }

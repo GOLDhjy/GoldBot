@@ -54,8 +54,6 @@ pub(crate) struct App {
     pub cmd_picker: CmdPickerState,
 
     pub model_picker: ModelPickerState,
-    /// 通过 CoreEngine 发起的单飞后台模型目录刷新任务。
-    pub model_refresh: Option<oneshot::Receiver<(String, anyhow::Result<usize>)>>,
     /// 后台可取消的手动上下文压缩任务（按 Esc 调用 `handle.cancel_turn()` 中断）。
     pub pending_compact: Option<oneshot::Receiver<CompactResult>>,
 
@@ -110,19 +108,13 @@ pub(crate) enum ModelPickerStage {
     Effort,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ModelPickerItem {
-    Choice(String),
-    Refresh,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct ModelPickerState {
     pub stage: ModelPickerStage,
     /// 当前页显示的标签列表（第一级=后端名，第二级=模型名，第三级=思考等级）
     pub labels: Vec<String>,
-    /// 与 labels 一一对应，刷新操作不占用模型 ID。
-    pub values: Vec<ModelPickerItem>,
+    /// 与 labels 一一对应，保存不含显示标记的原值。
+    pub values: Vec<String>,
     /// 当前高亮索引
     pub sel: usize,
     /// 第一级选定的后端 label（进入第二级后使用）
@@ -216,7 +208,6 @@ impl App {
             at_file_search: None,
             cmd_picker: CmdPickerState::default(),
             model_picker: ModelPickerState::default(),
-            model_refresh: None,
             pending_compact: None,
             pending_approval: None,
             deferred_approval: None,
