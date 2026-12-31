@@ -408,6 +408,17 @@ impl CoreEngine {
             .map_err(map_join_error)
     }
 
+    /// 订阅共享会话目录的系统变更通知。仅需要自动同步的宿主启动监听。
+    pub async fn watch_conversations(&self) -> session::Result<session::ConversationWatcher> {
+        let manager = self.inner.manager.clone();
+        let runtime = self.inner.runtime.clone();
+        self.inner
+            .runtime
+            .spawn_blocking(move || manager.watch(runtime))
+            .await
+            .map_err(map_join_error)?
+    }
+
     /// 跨工作区发现已有对话，不把仅有配置的空会话当成新项目。
     pub async fn list_conversations(&self) -> session::Result<Vec<SessionInfo>> {
         let manager = self.inner.manager.clone();

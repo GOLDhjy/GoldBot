@@ -170,6 +170,8 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
     h.cancel_turn();
     desktop_finished(&mut opened.events, TurnStatus::Cancelled).await;
     drop(pending);
+    assert!(!h.has_external_changes().await.unwrap());
+    let mut changes = engine.watch_conversations().await.unwrap();
     let cli = c
         .terminal(&cwd)
         .args(["--session", &id, "-p", "back to terminal"])
@@ -184,6 +186,15 @@ async fn desktop_approval_cancel_and_replay_round_trip_through_cli_and_acp() {
             .any(|m| m["content"] == "desktop answer")
     );
     terminal_done(cli, "continued");
+    assert!(
+        tokio::time::timeout(super::WAIT, changes.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(&id)
+    );
+    assert!(h.has_external_changes().await.unwrap());
+    drop(changes);
     assert!(matches!(
         h.submit_text("stale").await,
         Err(SessionError::Stale)
@@ -280,13 +291,26 @@ async fn desktop_mode_override_leaves_the_shared_session_and_acp_permissions_unc
     req.policy.mcp = McpPolicy::Disabled;
     let desktop = engine.open_session(id.clone(), req).await.unwrap();
     assert_eq!(desktop.handle.snapshot().settings.mode, AssistMode::Yolo);
-    desktop.handle.close().await.unwrap();
     let saved = engine.list_conversations().await.unwrap();
     assert_eq!(saved[0].updated_at, before);
     assert_eq!(saved[0].mode, "agent");
     let (settings, replay) = c.reload(&id, &cwd);
     assert_eq!(settings["modes"]["currentModeId"], "agent");
     assert_eq!(replay[1]["content"]["text"], "saved");
+    assert!(!desktop.handle.has_external_changes().await.unwrap());
+    let mut changes = engine.watch_conversations().await.unwrap();
+    c.prompt(7, &id, "continue in ACP");
+    c.answer("ACP answer");
+    c.finished(7, "ACP answer");
+    assert!(
+        tokio::time::timeout(super::WAIT, changes.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(&id)
+    );
+    assert!(desktop.handle.has_external_changes().await.unwrap());
+    desktop.handle.close().await.unwrap();
     engine.shutdown().await;
 }
 

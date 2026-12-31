@@ -5,7 +5,7 @@ mod sidebar;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use goldbot_core::{OpenSessionRequest, SessionError, SessionHandle, workspace};
+use goldbot_core::{CoreEngine, OpenSessionRequest, SessionError, SessionHandle, workspace};
 use gpui_kit::{
     component::{
         TitleBar,
@@ -25,6 +25,7 @@ use crate::{
 enum Target {
     Conversation(Option<String>),
     Reload(SessionHandle),
+    Sync(SessionHandle),
     Project(Project),
 }
 
@@ -42,7 +43,116 @@ pub(crate) fn elapsed(date: &str) -> String {
     }
 }
 
+impl Chat {
+    fn can_sync(&self, cx: &App) -> bool {
+        !self.busy()
+            && !self.attaching
+            && self.planned_tree.is_none()
+            && self.find.is_none()
+            && self.custom_answer().is_none_or(|input| {
+                let answer = input.read(cx);
+                answer.value().is_empty() && !answer.is_composing()
+            })
+            && self.history.started.is_none()
+            && !self.history.needs_attention()
+    }
+}
+
 impl Goldesk {
+    pub(super) fn watch_conversations(
+        engine: CoreEngine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        // 本地操作或弹窗结束后继续处理积压的通知，空闲时无需定时器。
+        cx.observe_in(&cx.entity(), window, |desk, _, w, cx| {
+            desk.sync_pending(w, cx)
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let Ok(mut watcher) = engine.watch_conversations().await else {
+                let _ = this.update(cx, |desk, cx| {
+                    desk.ui.notice = Some("无法监听会话变化，可在会话菜单中手动重新加载。".into());
+                    cx.notify();
+                });
+                return;
+            };
+            while let Some(ids) = watcher.recv().await {
+                if this
+                    .update(cx, |desk, cx| {
+                        if ids.is_empty() || ids.iter().any(|id| !desk.chats.contains_key(id)) {
+                            desk.refresh(cx);
+                        }
+                        if ids.is_empty() {
+                            desk.workspace
+                                .pending_sync
+                                .extend(desk.chats.keys().cloned());
+                        } else {
+                            desk.workspace.pending_sync.extend(ids);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn sync_blocked(&self) -> bool {
+        self.restarting()
+            || self.workspace.loading
+            || self.ui.has_modal()
+            || self.ui.settings.is_some()
+    }
+
+    fn sync_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.pending_sync.is_empty() || self.sync_blocked() {
+            return;
+        }
+        for id in std::mem::take(&mut self.workspace.pending_sync) {
+            let Some(chat) = self.chats.get(&id) else {
+                continue;
+            };
+            if !chat.can_sync(cx) {
+                self.workspace.pending_sync.insert(id);
+                continue;
+            }
+            let handle = chat.handle.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let changed = handle.has_external_changes().await;
+                if matches!(changed, Ok(false)) {
+                    return;
+                }
+                let _ = this.update_in(cx, |desk, w, cx| {
+                    let Some(chat) = desk.chats.get(&id) else {
+                        return;
+                    };
+                    if !chat.handle.same_handle(&handle) {
+                        return;
+                    }
+                    if desk.sync_blocked() || !chat.can_sync(cx) {
+                        desk.workspace.pending_sync.insert(id);
+                        return;
+                    }
+                    match changed {
+                        Ok(true) => {
+                            desk.load_chat(handle.cwd().to_owned(), Target::Sync(handle), w, cx)
+                        }
+                        Err(SessionError::NotFound) => desk.refresh(cx),
+                        Err(error) => {
+                            desk.chats.get_mut(&id).unwrap().report(error);
+                            cx.notify();
+                        }
+                        Ok(false) => {}
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.workspace.begin_refresh() {
             return;
@@ -203,9 +313,12 @@ impl Goldesk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let automatic = matches!(target, Target::Sync(_));
         let (id, replace, project) = match target {
             Target::Conversation(id) => (id, None, None),
-            Target::Reload(handle) => (Some(handle.id().to_owned()), Some(handle), None),
+            Target::Reload(handle) | Target::Sync(handle) => {
+                (Some(handle.id().to_owned()), Some(handle), None)
+            }
             Target::Project(project) => (None, None, Some(project)),
         };
         let sources = project
@@ -233,7 +346,9 @@ impl Goldesk {
             }
         };
         self.workspace.loading = true;
-        self.ui.notice = None;
+        if !automatic {
+            self.ui.notice = None;
+        }
         cx.notify();
         let engine = self
             .engine
@@ -336,12 +451,15 @@ impl Goldesk {
                 let mut req = OpenSessionRequest::desktop_interactive(&cwd)
                     .with_additional_directories(sources.clone());
                 req.policy.mcp = mcp;
-                if let Some(previous) = &replace {
-                    previous.close().await?;
-                }
-                let opened = match id {
-                    Some(key) => engine.open_session(key, req).await?,
-                    None => engine.create_session(req).await?,
+                let opened = match (id, &replace) {
+                    (Some(key), Some(previous)) => {
+                        // 其他入口可能已开始下一轮。预检成功前保留原句柄，激活时核心再核对版本。
+                        let prepared = engine.prepare_open_session(key, req).await?;
+                        previous.close().await?;
+                        engine.activate_prepared(prepared).await?
+                    }
+                    (Some(key), None) => engine.open_session(key, req).await?,
+                    (None, _) => engine.create_session(req).await?,
                 };
                 // 保存的是用户选中的真实路径，防止重开时将已替换的目录链接授权给其他位置。
                 if opened.handle.cwd() != cwd
@@ -379,6 +497,20 @@ impl Goldesk {
                 }
                 let (opened, history) = match loaded {
                     Ok(ready) => ready,
+                    Err(SessionError::Busy | SessionError::Stale | SessionError::NotFound)
+                        if automatic =>
+                    {
+                        // 仍在写入时由下次提交通知唤醒。已归档或删除时保留草稿，禁止旧句柄写入。
+                        if let Some(previous) = &replace
+                            && let Some(chat) = desk.chats.get_mut(previous.id())
+                        {
+                            chat.stale = true;
+                        }
+                        desk.refresh(cx);
+                        desk.sync_activity(window, cx);
+                        cx.notify();
+                        return;
+                    }
                     Err(e) => {
                         if project.is_some()
                             && let Some(form) = desk
@@ -393,6 +525,9 @@ impl Goldesk {
                         {
                             chat.stale = true;
                             chat.history.notice = Some(format!("重新加载失败，草稿已保留。{e}"));
+                            if automatic {
+                                desk.refresh(cx);
+                            }
                         } else {
                             desk.ui.notice = Some(e.to_string());
                         }
@@ -402,7 +537,17 @@ impl Goldesk {
                     }
                 };
                 let key = desk.mount_chat(opened, history, project, window, cx);
-                desk.select(key, true, window, cx);
+                if automatic {
+                    // 后台更新不能切换对话、抢走输入焦点或改写导航历史。
+                    if let Some(chat) = desk.chats.get_mut(&key) {
+                        chat.activity.touch();
+                        chat.activity.unread = desk.active.as_ref() != Some(&key);
+                    }
+                    desk.sync_activity(window, cx);
+                    cx.notify();
+                } else {
+                    desk.select(key, true, window, cx);
+                }
             });
         })
         .detach();
@@ -420,7 +565,9 @@ impl Goldesk {
         let desk = self;
         let key = opened.handle.id().to_owned();
         let path = opened.handle.cwd().to_path_buf();
-        desk.remember_project(&path, project);
+        if !desk.chats.contains_key(&key) {
+            desk.remember_project(&path, project);
+        }
         let input = if let Some(existing) = desk.chats.get(&key) {
             let reused = existing.input.clone();
             reused.update(cx, |state, cx| {
@@ -543,6 +690,9 @@ impl Goldesk {
         };
         if let Some(old) = desk.chats.remove(&key) {
             // 保留本窗口的编辑框、附件和人工开启的终端。授权和撤销只属于原句柄。
+            if !old.scroll.is_following_tail() {
+                next.scroll.scroll_to(old.scroll.logical_scroll_top());
+            }
             next.files = old.files;
             next.drafts = old.drafts;
             next.terminal = old.terminal;

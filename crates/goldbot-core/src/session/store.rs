@@ -5,8 +5,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use super::{
@@ -64,6 +67,41 @@ fn valid_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
 }
 
+/// 只提供变更提示，宿主仍须通过会话句柄确认版本。释放接收器时一并注销系统监听。
+pub struct ConversationWatcher {
+    _watcher: RecommendedWatcher,
+    events: broadcast::Receiver<Option<String>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl ConversationWatcher {
+    /// 合并一次原子替换产生的多条通知。空集合表示系统丢失了事件，需要整体核对。
+    pub async fn recv(&mut self) -> Option<HashSet<String>> {
+        let first = match self.events.recv().await {
+            Ok(id) => id,
+            Err(broadcast::error::RecvError::Lagged(_)) => None,
+            Err(broadcast::error::RecvError::Closed) => return None,
+        };
+        // GPUI 等宿主不必运行在 Tokio 上。仅收到变更后启动一次延时。
+        let delay = {
+            let _guard = self.runtime.enter();
+            tokio::time::sleep(Duration::from_millis(120))
+        };
+        delay.await;
+        let mut ids = HashSet::from_iter(first);
+        loop {
+            match self.events.try_recv() {
+                Ok(Some(id)) if !ids.is_empty() => {
+                    ids.insert(id);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(broadcast::error::TryRecvError::Lagged(_)) => ids.clear(),
+                Err(_) => return Some(ids),
+            }
+        }
+    }
+}
+
 fn acquire(file: fs::File) -> Result<fs::File> {
     file.try_lock().map_err(|error| match error {
         fs::TryLockError::WouldBlock => SessionError::Busy,
@@ -84,6 +122,48 @@ impl SessionStore {
 
     fn directory(&self) -> PathBuf {
         self.base.join("sessions")
+    }
+
+    pub fn watch(&self, runtime: tokio::runtime::Handle) -> Result<ConversationWatcher> {
+        let directory = self.directory();
+        fs::create_dir_all(&directory).map_err(|_| SessionError::Storage)?;
+        let (tx, events) = broadcast::channel(256);
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                let Ok(event) = event else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                if event.need_rescan() {
+                    let _ = tx.send(None);
+                    return;
+                }
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+                // 原子替换可能同时报告源和目标。忽略锁、临时文件和 .meta.json 侧车。
+                for path in event.paths {
+                    if matches!(
+                        path.extension().and_then(|s| s.to_str()),
+                        Some("json" | "deleted")
+                    ) && let Some(id) = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|id| valid_id(id))
+                    {
+                        let _ = tx.send(Some(id.to_owned()));
+                    }
+                }
+            })
+            .map_err(|_| SessionError::Storage)?;
+        watcher
+            .watch(&directory, RecursiveMode::NonRecursive)
+            .map_err(|_| SessionError::Storage)?;
+        Ok(ConversationWatcher {
+            _watcher: watcher,
+            events,
+            runtime,
+        })
     }
 
     pub fn base(&self) -> &Path {
@@ -156,6 +236,13 @@ impl SessionStore {
             _file: lock,
             _legacy: legacy,
         })
+    }
+
+    pub fn has_external_changes(&self, id: &str, revision: &Revision) -> Result<bool> {
+        match revision {
+            Revision::Saved(previous) => Ok(file_hash(&self.path(id)?)? != *previous),
+            Revision::New | Revision::Imported(..) => Ok(false),
+        }
     }
 
     pub fn checkout(&self, id: &str, revision: &Revision) -> Result<Lease> {

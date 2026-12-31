@@ -27,6 +27,7 @@ pub use history::{
     ActivityState, EmbeddedText, HistoryEvent, SessionContext, SessionInfo, Turn, TurnInput,
     TurnStatus, WorkerEvent, WorkerFailure, WorkerMessageKind, WorkerPhase, WorkerReport,
 };
+pub use store::ConversationWatcher;
 use store::{Lease, Revision, SessionStore};
 
 pub type Result<T> = std::result::Result<T, SessionError>;
@@ -98,6 +99,10 @@ impl SessionManager {
 
     pub fn data_dir(&self) -> &Path {
         self.store.base()
+    }
+
+    pub(crate) fn watch(&self, runtime: tokio::runtime::Handle) -> Result<ConversationWatcher> {
+        self.store.watch(runtime)
     }
 
     /// 终端启动时不立即写入空会话。显式新建和第一轮输入会将它落盘。
@@ -563,6 +568,12 @@ impl Session {
         state.write_info(store, Some(info))?;
         self.settings.send_replace(next);
         Ok(())
+    }
+
+    pub(crate) fn has_external_changes(&self) -> Result<bool> {
+        self.manager
+            .store
+            .has_external_changes(&self.id, &self.state()?.revision)
     }
 
     /// 预先排除其他进程正在执行的会话，避免白白启动 MCP。真正接管时再次校验。

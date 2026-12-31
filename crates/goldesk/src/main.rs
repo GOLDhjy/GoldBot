@@ -150,6 +150,7 @@ struct Goldesk {
     engine: CoreEngine,
     mcp: McpPolicy,
     workspace: workspace::WorkspaceState,
+    _conversation_watch: Task<()>,
     git: git_coordinator::GitCoordinator,
     chats: HashMap<String, Chat>,
     active: Option<String>,
@@ -196,6 +197,7 @@ impl Goldesk {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let mut desk = Self {
+            _conversation_watch: Self::watch_conversations(engine.clone(), window, cx),
             engine,
             mcp,
             workspace: workspace::WorkspaceState::new(prefs, save),

@@ -170,6 +170,85 @@ impl Fixture {
 }
 
 #[gpui_kit::test]
+fn external_commit_refreshes_history_and_next_turn_without_losing_draft(cx: &mut TestAppContext) {
+    use crate::timeline::Line;
+    let model = TestModel::new(vec![
+        json!({"role":"assistant","content":"桌面首轮"}),
+        json!({"role":"assistant","content":"终端续聊"}),
+        json!({"role":"assistant","content":"桌面继续"}),
+    ]);
+    let host = Fixture::open(cx, Some(&model));
+    host.window(cx, |w, cx| {
+        w.input("开始测试", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && d.workspace.sessions.len() == 1
+    });
+    let original = host.window(cx, |w, cx| {
+        w.input("保留这条草稿", cx);
+        host.view.read(cx).chat().unwrap().handle.clone()
+    });
+    let other = CoreEngine::start(CoreConfig::with_data_dir(host.root.join("data"))).unwrap();
+    model.configure(&other);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut req = goldbot_core::OpenSessionRequest::terminal(original.cwd(), true, false);
+        req.policy.mcp = goldbot_core::McpPolicy::Disabled;
+        let mut terminal = other.open_session(original.id().into(), req).await.unwrap();
+        terminal.handle.submit_text("我在测试").await.unwrap();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), terminal.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let CoreEvent::TurnFinished { status, .. } = event {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+        terminal.handle.close().await.unwrap();
+    });
+    host.until(cx, |d| matches!(d.chat().unwrap().history.lines.last(), Some(Line::Assistant(s)) if s == "终端续聊"));
+    host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.handle.id(), original.id());
+        assert!(!chat.stale && !chat.activity.unread);
+        assert_eq!(chat.input.read(cx).value().as_str(), "保留这条草稿");
+        w.click("send", cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().busy() && matches!(d.chat().unwrap().history.lines.last(), Some(Line::Assistant(s)) if s == "桌面继续"));
+    host.window(cx, |w, cx| {
+        host.view.update(cx, |desk, cx| desk.new_thread(w, cx))
+    });
+    host.ready(cx);
+    rt.block_on(async {
+        other
+            .rename_session(original.id().into(), "后台标题".into())
+            .await
+            .unwrap();
+        other.shutdown().await;
+    });
+    host.until(cx, |d| {
+        d.chats[original.id()].activity.unread
+            && d.workspace
+                .sessions
+                .iter()
+                .any(|s| s.title.as_deref() == Some("后台标题"))
+    });
+    cx.read(|cx| assert_ne!(host.view.read(cx).active.as_deref(), Some(original.id())));
+    host.close(cx);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    let messages = requests[2]["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 2]["content"], "终端续聊");
+    assert_eq!(messages.last().unwrap()["content"], "保留这条草稿");
+}
+
+#[gpui_kit::test]
 fn desktop_starters_drafts_and_compact_layout(cx: &mut TestAppContext) {
     let host = Fixture::start(cx);
     host.window(cx, |w, cx| {

@@ -95,10 +95,15 @@ fn delete_session_keeps_a_newer_version_from_another_window(cx: &mut TestAppCont
             other.shutdown().await;
         });
     host.window(cx, |w, cx| w.click("confirm-operation", cx));
-    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
+    // 弹窗绑定旧版本，不能误删其他入口的更新。关闭后应自动显示新版本。
+    host.until(cx, |d| {
+        !d.workspace.loading
+            && !d.workspace.refreshing
+            && d.chat().unwrap().handle.snapshot().title.as_deref() == Some("新版本")
+    });
     cx.read(|cx| {
         let desk = host.view.read(cx);
-        assert!(desk.chat().unwrap().stale);
+        assert!(!desk.chat().unwrap().stale);
         assert_eq!(desk.active.as_ref(), Some(&id));
         assert!(
             desk.workspace
@@ -132,8 +137,9 @@ fn archive_from_another_window_hides_saved_rows_and_protects_local_edits(cx: &mu
             other.archive_session(id.clone()).await.unwrap();
             other.shutdown().await;
         });
-    host.window(cx, |w, cx| w.click("refresh", cx));
-    host.until(cx, |d| !d.workspace.refreshing);
+    host.until(cx, |d| {
+        !d.workspace.refreshing && d.workspace.sessions.is_empty() && d.chat().unwrap().stale
+    });
     host.window(cx, |w, cx| {
         assert!(host.view.read(cx).chat().unwrap().stale);
         assert!(w.try_find(row.clone()).is_none());
@@ -148,14 +154,9 @@ fn archive_from_another_window_hides_saved_rows_and_protects_local_edits(cx: &mu
         )
     });
     host.window(cx, |w, cx| w.click(("restore-session", 0usize), cx));
-    host.until(cx, |d| !d.workspace.loading && !d.workspace.refreshing);
-    host.window(cx, |w, cx| {
-        assert!(host.view.read(cx).chat().unwrap().stale);
-        w.click("thread-settings", cx);
-        w.click("reload-history", cx);
-        w.click("confirm-operation", cx);
+    host.until(cx, |d| {
+        !d.workspace.loading && !d.workspace.refreshing && !d.chat().unwrap().stale
     });
-    host.ready(cx);
     cx.read(|cx| {
         let chat = host.view.read(cx).chat().unwrap();
         assert!(!chat.stale);

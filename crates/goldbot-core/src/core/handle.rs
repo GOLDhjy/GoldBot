@@ -254,6 +254,21 @@ impl SessionHandle {
         self.control.snapshot.subscribe()
     }
 
+    /// 区分同一会话 ID 重新打开前后的两组句柄。
+    pub fn same_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.control, &other.control)
+    }
+
+    /// 只读探测其他入口提交的版本，不占用写锁，也不改变当前模型上下文。
+    pub async fn has_external_changes(&self) -> session::Result<bool> {
+        let session = self.control.session.clone();
+        self.control
+            .runtime
+            .spawn_blocking(move || session.has_external_changes())
+            .await
+            .map_err(super::map_join_error)?
+    }
+
     /// 立即请求取消当前轮次（非阻塞）。
     pub fn cancel_turn(&self) {
         self.control.cancel_active();

@@ -485,6 +485,28 @@ fn archive_by_id_imports_legacy_once_without_exposing_the_original() {
 }
 
 #[test]
+fn external_changes_follow_commits_without_taking_the_writer_lock() {
+    let s = Sandbox::new();
+    let writer = s.create();
+    let reader = s.open(writer.id());
+    writer
+        .begin_edit(vec![HistoryEvent::user("待提交")])
+        .unwrap();
+    assert!(!reader.has_external_changes().unwrap());
+    writer
+        .finish(TurnStatus::Completed, SessionContext::default())
+        .unwrap();
+    assert!(!writer.has_external_changes().unwrap());
+    assert!(reader.has_external_changes().unwrap());
+    assert!(reader.history().unwrap().is_empty());
+    assert!(matches!(reader.check_idle(), Err(SessionError::Stale)));
+    let latest = s.open(writer.id());
+    assert!(!latest.has_external_changes().unwrap());
+    writer.set_title("改名", TitleGuard::Any).unwrap();
+    assert!(latest.has_external_changes().unwrap());
+}
+
+#[test]
 fn one_writer_per_id_rejects_stale_updates_and_releases_on_finish() {
     let s = Sandbox::new();
     let first = s.create();

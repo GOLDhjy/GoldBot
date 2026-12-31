@@ -2562,6 +2562,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "image",
+ "notify",
  "nucleo",
  "regex",
  "reqwest",
