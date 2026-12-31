@@ -56,6 +56,7 @@ impl AgentState {
 
     fn answer_question(&mut self, out: &mut dyn EventSink, mut input: Message) {
         self.pending_question = None;
+        input.memory_target = true;
         input.prepend("[回答]: ");
         if self.batch.is_empty() {
             self.messages.push(input);
@@ -115,9 +116,14 @@ impl AgentState {
     }
 
     pub(crate) fn save_project_memory(&mut self, note: &str) -> (i32, &'static str) {
+        if let Err(reason) = self.session.check_memory_decision(note) {
+            reply_to_tool(&mut self.messages, reason);
+            return (-1, reason);
+        }
         let saved = self.project.append_memory(note);
         let (code, result) = match saved {
-            Ok(_) => (0, "已保存项目记忆"),
+            Ok(true) => (0, "已保存项目记忆"),
+            Ok(false) => (0, "已存在相同记忆，未新增或恢复"),
             Err(_) => (-1, "无法保存项目记忆"),
         };
         reply_to_tool(&mut self.messages, result);
@@ -262,7 +268,12 @@ impl AgentState {
         Ok(())
     }
 
-    pub(super) fn resume_with_interjection(&mut self, out: &mut dyn EventSink, message: Message) {
+    pub(super) fn resume_with_interjection(
+        &mut self,
+        out: &mut dyn EventSink,
+        mut message: Message,
+    ) {
+        message.memory_target = true;
         self.running = true;
         self.needs_agent_executor = true;
         self.final_summary = None;

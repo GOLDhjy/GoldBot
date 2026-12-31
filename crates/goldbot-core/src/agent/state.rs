@@ -1,6 +1,12 @@
 //! 每个活动会话独占一份执行状态。宿主负责输入控件、渲染和传输。
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{
     agent::{
@@ -103,7 +109,7 @@ pub struct AgentState {
     pub(super) backend: LlmBackend,
     pub(crate) todo_items: Vec<crate::types::TodoItem>,
     /// 是否在用户消息中注入项目记忆。
-    pub(crate) use_memory: bool,
+    pub(crate) use_memory: Arc<AtomicBool>,
 
     /// 用户通过 COMMAND.md 自定义的命令列表（启动时加载一次）。
     pub(crate) user_commands: Vec<UserCommand>,
@@ -193,7 +199,7 @@ impl AgentState {
             system_prompt_append: String::new(),
             todo_items: Vec::new(),
             backend,
-            use_memory: false,
+            use_memory: Arc::default(),
             user_commands,
             previous_effort: None,
             total_usage: Default::default(),
@@ -219,7 +225,7 @@ impl AgentState {
         let mut next = Self::for_session(session, registry, self.profile)?;
         next.http_client = self.http_client.clone();
         next.explicit_yes = self.explicit_yes;
-        next.use_memory = self.use_memory;
+        next.use_memory = Arc::clone(&self.use_memory);
         if same {
             next.additional_directories = std::mem::take(&mut self.additional_directories);
             next.system_prompt_append = std::mem::take(&mut self.system_prompt_append);
@@ -305,8 +311,12 @@ impl AgentState {
         self.explicit_yes = explicit_yes;
     }
 
-    pub fn set_use_memory(&mut self, enabled: bool) {
-        self.use_memory = enabled;
+    pub fn use_memory(&self) -> bool {
+        self.use_memory.load(Ordering::Acquire)
+    }
+
+    pub fn set_use_memory(&self, enabled: bool) {
+        self.use_memory.store(enabled, Ordering::Release);
     }
 
     /// 配置本次打开的宿主附加目录和追加指令，并立即刷新系统提示词。
@@ -333,8 +343,7 @@ impl AgentState {
         self.llm_tools = tools.into();
         let system = &self.base_prompt;
         let images = self.profile.image_hint(self.backend.supports_images());
-        let mut context =
-            build_workspace_context(&self.workspace, mode, &self.project, self.profile.policy());
+        let mut context = build_workspace_context(&self.workspace, mode, self.profile.policy());
         context.push_str(&agent::react::session_context(
             &self.additional_directories,
             &self.system_prompt_append,

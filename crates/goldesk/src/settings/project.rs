@@ -1,13 +1,18 @@
-use goldbot_core::{ManagedSkill, ProjectConfiguration, ServerSetting, ServerTransport};
-use gpui_kit::{component::input::Input, *};
+use goldbot_core::{
+    ManagedSkill, MemoryEntry, MemorySource, ProjectConfiguration, ServerSetting, ServerTransport,
+};
+use gpui_kit::*;
 
-use super::{Confirmation, Goldesk, Page, Settings, card, entry};
-use crate::style::*;
+use super::{Goldesk, Page, Settings};
 
 pub(super) enum Job {
     Load,
-    AddNote(String),
-    RemoveNote(String),
+    AddNote(String, Option<MemorySource>),
+    RemoveNote(MemoryEntry),
+    Activate(MemoryEntry),
+    Pin(MemoryEntry),
+    Replace(MemoryEntry, String, Option<MemorySource>),
+    Locate(MemorySource),
     AddServer(String, ServerTransport),
     RenameServer(ServerSetting, String),
     Server(ServerSetting, Option<bool>),
@@ -16,7 +21,8 @@ pub(super) enum Job {
 }
 
 enum List {
-    Memory(Vec<String>),
+    Memory(Vec<MemoryEntry>),
+    Located(MemorySource),
     Library {
         servers: Result<Vec<ServerSetting>, String>,
         codex_servers: Vec<goldbot_core::CodexServerInfo>,
@@ -33,13 +39,32 @@ fn perform(
     let loading = matches!(job, Job::Load);
     match job {
         Job::Load => Ok(()),
-        Job::AddNote(text) => {
+        Job::AddNote(text, source) => {
             if text.trim().is_empty() || text.chars().count() > 120 {
                 return Err("请填写 1 至 120 个字符".into());
             }
-            config.memory().append_memory(&text).map(|_| ())
+            if MemorySource::sensitive(&text) {
+                return Err("请移除凭据再保存".into());
+            }
+            let saved = match source {
+                Some(source) => config.save_memory_from(&text, source),
+                None => config.memory().append_memory(&text),
+            };
+            if !saved.map_err(|e| e.to_string())? {
+                return Err("内容为空或记忆已存在，未更改原来源或状态".into());
+            }
+            Ok(())
         }
-        Job::RemoveNote(text) => config.memory().remove_note(&text),
+        Job::RemoveNote(note) => config.memory().remove_entry(&note),
+        Job::Activate(note) => config.memory().set_active(&note, !note.active),
+        Job::Pin(note) => config.memory().set_pinned(&note, !note.pinned),
+        Job::Replace(old, text, source) => config.replace_memory(&old, &text, source),
+        Job::Locate(source) => {
+            config
+                .check_memory_source(&source)
+                .map_err(|e| e.to_string())?;
+            return Ok((List::Located(source), None));
+        }
         Job::AddServer(name, spec) => config.add_server(&name, spec),
         Job::RenameServer(server, name) => config.rename_server(&server, &name),
         Job::Server(server, enabled) => config.change_server(&server, enabled),
@@ -57,7 +82,7 @@ fn perform(
             },
             skills: config.skills().map_err(|e| e.to_string()),
         },
-        _ => List::Memory(config.memory().notes().map_err(|e| e.to_string())?),
+        _ => List::Memory(config.memory().entries().map_err(|e| e.to_string())?),
     };
     let notice = (!loading).then(|| {
         if page == Page::Memory {
@@ -87,7 +112,9 @@ pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Con
     s.mcp.error = None;
     let page = s.page;
     let local_mcp = matches!(desk.mcp, goldbot_core::McpPolicy::Local);
+    let clear = page != Page::Memory || matches!(job, Job::AddNote(..) | Job::Replace(..));
     let engine = desk.engine.clone();
+    let origin = cwd.clone();
     let task = cx.background_spawn(async move {
         let config = engine
             .project_configuration(&cwd)
@@ -97,11 +124,20 @@ pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Con
     cx.spawn_in(w, async move |this, cx| {
         let result = task.await;
         let _ = this.update_in(cx, |desk, w, cx| {
+            if desk.chat().is_none_or(|c| c.handle.cwd() != origin) {
+                desk.ui.settings = None;
+                cx.notify();
+                return;
+            }
             if let Some(s) = &mut desk.ui.settings {
                 s.busy = false;
                 match result {
                     Ok((data, notice)) => {
                         match data {
+                            List::Located(source) => {
+                                desk.open_memory_source(origin, source, w, cx);
+                                return;
+                            }
                             List::Memory(v) => s.notes = v,
                             List::Library {
                                 servers,
@@ -119,8 +155,13 @@ pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Con
                                 }
                             }
                         }
-                        s.clear(w, cx);
-                        s.notice = notice;
+                        if clear {
+                            s.memory_draft = None;
+                            s.clear(w, cx);
+                        }
+                        if notice.is_some() || s.memory_draft.is_none() {
+                            s.notice = notice;
+                        }
                     }
                     Err(e) if page == Page::Servers => s.mcp.error = Some(e),
                     Err(e) => s.notice = Some(e),
@@ -132,75 +173,6 @@ pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Con
     })
     .detach();
     cx.notify();
-}
-
-pub(super) fn memory_form(
-    desk: &Goldesk,
-    s: &Settings,
-    p: Palette,
-    cx: &mut Context<Goldesk>,
-) -> Div {
-    let mut form = col().gap_4();
-    let active = desk.chat().unwrap().handle.snapshot().use_memory;
-    form = form.child(
-        card(p)
-            .child(
-                entry(
-                    "在当前会话中使用记忆",
-                    "按项目共享，开启后在后续请求中按需注入。",
-                    p,
-                )
-                .child(
-                    control("use-memory", p)
-                        .bg(p.rail)
-                        .child(if active { "已开启" } else { "已关闭" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.request(cx, move |h| async move {
-                                h.set_use_memory(!active).await?;
-                                Ok(None)
-                            });
-                        })),
-                ),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .child(div().min_w_0().flex_1().child(Input::new(&s.name)))
-                    .child(primary("add-memory", "添加", p).on_click(cx.listener(
-                        |this, _, w, cx| {
-                            let value = this
-                                .ui
-                                .settings
-                                .as_ref()
-                                .unwrap()
-                                .name
-                                .read(cx)
-                                .value()
-                                .to_string();
-                            run_job(this, Job::AddNote(value), w, cx);
-                        },
-                    ))),
-            ),
-    );
-    let mut list = card(p).child(format!("项目记忆  ·  {}", s.notes.len()));
-    for (i, note) in s.notes.iter().enumerate() {
-        list = list.child(
-            row()
-                .gap_2()
-                .child(div().min_w_0().flex_1().child(note.clone()))
-                .child(
-                    button(("delete-note", i), "trash", "移除这条记忆", p).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(s) = &mut this.ui.settings {
-                                s.confirm = Some(Confirmation::Memory(i));
-                            }
-                            cx.notify();
-                        },
-                    )),
-                ),
-        );
-    }
-    form.child(list)
 }
 
 impl Settings {

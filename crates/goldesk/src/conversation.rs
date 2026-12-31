@@ -483,7 +483,51 @@ impl Goldesk {
             .and_then(|chat| chat.find.as_ref())
             .map(|find| find.marks(i))
             .unwrap_or_default();
-        let block = col().flex_shrink_0().w_full().gap(px(5.));
+        let highlighted = chat.is_some() && history.memory_highlight == Some(i);
+        let block = col()
+            .flex_shrink_0()
+            .w_full()
+            .gap(px(5.))
+            .when(highlighted, |block| {
+                block
+                    .rounded_lg()
+                    .px_3()
+                    .bg(p.accent.opacity(0.08))
+                    .border_l_2()
+                    .border_color(p.accent)
+                    .child(
+                        row()
+                            .text_color(p.accent)
+                            .text_size(px(13.))
+                            .gap_2()
+                            .child(icon("brain", 15.))
+                            .child("项目记忆来源")
+                            .child(
+                                button("dismiss-memory-highlight", "x", "取消突出显示", p)
+                                    .on_click(cx.listener(|desk, _, _, cx| {
+                                        if let Some(chat) = desk.active_chat_mut() {
+                                            chat.history.memory_highlight = None;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .test_support(),
+                            ),
+                    )
+            });
+        let memory = if chat.is_some() && history.memory_lines.contains_key(&i) {
+            let id = id.to_owned();
+            Some(
+                button(("save-memory", i), "brain", "保存为项目记忆", p)
+                    .text_color(p.muted)
+                    .on_click(cx.listener(move |desk, _, w, cx| {
+                        let selection = gpui_kit::base::TextSelection::selected_text(w, cx);
+                        desk.draft_memory(&id, i, &selection, w, cx);
+                    }))
+                    .test_support(),
+            )
+        } else {
+            None
+        };
         match line {
             Line::Picture(picture) => match picture.preview() {
                 Some(preview) => block.items_end().py_1().child(
@@ -522,7 +566,11 @@ impl Goldesk {
                         }),
                 )
                 .when(matches!(line, Line::User(_)), |block| {
-                    block.child(copy_button(("copy-user", i), text.clone(), p).test_support())
+                    block.child(
+                        row()
+                            .children(memory)
+                            .child(copy_button(("copy-user", i), text.clone(), p).test_support()),
+                    )
                 }),
             Line::Assistant(text) => {
                 crate::mermaid::sync_theme(gpui_kit::component::Theme::global(cx).is_dark());
@@ -534,7 +582,11 @@ impl Goldesk {
                         p,
                         cx.weak_entity(),
                     ))
-                    .child(row().child(copy_button(("copy", i), text.clone(), p).test_support()))
+                    .child(
+                        row()
+                            .child(copy_button(("copy", i), text.clone(), p).test_support())
+                            .children(memory),
+                    )
             }
             Line::Tools(steps) => tools::tool_group(id, history, i, steps, marks, p, cx),
             Line::Worker { .. } => {

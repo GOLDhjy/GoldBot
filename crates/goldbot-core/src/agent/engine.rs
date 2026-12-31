@@ -386,6 +386,33 @@ pub(super) fn observe(messages: &mut Vec<Message>, header: &str, body: &str) {
     reply_to_tool(messages, format!("{header}\n{body}"));
 }
 
+/// 主代理只在出站请求副本前加记忆，包括传输重试。子代理没有此入口。
+pub(super) struct RequestMemory {
+    pub enabled: std::sync::Arc<AtomicBool>,
+    pub store: crate::ProjectStore,
+    pub query: String,
+}
+
+impl RequestMemory {
+    async fn inject(&self, messages: &mut [Message]) -> Option<(usize, usize)> {
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let i = messages.iter().rposition(|m| m.memory_target)?;
+        let store = self.store.clone();
+        let query = self.query.clone();
+        let memory = tokio::task::spawn_blocking(move || store.build_memory_message(Some(&query)))
+            .await
+            .ok()??;
+        if !self.enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let prefix = format!("{memory}\n\n---\n\n");
+        messages[i].prepend(&prefix);
+        Some((i, prefix.len()))
+    }
+}
+
 /// 请求由宿主在可取消的任务中驱动。流式响应一旦开始就不能透明重放。
 pub(super) struct ModelRequest<'a> {
     /// 交互宿主可把网络与限流恢复交给用户，避免点击一次又在后台重发。
@@ -393,7 +420,8 @@ pub(super) struct ModelRequest<'a> {
     pub resuming: bool,
     pub backend: &'a LlmBackend,
     pub client: &'a reqwest::Client,
-    pub messages: &'a [Message],
+    pub messages: &'a mut [Message],
+    pub memory: Option<RequestMemory>,
     pub tools: &'a [Value],
     pub retry: Option<&'a Retry>,
     pub retry_log: &'a RetryLog,
@@ -405,7 +433,7 @@ pub(super) struct ModelRequest<'a> {
 
 impl ModelRequest<'_> {
     pub async fn send(
-        &self,
+        self,
         show_thinking: bool,
         mut text: impl FnMut(&str),
         mut thinking: impl FnMut(ThinkingDelta<'_>),
@@ -421,15 +449,19 @@ impl ModelRequest<'_> {
             } else {
                 (None, None)
             };
-        let input_tokens = self.token_meter.request_input(
-            self.messages
-                .iter()
-                .chain(preface.as_ref())
-                .chain(instruction.as_ref())
-                .chain(self.step_instruction),
-            !self.tools.is_empty(),
-        );
         loop {
+            let injected = match &self.memory {
+                Some(memory) => memory.inject(self.messages).await,
+                None => None,
+            };
+            let input_tokens = self.token_meter.request_input(
+                self.messages
+                    .iter()
+                    .chain(preface.as_ref())
+                    .chain(instruction.as_ref())
+                    .chain(self.step_instruction),
+                !self.tools.is_empty(),
+            );
             let result = self
                 .backend
                 .chat_with(
@@ -457,6 +489,9 @@ impl ModelRequest<'_> {
                     },
                 )
                 .await;
+            if let Some((index, bytes)) = injected {
+                self.messages[index].strip_prefix_bytes(bytes);
+            }
             match result {
                 Err(error)
                     if !self.resuming

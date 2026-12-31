@@ -555,6 +555,7 @@ async fn run_loop(
                 }
                 report_budget(&request.events,request.id,&engine,messages,&backend,&mut last_usage);
                 let call = ModelRequest {
+                    memory: None,
                     manual_recovery: false,
                     resuming: false,
                     backend: &backend, client: &config.http_client, messages, tools: &tools,

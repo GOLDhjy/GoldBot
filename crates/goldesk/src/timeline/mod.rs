@@ -13,8 +13,8 @@ use std::{
 
 use goldbot_core::{
     ActivityState, ApprovalId, ApprovalRequest, CompactionDetails, CoreEvent, HistoryItem,
-    ImageInput, McpConsentId, McpConsentRequest, NoticeKind, QuestionId, QuestionRequest,
-    ToolCallRecord, ToolStatus, TurnHistory, TurnStatus,
+    ImageInput, McpConsentId, McpConsentRequest, MemoryMessage, MemorySource, NoticeKind,
+    QuestionId, QuestionRequest, ToolCallRecord, ToolStatus, TurnHistory, TurnStatus,
     types::{TodoItem, TodoStatus},
 };
 use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
@@ -144,6 +144,10 @@ pub struct Timeline {
     pub lines: Vec<Line>,
     pub rows: Vec<Row>,
     turn_start: usize,
+    committed_turns: usize,
+    // 仅保存定位信息，不复制正文。按轮结束登记，避免流式预览和中间步骤被当作最终回答。
+    pub memory_lines: HashMap<usize, (usize, MemoryMessage)>,
+    pub memory_highlight: Option<usize>,
     // 以原文索引定位计时，展开其他轮次不影响归属。
     pub turn_durations: HashMap<usize, Duration>,
     calls: HashMap<String, (usize, usize)>,
@@ -304,6 +308,7 @@ impl Timeline {
     }
 
     fn start_turn(&mut self) {
+        self.memory_highlight = None;
         self.recovery = None;
         self.turn_start = self.lines.len();
         self.turn_context_cleared = false;
@@ -386,7 +391,47 @@ impl Timeline {
         }
     }
 
+    fn index_memory_lines(&mut self, status: TurnStatus) {
+        let mut user = 0;
+        let mut last = None;
+        for i in self.turn_start..self.lines.len() {
+            match &self.lines[i] {
+                Line::User(text) => {
+                    if !text.trim().is_empty() {
+                        self.memory_lines
+                            .insert(i, (self.committed_turns, MemoryMessage::User(user)));
+                    }
+                    user += 1;
+                    last = None;
+                }
+                Line::Compaction(_) => {}
+                Line::Assistant(text) if !text.trim().is_empty() => last = Some(i),
+                _ => last = None,
+            }
+        }
+        if status == TurnStatus::Completed
+            && let Some(i) = last
+        {
+            self.memory_lines
+                .insert(i, (self.committed_turns, MemoryMessage::Final));
+        }
+        self.committed_turns += 1;
+    }
+
+    pub fn memory_line(&self, source: &MemorySource) -> Option<usize> {
+        self.memory_lines.iter().find_map(|(&i, &key)| {
+            if key != (source.turn, source.message) {
+                return None;
+            }
+            match &self.lines[i] {
+                Line::User(text) | Line::Assistant(text) if source.matches(text) => Some(i),
+                _ => None,
+            }
+        })
+    }
+
     fn finish(&mut self, status: TurnStatus, duration_ms: Option<u64>) {
+        self.index_memory_lines(status);
         self.retrying = false;
         if status != TurnStatus::Failed {
             self.recovery = None;

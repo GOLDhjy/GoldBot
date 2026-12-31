@@ -64,7 +64,12 @@ pub(super) async fn spawn_llm_worker(
     let tx_done = tx.clone();
     let tx_delta = tx.clone();
     let client = http_client.clone();
-    let messages = app.messages.clone();
+    let mut messages = app.messages.clone();
+    let memory = engine::RequestMemory {
+        enabled: Arc::clone(&app.use_memory),
+        store: app.project.clone(),
+        query: app.session.memory_query(),
+    };
     let tools = Arc::clone(&app.llm_tools);
     let show_thinking = app.show_thinking;
     let text_only = recovery.is_some_and(crate::ModelRetry::text_only);
@@ -95,7 +100,8 @@ pub(super) async fn spawn_llm_worker(
             resuming: recovery.is_some(),
             backend: &backend,
             client: &client,
-            messages: &messages,
+            messages: &mut messages,
+            memory: Some(memory),
             tools: if text_only { &[] } else { &tools },
             retry: retry.as_ref(),
             retry_log: &retry_log,

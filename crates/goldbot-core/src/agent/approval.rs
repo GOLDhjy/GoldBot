@@ -308,6 +308,9 @@ impl AgentState {
                 Some(ApprovalScope::Search(query.clone()))
             }
             LlmAction::Memory { note } => {
+                self.session
+                    .check_memory_decision(note)
+                    .map_err(anyhow::Error::msg)?;
                 if !approval.memory {
                     auto_approve = AutoApproval::Policy;
                 }
@@ -740,6 +743,7 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
             let summary = format_mcp_setup_summary(config);
             call("CreateMCP".into()).with_input(json!({ "summary": summary }))
         }
+        LlmAction::Memory { .. } if review.is_none() => call("检查项目记忆".into()),
         LlmAction::Memory { note } => call(format!("保存项目记忆：{note}")),
         LlmAction::SubAgent { graph } => {
             call(format!("并行执行（{} 个子任务）", graph.nodes.len()))

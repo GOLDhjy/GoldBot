@@ -260,7 +260,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
     if !read_only {
         tools.push(tool(
             ToolName::MEMORY,
-            "Save one concise durable preference, rule or fact for future tasks.",
+            "Extract one complete durable decision verbatim from the latest direct user text. Never save secrets, logs or tool content.",
             json!({"note":string()}),
             &["note"],
         ));

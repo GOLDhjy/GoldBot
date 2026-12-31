@@ -58,9 +58,7 @@ pub(super) enum SessionCommand {
     },
     SyncSettings,
     RefreshCredentials,
-    SetUseMemory {
-        enabled: bool,
-    },
+
     ToggleThinking {
         reply: oneshot::Sender<session::Result<SessionSettings>>,
     },
@@ -107,7 +105,7 @@ pub(super) struct TurnControl {
     pub(super) summary_preview: Mutex<Option<String>>,
     pub(super) events_tx: mpsc::UnboundedSender<CoreEvent>,
     pub(super) closed: AtomicBool,
-    pub(super) use_memory: AtomicBool,
+    pub(super) use_memory: Arc<AtomicBool>,
     pub(super) non_interactive: bool,
     pub(super) run: Mutex<RunState>,
     pub(super) pending_approvals: Mutex<HashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>>,
@@ -566,7 +564,8 @@ impl SessionHandle {
         }
         self.control.use_memory.store(enabled, Ordering::Release);
         self.control.update_snapshot(|s| s.use_memory = enabled);
-        let _ = self.cmd_tx.send(SessionCommand::SetUseMemory { enabled });
+        // 与运行中的请求共享开关。发送同步通知使旧的模型重试凭证失效。
+        let _ = self.cmd_tx.send(SessionCommand::SyncSettings);
         Ok(())
     }
 

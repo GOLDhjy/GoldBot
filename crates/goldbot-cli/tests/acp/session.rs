@@ -910,7 +910,7 @@ fn relative_data_directory_is_stable_and_project_memory_follows_the_session_work
             .spawn()
             .unwrap()
     };
-    let first = launch("one", "remember this");
+    let first = launch("one", "Remember unique-project-one-note");
     c.tool("memory", json!({"note":"unique-project-one-note"}));
     // 终端退出时会清除调试日志，在模型仍等待响应时验证其实际路径。
     assert!(c.root.join("home/llm_context.log").is_file());
@@ -920,7 +920,7 @@ fn relative_data_directory_is_stable_and_project_memory_follows_the_session_work
     assert!(!c.root.join("home/llm_context.log").exists());
     assert!(!c.root.join("one/home").exists());
     for name in ["two", "one"] {
-        let next = launch(name, "recall");
+        let next = launch(name, "recall unique-project");
         let context = c.answer("done");
         terminal_done(next, "done");
         assert_eq!(

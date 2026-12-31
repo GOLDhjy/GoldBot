@@ -167,6 +167,44 @@ impl ProjectConfiguration {
         ProjectStore::new(&self.data, &self.root)
     }
 
+    /// 仅检查本项目已提交的那条消息，归档、已删除或内容变更时不猜测候选项。
+    pub fn check_memory_source(&self, source: &crate::MemorySource) -> Result<()> {
+        let error = "来源消息不可用，可能已删除、归档或不属于此项目";
+        let turns = crate::session::SessionManager::new(self.data.clone())
+            .read_saved_history(&self.root, &source.session_id)
+            .map_err(|_| anyhow::anyhow!(error))?;
+        ensure!(
+            turns
+                .get(source.turn)
+                .is_some_and(|turn| source.matches_turn(turn)),
+            error
+        );
+        Ok(())
+    }
+
+    pub fn save_memory_from(&self, note: &str, source: crate::MemorySource) -> Result<bool> {
+        ensure!(
+            !note.trim().is_empty() && note.chars().count() <= 120,
+            "请填写 1 至 120 个字符"
+        );
+        ensure!(!crate::MemorySource::sensitive(note), "请移除凭据再保存");
+        self.check_memory_source(&source)?;
+        self.memory().append(note, Some(source))
+    }
+
+    /// 手动替换没有对话来源；从消息发起替换时复核新来源。两种方式都保留原条目。
+    pub fn replace_memory(
+        &self,
+        old: &crate::MemoryEntry,
+        note: &str,
+        source: Option<crate::MemorySource>,
+    ) -> Result<()> {
+        if let Some(source) = &source {
+            self.check_memory_source(source)?;
+        }
+        self.memory().replace_entry(old, note, source)
+    }
+
     /// 返回当前项目的可读记忆摘要文本（供前端 `/memory` 等命令展示）。
     pub fn memory_message(&self) -> Option<String> {
         self.memory().build_memory_message(None)
@@ -495,6 +533,77 @@ mod tests {
         assert!(config.rename_server(&current, "stale").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), changed);
         fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn project_memory_sources_require_committed_matching_public_messages() {
+        use crate::session::{SessionContext, SessionManager, TitleGuard};
+        use crate::{HistoryEvent, MemoryMessage, MemorySource, SessionSettings, TurnStatus};
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = ProjectConfiguration {
+            root: temp.path().canonicalize().unwrap(),
+            data: temp.path().join("data"),
+            inherit_user_mcp: false,
+        };
+        let session = SessionManager::new(config.data.clone())
+            .create(config.root.clone(), SessionSettings::defaults())
+            .unwrap();
+        let user = MemorySource::new(session.id(), 0, MemoryMessage::User(0), "原始问题");
+        session
+            .begin_edit(vec![HistoryEvent::user("原始问题")])
+            .unwrap();
+        assert!(config.save_memory_from("未提交", user.clone()).is_err());
+        session
+            .record_chunk(HistoryEvent::assistant("最终"))
+            .unwrap();
+        session
+            .record_chunk(HistoryEvent::assistant("回答"))
+            .unwrap();
+        session
+            .finish(TurnStatus::Completed, SessionContext::default())
+            .unwrap();
+        let answer = MemorySource::new(session.id(), 0, MemoryMessage::Final, "最终回答");
+        assert!(config.check_memory_source(&user).is_ok());
+        assert!(
+            config
+                .save_memory_from("api_key=sample-secret", user.clone())
+                .is_err()
+        );
+        assert!(
+            config
+                .save_memory_from("保留此规则", answer.clone())
+                .unwrap()
+        );
+        assert!(!config.save_memory_from("保留此规则", user.clone()).unwrap());
+        session.set_title("改名", TitleGuard::Any).unwrap();
+        let store = config.memory();
+        let entry = store.entries().unwrap().remove(0);
+        assert_eq!(entry.source, Some(answer.clone()));
+        config.check_memory_source(&answer).unwrap();
+        assert!(
+            !store
+                .build_memory_message(None)
+                .unwrap()
+                .contains(session.id())
+        );
+        let file = fs::read_to_string(store.memory_path_display()).unwrap();
+        assert!(!file.contains("原始问题") && !file.contains("最终回答"));
+        store.set_active(&entry, false).unwrap();
+        assert!(!config.save_memory_from("保留此规则", user).unwrap());
+        assert!(store.build_memory_message(None).is_none());
+        assert_eq!(store.entries().unwrap()[0].source, Some(answer.clone()));
+        let wrong = MemorySource::new(session.id(), 0, MemoryMessage::Final, "不是最终回答");
+        assert!(config.check_memory_source(&wrong).is_err());
+        let other = ProjectConfiguration {
+            root: config.data.canonicalize().unwrap(),
+            ..config.clone()
+        };
+        assert!(other.save_memory_from("不能串读", answer.clone()).is_err());
+        assert!(other.memory().entries().unwrap().is_empty());
+        session.delete().unwrap();
+        assert!(config.check_memory_source(&answer).is_err());
+        assert_eq!(store.entries().unwrap().len(), 1);
     }
 
     #[test]

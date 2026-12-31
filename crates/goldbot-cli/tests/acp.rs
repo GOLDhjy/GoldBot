@@ -1088,7 +1088,7 @@ fn streamed_memory_requires_permission_and_only_the_next_answer_finishes() {
     let id = c.agent_session("notes");
     let memories = c.root.join("home/memory");
     for (turn, choice) in [(3, "reject"), (4, "allow")] {
-        c.prompt(turn, &id, "save");
+        c.prompt(turn, &id, "Remember user prefers Rust");
         let (mut stream, request) = c.accept();
         if turn == 4 {
             assert_eq!(

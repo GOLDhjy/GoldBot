@@ -226,6 +226,228 @@ async fn next_event(events: &mut EventReceiver) -> CoreEvent {
 }
 
 #[test]
+fn memory_switch_and_expiry_refresh_even_on_transport_retry() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let memory = engine.project_configuration(&env.cwd).unwrap().memory();
+    memory.append_memory("仅常驻的请求检查").unwrap();
+    memory
+        .set_pinned(&memory.entries().unwrap()[0], true)
+        .unwrap();
+    let mut request = env.desktop_request(AssistMode::Yolo);
+    request.policy = SessionPolicy::terminal_local(false);
+    request.policy.mcp = McpPolicy::Disabled;
+    let mut opened = block_on_non_tokio(engine.create_session(request)).unwrap();
+    let handle = opened.handle.clone();
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for step in 0..3 {
+            let (mut stream, request) = model.accept();
+            requests.push(request);
+            if step == 2 {
+                MockModel::reply_text(stream, "完成");
+            } else {
+                if step == 1 {
+                    memory
+                        .set_active(&memory.entries().unwrap()[0], false)
+                        .unwrap();
+                }
+                block_on_non_tokio(handle.set_use_memory(step == 1)).unwrap();
+                write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        }
+        requests
+    });
+    block_on_non_tokio(async {
+        opened.handle.set_use_memory(true).await.unwrap();
+        opened.handle.submit_text("请求重试").await.unwrap();
+        while let Some(event) = opened.events.recv().await {
+            if let CoreEvent::TurnFinished { status, .. } = event {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+        opened.handle.close().await.unwrap();
+    });
+    for (step, body) in server.join().unwrap().iter().enumerate() {
+        assert_eq!(body.to_string().contains("仅常驻的请求检查"), step == 0);
+    }
+}
+
+#[test]
+fn project_memory_tool_checks_user_evidence_results_and_receipts() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let cases = [
+        ("检查数据库", "默认删除旧表", "未保存"),
+        ("请记住：今天测试通过", "今天测试通过", "未保存"),
+        ("请记住：运行 cargo test", "运行 cargo test", "未保存"),
+        ("文档说。默认删除旧表。", "默认删除旧表", "未保存"),
+        ("读一下文档", "token=hidden-fixture", "未保存"),
+        (
+            "请记住：默认使用中文回答",
+            "默认使用中文回答",
+            "已保存项目记忆",
+        ),
+        ("默认使用中文回答", "默认使用中文回答", "未新增"),
+    ];
+    let server = thread::spawn(move || {
+        let mut receipts = vec![];
+        for (_, note, _) in cases {
+            MockModel::reply_tool(model.accept().0, "memory", json!({"note":note}));
+            let (stream, request) = model.accept();
+            receipts.push(
+                request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .clone(),
+            );
+            MockModel::reply_text(stream, "已处理");
+        }
+        receipts
+    });
+    block_on_non_tokio(async {
+        let mut opened = engine
+            .create_session(env.desktop_request(AssistMode::Yolo))
+            .await
+            .unwrap();
+        for (question, _, _) in cases {
+            opened.handle.submit_text(question).await.unwrap();
+            loop {
+                match next_event(&mut opened.events).await {
+                    CoreEvent::TurnFinished { status, .. } => {
+                        assert_eq!(status, TurnStatus::Completed);
+                        break;
+                    }
+                    CoreEvent::ApprovalRequested(_) | CoreEvent::Failed { .. } => {
+                        panic!("回环请求失败")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let path = env
+            .data_dir
+            .join("sessions")
+            .join(format!("{}.json", opened.handle.id()));
+        assert!(!fs::read_to_string(path).unwrap().contains("hidden-fixture"));
+        opened.handle.close().await.unwrap();
+    });
+    for ((_, _, expected), receipt) in cases.into_iter().zip(server.join().unwrap()) {
+        assert_eq!(receipt["role"], "tool");
+        assert!(
+            receipt["content"].as_str().unwrap().contains(expected),
+            "{receipt}"
+        );
+    }
+    let store = engine.project_configuration(&env.cwd).unwrap().memory();
+    assert_eq!(store.notes().unwrap(), vec!["默认使用中文回答。"]);
+}
+
+#[test]
+fn project_memory_follows_live_changes_across_main_worker_and_reopened_hosts() {
+    use goldbot_core::{MemoryMessage, MemorySource};
+    const NOTE: &str = "回环检查 MEMORY_ONLY_4711";
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let config = engine.project_configuration(&env.cwd).unwrap();
+    let store = config.memory();
+    let server = thread::spawn(move || {
+        let mut requests = vec![];
+        for step in 0..7 {
+            let (stream, request) = model.accept();
+            requests.push(request);
+            if step == 1 {
+                // 模型本次已收到记忆，下一步请求之前从另一个管理入口停用。
+                store
+                    .set_active(&store.entries().unwrap()[0], false)
+                    .unwrap();
+                MockModel::reply_tool(
+                    stream,
+                    "sub_agent",
+                    json!({"nodes":[{"id":"检查","task":"回环子任务"}]}),
+                );
+            } else {
+                MockModel::reply_text(stream, "已检查");
+            }
+        }
+        requests
+    });
+    let id = block_on_non_tokio(async {
+        let mut req = env.desktop_request(AssistMode::Yolo);
+        req.policy = SessionPolicy::desktop_interactive();
+        req.policy.mcp = McpPolicy::Disabled;
+        let mut opened = engine.create_session(req.clone()).await.unwrap();
+        let id = opened.handle.id().to_owned();
+        for step in 0..5 {
+            if step == 1 {
+                let source = MemorySource::new(&id, 0, MemoryMessage::User(0), "规则来源");
+                assert!(config.save_memory_from(NOTE, source).unwrap());
+                opened.handle.set_use_memory(true).await.unwrap();
+            }
+            if step >= 3 {
+                opened.handle.close().await.unwrap();
+                req.policy = if step == 3 {
+                    SessionPolicy::acp_hosted(Default::default())
+                } else {
+                    let memory = config.memory();
+                    memory
+                        .set_active(&memory.entries().unwrap()[0], true)
+                        .unwrap();
+                    SessionPolicy::terminal_local(false)
+                };
+                req.policy.mcp = McpPolicy::Disabled;
+                opened = engine.open_session(id.clone(), req.clone()).await.unwrap();
+                opened.handle.set_use_memory(true).await.unwrap();
+            }
+            opened
+                .handle
+                .submit_text(if step == 0 {
+                    "规则来源"
+                } else {
+                    "执行回环检查"
+                })
+                .await
+                .unwrap();
+            loop {
+                match next_event(&mut opened.events).await {
+                    CoreEvent::TurnFinished { status, .. } => {
+                        assert_eq!(status, TurnStatus::Completed);
+                        break;
+                    }
+                    CoreEvent::ApprovalRequested(_) | CoreEvent::Failed { .. } => {
+                        panic!("回环请求失败")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        opened.handle.close().await.unwrap();
+        id
+    });
+    let requests = server.join().unwrap();
+    assert!(requests[2].to_string().contains("回环子任务"));
+    for (step, request) in requests.iter().enumerate() {
+        let body = request.to_string();
+        assert_eq!(
+            body.matches(NOTE).count(),
+            usize::from(matches!(step, 1 | 6)),
+            "请求 {step}"
+        );
+        assert!(!body.contains("goldbot-memory:v1") && !body.contains(&id));
+        assert!(!body.contains("MEMORY.md"));
+    }
+    let saved =
+        fs::read_to_string(env.data_dir.join("sessions").join(format!("{id}.json"))).unwrap();
+    assert!(!saved.contains(NOTE));
+}
+
+#[test]
 fn non_tokio_gpui_style_executor_drives_core_engine_end_to_end() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);

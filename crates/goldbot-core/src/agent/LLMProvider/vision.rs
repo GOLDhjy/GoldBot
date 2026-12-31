@@ -254,6 +254,16 @@ impl Message {
         }
     }
 
+    pub(crate) fn strip_prefix_bytes(&mut self, bytes: usize) {
+        if self.images.iter().any(|image| image.offset < bytes) {
+            return;
+        }
+        self.content.drain(..bytes);
+        for image in &mut self.images {
+            image.offset -= bytes;
+        }
+    }
+
     pub fn validate_images(&self) -> Result<(), ImageError> {
         let mut end = 0;
         for item in &self.images {
@@ -484,6 +494,9 @@ mod tests {
                 Err(ImageError::Corrupt)
             ));
         }
+        msg.strip_prefix_bytes("引用记忆：\n".len());
+        assert_eq!(msg.images[0].offset, "原文[图片]".len());
+        assert!(msg.validate_images().is_ok());
         msg.role = Role::Assistant;
         assert!(msg.validate_images().is_err());
     }

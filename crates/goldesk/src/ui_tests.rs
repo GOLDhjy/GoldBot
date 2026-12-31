@@ -8,6 +8,7 @@ mod composer;
 mod external_files;
 mod find;
 mod links;
+mod memory;
 mod mermaid;
 mod project_editor;
 mod rename;

@@ -151,7 +151,7 @@ pub(super) fn spawn_session_actor(
         total_usage: state.total_usage.clone(),
         verification_failed: state.verification_failed,
         verification_label: state.verification_label(),
-        use_memory: state.use_memory,
+        use_memory: state.use_memory(),
         pending_question: state.pending_question.clone(),
         todos: state.todo_items.clone(),
         resumable_workers: Vec::new(),
@@ -176,7 +176,7 @@ pub(super) fn spawn_session_actor(
         summary_preview: Mutex::new(crate::agent::context::summary_preview(&state.messages)),
         events_tx,
         closed: AtomicBool::new(false),
-        use_memory: AtomicBool::new(state.use_memory),
+        use_memory: Arc::clone(&state.use_memory),
         non_interactive,
         run: Mutex::new(RunState {
             active: ActiveWork::Idle,
@@ -309,7 +309,6 @@ impl SessionActor {
                     | SessionCommand::ClearContext { .. }
                     | SessionCommand::Undo { .. }
                     | SessionCommand::Compact { .. }
-                    | SessionCommand::SetUseMemory { .. }
             )
         {
             self.state.model_retry = None;
@@ -343,10 +342,6 @@ impl SessionActor {
                     }
                     self.sync_snapshot();
                 }
-            }
-            SessionCommand::SetUseMemory { enabled } => {
-                self.state.set_use_memory(enabled);
-                self.control.update_snapshot(|s| s.use_memory = enabled);
             }
             SessionCommand::ToggleThinking { reply } => {
                 let before = self.state.session.settings();
@@ -537,8 +532,6 @@ impl SessionActor {
     ) {
         self.drain_ready_mcp();
         self.sync_settings_from_session();
-        self.state
-            .set_use_memory(self.control.use_memory.load(Ordering::Acquire));
         if !matches!(input, TurnStart::Retry(_)) {
             self.state.model_retry = None;
         }
@@ -553,8 +546,6 @@ impl SessionActor {
         let mut next = Some((input, cancel_rx));
         while let Some((current_input, current_cancel_rx)) = next.take() {
             self.drain_ready_mcp();
-            self.state
-                .set_use_memory(self.control.use_memory.load(Ordering::Acquire));
             // 每轮独立通道，迟到的插话不能落到下一轮追问。
             let (sender, inbox) = mpsc::channel(1);
             self.control
@@ -690,7 +681,6 @@ impl SessionActor {
                 state.active == ActiveWork::Compacting,
             )
         };
-        let use_memory = self.control.use_memory.load(Ordering::Acquire);
         let mcp_status: McpStatusSummary = self.state.mcp_registry.startup_status().into();
         let usage = compute_context_usage(&self.state);
         let show_thinking = self.state.show_thinking;
@@ -726,7 +716,7 @@ impl SessionActor {
             s.resumable_workers = self.state.resumable_workers();
             s.verification_failed = verification_failed;
             s.verification_label = verification_label;
-            s.use_memory = use_memory;
+            s.use_memory = self.state.use_memory();
             s.pending_question = self.state.pending_question.clone();
             s.todos = self.state.todo_items.clone();
             s.mcp_status = mcp_status;

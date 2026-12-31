@@ -1,4 +1,5 @@
 //! 只在设置页面的生命周期内持有输入字段。已保存的密钥永不回填。
+mod memory;
 mod models;
 mod plugins;
 mod project;
@@ -54,7 +55,8 @@ pub struct Settings {
     providers: Vec<ProviderSettings>,
     provider: usize,
     mcp: servers::Panel,
-    notes: Vec<String>,
+    notes: Vec<goldbot_core::MemoryEntry>,
+    memory_draft: Option<memory::Draft>,
     servers: Vec<ServerSetting>,
     codex_servers: Vec<goldbot_core::CodexServerInfo>,
     skills: Vec<ManagedSkill>,
@@ -70,6 +72,11 @@ pub struct Settings {
 enum Confirmation {
     Endpoint(String),
     Memory(usize),
+    ReplaceMemory(
+        goldbot_core::MemoryEntry,
+        String,
+        Option<goldbot_core::MemorySource>,
+    ),
     RemoveServer(ServerSetting),
 }
 
@@ -123,9 +130,15 @@ impl Settings {
     pub fn blocks_navigation(&self, cx: &App) -> bool {
         self.busy
             || self.confirm.is_some()
+            || self.memory_draft.is_some()
             || !self.mcp.browsing()
             || self.page == Page::Models
             || (self.page == Page::Memory && !self.name.read(cx).value().is_empty())
+    }
+
+    #[cfg(test)]
+    pub fn memory_input(&self, cx: &App) -> String {
+        self.name.read(cx).value().to_string()
     }
 
     pub fn busy(&self) -> bool {
@@ -204,6 +217,7 @@ impl Goldesk {
             }),
             mcp: servers::Panel::new(plugins, w, cx),
             notes: vec![],
+            memory_draft: None,
             servers: vec![],
             codex_servers: vec![],
             skills: vec![],
@@ -262,6 +276,7 @@ impl Goldesk {
                     .mb_4()
                     .child(icon("arrow-left", 16.))
                     .child("返回对话")
+                    .test_support()
                     .on_click(cx.listener(|this, _, w, cx| this.hide_settings(w, cx))),
             );
         let mut heading = "";
@@ -381,7 +396,7 @@ impl Goldesk {
                 Page::Usage => col().child(s.usage.as_ref().unwrap().clone()),
                 Page::Keys => self.keys(p, cx),
                 Page::Notifications => self.notification_settings(p, cx),
-                Page::Memory => project::memory_form(self, s, p, cx),
+                Page::Memory => memory::memory_form(self, s, p, cx),
                 Page::Servers | Page::Skills => unreachable!(),
             });
         }
@@ -407,7 +422,11 @@ impl Goldesk {
             Confirmation::Endpoint(url) => {
                 format!("确认将此供应商的请求和密钥发送到 {url}？请核对地址与协议。")
             }
-            Confirmation::Memory(i) => format!("从项目记忆中移除此条内容？\n{}", s.notes[*i]),
+            Confirmation::Memory(i) => format!("从项目记忆中移除此条内容？\n{}", s.notes[*i].text),
+            Confirmation::ReplaceMemory(old, text, _) => format!(
+                "确认替换项目规则？旧条目将保留并失效，新条目按关联使用。\n原规则　{}\n新规则　{text}",
+                old.text
+            ),
             Confirmation::RemoveServer(server) => {
                 format!("从项目配置中移除“{}”？当前会话不受影响。", server.name)
             }
@@ -432,6 +451,7 @@ impl Goldesk {
                     .justify_end()
                     .child(
                         control("cancel-setting", p)
+                            .test_support()
                             .child("取消")
                             .on_click(cx.listener(|this, _, w, cx| {
                                 if let Some(s) = &mut this.ui.settings {
@@ -456,6 +476,14 @@ impl Goldesk {
                                         project::run_job(
                                             this,
                                             project::Job::RemoveNote(note),
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                    Some(Confirmation::ReplaceMemory(old, text, source)) => {
+                                        project::run_job(
+                                            this,
+                                            project::Job::Replace(old, text, source),
                                             w,
                                             cx,
                                         );

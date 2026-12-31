@@ -539,6 +539,44 @@ fn headless_project_verification_requires_separate_approval() {
 }
 
 #[test]
+fn project_memory_zero_hits_pins_and_disabled_hosts_use_the_same_store() {
+    let mut c = Client::new();
+    let id = c.session("retrieval");
+    let cwd = c.root.join("retrieval").canonicalize().unwrap();
+    let store = goldbot_core::ProjectStore::new(&c.root.join("home"), &cwd);
+    store.append_memory("Goldesk 截图用中文界面").unwrap();
+    store.append_memory("长期常驻约定").unwrap();
+    store
+        .set_pinned(&store.entries().unwrap()[1], true)
+        .unwrap();
+    c.prompt(3, &id, "Goldesk 截图");
+    let editor = c.answer("done");
+    c.finished(3, "done");
+    assert!(!editor.to_string().contains("中文界面"));
+    assert!(!editor.to_string().contains("常驻约定"));
+    for (i, query) in ["数据库备份", "Goldesk 截图", "Goldesk 截图", "Goldesk 截图"]
+        .into_iter()
+        .enumerate()
+    {
+        if i == 2 {
+            store
+                .set_active(&store.entries().unwrap()[1], false)
+                .unwrap();
+        }
+        let mut cli = c.terminal(&cwd);
+        if i != 3 {
+            cli.arg("-M");
+        }
+        let process = cli.args(["-p", query]).spawn().unwrap();
+        let messages = c.answer("done").to_string();
+        terminal_done(process, "done");
+        assert_eq!(messages.contains("中文界面"), i == 1 || i == 2);
+        assert_eq!(messages.contains("常驻约定"), i < 2);
+        assert!(!messages.contains("goldbot-memory:v1"));
+    }
+}
+
+#[test]
 fn terminal_and_acp_plan_sessions_only_advertise_read_only_tools() {
     let mut c = Client::new();
     let id = c.session_with_mode("readonly", Some("plan"));

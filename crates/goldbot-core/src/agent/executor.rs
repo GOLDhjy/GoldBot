@@ -84,13 +84,8 @@ pub(super) fn start_task(
     app.task_events.clear();
     app.todo_items.clear();
     app.total_usage = Default::default();
-    // 按当前任务关键词过滤记忆，拼到 user 消息头部；assistant context 保持干净。
-    // 仅按本次打开会话时的偏好注入项目记忆。
-    if app.use_memory
-        && let Some(mem) = app.project.build_memory_message(Some(&message.content))
-    {
-        message.prepend(&format!("{mem}\n\n---\n\n"));
-    }
+    // 仅标记查询原文。每次请求在临时副本注入，持久化上下文及压缩输入始终保持干净。
+    message.memory_target = true;
     app.messages.push(message);
     report_context_budget(app, out);
 
@@ -232,7 +227,18 @@ pub fn process_llm_result(
             return;
         }
     };
-    let response = app.messages.last().expect("引擎已记录本步回复");
+    let response = app.messages.last_mut().expect("引擎已记录本步回复");
+    // 动作已经解析。丢弃模型提出的敏感记忆参数，避免被历史快照和后续请求继续携带。
+    for call in &mut response.tool_calls {
+        if call.function.name == crate::ToolName::MEMORY
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+            && value["note"]
+                .as_str()
+                .is_some_and(crate::MemorySource::sensitive)
+        {
+            call.function.arguments = r#"{"note":"[redacted]"}"#.into();
+        }
+    }
     app.followup_suggestion = if response.tool_calls.is_empty() {
         followup
     } else {

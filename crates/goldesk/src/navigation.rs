@@ -24,6 +24,7 @@ use crate::{
 
 enum Target {
     Conversation(Option<String>),
+    Memory(goldbot_core::MemorySource),
     Reload(SessionHandle),
     Sync(SessionHandle),
     Project(Project),
@@ -218,6 +219,7 @@ impl Goldesk {
         chat.focus_composer(window, cx);
         if let Some(previous) = self.active_chat_mut() {
             previous.dismiss_find();
+            previous.history.memory_highlight = None;
         }
         self.automations.visible = false;
         let previous = self.active.take();
@@ -272,6 +274,57 @@ impl Goldesk {
         self.load_chat(path, Target::Conversation(id), window, cx);
     }
 
+    pub(crate) fn open_memory_source(
+        &mut self,
+        path: PathBuf,
+        source: goldbot_core::MemorySource,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.loading || self.chat().is_none_or(|chat| chat.handle.cwd() != path) {
+            return;
+        }
+        if let Some(chat) = self.chats.get(&source.session_id) {
+            if chat.handle.cwd() != path || chat.history.memory_line(&source).is_none() {
+                self.ui.notice = Some("当前会话中的来源不可用，请刷新后重试".into());
+                self.hide_settings(w, cx);
+                return;
+            }
+            self.hide_settings(w, cx);
+            self.select(source.session_id.clone(), true, w, cx);
+            self.reveal_memory_source(&source, cx);
+        } else {
+            self.hide_settings(w, cx);
+            self.load_chat(path, Target::Memory(source), w, cx);
+        }
+    }
+
+    fn reveal_memory_source(
+        &mut self,
+        source: &goldbot_core::MemorySource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self
+            .active_chat_mut()
+            .filter(|c| c.handle.id() == source.session_id)
+        else {
+            return;
+        };
+        if let Some(i) = chat.history.memory_line(source)
+            && let Some(row) = chat.history.row_for_line(i)
+        {
+            chat.history.memory_highlight = Some(i);
+            chat.scroll.set_follow_mode(FollowMode::Normal);
+            chat.scroll.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
+        } else {
+            chat.history.notice = Some("来源消息不可用，已停止定位".into());
+        }
+        cx.notify();
+    }
+
     pub(crate) fn open_project(
         &mut self,
         path: PathBuf,
@@ -314,7 +367,13 @@ impl Goldesk {
         cx: &mut Context<Self>,
     ) {
         let automatic = matches!(target, Target::Sync(_));
+        let mut memory = None;
         let (id, replace, project) = match target {
+            Target::Memory(source) => {
+                let id = source.session_id.clone();
+                memory = Some(source);
+                (Some(id), None, None)
+            }
             Target::Conversation(id) => (id, None, None),
             Target::Reload(handle) | Target::Sync(handle) => {
                 (Some(handle.id().to_owned()), Some(handle), None)
@@ -480,6 +539,12 @@ impl Goldesk {
                 let history = cx
                     .background_spawn(async move { crate::timeline::Timeline::replay(turns) })
                     .await;
+                if let Some(source) = &memory
+                    && history.memory_line(source).is_none()
+                {
+                    let _ = opened.handle.close().await;
+                    return Err(SessionError::Invalid("来源消息已变化，无法定位"));
+                }
                 for old in retire {
                     if let Err(error) = old.close().await {
                         let _ = opened.handle.close().await;
@@ -547,6 +612,9 @@ impl Goldesk {
                     cx.notify();
                 } else {
                     desk.select(key, true, window, cx);
+                    if let Some(source) = memory {
+                        desk.reveal_memory_source(&source, cx);
+                    }
                 }
             });
         })

@@ -180,6 +180,8 @@ pub(crate) enum SummarySource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(skip)]
+    pub(crate) memory_target: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compaction: Option<SummarySource>,
     pub role: Role,
@@ -203,6 +205,7 @@ impl Message {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            memory_target: false,
             reasoning: Reasoning::default(),
         }
     }
@@ -235,6 +238,7 @@ impl Message {
             images: self.images.clone(),
             tool_calls: self.tool_calls.clone(),
             tool_call_id: self.tool_call_id.clone(),
+            memory_target: false,
             reasoning: Reasoning::default(),
         }
     }

@@ -289,7 +289,7 @@ mod tests {
         state.additional_directories =
             AdditionalDirectories::new(&cwd, &[base.join("extra")]).unwrap();
         state.system_prompt_append = "open-specific-instruction".into();
-        state.use_memory = true;
+        state.set_use_memory(true);
         let (_, discovery) = std::sync::mpsc::channel();
         state.mcp_discovery_rx = Some(discovery);
         state
@@ -309,7 +309,7 @@ mod tests {
             .unwrap();
         state.clear_context().unwrap();
         assert_eq!(state.messages.len(), 1);
-        assert!(state.use_memory && state.pending_question.is_none());
+        assert!(state.use_memory() && state.pending_question.is_none());
         assert!(state.mcp_discovery_rx.is_some());
         assert!(
             state.messages[0]
@@ -326,7 +326,7 @@ mod tests {
                 .content
                 .contains("open-specific-instruction")
         );
-        assert!(state.use_memory && state.pending_question.is_none());
+        assert!(state.use_memory() && state.pending_question.is_none());
         assert!(state.mcp_discovery_rx.is_none());
         assert_eq!(state.session.history().unwrap().len(), 2);
         fs::remove_dir_all(base).unwrap();

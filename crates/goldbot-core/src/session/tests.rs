@@ -70,6 +70,31 @@ fn settings() -> SessionSettings {
     }
 }
 
+#[test]
+fn old_memory_prefix_is_removed_only_from_automatic_context() {
+    let sandbox = Sandbox::new();
+    let session = sandbox.create();
+    let store = crate::ProjectStore::new(&sandbox.base, &sandbox.cwd);
+    store.append_memory("旧规则").unwrap();
+    let prefix = store.build_memory_message(None).unwrap();
+    let pasted = format!("{prefix}\n\n---\n\n手动粘贴");
+    let injected = format!("{prefix}\n\n---\n\n新问题");
+    session
+        .begin_edit(vec![
+            HistoryEvent::user(&pasted),
+            HistoryEvent::user("新问题"),
+        ])
+        .unwrap();
+    let context =
+        SessionContext::capture(&[Message::user(&pasted), Message::user(injected)], None, "");
+    session.finish(TurnStatus::Completed, context).unwrap();
+    let reopened = sandbox.open(session.id());
+    let messages = reopened.context().unwrap().messages;
+    assert_eq!(messages[0].content, pasted);
+    assert_eq!(messages[1].content, "新问题");
+    assert_eq!(reopened.history().unwrap()[0].events.len(), 2);
+}
+
 fn answer(session: &Session, prompt: &str) {
     session
         .begin_edit(vec![HistoryEvent::user(prompt)])

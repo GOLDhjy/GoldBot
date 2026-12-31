@@ -154,7 +154,7 @@ goldbot --session SESSION_ID -p "继续上次的分析"
 
 在编辑器中用 `session/list` 找到同一个 ID，再用 `session/load` 打开。同一会话一次只能执行一轮。重开时保留模型、思考等级和待答问题。Agent 和 Plan 保持原模式，Yolo 恢复为 Agent。审批记忆和撤销记录不会随会话转移。切换供应商后，后续请求会把当前上下文发送给新供应商。
 
-**数据与隐私**　`GOLDBOT_MEMORY_DIR` 可替换默认数据目录 `~/.goldbot/`。项目记忆保存在 `memory/<项目键>/MEMORY.md`。`sessions/` 下的明文 JSON 可能包含原图、未保存的编辑器内容、工具参数和文件差异。压缩上下文或归档会话后，这些历史仍可能保留。
+**数据与隐私**　`GOLDBOT_MEMORY_DIR` 可替换默认数据目录 `~/.goldbot/`。项目记忆保存在 `memory/<项目键>/MEMORY.md`。Goldesk 支持[从消息保存、返回来源、替换和停用记忆](docs/goldesk.md#保存核对与更新项目记忆)。自动注入默认关闭，开启后按[常驻预算和关联检索](docs/session.md#项目记忆的范围和存储)选取。`sessions/` 下的明文 JSON 可能包含原图、未保存的编辑器内容、工具参数和文件差异。压缩上下文或归档会话后，这些历史仍可能保留。
 
 ## ACP
 

@@ -447,7 +447,19 @@ impl Session {
     }
 
     pub fn context(&self) -> Result<SessionContext> {
-        Ok(self.state()?.record.context.clone())
+        let state = self.state()?;
+        let mut context = state.record.context.clone();
+        // 兼容旧快照。只剥离续聊副本中的自动前缀，保留显式粘贴相同格式的用户消息。
+        for message in &mut context.messages {
+            if message.role == crate::agent::provider::Role::User
+                && let Some(bytes) = crate::memory::project::legacy_prefix_len(&message.content)
+                && !state.record.history.iter().flat_map(|turn| &turn.events)
+                    .any(|event| matches!(event, HistoryEvent::User { text } if text == &message.content))
+            {
+                message.strip_prefix_bytes(bytes);
+            }
+        }
+        Ok(context)
     }
 
     /// 重开时跳过历史里曾分配的短编号。重复派发多占一个编号也安全，不加载私有上下文。
@@ -655,6 +667,35 @@ impl Session {
         let active = state.runtime.current()?;
         active.push(event);
         Ok(())
+    }
+
+    /// 只取活动轮最后一条用户文字，排除附件、技能展开、工具回执和助手生成的内容。
+    fn with_latest_user_text<T>(&self, f: impl FnOnce(&str) -> T) -> Result<T> {
+        let mut state = self.state()?;
+        let turn = state.runtime.current()?;
+        let user = turn
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                HistoryEvent::User { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        Ok(f(user))
+    }
+
+    pub(crate) fn check_memory_decision(
+        &self,
+        note: &str,
+    ) -> std::result::Result<(), &'static str> {
+        self.with_latest_user_text(|user| crate::memory::quality::validate(note, user))
+            .map_err(|_| "无法读取本轮决定")?
+    }
+
+    pub(crate) fn memory_query(&self) -> String {
+        self.with_latest_user_text(|text| text.chars().take(4096).collect())
+            .unwrap_or_default()
     }
 
     /// 与切换模型共用会话锁。整条输入通过图片兼容性检查后再追加，避免只写入部分附件。
