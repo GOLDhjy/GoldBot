@@ -15,6 +15,7 @@ fn finished() -> Vec<CoreEvent> {
     let mut events = vec![CoreEvent::HistoryAppended(detail(
         "perm",
         WorkerEvent::Message {
+            kind: goldbot_core::WorkerMessageKind::Progress,
             text: "已检查本地导出，远程路径仍需确认。".into(),
         },
     ))];
@@ -38,6 +39,7 @@ fn finished() -> Vec<CoreEvent> {
             waiting_for: deps,
             phase,
             failure: (phase == Failed).then_some(goldbot_core::WorkerFailure::ToolExit),
+            dispatch: 1,
             runs,
             elapsed_ms,
             usage: Counts {

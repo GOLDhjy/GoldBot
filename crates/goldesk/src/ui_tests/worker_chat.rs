@@ -102,6 +102,7 @@ fn streaming_worker_updates_keep_the_reading_position(cx: &mut TestAppContext) {
                     HistoryAppended(HistoryItem::WorkerDetail {
                         id: "b".into(),
                         detail: goldbot_core::WorkerEvent::Message {
+                            kind: goldbot_core::WorkerMessageKind::Progress,
                             text: "检查中".into(),
                         },
                     }),

@@ -17,7 +17,7 @@ use crate::agent::{
     react::{close_pending_calls, session_context, sync_worker_access, worker_prompt},
 };
 use crate::cancel::TurnCancel;
-use crate::session::{Session, WorkerEvent, WorkerFailure};
+use crate::session::{Session, WorkerEvent, WorkerFailure, WorkerMessageKind};
 use crate::tools::{
     AdditionalDirectories, file_edits::FileEdits, safety::RiskLevel, skills::Skill,
     terminal::Terminal,
@@ -316,6 +316,7 @@ pub(super) async fn run(mut request: WorkerRequest, config: WorkerConfig) -> Sub
         Err(status) => {
             let output = match &status {
                 SubAgentStatus::Incomplete(summary) => summary.clone(),
+                SubAgentStatus::NoSummary => "[未完成] 最后一步未返回有效总结".into(),
                 SubAgentStatus::Failed(_, reason) => format!("[SubAgent failed: {reason}]"),
                 status => format!("[子任务{}]", status.phase().label()),
             };
@@ -479,7 +480,7 @@ async fn run_loop(
             result = async {
                 engine.set_tools(&tools);
                 if let Some(text) = compact_worker(&config, messages, &backend, &mut engine).await {
-                    let _ = request.events.send((request.id, Activity::Detail(WorkerEvent::Message { text })));
+                    let _ = request.events.send((request.id, Activity::Detail(WorkerEvent::Message { kind: WorkerMessageKind::Compaction, text })));
                 }
                 // 压缩也会请求模型。换模或切换模式后按新设置重新准备本步。
                 if config.session_settings.has_changed().unwrap_or(false) {
@@ -536,8 +537,8 @@ async fn run_loop(
             Step::Actions { actions, .. } => actions,
             Step::Retry { .. } | Step::Defer => continue,
             // 没有下一步可供纠错，保留历史供恢复，并由管理器附上最近的活动。
-            Step::Failed(reason) if summary_only => {
-                return Err(SubAgentStatus::Incomplete(format!("[未完成] {reason}")));
+            Step::Failed(_) if summary_only => {
+                return Err(SubAgentStatus::NoSummary);
             }
             Step::Failed(reason) => return Err(SubAgentStatus::Failed(failure, reason)),
         };

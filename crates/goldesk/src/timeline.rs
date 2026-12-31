@@ -843,7 +843,7 @@ impl Timeline {
                         } => {
                             format!("{summary} · 退出码 {exit_code}")
                         }
-                        WorkerEvent::Message { text } => text,
+                        WorkerEvent::Message { text, .. } => text,
                         WorkerEvent::Usage { used, size } => format!("上下文 {used} / {size}"),
                     });
                 }
@@ -1224,6 +1224,7 @@ mod tests {
                 items: vec![
                     worker(ActivityState::Running),
                     detail(WorkerEvent::Message {
+                        kind: goldbot_core::WorkerMessageKind::Progress,
                         text: "测试通过".into(),
                     }),
                     worker(ActivityState::Completed),
@@ -1268,6 +1269,7 @@ mod tests {
         for item in [
             worker(ActivityState::Running),
             detail(WorkerEvent::Message {
+                kind: goldbot_core::WorkerMessageKind::Progress,
                 text: "完成初查".into(),
             }),
             worker(ActivityState::Completed),
@@ -1299,6 +1301,7 @@ mod tests {
             status: TurnStatus::Cancelled,
         });
         log.apply(CoreEvent::HistoryAppended(detail(WorkerEvent::Message {
+            kind: goldbot_core::WorkerMessageKind::Progress,
             text: "晚到".into(),
         })));
         assert_eq!(log.active_workers(), 0);

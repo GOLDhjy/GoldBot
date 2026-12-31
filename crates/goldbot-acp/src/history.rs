@@ -163,7 +163,7 @@ pub(super) fn update_for(event: HistoryEvent) -> Result<SessionUpdate> {
                     "status":status,"rawOutput":{"exitCode":exit_code},
                     "content":[{"type":"content","content":{"type":"text","text":summary}}]})
             }
-            WorkerEvent::Message { text } => {
+            WorkerEvent::Message { text, .. } => {
                 return Ok(SessionUpdate::AgentMessageChunk(content(text)));
             }
             WorkerEvent::Usage { used, size } => {

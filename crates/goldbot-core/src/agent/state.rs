@@ -118,6 +118,10 @@ pub struct AgentState {
     pub(super) active_skill_contents: Vec<String>,
 }
 impl AgentState {
+    pub(crate) fn resumable_workers(&self) -> Vec<String> {
+        self.subagents.manager.resumable_workers()
+    }
+
     pub fn for_session(
         session: Session,
         mcp_registry: tools::mcp::McpRegistry,

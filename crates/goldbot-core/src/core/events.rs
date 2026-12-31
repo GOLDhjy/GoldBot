@@ -247,6 +247,8 @@ pub struct SessionSnapshot {
     pub use_memory: bool,
     pub pending_question: Option<Question>,
     pub todos: Vec<TodoItem>,
+    /// 仅当前打开句柄可续派的动态成员 UUID。历史回放不授予续派能力。
+    pub resumable_workers: Vec<String>,
     pub queued_messages: Vec<String>,
     /// 与文本队列一同发布，供需要操作单条消息的宿主使用。
     pub queued_followups: Arc<[QueuedMessage]>,

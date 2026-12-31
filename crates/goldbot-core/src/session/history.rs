@@ -136,11 +136,25 @@ pub struct WorkerReport {
     pub phase: WorkerPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<WorkerFailure>,
+    /// 同一成员的派发序号（从 1 开始）。旧历史为 0，排队时取消也独立计次。
+    #[serde(default)]
+    pub dispatch: u32,
     /// 每次真正启动才增加，模型请求重试仍属同一次运行。
     pub runs: u32,
     pub elapsed_ms: u64,
     /// 跨继续执行累计已结束的请求。与 WorkerEvent::Usage 的上下文预算独立。
     pub usage: crate::usage::Counts,
+}
+
+/// 旧消息可能是进度或压缩提示，缺少类型时不能将其当作最终答复。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerMessageKind {
+    #[default]
+    Progress,
+    Compaction,
+    Final,
+    Incomplete,
 }
 
 /// 子任务拥有独立时间线。仅保留公开结果、工具摘要和预算，不保存子代理的提示、原始思考或文件内容。
@@ -160,6 +174,8 @@ pub enum WorkerEvent {
         summary: String,
     },
     Message {
+        #[serde(default)]
+        kind: WorkerMessageKind,
         text: String,
     },
     Usage {

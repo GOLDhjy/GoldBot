@@ -16,7 +16,8 @@ use super::{
 };
 use crate::cancel::TurnCancel;
 use crate::session::{
-    ActivityState, HistoryEvent, WorkerEvent, WorkerFailure, WorkerPhase, WorkerReport,
+    ActivityState, HistoryEvent, WorkerEvent, WorkerFailure, WorkerMessageKind, WorkerPhase,
+    WorkerReport,
 };
 use crate::types::{ToolName, tool_action_verb};
 
@@ -41,6 +42,10 @@ struct Agent {
 }
 
 impl Agent {
+    fn resumable(&self) -> bool {
+        self.dynamic && self.result.as_ref().is_some_and(|r| !r.messages.is_empty())
+    }
+
     fn set_phase(&mut self, phase: WorkerPhase) {
         self.report.phase = phase;
         self.view.status = phase.label();
@@ -276,6 +281,7 @@ impl Manager {
 
     pub(crate) fn register(&mut self, title: String, mut report: WorkerReport) -> u64 {
         let id = self.agents.len() as u64 + 1;
+        report.dispatch = 1;
         let title = AgentView::label(&title, 120);
         let runtime_id = uuid::Uuid::new_v4();
         // 公开标签与原有标题采用相同的边界，不复制任务正文或指令。
@@ -337,6 +343,7 @@ impl Manager {
         agent.report.failure = None;
         agent.view.current.clear();
         if !agent.view.active {
+            agent.report.dispatch = agent.report.dispatch.saturating_add(1);
             self.transitions
                 .push(agent.activity(ActivityState::Running));
         }
@@ -507,7 +514,11 @@ impl Manager {
     pub(crate) fn finish(&mut self, id: u64, mut result: SubAgentResult) {
         let agent = self.agents.get_mut(&id).expect("子代理已登记");
         // 复用活动面板已过滤的记录，不向主代理转发原始命令、文件内容或模型错误。
-        if matches!(result.status, SubAgentStatus::Incomplete(_)) && agent.view.tools > 0 {
+        if matches!(
+            result.status,
+            SubAgentStatus::Incomplete(_) | SubAgentStatus::NoSummary
+        ) && agent.view.tools > 0
+        {
             let history = &agent.view.history;
             let recent = &history[history.len().saturating_sub(5)..];
             result.output.push_str("\n最近活动：");
@@ -544,13 +555,18 @@ impl Manager {
                     summary: format!("子任务{}", agent.view.status),
                 }));
         }
-        if matches!(
-            result.status,
-            SubAgentStatus::Completed | SubAgentStatus::Incomplete(_)
-        ) && !result.output.trim().is_empty()
+        // 仅完整或主动标为未完成的模型正文进入答复区。给主代理的诊断与最近活动单独处理。
+        let reply = match &result.status {
+            SubAgentStatus::Completed => Some((WorkerMessageKind::Final, &result.output)),
+            SubAgentStatus::Incomplete(text) => Some((WorkerMessageKind::Incomplete, text)),
+            _ => None,
+        };
+        if let Some((kind, text)) = reply
+            && !text.trim().is_empty()
         {
             self.transitions.push(agent.detail(WorkerEvent::Message {
-                text: result.output.clone(),
+                kind,
+                text: text.clone(),
             }));
         }
         self.transitions.push(agent.activity(state));
@@ -635,6 +651,14 @@ impl Manager {
             })
             .to_string(),
         ))
+    }
+
+    pub(crate) fn resumable_workers(&self) -> Vec<String> {
+        self.agents
+            .values()
+            .filter(|a| a.resumable())
+            .map(|a| a.view.worker_id.clone())
+            .collect()
     }
 
     pub(super) fn list(&self) -> serde_json::Value {
@@ -925,9 +949,27 @@ mod tests {
             .iter()
             .map(|event| crate::HistoryItem::from_event(event).to_history_event())
             .collect();
+        let replies: Vec<_> = restored
+            .iter()
+            .filter_map(|event| match event {
+                HistoryEvent::WorkerDetail {
+                    detail: WorkerEvent::Message { kind, text },
+                    ..
+                } => Some((*kind, text.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                (WorkerMessageKind::Incomplete, "部分"),
+                (WorkerMessageKind::Final, "公开结果")
+            ]
+        );
         let replay = AgentView::from_history(&restored);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].worker_id, view.worker_id);
+        assert_eq!(replay[0].report.as_ref().unwrap().dispatch, 2);
         let report = replay[0].report.as_ref().unwrap();
         assert_eq!(
             (report.phase, report.runs, report.elapsed_ms),
@@ -950,6 +992,15 @@ mod tests {
         }))
         .unwrap();
         assert!(AgentView::from_history(&[event])[0].report.is_none());
+        let message: WorkerEvent =
+            serde_json::from_value(json!({"type":"message","text":"旧摘要"})).unwrap();
+        assert!(matches!(
+            message,
+            WorkerEvent::Message {
+                kind: WorkerMessageKind::Progress,
+                ..
+            }
+        ));
     }
 
     #[test]

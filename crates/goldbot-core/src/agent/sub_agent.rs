@@ -126,6 +126,7 @@ pub(super) struct SubAgentResult {
 pub(super) enum SubAgentStatus {
     Completed,
     Incomplete(String),
+    NoSummary,
     Failed(WorkerFailure, String),
     Timeout,
     Cancelled,
@@ -136,7 +137,7 @@ impl SubAgentStatus {
     fn phase(&self) -> WorkerPhase {
         match self {
             Self::Completed => WorkerPhase::Completed,
-            Self::Incomplete(_) => WorkerPhase::Incomplete,
+            Self::Incomplete(_) | Self::NoSummary => WorkerPhase::Incomplete,
             Self::Failed(..) => WorkerPhase::Failed,
             Self::Timeout => WorkerPhase::TimedOut,
             Self::Cancelled => WorkerPhase::Cancelled,

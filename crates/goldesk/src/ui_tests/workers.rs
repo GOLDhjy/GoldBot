@@ -28,6 +28,7 @@ fn worker_summary_groups_live_and_finished_jobs_and_keeps_details(cx: &mut TestA
             CoreEvent::HistoryAppended(HistoryItem::WorkerDetail {
                 id: "Trace ui".into(),
                 detail: WorkerEvent::Message {
+                    kind: goldbot_core::WorkerMessageKind::Progress,
                     text: "检查结束".into(),
                 },
             }),
@@ -146,6 +147,7 @@ pub(crate) fn sample() -> Vec<CoreEvent> {
         }),
         detail("perm", WorkerEvent::Usage { used: 17495, size: 128000 }),
         detail("format", WorkerEvent::Message {
+            kind: goldbot_core::WorkerMessageKind::Progress,
             text: "CSV 与 JSON 均保留了中文字段名。".into(),
         }),
         job("format", "代码审查 · 文件格式", WorkerReport {

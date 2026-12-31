@@ -154,6 +154,7 @@ pub(super) fn spawn_session_actor(
         use_memory: state.use_memory,
         pending_question: state.pending_question.clone(),
         todos: state.todo_items.clone(),
+        resumable_workers: Vec::new(),
         queued_messages: Vec::new(),
         queued_followups: Arc::default(),
         context_usage: Some(compute_context_usage(&state)),
@@ -722,6 +723,7 @@ impl SessionActor {
             s.show_thinking = show_thinking;
             s.message_count = message_count;
             s.total_usage = total_usage;
+            s.resumable_workers = self.state.resumable_workers();
             s.verification_failed = verification_failed;
             s.verification_label = verification_label;
             s.use_memory = use_memory;

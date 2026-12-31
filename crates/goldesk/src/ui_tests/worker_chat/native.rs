@@ -72,7 +72,15 @@ fn scenario(large: bool) -> (Vec<CoreEvent>, Vec<CoreEvent>) {
             detail,
         })
     };
-    let message = |name, text: &str| step(name, Message { text: text.into() });
+    let message = |name, text: &str| {
+        step(
+            name,
+            Message {
+                text: text.into(),
+                kind: goldbot_core::WorkerMessageKind::Final,
+            },
+        )
+    };
     let tool = |name: &str, category, target: &str| {
         step(
             IMPORT,

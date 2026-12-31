@@ -25,7 +25,7 @@ use crate::types::{SessionSettings, TodoItem, TodoStatus, ToolResult};
 use history::Record;
 pub use history::{
     ActivityState, EmbeddedText, HistoryEvent, SessionContext, SessionInfo, Turn, TurnInput,
-    TurnStatus, WorkerEvent, WorkerFailure, WorkerPhase, WorkerReport,
+    TurnStatus, WorkerEvent, WorkerFailure, WorkerMessageKind, WorkerPhase, WorkerReport,
 };
 pub use modes::SessionAutoApproval;
 use store::{Lease, Revision, SessionStore};
