@@ -27,6 +27,8 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct Approvals {
     decisions: HashMap<ApprovalScope, bool>,
+    // 主子任务共用。文件被拒后，本轮模型不得自动改走脚本。
+    pub(super) file_denied_this_turn: bool,
     // 随会话设置版本失效，即使等待审批期间切回同一模式也不能复用。
     directories: HashMap<(PathBuf, bool), watch::Receiver<SessionSettings>>,
 }
@@ -34,6 +36,43 @@ pub(crate) struct Approvals {
 pub(super) enum Authorization {
     Denied(String),
     Allowed(DispatchScope),
+    Command(CommandPermit),
+}
+
+/// 不可克隆。由本次审批生成并移交唯一的命令执行者，不能缓存为目录或会话权限。
+pub(super) struct CommandPermit {
+    command: String,
+    cwd: PathBuf,
+    verification: bool,
+    once: bool,
+    pub(super) settings: watch::Receiver<SessionSettings>,
+}
+
+impl CommandPermit {
+    pub(super) fn check(&self, cwd: &Path, command: &str, verification: bool) -> Result<()> {
+        let mode = if self.once {
+            AssistMode::Off
+        } else {
+            AssistMode::Yolo
+        };
+        ensure!(
+            !self.settings.has_changed().unwrap_or(true) && self.settings.borrow().mode == mode,
+            "会话设置已改变，命令授权已失效"
+        );
+        ensure!(
+            self.command == command && self.verification == verification,
+            "授权命令或用途不匹配"
+        );
+        ensure!(
+            self.cwd == cwd
+                && cwd.is_dir()
+                && cwd.canonicalize().is_ok_and(|path| path == self.cwd),
+            "命令工作目录已变化，未执行命令"
+        );
+        let (risk, reason) = assess_command_in(cwd, command);
+        ensure!(risk != RiskLevel::Block, reason);
+        Ok(())
+    }
 }
 
 /// 仅由主循环生成。审批与执行都绑定规范目标，并复查用户原始路径，防止联接漂移。
@@ -172,6 +211,7 @@ enum AutoApproval {
 }
 
 struct Review {
+    command: Option<CommandPermit>,
     file: Option<Arc<FilePermit>>,
     auto_approve: AutoApproval,
     pub change: Option<Change>,
@@ -267,6 +307,7 @@ impl AgentState {
         };
         *path = target.to_str().context("工作区路径无效")?.to_owned();
         let mut review = Review {
+            command: None,
             file,
             scope: None,
             change: None,
@@ -322,12 +363,31 @@ impl AgentState {
         } else {
             AutoApproval::None
         };
+        let mut command_permit = None;
         let scope = match action {
             LlmAction::Shell { command } => {
                 let (risk, reason) = assess_command_in(&self.workspace, command);
                 ensure!(risk != RiskLevel::Block, reason);
                 self.profile.policy().check_shell(mode)?;
-                Some(if worker.is_none() && self.verification.is_running() {
+                let verification = worker.is_none() && self.verification.is_running();
+                if self.profile.policy().desktop_files {
+                    ensure!(
+                        verification
+                            || mode != AssistMode::Off
+                            || !self.approvals.file_denied_this_turn,
+                        "本轮文件访问已被拒绝，不得改用 Shell 或脚本绕过。请向用户说明并停止。"
+                    );
+                    let permit = CommandPermit {
+                        command: command.clone(),
+                        cwd: self.workspace.clone(),
+                        verification,
+                        once: mode == AssistMode::Off,
+                        settings,
+                    };
+                    permit.check(&self.workspace, command, verification)?;
+                    command_permit = Some(permit);
+                }
+                Some(if verification {
                     // 项目提供的命令始终使用独立审批范围，即使同名 Shell 命令已获准。
                     auto_approve = AutoApproval::None;
                     ApprovalScope::Verification(command.clone())
@@ -337,7 +397,7 @@ impl AgentState {
                         RiskLevel::Confirm => approval.confirm_shell,
                         RiskLevel::Block => true,
                     };
-                    if !requires_confirm {
+                    if !requires_confirm && !self.profile.policy().desktop_files {
                         auto_approve = AutoApproval::Policy;
                     }
                     ApprovalScope::Shell(command.clone())
@@ -397,6 +457,7 @@ impl AgentState {
             _ => bail!("此操作在当前会话中不可用"),
         };
         Ok(Review {
+            command: command_permit,
             auto_approve,
             change: None,
             file: None,
@@ -460,18 +521,28 @@ impl AgentState {
             }
             return Ok(ConfirmOutcome::Allowed { auto: false });
         };
-        let choice = match self.approvals.remembered(scope) {
+        let command = review.command.as_ref();
+        let once = command.is_some_and(|p| p.once);
+        // 完全访问下可能记住过验证命令。进入需要审批后只沿用拒绝，许可必须重新取得。
+        let remembered = self
+            .approvals
+            .remembered(scope)
+            .filter(|choice| !once || matches!(choice, Choice::RejectOnce));
+        let choice = match remembered {
             Some(choice) => choice,
             None => match review.auto_approve {
                 AutoApproval::Yolo => Choice::Yolo,
                 AutoApproval::Policy => Choice::PolicyAuto,
                 AutoApproval::None => {
                     let choose = ui.choose(event, scope, worker.as_ref().map(|(id, _)| *id));
-                    if let Some(file) = file {
-                        let mut version = file.settings.clone();
+                    if let Some(settings) = file
+                        .map(|p| &p.settings)
+                        .or_else(|| command.map(|p| &p.settings))
+                    {
+                        let mut version = settings.clone();
                         tokio::select! {
                             biased;
-                            _ = version.changed() => bail!("会话设置已改变，文件审批已取消"),
+                            _ = version.changed() => bail!("会话设置已改变，审批已取消"),
                             choice = choose => choice,
                         }
                     } else {
@@ -481,6 +552,32 @@ impl AgentState {
             },
         };
         self.check_approval(action, scope, &choice, file)?;
+        let allowed = matches!(
+            choice,
+            Choice::Yolo | Choice::PolicyAuto | Choice::AllowOnce | Choice::AllowSession
+        );
+        if let Some(permit) = command {
+            let LlmAction::Shell { command } = action else {
+                bail!("命令授权不匹配");
+            };
+            permit.check(
+                &self.workspace,
+                command,
+                matches!(scope, ApprovalScope::Verification(_)),
+            )?;
+            ensure!(
+                !once || !allowed || matches!(choice, Choice::AllowOnce),
+                "命令只能批准本次调用，未执行"
+            );
+        }
+        if file.is_some()
+            && matches!(
+                choice,
+                Choice::RejectOnce | Choice::RejectSession | Choice::Revise(_)
+            )
+        {
+            self.approvals.file_denied_this_turn = true;
+        }
         if let Choice::Revise(note) = choice {
             return Ok(ConfirmOutcome::Revised(note));
         }
@@ -495,10 +592,6 @@ impl AgentState {
                 _ => bail!("未获得用户授权，请勿绕过或重复执行"),
             }
         }
-        let allowed = matches!(
-            choice,
-            Choice::Yolo | Choice::PolicyAuto | Choice::AllowOnce | Choice::AllowSession
-        );
         if allowed && action.is_file_edit() {
             let files = worker
                 .map(|(_, files)| files)
@@ -569,6 +662,9 @@ impl AgentState {
         {
             let id = self.session.active_shell().ok_or(SessionError::Corrupt)?;
             run.terminal = ui.terminal(&id, None);
+        }
+        if let Some(permit) = review.command {
+            return Ok(Authorization::Command(permit));
         }
         Ok(Authorization::Allowed(
             review
@@ -645,10 +741,12 @@ impl AgentState {
             }
             super::dispatch::Tool::Shell { .. } => Ok(WorkerPermit::Run {
                 terminal: ui.terminal(call_id, Some(id)),
+                permit: review.command,
                 auto,
             }),
             super::dispatch::Tool::Web(_) => Ok(WorkerPermit::Run {
                 terminal: None,
+                permit: None,
                 auto,
             }),
             _ => bail!("子代理不支持该工具"),
@@ -683,7 +781,12 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
     };
     match action {
         LlmAction::Shell { command } => {
-            call(command.clone()).with_input(json!({"command":command}))
+            let mut input = json!({"command":command});
+            if let Some(permit) = review.and_then(|r| r.command.as_ref()) {
+                input["cwd"] = json!(crate::paths::display_path(&permit.cwd));
+                input["requiresOneTimeApproval"] = json!(permit.once);
+            }
+            call(command.clone()).with_input(input)
         }
         LlmAction::ReadFile { path, .. }
         | LlmAction::SearchFiles { path, .. }
@@ -769,4 +872,41 @@ fn format_mcp_setup_summary(config: &Value) -> String {
         command.push_str(&format!("\n环境变量名 {keys:?}"));
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_command_permit_cannot_change_command_purpose_directory_or_mode() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().canonicalize()?;
+        let cwd = base.join("项目");
+        std::fs::create_dir(&cwd)?;
+        let (settings, version) = watch::channel(SessionSettings {
+            mode: AssistMode::Off,
+            ..SessionSettings::defaults()
+        });
+        let command = "echo tested";
+        let permit = CommandPermit {
+            command: command.into(),
+            cwd: cwd.clone(),
+            verification: false,
+            once: true,
+            settings: version,
+        };
+        permit.check(&cwd, command, false)?;
+        assert!(permit.check(&cwd, "echo changed", false).is_err());
+        assert!(permit.check(&cwd, command, true).is_err());
+        assert!(permit.check(&base, command, false).is_err());
+        let moved = base.join("已移动");
+        std::fs::rename(&cwd, &moved)?;
+        assert!(permit.check(&cwd, command, false).is_err());
+        std::fs::rename(&moved, &cwd)?;
+        settings.send_modify(|s| s.mode = AssistMode::Yolo);
+        settings.send_modify(|s| s.mode = AssistMode::Off);
+        assert!(permit.check(&cwd, command, false).is_err());
+        Ok(())
+    }
 }

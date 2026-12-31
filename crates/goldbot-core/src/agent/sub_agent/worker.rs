@@ -152,6 +152,7 @@ impl WorkerConfig {
             result?
         } else {
             WorkerPermit::Run {
+                permit: None,
                 terminal: None,
                 auto: confirm,
             }
@@ -210,6 +211,7 @@ impl WorkerConfig {
         action: &LlmAction,
         cancel: &TurnCancel,
         terminal: Option<Terminal>,
+        permit: Option<crate::agent::approval::CommandPermit>,
         auto: bool,
     ) -> Result<(i32, String)> {
         ensure!(!cancel.is_cancelled(), "子任务已取消");
@@ -222,11 +224,10 @@ impl WorkerConfig {
                 Ok(local.run(&mut self.file_edits, &self.skills)?.into_reply())
             }
             Tool::Shell { command, .. } => {
-                let desktop = self.profile.policy().desktop_files.then(|| {
-                    let mut settings = self.session_settings.clone();
-                    settings.mark_unchanged();
-                    settings
-                });
+                let access = dispatch::ShellAccess {
+                    policy: self.profile.policy(),
+                    permit,
+                };
                 let result = dispatch::shell(
                     &self.workspace,
                     command,
@@ -234,7 +235,7 @@ impl WorkerConfig {
                     cancel,
                     None,
                     terminal,
-                    desktop,
+                    access,
                 )?;
                 Ok((result.exit_code, result.output))
             }
@@ -629,7 +630,11 @@ async fn run_loop(
                     messages.push(Message::user(note));
                     break;
                 }
-                Ok(WorkerPermit::Run { terminal, auto }) => match config.prepare(&action, auto) {
+                Ok(WorkerPermit::Run {
+                    terminal,
+                    auto,
+                    permit,
+                }) => match config.prepare(&action, auto) {
                     Err(error) => Err(error),
                     Ok(Tool::Read(read)) => {
                         config
@@ -648,7 +653,8 @@ async fn run_loop(
                     Ok(_) => {
                         let cancel = request.cancel.clone();
                         let (next, result) = tokio::task::spawn_blocking(move || {
-                            let result = config.local_tool(&action, &cancel, terminal, auto);
+                            let result =
+                                config.local_tool(&action, &cancel, terminal, permit, auto);
                             (config, result)
                         })
                         .await

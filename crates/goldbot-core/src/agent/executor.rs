@@ -263,6 +263,13 @@ pub(super) async fn resume_batch<R: Reviewer>(
 ) -> Result<(), R::Error> {
     let scope = match app.authorize(ui, &mut action).await? {
         Authorization::Allowed(scope) => scope,
+        Authorization::Command(permit) => {
+            let LlmAction::Shell { command } = action else {
+                unreachable!()
+            };
+            execute_command(app, out, &command, Some(permit));
+            return Ok(());
+        }
         Authorization::Denied(reason) => {
             record_tool_result(app, out, "Tool result (exit=-1):", -1, reason);
             if action.is_file_edit() {
@@ -326,11 +333,13 @@ pub(crate) async fn review_verification<R: Reviewer>(
         let mut action = LlmAction::Shell {
             command: command.clone(),
         };
-        if let Authorization::Denied(reason) = app.authorize(ui, &mut action).await? {
-            emit_tool_result_event(app, out, -1, reason.clone());
-            skip_verification(app, out, &reason);
-        } else {
-            execute_command(app, out, &command);
+        match app.authorize(ui, &mut action).await? {
+            Authorization::Denied(reason) => {
+                emit_tool_result_event(app, out, -1, reason.clone());
+                skip_verification(app, out, &reason);
+            }
+            Authorization::Command(permit) => execute_command(app, out, &command, Some(permit)),
+            Authorization::Allowed(_) => execute_command(app, out, &command, None),
         }
     }
     Ok(())
@@ -395,7 +404,7 @@ pub(super) fn execute_batch(
             }
             Ok(Tool::Shell { command, risk }) => {
                 if reviewed && risk != RiskLevel::Block {
-                    execute_command(app, out, command);
+                    execute_command(app, out, command, None);
                 } else {
                     request_shell(app, out, command, risk);
                 }
@@ -618,7 +627,7 @@ fn schedule_verification(app: &mut AgentState, out: &mut dyn EventSink) {
             app.pending_confirm = Some(command);
         }
         ScheduleDecision::Run { command } => {
-            execute_command(app, out, &command);
+            execute_command(app, out, &command, None);
         }
     }
 }

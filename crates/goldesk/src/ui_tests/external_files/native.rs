@@ -17,11 +17,17 @@ fn windows_file_permissions() {
     fs::create_dir(&root).unwrap();
     let project = root.join("文档工具");
     fs::create_dir(&project).unwrap();
+    fs::write(project.join("README.md"), "# 文档工具\n").unwrap();
     let [a, b] = skills(&root);
     let model = TestModel::new(vec![
         tool("read", json!({"path":a})),
         update(&b),
         json!({"role":"assistant","content":"已读取项目规范，未修改个人规范。"}),
+        tool(
+            "shell",
+            json!({"command":r"Test-Path -LiteralPath .\README.md -PathType Leaf"}),
+        ),
+        json!({"role":"assistant","content":"当前项目中有 README.md。"}),
     ]);
     let engine = CoreEngine::start(CoreConfig::with_data_dir(root.join("data")))
         .unwrap()
@@ -55,7 +61,7 @@ fn windows_file_permissions() {
                     s.set_value("先读取项目规范，再把个人规范中的「保持简洁」改为「保留示例」。", w, cx)
                 });
                 cx.spawn_in(w, async move |this, cx| {
-                    for stage in ["start", "modes", "read", "update", "done"] {
+                    for stage in ["start", "modes", "read", "update", "next", "command", "done"] {
                         let mut ready = false;
                         for _ in 0..30 {
                             cx.background_executor().timer(Duration::from_millis(350)).await;
@@ -64,11 +70,18 @@ fn windows_file_permissions() {
                                 if stage == "start" {
                                     return true;
                                 }
-                                if stage == "done" {
+                                if matches!(stage, "next" | "done") {
                                     return !chat.busy();
                                 }
                                 if stage == "modes" {
                                     assert!(w.find(("option", 2usize)).label().unwrap().contains("完全访问"));
+                                    assert!(w.find(("option", 1usize)).label().unwrap().contains("命令逐次审批"));
+                                } else if stage == "command" {
+                                    if w.try_find("command-detail").is_none() {
+                                        return false;
+                                    }
+                                    assert!(w.find("command-detail").label().unwrap().contains("Test-Path"));
+                                    assert!(w.try_find(("decision", 2usize)).is_none());
                                 } else if !chat.history.approvals.iter().any(|r| {
                                     matches!(r.kind, ApprovalKind::ExternalFile { operation, .. } if operation == stage)
                                 }) || w.try_find("external-paths").is_none() {
@@ -93,6 +106,13 @@ fn windows_file_permissions() {
                                 Theme::change(ThemeMode::Dark, Some(w), cx);
                             }
                             "update" => w.click(("decision", 0usize), cx),
+                            "next" => {
+                                // 由用户另起一轮，不把命令当作绕过文件拒绝的手段。
+                                Theme::change(ThemeMode::Light, Some(w), cx);
+                                w.input("再单独检查项目中是否有 README.md 文件。", cx);
+                                w.click("send", cx);
+                            }
+                            "command" => w.click(("decision", 1usize), cx),
                             "done" => cx.quit(),
                             _ => unreachable!(),
                         }).unwrap();
@@ -103,7 +123,14 @@ fn windows_file_permissions() {
         }).detach_and_log_err(cx);
     });
     runtime.block_on(closing.shutdown());
-    assert_eq!(model.requests().len(), 3);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests[4]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("True")
+    );
     assert_eq!(fs::read_to_string(&b).unwrap(), "# 个人规范\n保持简洁\n");
     fs::remove_dir_all(root).unwrap();
 }

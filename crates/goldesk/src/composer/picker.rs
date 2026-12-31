@@ -49,7 +49,7 @@ pub fn mode_info(mode: AssistMode) -> (&'static str, &'static str, &'static str)
         AssistMode::Off => (
             "shield-check",
             "需要审批",
-            "编辑和访问外部文件前询问，禁用 Shell",
+            "编辑及访问外部文件前询问，命令逐次审批",
         ),
         AssistMode::Yolo => (
             "shield-alert",
@@ -299,10 +299,10 @@ pub(super) fn render_items(
                         )
                         .child(check(settings.mode == mode))
                         .tooltip(move |w, cx| {
-                            Tooltip::new(if mode == AssistMode::Yolo {
-                                "常规操作无需审批。仅用于可信任务，重开后恢复需要审批。"
-                            } else {
-                                "切换模式将清除外部目录授权，受限模式不执行 Shell 或项目验证命令。"
+                            Tooltip::new(match mode {
+                                AssistMode::Plan => "切换模式会清除外部目录授权。计划模式不执行 Shell 或项目验证命令。",
+                                AssistMode::Off => "Shell 和项目验证命令每次都须单独批准，可能以当前账户权限读写项目外文件。",
+                                AssistMode::Yolo => "常规操作无需审批。仅用于可信任务，重开后恢复需要审批。",
                             })
                             .build(w, cx)
                         }),

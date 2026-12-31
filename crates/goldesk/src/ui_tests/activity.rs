@@ -53,7 +53,7 @@ fn approval() -> ApprovalRequest {
             category: Some(ToolCategory::Execute),
             origin: ToolOrigin::Builtin,
             status: ToolStatus::InProgress,
-            input: None,
+            input: Some(json!({"cwd":"demo","requiresOneTimeApproval":true})),
             locations: vec![],
             outputs: vec![],
         },
@@ -85,6 +85,46 @@ fn emit(host: &Fixture, cx: &mut TestAppContext, id: &str, batch: Vec<CoreEvent>
 
 fn open_row(id: &str) -> SharedString {
     SharedString::from(format!("activity-open-{id}"))
+}
+
+#[gpui_kit::test]
+fn project_verification_displays_core_approval_scope(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let id = cx.read(|cx| host.view.read(cx).active.clone().unwrap());
+    for (input, count) in [
+        (json!({"cwd":"demo","requiresOneTimeApproval":true}), 2usize),
+        (json!({"cwd":"demo","requiresOneTimeApproval":false}), 4),
+        (json!({"requiresOneTimeApproval":false}), 1),
+    ] {
+        let mut req = approval();
+        req.kind = ApprovalKind::VerificationCommand("cargo check".into());
+        req.tool_call.input = Some(input);
+        emit(
+            &host,
+            cx,
+            &id,
+            vec![start(), CoreEvent::ApprovalRequested(req.clone())],
+        );
+        host.window(cx, |w, _| {
+            let detail = w.find("command-detail");
+            let label = detail.label().unwrap();
+            assert!(label.contains("项目验证命令") && label.contains("cargo check"));
+            assert_eq!(label.contains(req.kind.session_scope_label()), count == 4);
+            assert_eq!(label.contains("无法批准"), count == 1);
+            assert!(w.find(("decision", count - 1)).visible());
+            assert!(w.try_find(("decision", count)).is_none());
+        });
+        emit(
+            &host,
+            cx,
+            &id,
+            vec![
+                CoreEvent::ApprovalCancelled { id: req.id },
+                finish(TurnStatus::Cancelled),
+            ],
+        );
+    }
+    host.close(cx);
 }
 
 #[gpui_kit::test]
@@ -282,7 +322,8 @@ fn hidden_notifications_are_private_deduplicated_and_route_only_live_requests(
         assert_eq!(desk.active.as_ref(), Some(&first));
         assert_eq!(crate::activity::view::attention_count(desk), 1);
         assert_eq!(desk.chats[&first].history.approvals.len(), 1);
-        assert!(w.find(("decision", 3usize)).visible());
+        assert!(w.find(("decision", 1usize)).visible());
+        assert!(w.try_find(("decision", 2usize)).is_none());
     });
     emit(
         &host,

@@ -29,20 +29,108 @@ fn describe(kind: &ApprovalKind) -> String {
     }
 }
 
-// 审批卡只展示 Core 解析的目标，不能让换行或双向控制符伪装成其他路径或按钮文案。
-fn approval_path(path: &Path) -> String {
+// 命令保留换行以便逐行审阅。显式显示控制符，避免伪装路径、命令或按钮文案。
+fn approval_text(value: &str, multiline: bool) -> String {
     let mut text = String::new();
-    for c in goldbot_core::paths::display_path(path)
-        .to_string_lossy()
-        .chars()
-    {
-        if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+    for c in value.chars() {
+        if (c.is_control() && !(multiline && c == '\n'))
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        {
             text.extend(c.escape_unicode());
         } else {
             text.push(c);
         }
     }
     text
+}
+
+fn approval_path(path: &Path) -> String {
+    approval_text(
+        &goldbot_core::paths::display_path(path).to_string_lossy(),
+        false,
+    )
+}
+
+fn approval_heading(title: String, p: Palette) -> Div {
+    row()
+        .gap_2()
+        .child(icon("shield-question-mark", 17.).text_color(p.warn))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+}
+
+fn approval_field(title: &'static str, value: Div, p: Palette) -> Div {
+    row()
+        .items_start()
+        .gap_3()
+        .child(div().flex_shrink_0().text_color(p.muted).child(title))
+        .child(value.flex_1().min_w_0())
+}
+
+enum CommandChoices {
+    RejectOnly,
+    Once,
+    Standard,
+}
+
+fn command_detail(req: &ApprovalRequest, p: Palette) -> Option<(Div, CommandChoices)> {
+    let (action, command) = match &req.kind {
+        ApprovalKind::ShellCommand(cmd) => ("执行 Shell 命令", cmd),
+        ApprovalKind::VerificationCommand(cmd) => ("运行项目验证命令", cmd),
+        _ => return None,
+    };
+    let input = req.tool_call.input.as_ref();
+    let cwd = input
+        .and_then(|v| v.get("cwd")?.as_str())
+        .filter(|v| !v.is_empty());
+    let choices = if cwd.is_none() {
+        CommandChoices::RejectOnly
+    } else if input.and_then(|v| v.get("requiresOneTimeApproval")?.as_bool()) == Some(false) {
+        CommandChoices::Standard
+    } else {
+        CommandChoices::Once
+    };
+    let cwd = approval_text(cwd.unwrap_or("缺少工作目录，无法批准"), false);
+    let command = approval_text(command, true);
+    let who = if req.worker_id.is_some() {
+        "子任务请求"
+    } else {
+        "请求"
+    };
+    let title = format!("{who}{action}");
+    let mut warning = "命令没有沙箱隔离，将以当前账户权限执行，可能读写项目外文件。".to_owned();
+    if matches!(choices, CommandChoices::Standard) {
+        warning.push_str("会话授权仅适用于");
+        warning.push_str(req.kind.session_scope_label());
+        warning.push('。');
+    }
+    let detail = col()
+        .gap_2()
+        .flex_shrink_0()
+        .child(approval_heading(title.clone(), p))
+        .child(
+            col()
+                .id("command-detail")
+                .bg(p.rail)
+                .rounded_md()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .overflow_y_scroll()
+                .overflow_x_scroll()
+                .max_h(px(138.))
+                .aria_label(format!(
+                    "{title}，工作目录 {cwd}，完整命令 {command}\n{warning}"
+                ))
+                .child(approval_field("工作目录", div().child(cwd), p))
+                .child(approval_field(
+                    "完整命令",
+                    div().font_family(mono()).child(command),
+                    p,
+                ))
+                .test_support(),
+        )
+        .child(div().text_size(px(12.)).text_color(p.warn).child(warning));
+    Some((detail, choices))
 }
 
 fn external_detail(req: &ApprovalRequest, p: Palette) -> Option<Div> {
@@ -63,14 +151,6 @@ fn external_detail(req: &ApprovalRequest, p: Palette) -> Option<Div> {
         "update" => "修改文件",
         other => other,
     };
-    let field = |title: &'static str, path: &Path| {
-        let value = approval_path(path);
-        row()
-            .items_start()
-            .gap_3()
-            .child(div().flex_shrink_0().text_color(p.muted).child(title))
-            .child(div().flex_1().min_w_0().child(value))
-    };
     let who = if req.worker_id.is_some() {
         "子任务请求"
     } else {
@@ -87,12 +167,7 @@ fn external_detail(req: &ApprovalRequest, p: Palette) -> Option<Div> {
         col()
             .gap_2()
             .flex_shrink_0()
-            .child(
-                row()
-                    .gap_2()
-                    .child(icon("shield-question-mark", 17.).text_color(p.warn))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
-            )
+            .child(approval_heading(title, p))
             .child(
                 col()
                     .id("external-paths")
@@ -108,8 +183,16 @@ fn external_detail(req: &ApprovalRequest, p: Palette) -> Option<Div> {
                         approval_path(target),
                         approval_path(directory)
                     ))
-                    .child(field("本次目标", target))
-                    .child(field("授权目录", directory))
+                    .child(approval_field(
+                        "本次目标",
+                        div().child(approval_path(target)),
+                        p,
+                    ))
+                    .child(approval_field(
+                        "授权目录",
+                        div().child(approval_path(directory)),
+                        p,
+                    ))
                     .test_support(),
             )
             .child(div().text_size(px(12.)).text_color(p.muted).child(note)),
@@ -263,7 +346,15 @@ impl Goldesk {
         let id = req.id;
         let mut actions = row().gap_1().flex_wrap().justify_end();
         let external = external_detail(req, p);
-        let decisions = if external.is_some() {
+        let command = command_detail(req, p);
+        let decisions = if matches!(command, Some((_, CommandChoices::RejectOnly))) {
+            &[(ApprovalDecision::RejectOnce, "拒绝")][..]
+        } else if matches!(command, Some((_, CommandChoices::Once))) {
+            &[
+                (ApprovalDecision::RejectOnce, "拒绝"),
+                (ApprovalDecision::AllowOnce, "仅本次执行"),
+            ][..]
+        } else if external.is_some() {
             &[
                 (ApprovalDecision::RejectOnce, "拒绝"),
                 (ApprovalDecision::AllowSession, "本会话允许该目录"),
@@ -291,7 +382,7 @@ impl Goldesk {
                 .test_support(),
             );
         }
-        if let Some(detail) = external {
+        if let Some(detail) = external.or_else(|| command.map(|(detail, _)| detail)) {
             return Self::card(p).child(detail).child(actions);
         }
         let scope = describe(&req.kind);

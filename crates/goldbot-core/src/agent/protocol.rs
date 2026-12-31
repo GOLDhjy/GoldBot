@@ -222,6 +222,11 @@ pub(crate) fn apply_file_rules(tools: &mut Vec<Value>, policy: ExecutionPolicy, 
     };
     for tool in tools {
         let function = &mut tool["function"];
+        if mode == AssistMode::Off && function["name"] == ToolName::SHELL {
+            function["description"] = json!(
+                "Request one specific shell command. Each call needs explicit one-time approval. The command runs as the current OS user and can access files outside the workspace. Use native file tools for files. Never bypass a denial with a script."
+            );
+        }
         if matches!(
             function["name"].as_str(),
             Some(

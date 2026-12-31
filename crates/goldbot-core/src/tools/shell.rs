@@ -140,6 +140,7 @@ pub(crate) fn run_for_session(
     cancel: &TurnCancel,
     preview: Option<&watch::Sender<String>>,
     terminal: Option<Terminal>,
+    before_spawn: impl FnOnce() -> Result<()>,
 ) -> Result<CommandResult> {
     let capture = if verify { Capture::Tail } else { Capture::Head };
     let before_compare = (capture == Capture::Head).then(|| capture_before_compare(root, cmd));
@@ -149,6 +150,8 @@ pub(crate) fn run_for_session(
         .unwrap_or(DEFAULT_CMD_TIMEOUT_SECS);
     let timeout = Duration::from_secs(timeout_secs);
 
+    // 工作区快照可能耗时，启动进程前复核原命令、目录与取消状态。
+    before_spawn()?;
     // 计时不包含工作区快照与差异计算。
     let start = Instant::now();
     let hosted = terminal.is_some();
@@ -1080,7 +1083,7 @@ mod tests {
             "printf new > new.rs; head -c 1048576 /dev/zero; printf FAILED; head -c 1048576 /dev/zero >&2; printf DIAGNOSTIC >&2; exit 37"
         };
         let cancel = crate::cancel::TurnCancel::default();
-        let result = run_for_session(&root, cmd, true, &cancel, None, None).unwrap();
+        let result = run_for_session(&root, cmd, true, &cancel, None, None, || Ok(())).unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(result.exit_code, 37);
         assert!(!result.timed_out);

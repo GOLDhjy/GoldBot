@@ -100,11 +100,11 @@ impl ExecutionPolicy {
         suggest_followup: true,
     };
 
-    /// 本机 Shell 没有目录隔离能力，不能凭工作目录或命令文本推断文件访问。
+    /// 只判断宿主是否提供命令工具。桌面命令在执行前还需核对本次授权。
     pub fn check_shell(self, mode: crate::types::AssistMode) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.desktop_files || mode == crate::types::AssistMode::Yolo,
-            "当前模式无法隔离 Shell 的文件访问，未执行命令。请使用原生文件工具，不得通过脚本绕过授权。"
+            !self.desktop_files || mode != crate::types::AssistMode::Plan,
+            "计划模式不能执行 Shell 或项目验证命令"
         );
         Ok(())
     }

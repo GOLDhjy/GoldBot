@@ -193,6 +193,9 @@ impl AgentState {
         retry: Option<crate::ModelRetry>,
     ) -> Result<()> {
         self.turn_cancel = self.session.begin(events)?;
+        if retry.is_none() {
+            self.approvals.file_denied_this_turn = false;
+        }
         self.model_retry = None;
         self.client_run = self.profile.is_hosted().then(|| ClientRun {
             retry,

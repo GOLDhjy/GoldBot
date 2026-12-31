@@ -192,7 +192,7 @@ fn desktop_rules(mode: AssistMode) -> String {
             "Read-only access includes outside files. Only read, search, glob and load skills. Never modify files or run commands."
         }
         AssistMode::Off => {
-            "Approval required. The host asks before outside reads, searches, directory listings and edits. Directory read and edit grants are separate. Edits, web, memory and MCP require approval unless already authorized. Shell is unavailable because it cannot isolate file access."
+            "Approval required. The host asks before outside reads, searches, directory listings and edits. Directory read and edit grants are separate. Edits, web, memory and MCP require approval unless already authorized. Every shell command and project check needs separate one-time approval. Commands run as the current OS user and may access files outside the project. Never use shell to retry denied file access. After a file refusal stop requesting shell for this turn."
         }
         AssistMode::Yolo => {
             "Full access was explicitly enabled. Routine actions are automatically approved under the current OS account. Respect prior refusals, version and safety checks."
@@ -442,7 +442,7 @@ mod tests {
             crate::agent::protocol::apply_file_rules(&mut tools, policy, mode);
             let has = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
             assert!(!has("set_mode"));
-            assert_eq!(has("shell"), mode == AssistMode::Yolo);
+            assert_eq!(has("shell"), mode != AssistMode::Plan);
             assert_eq!(has("write"), mode != AssistMode::Plan);
             for prompt in [&main, &worker] {
                 assert!(prompt.contains("inside and outside the workspace"));
@@ -452,7 +452,11 @@ mod tests {
                 assert_eq!(prompt.contains("Shell environment"), has("shell"));
                 assert_eq!(
                     prompt.contains("Full access was explicitly enabled"),
-                    has("shell")
+                    mode == AssistMode::Yolo
+                );
+                assert_eq!(
+                    prompt.contains("separate one-time approval"),
+                    mode == AssistMode::Off
                 );
                 assert_eq!(
                     prompt.contains("Approval required."),

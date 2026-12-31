@@ -73,7 +73,7 @@ flowchart TD
 Goldesk 交互会话使用专用 `goldesk` 策略，默认 `agent`。打开时即使旧偏好或工作树设置请求 `yolo` 也回到 `agent`，保留 `plan`。完全访问只能由用户在当前打开的会话中设置，模型不能切换模式。详见[文件访问与审批](goldesk.md#文件访问与审批)。
 
 `agent` 模式下的审批类别和文件边界由 `ExecutionPolicy` / `SessionPolicy` 显式声明：
-- **审批类别**　ACP 与 Goldesk 使用 `HOSTED_STRICT`。在 `agent` 模式下，文件编辑、联网搜索、项目记忆和 MCP 调用需审批。ACP 也审批 Shell，Goldesk 在 `agent` 和 `plan` 下禁用 Shell 和项目验证命令。终端与 `-p` 使用 `LOCAL_SHELL_CONFIRM`，仅拦截需确认的 Shell 命令。
+- **审批类别**　ACP 与 Goldesk 使用 `HOSTED_STRICT`。在 `agent` 模式下，文件编辑、联网搜索、项目记忆和 MCP 调用需审批。ACP 也审批 Shell。Goldesk 在 `plan` 下禁止命令，在 `agent` 下每条主、子任务 Shell 和每次项目验证都须用户独立批准本次调用。文件授权和同名命令历史许可均不适用。审批卡须说明当前账户可访问项目外文件。终端与 `-p` 使用 `LOCAL_SHELL_CONFIRM`，仅拦截需确认的 Shell 命令。
 - **文件边界**　ACP 和通用 `interactive_local` 的文件范围限于工作区与本次打开授予的附加目录。终端本地默认 `restrict_files = false`，在 `plan` 下仍强制限制在工作区内。
 - **桌面文件策略**　只有 `goldesk` 预设启用 `desktop_files`。工作区外的原生读取、搜索、列举和修改在 `agent` 下先按规范目标申请一次授权，获准后才可读内容或预览编辑。目录授权按读和编辑分开，仅存于当前运行时，会话设置变化后失效。`plan` 可只读访问内外文件，`yolo` 在当前系统用户权限下读写内外文件。授权后复查原路径、目标、设置和原生文件版本。
 - **项目级 MCP 信任**：按会话工作区（而非进程 CWD）发现项目内 `mcp.json` / `.kiro/settings/mcp.json` / `mcp_servers.json`，且本地 MCP 子进程的默认与相对工作目录均相对该会话工作区解析。未经确认不会自动拉起进程：`CoreEngine` 通过 `CoreEvent::McpConsentRequested` 请求宿主授权并按配置内容 SHA-256 同步记录信任（配置变更后需重新确认）；终端仅在已信任、执行 `/mcp trust` 或显式传入 `-y` 时加载。

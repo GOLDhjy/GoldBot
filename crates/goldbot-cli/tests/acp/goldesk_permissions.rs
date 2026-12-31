@@ -4,8 +4,8 @@ use std::{fs, path::Path, process::Command, sync::Arc};
 
 use goldbot_core::{
     ApprovalDecision::{AllowOnce, AllowSession, RejectOnce},
-    ApprovalId, ApprovalKind, AssistMode, CoreConfig, CoreEngine, CoreEvent, HistoryItem,
-    McpPolicy, OpenSessionRequest, OpenedSession, ToolOutputPart, TurnStatus,
+    ApprovalId, ApprovalKind, ApprovalRequest, AssistMode, CoreConfig, CoreEngine, CoreEvent,
+    HistoryItem, McpPolicy, OpenSessionRequest, OpenedSession, ToolOutputPart, TurnStatus,
     paths::display_path,
 };
 use serde_json::{Value, json};
@@ -77,19 +77,23 @@ async fn desktop(
     engine.shutdown().await;
 }
 
+async fn next_approval(session: &mut OpenedSession) -> ApprovalRequest {
+    loop {
+        match desktop_event(&mut session.events).await {
+            CoreEvent::ApprovalRequested(req) => return req,
+            CoreEvent::TurnFinished { .. } => panic!("未发出预期的审批"),
+            _ => {}
+        }
+    }
+}
+
 async fn approval(
     session: &mut OpenedSession,
     op: &str,
     target: &Path,
     worker: bool,
 ) -> ApprovalId {
-    let req = loop {
-        match desktop_event(&mut session.events).await {
-            CoreEvent::ApprovalRequested(req) => break req,
-            CoreEvent::TurnFinished { .. } => panic!("未发出 {op} 审批"),
-            _ => {}
-        }
-    };
+    let req = next_approval(session).await;
     assert_eq!(req.worker_id.is_some(), worker);
     assert!(req.tool_call.outputs.is_empty(), "批准前不应展示文件预览");
     let ApprovalKind::ExternalFile {
@@ -257,11 +261,7 @@ async fn an_explicit_source_folder_keeps_the_normal_agent_diff_approval() {
         assert!(
             last(&c.tool("update", update(a, "技能甲", "新技能甲")), true).contains("核对编码")
         );
-        let edit = loop {
-            if let CoreEvent::ApprovalRequested(req) = desktop_event(&mut project.events).await {
-                break req;
-            }
-        };
+        let edit = next_approval(&mut project).await;
         assert!(matches!(edit.kind, ApprovalKind::UpdateFile(path) if display_path(&path) == a));
         let [ToolOutputPart::Diff(diff)] = &edit.tool_call.outputs[..] else {
             panic!("项目内应保留原生编辑的差异审批");
@@ -284,7 +284,7 @@ async fn agent_denial_never_previews_data_or_exposes_a_shell_fallback() {
     desktop(async |c, _, s, a, b| {
         s.handle.submit_text("核对外部请求").await.unwrap();
         let (stream, agent) = c.accept();
-        assert!(tool_schema(&agent, "shell").is_none());
+        assert!(tool_schema(&agent, "shell").is_some());
         let folder = b.parent().unwrap();
         let calls = [
             function_call("read", json!({"path":b})),
@@ -305,7 +305,10 @@ async fn agent_denial_never_previews_data_or_exposes_a_shell_fallback() {
             assert_eq!(fs::read_to_string(b).unwrap(), B);
             s.handle.respond_approval(id, RejectOnce).unwrap();
         }
-        let messages = c.answer("均未执行");
+        // 拒绝在同一轮的下一次模型响应中仍然有效。
+        let messages = c.tool("shell", json!({"command":CHECK}));
+        last(&c.answer("均未执行"), false);
+        assert_eq!(checks(s), 0);
         for reply in batch_replies(&messages, &calls) {
             body(reply, false);
         }
@@ -317,6 +320,15 @@ async fn agent_denial_never_previews_data_or_exposes_a_shell_fallback() {
         }
         assert_eq!(fs::read_to_string(b).unwrap(), B);
 
+        // 拒绝文件操作后，模型不能在本轮改走命令。下一轮用户明确要求时仍须逐次授权。
+        s.handle.submit_text("执行一条无害检查").await.unwrap();
+        let command = "echo approved-check";
+        c.tool("shell", json!({"command":command}));
+        let shell = command_approval(s, command, false, false).await;
+        s.handle.respond_approval(shell, AllowOnce).unwrap();
+        assert!(last(&c.answer("已运行"), true).contains("approved-check"));
+        desktop_finished(&mut s.events, TurnStatus::Completed).await;
+
         // 访问授权只针对明确目标。取消后不得落盘，旧的答复无法再分发给下一次审批。
         let new = a.parent().unwrap().join("待添加/新文件.txt");
         s.handle.submit_text("取消新建").await.unwrap();
@@ -327,6 +339,197 @@ async fn agent_denial_never_previews_data_or_exposes_a_shell_fallback() {
         desktop_finished(&mut s.events, TurnStatus::Cancelled).await;
         assert!(s.handle.respond_approval(id, AllowSession).is_err());
         assert!(!new.parent().unwrap().exists());
+    })
+    .await;
+}
+
+// 每一次真实命令执行都必须且只能在临时项目中追加一行，便于区分未执行与回执缺失。
+const CHECK: &str = if cfg!(windows) {
+    "Add-Content -Encoding ascii checks.txt checked"
+} else {
+    "echo checked >> checks.txt"
+};
+
+fn checks(s: &OpenedSession) -> usize {
+    let marker = s.handle.cwd().join("checks.txt");
+    if !marker.try_exists().unwrap() {
+        return 0;
+    }
+    let text = fs::read_to_string(marker).unwrap();
+    assert!(text.lines().all(|line| line == "checked"));
+    text.lines().count()
+}
+
+async fn command_approval(
+    s: &mut OpenedSession,
+    command: &str,
+    verification: bool,
+    worker: bool,
+) -> ApprovalId {
+    let req = next_approval(s).await;
+    let expected = if verification {
+        ApprovalKind::VerificationCommand(command.into())
+    } else {
+        ApprovalKind::ShellCommand(command.into())
+    };
+    assert_eq!(req.kind, expected);
+    assert_eq!(req.worker_id.is_some(), worker);
+    let input = req.tool_call.input.unwrap();
+    assert_eq!(input["command"], command);
+    assert_eq!(input["cwd"], json!(display_path(s.handle.cwd())));
+    assert_eq!(
+        input["requiresOneTimeApproval"],
+        s.handle.snapshot().settings.mode == AssistMode::Off
+    );
+    req.id
+}
+
+#[tokio::test]
+async fn identical_commands_require_distinct_one_time_approval_even_with_a_directory_grant() {
+    desktop(async |c, _, s, a, _| {
+        s.handle.submit_text("读取文件并检查两次").await.unwrap();
+        let calls = [
+            function_call("read", json!({"path":a})),
+            function_call("shell", json!({"command":CHECK})),
+            function_call("shell", json!({"command":CHECK})),
+        ];
+        reply_batch(c.accept().0, &calls);
+        let read = approval(s, "read", a, false).await;
+        s.handle.respond_approval(read, AllowSession).unwrap();
+        let first = command_approval(s, CHECK, false, false).await;
+        assert_eq!(checks(s), 0);
+        s.handle.respond_approval(first, AllowOnce).unwrap();
+        let second = command_approval(s, CHECK, false, false).await;
+        assert_ne!(first, second);
+        assert_eq!(checks(s), 1);
+        assert!(s.handle.respond_approval(first, AllowOnce).is_err());
+        s.handle.respond_approval(second, RejectOnce).unwrap();
+        let messages = c.answer("仅批准第一条");
+        let replies = batch_replies(&messages, &calls);
+        body(&replies[1], true);
+        body(&replies[2], false);
+        desktop_finished(&mut s.events, TurnStatus::Completed).await;
+        assert_eq!(checks(s), 1);
+
+        // 即使旧宿主发来会话级批准，也不能用它放行本次或未来的调用。
+        for decision in [AllowSession, AllowOnce] {
+            s.handle.submit_text("重新检查一次").await.unwrap();
+            c.tool("shell", json!({"command":CHECK}));
+            let id = command_approval(s, CHECK, false, false).await;
+            let allowed = decision == AllowOnce;
+            s.handle.respond_approval(id, decision).unwrap();
+            last(&c.answer("检查结束"), allowed);
+            desktop_finished(&mut s.events, TurnStatus::Completed).await;
+            assert_eq!(checks(s), if allowed { 2 } else { 1 });
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelled_and_stale_shell_approvals_cannot_start_processes() {
+    desktop(async |c, _, s, _, _| {
+        s.handle.submit_text("取消检查").await.unwrap();
+        c.tool("shell", json!({"command":CHECK}));
+        let pending = command_approval(s, CHECK, false, false).await;
+        s.handle.cancel_turn();
+        desktop_finished(&mut s.events, TurnStatus::Cancelled).await;
+        assert!(s.handle.respond_approval(pending, AllowOnce).is_err());
+
+        s.handle.submit_text("等待下一次确认").await.unwrap();
+        c.tool("shell", json!({"command":CHECK}));
+        let pending = command_approval(s, CHECK, false, false).await;
+        s.handle.set_mode(AssistMode::Plan).await.unwrap();
+        loop {
+            match desktop_event(&mut s.events).await {
+                CoreEvent::ApprovalCancelled { id } => {
+                    assert_eq!(id, pending);
+                    break;
+                }
+                CoreEvent::ApprovalRequested(_) | CoreEvent::TurnFinished { .. } => {
+                    panic!("应先撤销旧审批")
+                }
+                _ => {}
+            }
+        }
+        s.handle.set_mode(AssistMode::Off).await.unwrap();
+        assert!(s.handle.respond_approval(pending, AllowOnce).is_err());
+        last(&c.answer("命令未执行"), false);
+        desktop_finished(&mut s.events, TurnStatus::Completed).await;
+        assert!(!s.handle.cwd().join("checks.txt").exists());
+
+        // 仅查询版本的参数没有副作用，命令名仍应触发原有硬拦截。
+        for mode in [AssistMode::Off, AssistMode::Yolo] {
+            s.handle.set_mode(mode).await.unwrap();
+            s.handle.submit_text("检查安全拦截").await.unwrap();
+            c.tool("shell", json!({"command":"dd --version"}));
+            assert!(last(&c.answer("已拦截"), false).contains("拦截"));
+            desktop_finished(&mut s.events, TurnStatus::Completed).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn project_checks_require_independent_approval_even_for_identical_shell_commands() {
+    desktop(async |c, _, s, _, _| {
+        let config = s.handle.cwd().join(".goldbot");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("verify.toml"),
+            format!("commands = ['{CHECK}']"),
+        )
+        .unwrap();
+
+        // 完全访问的普通命令直接执行，项目检查仍单独审批。
+        s.handle.set_mode(AssistMode::Yolo).await.unwrap();
+        s.handle.submit_text("检查并编辑").await.unwrap();
+        c.tool("shell", json!({"command":CHECK}));
+        last(
+            &c.tool("write", json!({"path":"first.rs","content":"fn a() {}"})),
+            true,
+        );
+        last(&c.answer("已编辑"), true);
+        let check = command_approval(s, CHECK, true, false).await;
+        assert_eq!(checks(s), 1);
+        s.handle.respond_approval(check, AllowSession).unwrap();
+        desktop_finished(&mut s.events, TurnStatus::Completed).await;
+        assert!(!s.handle.snapshot().verification_failed);
+        assert_eq!(checks(s), 2);
+
+        // 切回需要审批，验证不能沿用完全访问时的批准，普通命令也不能替验证授权。
+        s.handle.set_mode(AssistMode::Off).await.unwrap();
+        s.handle.submit_text("再检查并编辑").await.unwrap();
+        c.tool("shell", json!({"command":CHECK}));
+        let cmd = command_approval(s, CHECK, false, false).await;
+        s.handle.respond_approval(cmd, AllowOnce).unwrap();
+        last(
+            &c.tool("write", json!({"path":"second.rs","content":"fn b() {}"})),
+            true,
+        );
+        let edit = next_approval(s).await;
+        assert!(matches!(edit.kind, ApprovalKind::WriteFile(_)));
+        s.handle.respond_approval(edit.id, AllowOnce).unwrap();
+        last(&c.answer("第二次编辑完成"), true);
+        let check = command_approval(s, CHECK, true, false).await;
+        assert_ne!(check, cmd);
+        assert_eq!(checks(s), 3);
+        s.handle.respond_approval(check, AllowOnce).unwrap();
+        desktop_finished(&mut s.events, TurnStatus::Completed).await;
+        assert!(!s.handle.snapshot().verification_failed);
+        assert_eq!(checks(s), 4);
+
+        s.handle.submit_text("编辑但拒绝项目检查").await.unwrap();
+        c.tool("write", json!({"path":"third.rs","content":"fn c() {}"}));
+        let edit = next_approval(s).await;
+        assert!(matches!(edit.kind, ApprovalKind::WriteFile(_)));
+        s.handle.respond_approval(edit.id, AllowOnce).unwrap();
+        last(&c.answer("第三次编辑完成"), true);
+        let check = command_approval(s, CHECK, true, false).await;
+        s.handle.respond_approval(check, RejectOnce).unwrap();
+        desktop_finished(&mut s.events, TurnStatus::Completed).await;
+        assert!(s.handle.snapshot().verification_failed);
+        assert_eq!(checks(s), 4);
     })
     .await;
 }
@@ -466,17 +669,23 @@ async fn resumed_worker_uses_the_current_mode_and_cannot_keep_a_directory_grant(
             let [(parent, request), (worker, model)] = requests;
             assert!(tool_schema(&request, "spawn_agent").is_some());
             assert!(tool_schema(&model, "spawn_agent").is_none());
-            assert_eq!(tool_schema(&model, "shell").is_some(), mode == Yolo);
+            assert_eq!(tool_schema(&model, "shell").is_some(), mode != Plan);
             assert_eq!(tool_schema(&model, "update").is_some(), mode != Plan);
             Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
             let old = if i < 2 { "技能甲" } else { "已更新" };
             let new = if i == 1 { "已更新" } else { "意外修改" };
+            let command = "echo worker-check";
             let calls = [
+                function_call("shell", json!({"command":command})),
                 function_call("read", json!({"path":a})),
                 function_call("update", update(a, old, new)),
             ];
             reply_batch(worker, &calls);
             if mode == Off {
+                let shell = command_approval(s, command, false, true).await;
+                s.handle
+                    .respond_approval(shell, if i == 0 { AllowOnce } else { RejectOnce })
+                    .unwrap();
                 let read = approval(s, "read", a, true).await;
                 s.handle
                     .respond_approval(read, if i == 0 { AllowSession } else { RejectOnce })
@@ -486,9 +695,18 @@ async fn resumed_worker_uses_the_current_mode_and_cannot_keep_a_directory_grant(
             }
             let child = c.answer("已核对");
             let replies = batch_replies(&child, &calls);
-            assert_eq!(body(&replies[0], i != 3).contains("核对编码"), i != 3);
-            body(&replies[1], mode == Yolo);
-            let main = c.answer("成员完成");
+            assert_eq!(body(&replies[0], i < 2).contains("worker-check"), i < 2);
+            assert_eq!(body(&replies[1], i != 3).contains("核对编码"), i != 3);
+            body(&replies[2], mode == Yolo);
+            let main = if mode == Off {
+                // 子任务文件请求被拒，主代理在同一轮也不能切换命令通道。
+                let main = c.tool("shell", json!({"command":CHECK}));
+                last(&c.answer("成员完成"), false);
+                assert_eq!(checks(s), 0);
+                main
+            } else {
+                c.answer("成员完成")
+            };
             let receipt = agent_receipt(main.as_array().unwrap().last().unwrap());
             assert_eq!(receipt["output"], "已核对");
             desktop_finished(&mut s.events, TurnStatus::Completed).await;

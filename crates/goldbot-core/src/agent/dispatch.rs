@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 
-use super::approval::FilePermit;
+use super::approval::{CommandPermit, FilePermit};
 use crate::agent::profile::ExecutionPolicy;
 use crate::cancel::TurnCancel;
 use crate::tools::{
@@ -416,7 +416,26 @@ pub(super) fn read_reply(files: &mut FileEdits, result: Result<ReadOutput>) -> (
     }
 }
 
-/// 工作目录不是沙箱。完全访问失效时撤销当前命令，不取消整轮或其他子任务。
+/// 桌面命令每次都需携带主循环下发的授权。其他宿主维持各自的执行规则。
+pub(super) struct ShellAccess {
+    pub policy: ExecutionPolicy,
+    pub permit: Option<CommandPermit>,
+}
+
+impl ShellAccess {
+    fn check(&self, root: &Path, command: &str, verification: bool) -> Result<()> {
+        if self.policy.desktop_files {
+            self.permit.as_ref().context("未取得本次命令授权")?.check(
+                root,
+                command,
+                verification,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// 工作目录无法隔离子进程。授权失效时取消当前命令，不取消整轮或其他子任务。
 struct ShellGuard {
     cancel: TurnCancel,
     listener: tokio::task::JoinHandle<()>,
@@ -426,9 +445,9 @@ impl ShellGuard {
     fn new(parent: TurnCancel, mut settings: watch::Receiver<SessionSettings>) -> Result<Self> {
         ensure!(
             !parent.is_cancelled()
-                && settings.borrow().mode == AssistMode::Yolo
+                && settings.borrow().mode != AssistMode::Plan
                 && !settings.has_changed().unwrap_or(true),
-            "完全访问授权已失效，未执行命令"
+            "命令授权已失效，未执行命令"
         );
         let cancel = TurnCancel::default();
         let command = cancel.clone();
@@ -456,13 +475,21 @@ pub(super) fn shell(
     cancel: &TurnCancel,
     preview: Option<&watch::Sender<String>>,
     terminal: Option<crate::tools::terminal::Terminal>,
-    desktop: Option<watch::Receiver<SessionSettings>>,
+    access: ShellAccess,
 ) -> Result<CommandResult> {
-    let guard = desktop
-        .map(|settings| ShellGuard::new(cancel.clone(), settings))
+    access.check(root, cmd, verify)?;
+    let guard = access
+        .permit
+        .as_ref()
+        .map(|p| ShellGuard::new(cancel.clone(), p.settings.clone()))
         .transpose()?;
+    let parent = cancel;
     let cancel = guard.as_ref().map_or(cancel, |guard| &guard.cancel);
-    run_for_session(root, cmd, verify, cancel, preview, terminal).context("execution failed")
+    run_for_session(root, cmd, verify, cancel, preview, terminal, || {
+        ensure!(!parent.is_cancelled(), "命令已取消");
+        access.check(root, cmd, verify)
+    })
+    .context("execution failed")
 }
 
 pub(super) async fn web(
@@ -479,8 +506,23 @@ pub(super) async fn web(
 mod tests {
     use super::*;
 
+    #[test]
+    fn desktop_execution_requires_a_permit_even_for_safe_commands() {
+        let access = ShellAccess {
+            policy: crate::SessionPolicy::goldesk().to_execution_policy(),
+            permit: None,
+        };
+        for verification in [false, true] {
+            assert!(
+                access
+                    .check(Path::new("."), "echo tested", verification)
+                    .is_err()
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn switching_away_from_full_access_revokes_only_the_command() {
+    async fn changing_desktop_settings_revokes_only_the_command() {
         let parent = TurnCancel::default();
         let (settings, version) = watch::channel(SessionSettings {
             mode: AssistMode::Yolo,
@@ -488,8 +530,16 @@ mod tests {
         });
         let guard = ShellGuard::new(parent.clone(), version.clone()).unwrap();
         settings.send_modify(|s| s.mode = AssistMode::Off);
+        let approved_once = ShellGuard::new(parent.clone(), settings.subscribe()).unwrap();
+        settings.send_modify(|s| s.mode = AssistMode::Plan);
         assert!(ShellGuard::new(parent.clone(), settings.subscribe()).is_err());
         settings.send_modify(|s| s.mode = AssistMode::Yolo);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            approved_once.cancel.cancelled(),
+        )
+        .await
+        .unwrap();
         assert!(ShellGuard::new(parent.clone(), version).is_err());
         tokio::time::timeout(std::time::Duration::from_secs(2), guard.cancel.cancelled())
             .await

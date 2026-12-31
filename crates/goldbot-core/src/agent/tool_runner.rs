@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::{
+    approval::CommandPermit,
     compaction::report_context_budget,
     dispatch::{self, Local, Observation, Read, ReadOutput},
     engine,
@@ -110,7 +111,7 @@ pub(super) fn request_shell(
 ) {
     match risk {
         RiskLevel::Safe => {
-            execute_command(app, out, command);
+            execute_command(app, out, command, None);
         }
         RiskLevel::Confirm => {
             if app.current_mode() == AssistMode::Yolo {
@@ -118,7 +119,7 @@ pub(super) fn request_shell(
                     text: format!("Yolo approved: {command}"),
                 };
                 app.task_event(out, ev);
-                execute_command(app, out, command);
+                execute_command(app, out, command, None);
             } else if app.profile.is_headless() {
                 let reason = "命令需要确认，未执行。请在交互模式中审核后重试。";
                 app.record_history(out, HistoryEvent::named_tool("shell", command.to_owned()));
@@ -164,6 +165,7 @@ pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, rep
     if let Some(request) = app.subagents.pending_command.take() {
         let result = match reply {
             CommandReply::Run => Ok(WorkerPermit::Run {
+                permit: None,
                 terminal: None,
                 auto: false,
             }),
@@ -180,7 +182,7 @@ pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, rep
             };
             match app.prepare_tool(&action) {
                 Ok(Tool::Shell { command, risk }) if risk != RiskLevel::Block => {
-                    return execute_command(app, out, command);
+                    return execute_command(app, out, command, None);
                 }
                 Ok(_) => "命令被安全策略拦截".to_owned(),
                 Err(error) => error.to_string(),
@@ -215,7 +217,12 @@ pub(crate) fn resolve_command(app: &mut AgentState, out: &mut dyn EventSink, rep
     app.needs_agent_executor = true;
 }
 
-pub(super) fn execute_command(app: &mut AgentState, out: &mut dyn EventSink, cmd: &str) {
+pub(super) fn execute_command(
+    app: &mut AgentState,
+    out: &mut dyn EventSink,
+    cmd: &str,
+    permit: Option<CommandPermit>,
+) {
     if app.shell_task_running {
         let msg = "Another shell task is still running. Please wait.";
         record_tool_result(app, out, "Tool result (exit=-1):", -1, msg);
@@ -259,11 +266,10 @@ pub(super) fn execute_command(app: &mut AgentState, out: &mut dyn EventSink, cmd
     let cmd_owned = cmd.to_string();
     let root = app.workspace.clone();
     let terminal = app.client_run.as_mut().and_then(|r| r.terminal.take());
-    let desktop = app
-        .profile
-        .policy()
-        .desktop_files
-        .then(|| app.session.subscribe());
+    let access = dispatch::ShellAccess {
+        policy: app.profile.policy(),
+        permit,
+    };
     tokio::task::spawn_blocking(move || {
         let result = dispatch::shell(
             &root,
@@ -272,7 +278,7 @@ pub(super) fn execute_command(app: &mut AgentState, out: &mut dyn EventSink, cmd
             &cancel,
             preview.as_ref(),
             terminal,
-            desktop,
+            access,
         )
         .map_err(|e| format!("{e:#}"));
         let _ = tx.send(ShellExecResult::Command { result });

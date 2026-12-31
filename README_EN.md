@@ -73,7 +73,7 @@ The release binaries appear together in `target/release`. The Windows names end 
 2. Add at least one model provider’s API key, save the file and restart GoldBot. For DeepSeek, uncomment `DEEPSEEK_API_KEY` and enter your key. See the [configuration template](.env.example) for GLM, Kimi, MiMo and MiniMax.
 3. Press `Shift+Tab` to switch to `plan` and ask “Read the README, identify the entry point and explain how to run the tests.” Switch to `agent` when you’re ready to edit files.
 
-> **Goldesk starts new conversations in approval mode.** Reads, listings, searches and edits outside the workspace require permission. Plan mode can read files inside and outside the workspace. Choose Full access explicitly for trusted tasks only. It allows native file operations under your current OS account and enables shell commands until you reopen the session or change modes.
+> **Goldesk starts new conversations in approval mode.** Reads, listings, searches and edits outside the workspace require permission. Each shell command and project check requires separate one-time approval. Commands can access files outside the project under your OS account. Plan mode can read files inside and outside the workspace and cannot run commands. Choose Full access explicitly for trusted tasks only. It allows direct file operations and routine shell commands until you reopen the session or change modes. Project checks still need separate approval.
 >
 > The TUI, single-task runs and ACP retain their existing file boundaries and default to Yolo. Command safety checks and file version checks still apply.
 

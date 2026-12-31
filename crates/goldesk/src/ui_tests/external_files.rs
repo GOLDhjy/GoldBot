@@ -115,3 +115,63 @@ fn external_card_displays_real_paths_and_separates_directory_read_from_edits(
     assert!(requests[1]["messages"].to_string().contains("# 项目规范"));
     assert!(!requests[4]["messages"].to_string().contains("# 个人规范"));
 }
+
+#[gpui_kit::test]
+fn shell_approval_is_single_use_in_chat_and_activity(cx: &mut TestAppContext) {
+    let cmd = "echo checked >> project-check.txt";
+    let shell = tool("shell", json!({"command":cmd}));
+    let done = json!({"role":"assistant","content":"已处理"});
+    let model = TestModel::new(vec![shell.clone(), done.clone(), shell, done]);
+    let host = Fixture::open(cx, Some(&model));
+    let cwd = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.cwd().to_owned());
+    let marker = cwd.join("project-check.txt");
+    let mut approved = Vec::new();
+    for (round, (prompt, decision)) in [("运行一次检查", 1usize), ("再次运行同一检查", 0)]
+        .into_iter()
+        .enumerate()
+    {
+        host.window(cx, |w, cx| {
+            w.input(prompt, cx);
+            w.click("send", cx);
+        });
+        host.until(cx, |d| !d.chat().unwrap().history.approvals.is_empty());
+        host.window(cx, |w, cx| {
+            let chat = host.view.read(cx).chat().unwrap();
+            assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Off);
+            assert_eq!(
+                chat.history.approvals[0].kind,
+                ApprovalKind::ShellCommand(cmd.into())
+            );
+            if round == 1 {
+                w.click("activity", cx);
+            }
+            let detail = w.find("command-detail");
+            let label = detail.label().unwrap();
+            assert!(label.contains(cmd));
+            assert!(
+                label.contains(
+                    &goldbot_core::paths::display_path(&cwd)
+                        .display()
+                        .to_string()
+                )
+            );
+            assert!(label.contains("当前账户") && label.contains("项目外文件"));
+            assert!(w.find(("decision", 0usize)).visible());
+            assert!(w.find(("decision", 1usize)).visible());
+            assert!(w.try_find(("decision", 2usize)).is_none());
+            assert!(w.try_find(("decision", 3usize)).is_none());
+            assert_eq!(fs::read(&marker).unwrap_or_default(), approved);
+            w.click(("decision", decision), cx);
+        });
+        host.until(cx, |d| !d.chat().unwrap().busy());
+        let bytes = fs::read(&marker).unwrap();
+        if round == 0 {
+            assert!(!bytes.is_empty());
+            approved = bytes;
+        } else {
+            assert_eq!(bytes, approved, "拒绝后命令不得再次执行");
+        }
+    }
+    host.close(cx);
+    assert_eq!(model.requests().len(), 4);
+}
