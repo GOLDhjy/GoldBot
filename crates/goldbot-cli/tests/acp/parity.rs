@@ -24,16 +24,11 @@ fn only_session(c: &mut Client, cwd: &Path) -> String {
 
 pub(super) fn assert_verification_prompt(messages: &Value, executable: bool) {
     let system = messages[0]["content"].as_str().unwrap();
-    assert_eq!(
-        system.matches("## Verification").count(),
-        usize::from(executable)
-    );
+    let guidance = "After making code changes, run the tests needed for those changes.";
+    assert_eq!(system.matches(guidance).count(), usize::from(executable));
+    assert!(!system.contains("## Verification"));
+    assert!(!system.contains("unrun checks"));
     assert!(system.contains("Text without calls is a final answer"));
-    if executable {
-        assert!(system.contains("inspect the output before your final answer"));
-        assert!(system.contains("rerun affected checks"));
-        assert!(system.contains("only evidence from this task"));
-    }
 }
 
 fn assert_no_pending_request(c: &Client) {

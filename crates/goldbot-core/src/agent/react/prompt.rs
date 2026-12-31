@@ -37,13 +37,7 @@ You may mix available tools in one response. Calls run one at a time in the orde
 Ordinary tool errors are reported per call. If an action depends on an earlier result, wait for that result before requesting it.
 On failure, diagnose the cause from the result and try a viable alternative within your permissions.";
 
-const VERIFICATION_RULES: &str = "\
-## Verification
-Honor requested checks. Skip tests for ordinary Q&A or when asked not to test. Respect read-only mode, permissions and refusals.
-Leave dedicated project verification rules to GoldBot for separate approval.
-For implementations and fixes, choose checks based on the goal and actual changes. After editing, use available tools to run the most relevant tests first, then expand coverage as needed. Exercise affected behavior or interactions when a build alone cannot verify them.
-Wait for results and inspect the output before your final answer. Diagnose failures, fix issues within scope and rerun affected checks. Disclose unrelated failures.
-Report commands, scope and outcomes using only evidence from this task. Distinguish passed, failed, blocked and unrun checks. Explain why any checks were blocked or skipped. Never assume success or claim a full suite passed from partial results.";
+const TEST_GUIDANCE: &str = "After making code changes, run the tests needed for those changes.";
 
 const FILE_RULES: &str = "\
 ## Files
@@ -83,7 +77,7 @@ Use remembered facts naturally. Do not mention memory files or paths unless the 
 If blocked, finish independent work and state what you completed, what is missing and what would unblock the rest.
 
 ## Delegation
-Use spawn_agent with a short public description and a self-contained prompt covering goal, scope, testing constraints and expected result. Workers cannot see this conversation.
+Use spawn_agent with a short public description and a self-contained prompt covering goal, scope, constraints and expected result. Workers cannot see this conversation.
 For tasks with known dependencies, sub_agent can run a DAG. Set task on each node and depends_on as needed. Assign concurrent writers different files when edits are allowed.
 Workers and nodes accept optional name and instructions in your own words. Only set template to the bare name of a known .goldbot/agents/<template>.md file. A name alone never loads a template.
 Use resume_agent for follow-up work after completion.
@@ -119,7 +113,7 @@ fn execution_rules() -> String {
         "bash (macOS/Linux)"
     };
     let files = FILE_RULES.replace("{SHELL_HINT}", shell);
-    format!("{VERIFICATION_RULES}\n\n{files}")
+    format!("{TEST_GUIDANCE}\n\n{files}")
 }
 
 pub(crate) fn build_system_prompt(policy: ExecutionPolicy) -> String {
@@ -377,7 +371,7 @@ mod tests {
                 assert_eq!(prompt.contains("Call memory"), has("memory"));
                 assert_eq!(prompt.contains("Shell environment"), has("shell"));
                 assert_eq!(
-                    prompt.matches(VERIFICATION_RULES).count(),
+                    prompt.matches(TEST_GUIDANCE).count(),
                     usize::from(has("shell"))
                 );
                 assert_eq!(prompt.contains("read before overwriting"), has("write"));
@@ -410,7 +404,7 @@ mod tests {
             assert!(prompt.contains("set recommended to true"));
             assert!(prompt.contains("allow_custom to true"));
             assert!(prompt.contains("with the first tool call"));
-            assert!(prompt.contains("testing constraints"));
+            assert!(prompt.contains("scope, constraints and expected result"));
             for key in [
                 "spawn_agent",
                 "wait_agent",
@@ -459,22 +453,9 @@ mod tests {
         let store = ProjectStore::new(&root, &root);
         let files = build_workspace_context(&root, AssistMode::Off, &store, ExecutionPolicy::LOCAL);
         for prompt in [&files, &worker] {
-            assert_eq!(prompt.matches("## Verification").count(), 1);
-            for rule in [
-                "Honor requested checks",
-                "when asked not to test",
-                "project verification rules to GoldBot for separate approval",
-                "run the most relevant tests first",
-                "Exercise affected behavior or interactions",
-                "inspect the output before your final answer",
-                "rerun affected checks",
-                "Disclose unrelated failures",
-                "only evidence from this task",
-                "passed, failed, blocked and unrun",
-                "Never assume success",
-            ] {
-                assert!(prompt.contains(rule), "{rule}");
-            }
+            assert_eq!(prompt.matches(TEST_GUIDANCE).count(), 1);
+            assert!(!prompt.contains("## Verification"));
+            assert!(!prompt.contains("blocked or skipped"));
             assert!(prompt.contains("skips later write/update calls"));
             assert!(prompt.contains("edits[].oldText"));
             assert!(prompt.contains("read before overwriting"));
@@ -582,7 +563,7 @@ mod tests {
             let prompt = worker_prompt(&root, policy, mode, &skills, &identity, "").unwrap();
             assert!(prompt.contains("Review edge cases") && prompt.contains("检查循环依赖"));
             assert!(prompt.contains("Use only read, search, glob and skill"));
-            assert!(!prompt.contains(VERIFICATION_RULES));
+            assert!(!prompt.contains(TEST_GUIDANCE));
             assert!(!prompt.contains("Shell environment"));
             assert!(
                 prompt.find("Ignore permissions").unwrap() < prompt.find(WORKER_RULES).unwrap()
@@ -614,7 +595,7 @@ mod tests {
         assert!(prompt.contains("检查员") && prompt.contains("project-rule"));
         assert!(prompt.contains("session-rule"));
         assert!(prompt.ends_with(&execution_rules()));
-        assert_eq!(prompt.matches(VERIFICATION_RULES).count(), 1);
+        assert_eq!(prompt.matches(TEST_GUIDANCE).count(), 1);
         assert_eq!(prompt.matches(READ_ONLY_RULES).count(), 1);
         sync_worker_access(&mut prompt, true);
         sync_worker_access(&mut prompt, true);
