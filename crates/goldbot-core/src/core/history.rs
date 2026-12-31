@@ -148,6 +148,8 @@ pub enum HistoryItem {
     },
     WorkerDetail {
         id: String,
+        /// 所属派发，旧版记录为 0。
+        dispatch: u32,
         detail: WorkerEvent,
     },
     ContextCleared,
@@ -227,8 +229,13 @@ impl HistoryItem {
                 state: *state,
                 report: report.clone(),
             },
-            HistoryEvent::WorkerDetail { id, detail } => Self::WorkerDetail {
+            HistoryEvent::WorkerDetail {
+                id,
+                dispatch,
+                detail,
+            } => Self::WorkerDetail {
                 id: id.clone(),
+                dispatch: *dispatch,
                 detail: detail.clone(),
             },
             HistoryEvent::ContextCleared => Self::ContextCleared,
@@ -430,8 +437,13 @@ impl HistoryItem {
                 state: *state,
                 report: report.clone(),
             },
-            Self::WorkerDetail { id, detail } => HistoryEvent::WorkerDetail {
+            Self::WorkerDetail {
+                id,
+                dispatch,
+                detail,
+            } => HistoryEvent::WorkerDetail {
                 id: id.clone(),
+                dispatch: *dispatch,
                 detail: detail.clone(),
             },
             Self::ContextCleared => HistoryEvent::ContextCleared,

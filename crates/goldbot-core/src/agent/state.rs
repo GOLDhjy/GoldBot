@@ -200,6 +200,7 @@ impl AgentState {
             http_client: None,
             active_skill_contents: Vec::new(),
         };
+        app.subagents.manager.initialize_ids(&app.session)?;
         app.restore_context()?;
         Ok(app)
     }

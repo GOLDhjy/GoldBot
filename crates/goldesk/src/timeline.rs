@@ -805,7 +805,7 @@ impl Timeline {
                     });
                 }
             }
-            HistoryItem::WorkerDetail { id, detail } => {
+            HistoryItem::WorkerDetail { id, detail, .. } => {
                 if let Some(&i) = self.workers.get(&id)
                     && let Line::Worker { details, view, .. } = &mut self.lines[i]
                 {
@@ -1059,6 +1059,7 @@ mod tests {
 
     fn detail(detail: WorkerEvent) -> HistoryItem {
         HistoryItem::WorkerDetail {
+            dispatch: 0,
             id: "same".into(),
             detail,
         }

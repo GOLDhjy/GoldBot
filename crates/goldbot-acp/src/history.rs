@@ -335,6 +335,7 @@ mod tests {
 
         let render = |detail: WorkerEvent| {
             let update = update_for(HistoryEvent::WorkerDetail {
+                dispatch: 0,
                 id: "worker-1".into(),
                 detail,
             })

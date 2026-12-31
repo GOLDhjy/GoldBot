@@ -236,6 +236,8 @@ pub enum HistoryEvent {
     },
     WorkerDetail {
         id: String,
+        #[serde(default)]
+        dispatch: u32,
         detail: WorkerEvent,
     },
     Worker {
@@ -303,6 +305,8 @@ enum HistoryEventWire {
     },
     WorkerDetail {
         id: String,
+        #[serde(default)]
+        dispatch: u32,
         detail: WorkerEvent,
     },
     Worker {
@@ -343,7 +347,15 @@ impl<'de> Deserialize<'de> for HistoryEvent {
                 dropped,
                 details,
             },
-            HistoryEventWire::WorkerDetail { id, detail } => Self::WorkerDetail { id, detail },
+            HistoryEventWire::WorkerDetail {
+                id,
+                dispatch,
+                detail,
+            } => Self::WorkerDetail {
+                id,
+                dispatch,
+                detail,
+            },
             HistoryEventWire::Worker {
                 id,
                 title,

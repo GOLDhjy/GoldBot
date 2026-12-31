@@ -77,7 +77,7 @@ impl WorkerConfig {
     fn initial_messages(&self, request: &mut WorkerRequest) -> Result<Vec<Message>> {
         let mut messages = std::mem::take(&mut request.job.context);
         // 恢复时保留原身份和对话，避免重复注入模板或技能。
-        if messages.is_empty() {
+        if messages.is_empty() || request.job.refresh {
             let mode = self.session_settings.borrow().mode;
             let prompt = worker_prompt(
                 &self.workspace,
@@ -87,9 +87,14 @@ impl WorkerConfig {
                 &request.job.identity,
                 &session_context(&self.additional_directories, &self.system_prompt_append),
             )?;
-            messages.push(Message::system(prompt));
-            for skill in &self.preloaded_skill_contexts {
-                messages.push(Message::user(format!("[Preloaded skill]\n{skill}")));
+            if let Some(system) = messages.first_mut() {
+                // 跨轮更新工作区指令和权限。保留原任务、已加载技能及成对的工具回执。
+                *system = Message::system(prompt);
+            } else {
+                messages.push(Message::system(prompt));
+                for skill in &self.preloaded_skill_contexts {
+                    messages.push(Message::user(format!("[Preloaded skill]\n{skill}")));
+                }
             }
         }
         messages.push(Message::user(std::mem::take(&mut request.job.prompt)));
@@ -718,6 +723,36 @@ mod tests {
         assert_eq!(messages[2].content, "调查调用者");
         assert_eq!(messages[3].content, "留待下次处理");
         assert_eq!(messages[4].content, "继续");
+    }
+
+    #[test]
+    fn resumed_worker_refreshes_project_access_without_repeating_instructions() {
+        let (mut task, _) = request();
+        task.job.identity.name = Some("订单核对".into());
+        let previous = config(AssistMode::Yolo);
+        let mut messages = previous.initial_messages(&mut task).unwrap();
+        assert!(messages[0].content.contains("After making code changes"));
+        messages.push(Message::assistant("首次结论"));
+        let mut current = config(AssistMode::Plan);
+        let project = tempfile::tempdir().unwrap();
+        current.workspace = project.path().to_owned();
+        std::fs::write(project.path().join("AGENTS.md"), "当前项目规则").unwrap();
+        task.job.context = messages;
+        task.job.prompt = "沿用结论".into();
+        task.job.refresh = true;
+        let resumed = current.initial_messages(&mut task).unwrap();
+        assert_eq!(resumed.len(), 4);
+        assert!(resumed[0].content.contains("当前项目规则"));
+        assert!(resumed[0].content.contains("订单核对"));
+        assert!(resumed[0].content.contains("Read-only subagent"));
+        assert!(!resumed[0].content.contains("After making code changes"));
+        assert_eq!(resumed[2].content, "首次结论");
+        assert_eq!(resumed[3].content, "沿用结论");
+        let shell = LlmAction::Shell {
+            command: "echo test".into(),
+        };
+        assert!(current.prepare(&shell, true).is_err());
+        assert!(current.prepare(&shell, false).is_err());
     }
 
     #[tokio::test]

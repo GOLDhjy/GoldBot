@@ -965,7 +965,20 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
         AgentEvent::ModelProgress(retry) => control.emit(CoreEvent::ModelProgress(retry)),
         AgentEvent::Status(status) => control.emit(CoreEvent::Status(status)),
         AgentEvent::ThoughtSummary(text) => control.emit(CoreEvent::ThoughtSummary(text)),
-        AgentEvent::Agents(views) => control.emit(CoreEvent::AgentsChanged(views)),
+        AgentEvent::Agents(views) => {
+            control.update_snapshot(|s| {
+                for view in &views {
+                    if view.resumable {
+                        if !s.resumable_workers.contains(&view.worker_id) {
+                            s.resumable_workers.push(view.worker_id.clone());
+                        }
+                    } else {
+                        s.resumable_workers.retain(|id| id != &view.worker_id);
+                    }
+                }
+            });
+            control.emit(CoreEvent::AgentsChanged(views));
+        }
         AgentEvent::Todo(items) => {
             control.update_snapshot(|s| s.todos = items.clone());
             control.emit(CoreEvent::TodosChanged(items));

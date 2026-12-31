@@ -80,7 +80,7 @@ If blocked, finish independent work and state what you completed, what is missin
 Use spawn_agent with a short public description and a self-contained prompt covering goal, scope, constraints and expected result. Workers cannot see this conversation.
 For tasks with known dependencies, sub_agent can run a DAG. Set task on each node and depends_on as needed. Assign concurrent writers different files when edits are allowed.
 Workers and nodes accept optional name and instructions in your own words. Only set template to the bare name of a known .goldbot/agents/<template>.md file. A name alone never loads a template.
-Use resume_agent for follow-up work after completion.
+For related work, check list_agents for an existing worker in this session. Use send_message while it runs, or resume_agent with its returned agent_id when resumable. Start a new worker for independent work. DAG nodes cannot be resumed.
 Continue independent work while workers run. When blocked, prefer one wait_agent call without agent_id to collect the next available result. Specify agent_id only when you need that worker.
 Waits in a batch share a 60-second budget by default. Use timeout_ms to shorten a wait. A waiting response is a successful progress check that leaves the result uncollected.
 Review activity, elapsed_ms, idle_ms and scanned_files when available. If progress stalls, check list_agents, narrow the task with send_message or stop unnecessary work with cancel_agent.
@@ -407,6 +407,10 @@ mod tests {
             assert!(prompt.contains("scope, constraints and expected result"));
             for key in [
                 "spawn_agent",
+                "For related work, check list_agents",
+                "resume_agent",
+                "send_message",
+                "independent work",
                 "wait_agent",
                 "timeout_ms",
                 "idle_ms",

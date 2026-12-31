@@ -33,12 +33,13 @@ pub(super) const MAX_WAIT_MS: u64 = 60_000;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentView {
     pub id: u64,
-    /// 与 Worker 历史事件相同的稳定标识，id 仅供轮内调度。
+    /// 与 Worker 历史事件相同的稳定标识，数字 id 只在本打开句柄内用于调度。
     pub worker_id: String,
     pub report: Option<Box<WorkerReport>>,
     pub title: String,
     pub status: &'static str,
     pub active: bool,
+    pub resumable: bool,
     pub current: String,
     pub context_usage: Option<(u32, u32)>,
     pub tools: usize,
@@ -167,6 +168,7 @@ pub(super) struct Job {
     pub identity: AgentIdentity,
     pub model: Option<String>,
     pub context: Vec<Message>,
+    pub refresh: bool,
 }
 
 /// 只有需要把结果交给当前调用的操作才挂起主模型。
@@ -193,6 +195,12 @@ pub(super) struct Reply {
 }
 
 impl SubAgents {
+    /// 丢弃轮内执行资源。保存失败时不得带入未提交的工作。
+    pub(super) fn finish_turn(&mut self, committed: bool) {
+        let mut previous = std::mem::take(self);
+        previous.manager.transfer_to(&mut self.manager, committed);
+    }
+
     pub fn busy(&self) -> bool {
         self.blocking() || self.manager.busy()
     }
@@ -280,7 +288,7 @@ impl SubAgents {
                 timeout_ms,
             } => {
                 if let Some(id) = agent_id {
-                    manager.check_dynamic(id)?;
+                    manager.check_wait(id)?;
                 } else {
                     ensure!(manager.has_unclaimed(), "没有待领取的子代理结果");
                 }
@@ -292,8 +300,17 @@ impl SubAgents {
                 manager.send(agent_id, message)?;
                 return Ok(Some(json!({"agent_id":agent_id,"sent":true}).to_string()));
             }
-            AgentAction::Resume { agent_id, message } => {
-                manager.resume(agent_id, message)?;
+            AgentAction::Resume {
+                agent_id,
+                message,
+                description,
+            } => {
+                manager.resume(
+                    agent_id,
+                    message,
+                    batch.worker_group(),
+                    description.as_deref(),
+                )?;
                 agent_id
             }
             AgentAction::List => return Ok(Some(manager.list().to_string())),

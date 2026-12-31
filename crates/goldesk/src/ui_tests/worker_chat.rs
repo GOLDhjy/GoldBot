@@ -100,6 +100,7 @@ fn streaming_worker_updates_keep_the_reading_position(cx: &mut TestAppContext) {
                     HistoryAppended(worker("b", WorkerPhase::Running)),
                     HistoryAppended(worker("a", WorkerPhase::Completed)),
                     HistoryAppended(HistoryItem::WorkerDetail {
+                        dispatch: 0,
                         id: "b".into(),
                         detail: goldbot_core::WorkerEvent::Message {
                             kind: goldbot_core::WorkerMessageKind::Progress,

@@ -26,6 +26,7 @@ fn worker_summary_groups_live_and_finished_jobs_and_keeps_details(cx: &mut TestA
             CoreEvent::TurnStarted { input: vec![] },
             worker("Trace ui", ActivityState::Running),
             CoreEvent::HistoryAppended(HistoryItem::WorkerDetail {
+                dispatch: 0,
                 id: "Trace ui".into(),
                 detail: WorkerEvent::Message {
                     kind: goldbot_core::WorkerMessageKind::Progress,
@@ -109,6 +110,7 @@ fn progress(id: &str, report: WorkerReport, current: &str) -> AgentView {
 
 fn detail(id: &str, detail: WorkerEvent) -> HistoryItem {
     HistoryItem::WorkerDetail {
+        dispatch: 0,
         id: id.into(),
         detail,
     }

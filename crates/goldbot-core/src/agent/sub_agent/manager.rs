@@ -1,4 +1,6 @@
-//! 单个轮次独占管理器。仅主循环修改状态，后台任务只发送活动并返回执行结果。
+//! 执行器仅服务当前轮次，只有已收取的动态成员可留在同一会话中。
+
+mod continuity;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -19,7 +21,7 @@ use crate::session::{
     ActivityState, HistoryEvent, WorkerEvent, WorkerFailure, WorkerMessageKind, WorkerPhase,
     WorkerReport,
 };
-use crate::types::{ToolName, tool_action_verb};
+use crate::types::{AgentIdentity, ToolName, tool_action_verb};
 
 const DEFAULT_PARALLEL_AGENTS: usize = 8;
 const MAX_PARALLEL_AGENTS: usize = 32;
@@ -27,6 +29,9 @@ const MAX_HISTORY: usize = 80;
 
 struct Agent {
     runtime_id: uuid::Uuid,
+    identity: AgentIdentity,
+    /// 空闲轮数。None 表示属于当前轮，Some 表示仅保留待续派上下文。
+    idle_turns: Option<u8>,
     report: WorkerReport,
     open_calls: Vec<String>,
     view: AgentView,
@@ -68,6 +73,7 @@ impl Agent {
 
     fn snapshot(&self) -> AgentView {
         let mut view = self.view.clone();
+        view.resumable = self.resumable();
         view.report = Some(Box::new(WorkerReport {
             elapsed_ms: self.elapsed_ms(),
             ..self.report.clone()
@@ -83,6 +89,7 @@ impl Agent {
         }
         HistoryEvent::WorkerDetail {
             id: self.runtime_id.to_string(),
+            dispatch: self.report.dispatch,
             detail,
         }
     }
@@ -220,6 +227,7 @@ struct Queued {
 
 pub(crate) struct Manager {
     parallel_limit: usize,
+    last_id: u64,
     agents: BTreeMap<u64, Agent>,
     queue: VecDeque<Queued>,
     workers: JoinSet<SubAgentResult>,
@@ -252,6 +260,7 @@ impl Manager {
         let (events, receiver) = mpsc::unbounded_channel();
         Self {
             parallel_limit,
+            last_id: 0,
             agents: BTreeMap::new(),
             queue: VecDeque::new(),
             workers: JoinSet::new(),
@@ -280,7 +289,8 @@ impl Manager {
     }
 
     pub(crate) fn register(&mut self, title: String, mut report: WorkerReport) -> u64 {
-        let id = self.agents.len() as u64 + 1;
+        self.last_id += 1;
+        let id = self.last_id;
         report.dispatch = 1;
         let title = AgentView::label(&title, 120);
         let runtime_id = uuid::Uuid::new_v4();
@@ -305,6 +315,8 @@ impl Manager {
             id,
             Agent {
                 runtime_id,
+                identity: AgentIdentity::default(),
+                idle_turns: None,
                 open_calls: Vec::new(),
                 view,
                 dynamic: report.node.is_none(),
@@ -337,6 +349,9 @@ impl Manager {
 
     pub(crate) fn queue(&mut self, id: u64, job: Job) {
         let agent = self.agents.get_mut(&id).expect("子代理已登记");
+        if agent.dynamic && job.context.is_empty() {
+            agent.identity = job.identity.clone();
+        }
         let (tx, inbox) = Mailbox::channel();
         agent.mailbox = Some(tx);
         agent.set_phase(WorkerPhase::Queued);
@@ -590,7 +605,7 @@ impl Manager {
     pub(super) fn check_dynamic(&self, id: u64) -> Result<()> {
         ensure!(
             self.agents.get(&id).is_some_and(|a| a.dynamic),
-            "当前轮次没有该后台子代理"
+            "当前会话没有该子智能体或其上下文已失效，请用 list_agents 确认可用成员"
         );
         Ok(())
     }
@@ -609,7 +624,22 @@ impl Manager {
         Ok(())
     }
 
-    pub(super) fn resume(&mut self, id: u64, prompt: String) -> Result<()> {
+    pub(super) fn check_wait(&self, id: u64) -> Result<()> {
+        self.check_dynamic(id)?;
+        ensure!(
+            !self.agents[&id].claimed,
+            "该次结果已领取，后续任务请用 resume_agent"
+        );
+        Ok(())
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        id: u64,
+        prompt: String,
+        group: String,
+        description: Option<&str>,
+    ) -> Result<()> {
         self.check_dynamic(id)?;
         let agent = self.agents.get_mut(&id).context("子代理不存在")?;
         let result = agent
@@ -619,12 +649,20 @@ impl Manager {
         ensure!(!result.messages.is_empty(), "子代理没有可恢复的上下文");
         let context = std::mem::take(&mut result.messages);
         agent.result = None;
+        agent.report.group_id = group;
+        let refresh = agent.idle_turns.take().is_some();
+        let identity = agent.identity.clone();
+        if let Some(label) = description {
+            agent.view.title = AgentView::label(&identity.title(label), 120);
+        }
         self.completed.retain(|v| *v != id);
         self.queue(
             id,
             Job {
                 prompt,
                 context,
+                identity,
+                refresh,
                 ..Default::default()
             },
         );
@@ -641,6 +679,9 @@ impl Manager {
 
     pub(super) fn collect(&mut self, id: u64) -> Option<(bool, String)> {
         let agent = self.agents.get_mut(&id)?;
+        if agent.claimed {
+            return None;
+        }
         let result = agent.result.as_ref()?;
         agent.claimed = true;
         self.completed.retain(|v| *v != id);
@@ -672,7 +713,8 @@ impl Manager {
                 json!({
                     "agent_id":view.id, "description":view.title, "status":view.status,
                     "activity":view.current, "tools":view.tools, "commands":view.commands,
-                    "collected":a.claimed,
+                    "collected":a.claimed, "resumable":a.resumable(),
+                    "worker_id":view.worker_id, "dispatch":a.report.dispatch,
                     "elapsed_ms":(end - a.started).as_millis(),
                     "idle_ms":(end - a.last_activity).as_millis(),
                     "tool_ms":a.tool_started.map(|start| (end - start).as_millis()),
@@ -687,7 +729,13 @@ impl Manager {
     }
 
     pub(crate) fn snapshot(&mut self) -> Option<Vec<AgentView>> {
-        std::mem::take(&mut self.dirty).then(|| self.agents.values().map(Agent::snapshot).collect())
+        std::mem::take(&mut self.dirty).then(|| {
+            self.agents
+                .values()
+                .filter(|a| a.idle_turns.is_none())
+                .map(Agent::snapshot)
+                .collect()
+        })
     }
 
     pub(crate) fn notices(&mut self) -> Vec<String> {
@@ -929,10 +977,13 @@ mod tests {
         partial.messages.push(Message::user("私有指令"));
         partial.duration = Some(Duration::from_millis(350));
         manager.finish(id, partial);
-        manager.resume(id, "私有补充".into()).unwrap();
+        manager
+            .resume(id, "私有补充".into(), "第二批".into(), Some("核对结果"))
+            .unwrap();
         let resumed = manager.snapshot().unwrap().pop().unwrap();
         let report = resumed.report.unwrap();
         assert_eq!(resumed.worker_id, view.worker_id);
+        assert_eq!(resumed.title, "核对结果");
         assert_eq!(
             (report.phase, report.elapsed_ms),
             (WorkerPhase::Queued, 350)
@@ -954,16 +1005,17 @@ mod tests {
             .filter_map(|event| match event {
                 HistoryEvent::WorkerDetail {
                     detail: WorkerEvent::Message { kind, text },
+                    dispatch,
                     ..
-                } => Some((*kind, text.as_str())),
+                } => Some((*dispatch, *kind, text.as_str())),
                 _ => None,
             })
             .collect();
         assert_eq!(
             replies,
             [
-                (WorkerMessageKind::Incomplete, "部分"),
-                (WorkerMessageKind::Final, "公开结果")
+                (1, WorkerMessageKind::Incomplete, "部分"),
+                (2, WorkerMessageKind::Final, "公开结果")
             ]
         );
         let replay = AgentView::from_history(&restored);
@@ -992,6 +1044,14 @@ mod tests {
         }))
         .unwrap();
         assert!(AgentView::from_history(&[event])[0].report.is_none());
+        let legacy: HistoryEvent = serde_json::from_value(json!({
+            "event":"worker_detail", "id":"old","detail":{"type":"message","text":"旧记录"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            HistoryEvent::WorkerDetail { dispatch: 0, .. }
+        ));
         let message: WorkerEvent =
             serde_json::from_value(json!({"type":"message","text":"旧摘要"})).unwrap();
         assert!(matches!(
@@ -1012,6 +1072,7 @@ mod tests {
             state,
         };
         let tool = |name: &str| HistoryEvent::WorkerDetail {
+            dispatch: 0,
             id: "b".into(),
             detail: WorkerEvent::ToolStarted {
                 call_id: name.into(),

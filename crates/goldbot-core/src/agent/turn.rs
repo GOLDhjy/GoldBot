@@ -198,7 +198,6 @@ impl AgentState {
             retry,
             ..Default::default()
         });
-        self.subagents = Default::default();
         self.emit(out, AgentEvent::Agents(Vec::new()));
         self.engine.begin_turn();
         self.task_started_at = Some(std::time::Instant::now());
@@ -338,6 +337,8 @@ impl AgentState {
             self.last_task_elapsed = Some(started.elapsed());
         }
         let result = self.save_context(status, self.completed_duration_ms(status));
+        self.subagents
+            .finish_turn(result.is_ok() && status.interruption().is_none());
         if result.is_err()
             || status != TurnStatus::Failed
             || self

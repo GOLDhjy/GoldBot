@@ -446,6 +446,26 @@ impl Session {
         Ok(self.state()?.record.context.clone())
     }
 
+    /// 重开时跳过历史里曾分配的短编号。重复派发多占一个编号也安全，不加载私有上下文。
+    pub(crate) fn worker_id_floor(&self) -> Result<u64> {
+        Ok(self
+            .state()?
+            .record
+            .history
+            .iter()
+            .flat_map(|turn| &turn.events)
+            .filter(|event| {
+                matches!(
+                    event,
+                    HistoryEvent::Worker {
+                        state: ActivityState::Running,
+                        ..
+                    }
+                )
+            })
+            .count() as u64)
+    }
+
     pub fn history(&self) -> Result<Vec<Turn>> {
         Ok(self.state()?.record.history.clone())
     }

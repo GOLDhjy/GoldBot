@@ -4,7 +4,11 @@ use std::{fs, io::Write, net::TcpStream};
 
 use serde_json::{Value, json};
 
-use super::{Client, session::reply_batch, tool_schema};
+use super::{
+    Client,
+    session::{agent_receipt, reply_batch},
+    tool_schema,
+};
 
 fn usage(c: &Client, id: &str) -> Value {
     let msg = c.recv_raw();
@@ -171,7 +175,7 @@ fn cancellation_terminates_a_pending_compaction_without_replacing_the_context() 
     assert!(saved.contains("首轮任务") && saved.contains("旧答复"));
 }
 
-fn spawn_worker(c: &mut Client, id: &str) -> (String, TcpStream, TcpStream) {
+fn spawn_worker(c: &mut Client, id: &str) -> (String, u64, TcpStream, TcpStream) {
     c.tool(
         "spawn_agent",
         json!({"description":"分析草稿","prompt":"检查草稿"}),
@@ -179,7 +183,7 @@ fn spawn_worker(c: &mut Client, id: &str) -> (String, TcpStream, TcpStream) {
     started_worker(c, id, "spawn_agent")
 }
 
-fn started_worker(c: &Client, id: &str, tool: &str) -> (String, TcpStream, TcpStream) {
+fn started_worker(c: &Client, id: &str, tool: &str) -> (String, u64, TcpStream, TcpStream) {
     let spawn = c.update("tool_call");
     assert_eq!(spawn["name"], tool);
     c.status(&spawn, "in_progress");
@@ -205,14 +209,16 @@ fn started_worker(c: &Client, id: &str, tool: &str) -> (String, TcpStream, TcpSt
     assert_ne!(child, id);
     let mut calls = [c.accept(), c.accept()];
     calls.sort_by_key(|(_, req)| tool_schema(req, "wait_agent").is_none());
-    let [(parent, _), (worker, _)] = calls;
-    (child, parent, worker)
+    let [(parent, request), (worker, _)] = calls;
+    // 同一打开会话会保留可续派成员，后续新建的成员不再从 1 开始。
+    let receipt = agent_receipt(request["messages"].as_array().unwrap().last().unwrap());
+    (child, receipt["agent_id"].as_u64().unwrap(), parent, worker)
 }
 
 pub(super) fn launch(c: &mut Client, id: &str, request: u64) -> (String, Value, TcpStream) {
     c.prompt(request, id, "派发");
-    let (child, parent, worker) = spawn_worker(c, id);
-    Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
+    let (child, agent_id, parent, worker) = spawn_worker(c, id);
+    Client::reply_tool(parent, "wait_agent", json!({"agent_id":agent_id}));
     let wait = c.update("tool_call");
     c.status(&wait, "in_progress");
     (child, wait, worker)
@@ -249,9 +255,10 @@ fn resumed_worker_reuses_its_id_and_sends_only_structured_status() {
     assert_eq!(c.update("subagent_update")["sessionId"], child);
     c.status(&wait, "completed");
     c.tool("resume_agent", json!({"agent_id":1,"message":"复核"}));
-    let (resumed, parent, worker) = started_worker(&c, &id, "resume_agent");
+    let (resumed, agent_id, parent, worker) = started_worker(&c, &id, "resume_agent");
     assert_eq!(resumed, child);
-    Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
+    assert_eq!(agent_id, 1);
+    Client::reply_tool(parent, "wait_agent", json!({"agent_id":agent_id}));
     let wait = c.update("tool_call");
     c.status(&wait, "in_progress");
     Client::reply(worker, "复核通过");
@@ -284,7 +291,7 @@ fn failed_repair_closes_the_worker_before_the_parent_turn_ends() {
         }
     }
     // 保持子任务的请求挂起。修复阶段的主模型调用失败时，仍要发出子任务终态。
-    let (child, mut parent, _worker) = spawn_worker(&mut c, &id);
+    let (child, _, mut parent, _worker) = spawn_worker(&mut c, &id);
     write!(
         parent,
         "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

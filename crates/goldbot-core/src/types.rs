@@ -453,7 +453,7 @@ impl AgentIdentity {
     }
 }
 
-/// 主代理在当前轮次中管理后台子代理的操作。
+/// 主代理在当前会话中管理动态子智能体的操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAction {
     Spawn {
@@ -467,6 +467,7 @@ pub enum AgentAction {
     },
     Resume {
         agent_id: u64,
+        description: Option<String>,
         message: String,
     },
     List,

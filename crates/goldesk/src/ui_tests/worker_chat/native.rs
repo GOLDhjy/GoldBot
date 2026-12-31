@@ -68,6 +68,7 @@ fn scenario(large: bool) -> (Vec<CoreEvent>, Vec<CoreEvent>) {
     };
     let step = |name, detail| {
         HistoryAppended(HistoryItem::WorkerDetail {
+            dispatch: 0,
             id: format!("{group}-{name}"),
             detail,
         })

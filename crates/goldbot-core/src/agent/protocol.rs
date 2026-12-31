@@ -262,13 +262,15 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         ),
         tool(
             ToolName::RESUME_AGENT,
-            "Give a finished worker a follow-up task using its existing context.",
-            json!({"agent_id":positive,"message":string()}),
+            "Continue a resumable dynamic worker with its existing context, including across turns. Use the agent_id from list_agents.",
+            json!({"agent_id":positive,"message":string(),
+                "description":{"type":"string","minLength":1,"description":"Short public label for this follow-up, without private instructions."}
+            }),
             &["agent_id","message"],
         ),
         tool(
             ToolName::LIST_AGENTS,
-            "List background workers and their status in this turn.",
+            "List dynamic workers in this open session, their agent_id, status and resumable flag. Check this before assigning related follow-ups.",
             json!({}),
             &[],
         ),
@@ -807,6 +809,11 @@ fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
         }),
         ToolName::RESUME_AGENT => LlmAction::Agent(AgentAction::Resume {
             agent_id: args.agent_id()?,
+            description: args
+                .0
+                .contains_key("description")
+                .then(|| args.text("description"))
+                .transpose()?,
             message: args.text("message")?,
         }),
         ToolName::LIST_AGENTS => LlmAction::Agent(AgentAction::List),
@@ -1304,7 +1311,7 @@ mod tests {
         ));
         assert!(matches!(
             call("resume_agent", args).unwrap(),
-            LlmAction::Agent(AgentAction::Resume { agent_id: 7, message }) if message == "检查测试"
+            LlmAction::Agent(AgentAction::Resume { agent_id: 7, message, description:None }) if message == "检查测试"
         ));
         for (name, args, expected) in [
             ("list_agents", json!({}), AgentAction::List),

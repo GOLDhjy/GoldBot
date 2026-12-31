@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use super::{
     Client, function_call,
+    parity::assert_verification_prompt,
     session::{agent_receipt, batch_replies, reply_batch, terminal_done},
     tool_schema,
 };
@@ -226,13 +227,12 @@ fn pending_workers<const N: usize>(
     (parent.unwrap(), workers.map(Option::unwrap))
 }
 
-fn finish_worker_turn(c: &Client, turn: u64, prompt: &str, answer: &str, tokens: u64) {
+fn finish_worker_turn(c: &Client, turn: u64, prompt: &str, answer: &str, tokens: u64) -> u64 {
     let ((parent, messages), [worker]) = pending_workers(c, [prompt]);
-    assert_eq!(
-        agent_receipt(messages.as_array().unwrap().last().unwrap())["agent_id"],
-        1
-    );
-    Client::reply_tool(parent, "wait_agent", json!({"agent_id":1}));
+    let id = agent_receipt(messages.as_array().unwrap().last().unwrap())["agent_id"]
+        .as_u64()
+        .unwrap();
+    Client::reply_tool(parent, "wait_agent", json!({"agent_id":id}));
     Client::reply_json(
         worker,
         json!({
@@ -240,11 +240,19 @@ fn finish_worker_turn(c: &Client, turn: u64, prompt: &str, answer: &str, tokens:
             "usage":{"total_tokens":tokens}
         }),
     );
+    assert_eq!(collect_worker(c, turn, answer), id);
+    id
+}
+
+fn collect_worker(c: &Client, turn: u64, answer: &str) -> u64 {
     let messages = c.answer("完成");
-    assert_eq!(
-        agent_receipt(messages.as_array().unwrap().last().unwrap())["output"],
-        answer
-    );
+    let receipt = agent_receipt(messages.as_array().unwrap().last().unwrap());
+    assert_eq!(receipt["output"], answer);
+    end_turn(c, turn);
+    receipt["agent_id"].as_u64().unwrap()
+}
+
+fn end_turn(c: &Client, turn: u64) {
     loop {
         let msg = c.recv();
         if msg["id"] == turn {
@@ -271,6 +279,8 @@ fn completed_worker<'a>(
                 && e["detail"]["text"] == answer
         })
         .expect("缺少子任务结果");
+    assert_eq!(result["detail"]["kind"], "final");
+    assert_eq!(result["dispatch"], runs);
     let end = events
         .iter()
         .find(|e| {
@@ -282,6 +292,7 @@ fn completed_worker<'a>(
         .expect("缺少对应的子任务终态");
     assert_eq!(end["title"], "核对");
     let report = &end["report"];
+    assert_eq!(report["dispatch"], runs);
     assert!(report["group_id"].as_str().is_some_and(|id| !id.is_empty()));
     assert!(report["node"].is_null());
     assert_eq!(report["dependencies"], json!([]));
@@ -338,7 +349,7 @@ fn same_named_workers_isolate_usage_across_retry_resume_and_reload() {
     {
         assert_eq!(agent_receipt(reply)["output"], answer);
     }
-    finish_worker_turn(&c, 3, "复核甲", "复核完成", 7);
+    assert_eq!(finish_worker_turn(&c, 3, "复核甲", "复核完成", 7), 1);
     let saved = c.history(&id);
     let first_turn = &saved["history"][0];
     let a = completed_worker(first_turn, "甲完成", 1, (20, 2, 0));
@@ -347,15 +358,15 @@ fn same_named_workers_isolate_usage_across_retry_resume_and_reload() {
     assert_ne!(a["id"], b["id"]);
     assert_eq!(a["id"], resumed["id"]);
     assert_eq!(a["report"]["group_id"], b["report"]["group_id"]);
-    assert_eq!(a["report"]["group_id"], resumed["report"]["group_id"]);
+    assert_ne!(a["report"]["group_id"], resumed["report"]["group_id"]);
     assert!(resumed["report"]["elapsed_ms"].as_u64() >= a["report"]["elapsed_ms"].as_u64());
 
-    // 重开后复用轮内编号 1。真零是一次已报告的请求，不能延续上一轮的累计值。
+    // 重开后不复用旧编号。真零是一次已报告的请求，不能延续上一轮的累计值。
     c.close(&id);
     c.reload(&id, &c.root.join("worker-usage"));
     c.prompt(4, &id, "再次核对");
     c.tool("spawn_agent", json!({"description":"核对","prompt":"丙"}));
-    finish_worker_turn(&c, 4, "丙", "丙完成", 0);
+    assert!(finish_worker_turn(&c, 4, "丙", "丙完成", 0) > 2);
     let reopened = c.history(&id);
     assert_eq!(&reopened["history"][0], first_turn);
     let next = completed_worker(&reopened["history"][1], "丙完成", 1, (0, 1, 0));
@@ -364,6 +375,145 @@ fn same_named_workers_isolate_usage_across_retry_resume_and_reload() {
     assert_ne!(next["report"]["group_id"], a["report"]["group_id"]);
     // 主代理分别发出五次和三次请求。重开、任务报告和重复尾帧均不重复入账。
     c.check_usage(&[(FLASH, 8 * 42 + 27, 12, 1)]);
+}
+
+/// 既查列表也实际尝试续派，防止仅隐藏了旧编号，管理器却仍可恢复。
+fn reject_stale_worker(c: &Client, turn: u64) {
+    let listed = c.tool("resume_agent", json!({"agent_id":1,"message":"继续"}));
+    assert_eq!(
+        agent_receipt(listed.as_array().unwrap().last().unwrap()),
+        json!([])
+    );
+    let messages = c.answer("当前没有可用成员");
+    let result = messages.as_array().unwrap().last().unwrap();
+    assert_eq!(result["role"], "tool");
+    assert!(
+        result["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Tool result (exit=-1):")
+    );
+    end_turn(c, turn);
+}
+
+fn check_empty_session(c: &mut Client, turn: u64, id: &str) {
+    c.prompt(turn, id, "看看刚才的成员还能继续吗");
+    c.tool("list_agents", json!({}));
+    reject_stale_worker(c, turn);
+}
+
+#[test]
+fn cross_turn_resume_keeps_worker_evidence_without_replaying_effects_or_usage() {
+    let mut c = Client::new();
+    let id = c.session("follow-up");
+    let cwd = c.root.join("follow-up");
+    let evidence = cwd.join("evidence.txt");
+    fs::write(&evidence, "worker-only-observation").unwrap();
+    c.prompt(3, &id, "核对订单");
+    let main = c.tool(
+        "spawn_agent",
+        json!({"description":"核对","prompt":"核对并记录一次"}),
+    );
+    assert_verification_prompt(&main, true);
+    let (_, worker, request) = c.wait_for_worker(&c.update("tool_call"));
+    assert_verification_prompt(&request["messages"], true);
+    let command = if cfg!(windows) {
+        "Add-Content -Encoding ascii checks.txt checked"
+    } else {
+        "echo checked >> checks.txt"
+    };
+    let calls = [
+        function_call("shell", json!({"command":command})),
+        function_call("read", json!({"path":"evidence.txt"})),
+    ];
+    reply_batch(worker, &calls);
+    let original = c.answer("已查到边界条件");
+    let receipts = batch_replies(&original, &calls);
+    assert!(
+        receipts[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("worker-only-observation")
+    );
+    assert_eq!(collect_worker(&c, 3, "已查到边界条件"), 1);
+    let saved = c.history(&id);
+    let first = completed_worker(&saved["history"][0], "已查到边界条件", 1, (84, 2, 0));
+    assert!(!saved.to_string().contains("worker-only-observation"));
+
+    // 同一目录下另开会话也不能发现或取走原成员。原会话仍然在内存中。
+    let other = c.session("follow-up");
+    check_empty_session(&mut c, 4, &other);
+    fs::write(&evidence, "replaced-on-disk").unwrap();
+    c.prompt(5, &id, "请刚才的成员沿用证据说明影响");
+    let followup = c.tool("list_agents", json!({}));
+    assert_verification_prompt(&followup, true);
+    assert!(
+        followup[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("For related work, check list_agents")
+    );
+    let list = c.update("tool_call");
+    c.status(&list, "in_progress");
+    c.status(&list, "completed");
+    let listed = c.tool("resume_agent", json!({"agent_id":1,"message":"说明影响"}));
+    let members = agent_receipt(listed.as_array().unwrap().last().unwrap());
+    assert_eq!(members.as_array().unwrap().len(), 1);
+    assert_eq!(members[0]["agent_id"], 1);
+    assert_eq!(members[0]["worker_id"], first["id"]);
+    assert_eq!(members[0]["resumable"], true);
+    assert_eq!(members[0]["dispatch"], 1);
+    let (_, worker, resumed) = c.wait_for_worker(&c.update("tool_call"));
+    assert_verification_prompt(&resumed["messages"], true);
+    let messages = resumed["messages"].as_array().unwrap();
+    // 比对整段消息，含子任务私有读取结果、调用 ID 及其配对回执。
+    let (prefix, tail) = messages.split_at(original.as_array().unwrap().len());
+    assert_eq!(prefix, original.as_array().unwrap());
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0]["role"], "assistant");
+    assert_eq!(tail[0]["content"], "已查到边界条件");
+    assert_eq!(tail[1]["content"], "说明影响");
+    reply_repeated_usage(worker, "仅影响临界订单", 17);
+    assert_eq!(collect_worker(&c, 5, "仅影响临界订单"), 1);
+    let saved_again = c.history(&id);
+    assert_eq!(saved_again["history"][0], saved["history"][0]);
+    let second = completed_worker(&saved_again["history"][1], "仅影响临界订单", 2, (101, 3, 0));
+    assert_eq!(second["id"], first["id"]);
+    assert_ne!(second["report"]["group_id"], first["report"]["group_id"]);
+    assert!(!saved_again.to_string().contains("worker-only-observation"));
+
+    c.close(&id);
+    c.reload(&id, &cwd);
+    check_empty_session(&mut c, 6, &id);
+    let reopened = c.history(&id);
+    assert_eq!(reopened["history"][1], saved_again["history"][1]);
+    assert_eq!(
+        fs::read_to_string(cwd.join("checks.txt"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["checked"]
+    );
+    // 四轮主请求 3 + 3 + 4 + 3 次，子请求 42 + 42 + 17，重复尾帧和回放不入账。
+    c.check_usage(&[(FLASH, 15 * 42 + 17, 16, 0)]);
+}
+
+#[test]
+fn graph_node_is_never_resumable_in_the_same_or_following_turn() {
+    let mut c = Client::new();
+    let id = c.session("graph");
+    c.prompt(3, &id, "分析节点");
+    c.tool(
+        "sub_agent",
+        json!({"nodes":[{"id":"核对","task":"独立检查"}]}),
+    );
+    let worker = c.answer("节点结果");
+    assert_verification_prompt(&worker, true);
+    let parent = c.tool("list_agents", json!({}));
+    assert!(parent.to_string().contains("节点结果"));
+    reject_stale_worker(&c, 3);
+    check_empty_session(&mut c, 4, &id);
+    c.check_usage(&[(FLASH, 8 * 42, 8, 0)]);
 }
 
 #[test]
