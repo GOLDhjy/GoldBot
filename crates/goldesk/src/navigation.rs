@@ -333,8 +333,8 @@ impl Goldesk {
                         .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?,
                 };
                 // 旧版记录仅代表自动批准工作区操作，不授予完全访问。
-                let mut req =
-                    OpenSessionRequest::goldesk(&cwd).with_additional_directories(sources.clone());
+                let mut req = OpenSessionRequest::desktop_interactive(&cwd)
+                    .with_additional_directories(sources.clone());
                 req.policy.mcp = mcp;
                 if let Some(previous) = &replace {
                     previous.close().await?;

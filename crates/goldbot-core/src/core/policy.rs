@@ -5,7 +5,9 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    agent::profile::{ApprovalPolicy, ExecutionPolicy, HostProfile, McpSource, ProjectScope},
+    agent::profile::{
+        ApprovalPolicy, ExecutionPolicy, FileBoundaryPolicy, HostProfile, McpSource, ProjectScope,
+    },
     tools::{file_edits::FileHost, mcp::ServerSpec, terminal::Terminal},
     types::{AssistMode, SessionSettings},
 };
@@ -40,8 +42,14 @@ pub enum McpPolicy {
 pub struct SessionPolicy {
     pub project_scope: ProjectScope,
     pub restrict_files: bool,
-    /// 用户可在交互桌面切换本机文件访问范围。其他宿主不隐式获得此能力。
-    pub desktop_files: bool,
+    /// 工作区外原生文件边界策略（默认 `Standard`，交互桌面可选择 `ModeManagedExternal`）。
+    pub file_boundary: FileBoundaryPolicy,
+    /// 命令每次须持有主循环签发凭据；`AssistMode::Off` 下强制逐次单次授权，拒文件后本轮禁 Shell。
+    pub one_time_command_approval: bool,
+    /// `AssistMode::Plan` 下禁用 Shell、项目验证命令与 `/undo`。
+    pub plan_blocks_shell_and_undo: bool,
+    /// 新建或重新打开会话时强制将 `AssistMode::Yolo` 重置为 `AssistMode::Off`，禁止静默继承完全访问。
+    pub reset_yolo_on_open: bool,
     pub allow_model_mode_change: bool,
     pub allow_worker_model_override: bool,
     pub allow_mcp_setup: bool,
@@ -65,7 +73,10 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::GitRoot,
             restrict_files: true,
-            desktop_files: false,
+            file_boundary: FileBoundaryPolicy::Standard,
+            one_time_command_approval: false,
+            plan_blocks_shell_and_undo: false,
+            reset_yolo_on_open: false,
             allow_model_mode_change: false,
             allow_worker_model_override: true,
             allow_mcp_setup: false,
@@ -81,10 +92,14 @@ impl SessionPolicy {
         }
     }
 
-    /// 仅 Goldesk 交互窗口启用按模式管理的外部文件权限。
-    pub fn goldesk() -> Self {
+    /// 本机桌面交互策略：在严格交互基线上启用按模式管理的外部文件边界、
+    /// 计划模式禁用命令与撤销、命令逐次单次授权及打开会话重置完全访问。
+    pub fn desktop_interactive() -> Self {
         Self {
-            desktop_files: true,
+            file_boundary: FileBoundaryPolicy::ModeManagedExternal,
+            one_time_command_approval: true,
+            plan_blocks_shell_and_undo: true,
+            reset_yolo_on_open: true,
             ..Self::interactive_local()
         }
     }
@@ -94,7 +109,10 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::WorkspaceOnly,
             restrict_files: true,
-            desktop_files: false,
+            file_boundary: FileBoundaryPolicy::Standard,
+            one_time_command_approval: false,
+            plan_blocks_shell_and_undo: false,
+            reset_yolo_on_open: false,
             allow_model_mode_change: false,
             allow_worker_model_override: false,
             allow_mcp_setup: false,
@@ -115,7 +133,10 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::WorkspaceOnly,
             restrict_files: true,
-            desktop_files: false,
+            file_boundary: FileBoundaryPolicy::Standard,
+            one_time_command_approval: false,
+            plan_blocks_shell_and_undo: false,
+            reset_yolo_on_open: false,
             allow_model_mode_change: false,
             allow_worker_model_override: false,
             allow_mcp_setup: false,
@@ -136,7 +157,10 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::GitRoot,
             restrict_files: false,
-            desktop_files: false,
+            file_boundary: FileBoundaryPolicy::Standard,
+            one_time_command_approval: false,
+            plan_blocks_shell_and_undo: false,
+            reset_yolo_on_open: false,
             allow_model_mode_change: true,
             allow_worker_model_override: true,
             allow_mcp_setup: true,
@@ -157,7 +181,10 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::GitRoot,
             restrict_files: false,
-            desktop_files: false,
+            file_boundary: FileBoundaryPolicy::Standard,
+            one_time_command_approval: false,
+            plan_blocks_shell_and_undo: false,
+            reset_yolo_on_open: false,
             allow_model_mode_change: true,
             allow_worker_model_override: true,
             allow_mcp_setup: true,
@@ -183,7 +210,9 @@ impl SessionPolicy {
         ExecutionPolicy {
             project_scope: self.project_scope,
             restrict_files: self.restrict_files,
-            desktop_files: self.desktop_files,
+            file_boundary: self.file_boundary,
+            one_time_command_approval: self.one_time_command_approval,
+            plan_blocks_shell_and_undo: self.plan_blocks_shell_and_undo,
             allow_model_mode_change: self.allow_model_mode_change,
             mcp_source,
             allow_worker_model_override: self.allow_worker_model_override,
@@ -273,9 +302,9 @@ impl OpenSessionRequest {
         }
     }
 
-    /// 新窗口和重开均从受限模式开始，完全访问只接受打开后的显式选择。
-    pub fn goldesk(cwd: impl Into<PathBuf>) -> Self {
-        Self::interactive_local(cwd).with_policy(SessionPolicy::goldesk())
+    /// 本机桌面交互会话预设：新窗口与重开均重置完全访问，并启用外部文件边界与逐次命令授权。
+    pub fn desktop_interactive(cwd: impl Into<PathBuf>) -> Self {
+        Self::interactive_local(cwd).with_policy(SessionPolicy::desktop_interactive())
     }
 
     /// 终端（TUI 或 `-p` 无头模式）会话预设。

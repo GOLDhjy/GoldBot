@@ -749,8 +749,8 @@ impl Goldesk {
                     return Ok(None);
                 }
                 // 保留模型、计划模式和记忆偏好。Core 在新工作树重新建立权限，不沿用完全访问。
-                let mut req =
-                    OpenSessionRequest::goldesk(&path).with_initial_settings(snapshot.settings);
+                let mut req = OpenSessionRequest::desktop_interactive(&path)
+                    .with_initial_settings(snapshot.settings);
                 req.policy.mcp = mcp;
                 req.policy.use_memory_by_default = snapshot.use_memory;
                 let opened = engine.create_session(req).await?;

@@ -84,17 +84,157 @@ fn interactive_local_policy_decouples_hosted_runtime_from_acp_restrictions() {
     assert_eq!(exec.mcp_source, McpSource::Local { allow_setup: false });
     assert!(local.to_host_profile().is_hosted());
 
-    assert!(!exec.desktop_files);
-    assert!(SessionPolicy::goldesk().to_execution_policy().desktop_files);
-    assert!(!SessionPolicy::terminal_local(false).desktop_files);
-    assert!(!SessionPolicy::headless(false).desktop_files);
-    assert!(!SessionPolicy::unattended_readonly().desktop_files);
+    assert_eq!(exec.file_boundary, FileBoundaryPolicy::Standard);
+    assert!(!exec.one_time_command_approval);
+    assert!(!exec.plan_blocks_shell_and_undo);
+    assert!(!local.reset_yolo_on_open);
+
+    let desktop = SessionPolicy::desktop_interactive();
+    let desktop_exec = desktop.to_execution_policy();
+    assert_eq!(
+        desktop_exec.file_boundary,
+        FileBoundaryPolicy::ModeManagedExternal
+    );
+    assert!(desktop_exec.one_time_command_approval);
+    assert!(desktop_exec.plan_blocks_shell_and_undo);
+    assert!(desktop.reset_yolo_on_open);
+    assert!(desktop_exec.restrict_files);
+
+    for other in [
+        SessionPolicy::terminal_local(false),
+        SessionPolicy::headless(false),
+        SessionPolicy::unattended_readonly(),
+        SessionPolicy::acp_hosted(BTreeMap::new()),
+    ] {
+        assert_eq!(other.file_boundary, FileBoundaryPolicy::Standard);
+        assert!(!other.one_time_command_approval);
+        assert!(!other.plan_blocks_shell_and_undo);
+        assert!(!other.reset_yolo_on_open);
+    }
+
     let acp = SessionPolicy::acp_hosted(BTreeMap::new());
-    assert!(!acp.desktop_files);
     let acp_exec = acp.to_execution_policy();
     assert_eq!(acp_exec.project_scope, ProjectScope::WorkspaceOnly);
     assert!(!acp_exec.allow_worker_model_override);
     assert_eq!(acp_exec.mcp_source, McpSource::HostProvided);
+}
+
+#[test]
+fn orthogonal_policy_flags_control_plan_shell_and_tool_rules_independently() {
+    use crate::agent::profile::ExecutionPolicy;
+
+    let plan_strict = ExecutionPolicy {
+        plan_blocks_shell_and_undo: true,
+        ..ExecutionPolicy::INTERACTIVE_LOCAL
+    };
+    assert!(plan_strict.check_shell(AssistMode::Plan).is_err());
+    assert!(plan_strict.check_shell(AssistMode::Off).is_ok());
+    assert!(
+        ExecutionPolicy::INTERACTIVE_LOCAL
+            .check_shell(AssistMode::Plan)
+            .is_ok()
+    );
+
+    // 仅开启 plan_blocks_shell_and_undo 时，计划模式移除 shell 工具但不追加外部文件描述。
+    let mut plan_tools = crate::agent::protocol::tools(plan_strict, false);
+    crate::agent::protocol::apply_file_rules(&mut plan_tools, plan_strict, AssistMode::Plan);
+    assert!(
+        !plan_tools
+            .iter()
+            .any(|t| t["function"]["name"] == crate::ToolName::SHELL)
+    );
+    let read_desc = plan_tools
+        .iter()
+        .find(|t| t["function"]["name"] == crate::ToolName::READ)
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(!read_desc.contains("outside the workspace"));
+
+    // 仅开启 one_time_command_approval 时，Off 模式改写 shell 描述但不改变文件边界。
+    let one_time = ExecutionPolicy {
+        one_time_command_approval: true,
+        ..ExecutionPolicy::INTERACTIVE_LOCAL
+    };
+    let mut off_tools = crate::agent::protocol::tools(one_time, false);
+    crate::agent::protocol::apply_file_rules(&mut off_tools, one_time, AssistMode::Off);
+    let shell_desc = off_tools
+        .iter()
+        .find(|t| t["function"]["name"] == crate::ToolName::SHELL)
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(shell_desc.contains("explicit one-time approval"));
+    let read_desc = off_tools
+        .iter()
+        .find(|t| t["function"]["name"] == crate::ToolName::READ)
+        .unwrap()["function"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(!read_desc.contains("For outside paths"));
+}
+
+#[tokio::test]
+async fn reset_yolo_on_open_downgrades_yolo_independently_of_other_policy_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let engine = CoreEngine::with_runtime(
+        CoreConfig::with_data_dir(dir.path().join("data")),
+        RuntimeHandle::current(),
+    )
+    .unwrap();
+
+    // 仅开启 reset_yolo_on_open（保持 Standard 文件边界与普通命令策略）。
+    let mut reset_policy = SessionPolicy::interactive_local();
+    reset_policy.mcp = McpPolicy::Disabled;
+    reset_policy.reset_yolo_on_open = true;
+
+    let yolo_settings = SessionSettings {
+        mode: AssistMode::Yolo,
+        ..SessionSettings::defaults()
+    };
+    let opened = engine
+        .create_session(
+            OpenSessionRequest::interactive_local(&project)
+                .with_policy(reset_policy.clone())
+                .with_initial_settings(yolo_settings.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.snapshot.settings.mode, AssistMode::Off);
+    opened.handle.close().await.unwrap();
+
+    // Plan 模式在 reset_yolo_on_open 下仍完整保留。
+    let plan_settings = SessionSettings {
+        mode: AssistMode::Plan,
+        ..SessionSettings::defaults()
+    };
+    let plan_opened = engine
+        .create_session(
+            OpenSessionRequest::interactive_local(&project)
+                .with_policy(reset_policy)
+                .with_initial_settings(plan_settings),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan_opened.snapshot.settings.mode, AssistMode::Plan);
+    plan_opened.handle.close().await.unwrap();
+
+    // 未开启 reset_yolo_on_open 时保留显式 Yolo 初始设置。
+    let mut keep_policy = SessionPolicy::interactive_local();
+    keep_policy.mcp = McpPolicy::Disabled;
+    let kept = engine
+        .create_session(
+            OpenSessionRequest::interactive_local(&project)
+                .with_policy(keep_policy)
+                .with_initial_settings(yolo_settings),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.snapshot.settings.mode, AssistMode::Yolo);
+    kept.handle.close().await.unwrap();
+    engine.shutdown().await;
 }
 
 #[test]

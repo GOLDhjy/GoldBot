@@ -88,7 +88,7 @@ GoldBot/
 
 - **`SessionPolicy`** 预设：
   - `SessionPolicy::interactive_local()`：`GitRoot` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::Local`（项目内未信任 MCP 触发 `McpConsentRequested`）。
-  - `SessionPolicy::goldesk()` 在交互预设上显式启用桌面文件策略。Core 在打开时过滤旧 Yolo，在主循环为主、子代理绑定真实路径、操作和会话设置版本。计划模式禁用命令。需要审批时仅接受具体命令的单次许可，绑定实际工作目录、用途和设置版本，启动前再次复核。工作目录无法约束命令的文件访问。通用交互、ACP、终端与自动化不获得该能力。
+  - `SessionPolicy::desktop_interactive()` 在严格交互基线上启用四项正交策略：`file_boundary = FileBoundaryPolicy::ModeManagedExternal`（按模式管理工作区外文件并由主循环签发 `FilePermit` 绑定真实路径、操作与设置版本）、`plan_blocks_shell_and_undo = true`（计划模式禁用命令与 `/undo`）、`one_time_command_approval = true`（需要审批时仅接受具体命令的单次许可并绑定工作目录、用途与设置版本，拒文件后本轮禁 Shell）与 `reset_yolo_on_open = true`（新建与重开均过滤旧 Yolo）。通用交互、ACP、终端与自动化不隐式获得这些能力。
   - `SessionPolicy::terminal_local(explicit_yes)`：`GitRoot` + `restrict_files: false` + `ApprovalPolicy::LOCAL_SHELL_CONFIRM` + `McpPolicy::Local`。
   - `SessionPolicy::acp_hosted(servers)`：`WorkspaceOnly` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::HostProvided(servers)` + `eager_persist: true`（`crates/goldbot-acp/src/` 唯一策略来源）。
   - `SessionPolicy::headless(explicit_yes)`：`GitRoot` + `restrict_files: false` + `ApprovalPolicy::LOCAL_SHELL_CONFIRM` + `non_interactive: true`。

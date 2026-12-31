@@ -217,7 +217,7 @@ flowchart LR
 
 ## 接入约定
 
-1. 每个应用实例创建一次 `CoreEngine::start`。桌面端通过 `list_conversations` 发现历史项目，跳过无标题且没有任何对话内容的空记录，保留有内容的未命名会话。每次新建、打开或重新加载交互会话时，按规范化的主目录查找本机项目，用 `OpenSessionRequest::goldesk(cwd).with_additional_directories(dirs)` 提交源文件夹。新对话使用草稿，提交首轮或主动保存标题后出现在会话列表中。用相同的绝对工作区、数据目录和 ID 恢复其他入口已提交的历史。
+1. 每个应用实例创建一次 `CoreEngine::start`。桌面端通过 `list_conversations` 发现历史项目，跳过无标题且没有任何对话内容的空记录，保留有内容的未命名会话。每次新建、打开或重新加载交互会话时，按规范化的主目录查找本机项目，用 `OpenSessionRequest::desktop_interactive(cwd).with_additional_directories(dirs)` 提交源文件夹。新对话使用草稿，提交首轮或主动保存标题后出现在会话列表中。用相同的绝对工作区、数据目录和 ID 恢复其他入口已提交的历史。
 2. 每个活动会话只打开一次，按 ID 路由。消息接收任务独立于当前选中项。回放 `history()`，消费 `CoreEvent`，合并相邻正文块，按轮次和调用 ID 更新工具状态。临时输出、用量与公开思考摘要只在当前运行中展示。关联异步响应时检查原会话，切换后不得覆盖新页面。
 3. 桌面消息统一用 `TurnInput::new` 校验，空闲时走 `submit_turn`，运行时走 `interject_input`。只读自动化使用 `submit_text`。等待核心接收期间继续消费事件，未送达的消息恢复到原会话。以 `TurnFinished` 和最终状态展示结果，区分已完成、待答、失败、取消和超限。
 4. 审批、问题和项目 MCP 信任使用核心请求 ID 和对应的 `respond_*`。撤销失效的卡片，在输入框旁展示实际权限。外部文件按 `ApprovalKind::ExternalFile` 的操作、真实路径和目录展示。项目 MCP 信任独立于模式。

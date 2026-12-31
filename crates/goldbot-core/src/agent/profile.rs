@@ -51,12 +51,27 @@ impl ApprovalPolicy {
     };
 }
 
+/// 工作区外原生文件访问边界策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FileBoundaryPolicy {
+    /// 沿用基础 `restrict_files` 开关（终端、ACP 与通用托管预设）。
+    #[default]
+    Standard,
+    /// 按会话模式动态管理工作区外原生文件边界：
+    /// 计划模式允许内外只读，需要审批模式按目标/目录审批，完全访问放开内外读写，全程以能力凭据复核路径。
+    ModeManagedExternal,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionPolicy {
     pub project_scope: ProjectScope,
     pub restrict_files: bool,
-    /// 用户可在交互桌面切换本机文件访问范围。其他宿主不隐式获得此能力。
-    pub desktop_files: bool,
+    /// 工作区外原生文件边界模式。
+    pub file_boundary: FileBoundaryPolicy,
+    /// 命令每次须持有主循环签发的凭据；`AssistMode::Off` 下逐次单次授权，且拒绝文件访问后本轮禁 Shell。
+    pub one_time_command_approval: bool,
+    /// `AssistMode::Plan` 下禁用 Shell、项目验证命令与 `/undo`。
+    pub plan_blocks_shell_and_undo: bool,
     pub allow_model_mode_change: bool,
     pub mcp_source: McpSource,
     pub allow_worker_model_override: bool,
@@ -69,7 +84,9 @@ impl ExecutionPolicy {
     pub const LOCAL: Self = Self {
         project_scope: ProjectScope::GitRoot,
         restrict_files: false,
-        desktop_files: false,
+        file_boundary: FileBoundaryPolicy::Standard,
+        one_time_command_approval: false,
+        plan_blocks_shell_and_undo: false,
         allow_model_mode_change: true,
         mcp_source: McpSource::Local { allow_setup: true },
         allow_worker_model_override: true,
@@ -80,7 +97,9 @@ impl ExecutionPolicy {
     pub const HOSTED: Self = Self {
         project_scope: ProjectScope::WorkspaceOnly,
         restrict_files: true,
-        desktop_files: false,
+        file_boundary: FileBoundaryPolicy::Standard,
+        one_time_command_approval: false,
+        plan_blocks_shell_and_undo: false,
         allow_model_mode_change: false,
         mcp_source: McpSource::HostProvided,
         allow_worker_model_override: false,
@@ -92,7 +111,9 @@ impl ExecutionPolicy {
     pub const INTERACTIVE_LOCAL: Self = Self {
         project_scope: ProjectScope::GitRoot,
         restrict_files: true,
-        desktop_files: false,
+        file_boundary: FileBoundaryPolicy::Standard,
+        one_time_command_approval: false,
+        plan_blocks_shell_and_undo: false,
         allow_model_mode_change: false,
         mcp_source: McpSource::Local { allow_setup: false },
         allow_worker_model_override: true,
@@ -100,10 +121,15 @@ impl ExecutionPolicy {
         suggest_followup: true,
     };
 
-    /// 只判断宿主是否提供命令工具。桌面命令在执行前还需核对本次授权。
+    /// 是否按会话模式动态管理工作区外原生文件权限（并全程签发 `FilePermit` 复核）。
+    pub fn uses_mode_managed_external_files(self) -> bool {
+        self.file_boundary == FileBoundaryPolicy::ModeManagedExternal
+    }
+
+    /// 只判断宿主是否允许在当前模式下执行命令。启用逐次授权时执行前还需核对本次命令凭据。
     pub fn check_shell(self, mode: crate::types::AssistMode) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.desktop_files || mode != crate::types::AssistMode::Plan,
+            !self.plan_blocks_shell_and_undo || mode != crate::types::AssistMode::Plan,
             "计划模式不能执行 Shell 或项目验证命令"
         );
         Ok(())

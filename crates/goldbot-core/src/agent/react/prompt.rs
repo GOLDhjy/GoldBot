@@ -185,14 +185,17 @@ pub(crate) fn worker_prompt(
     Ok(out)
 }
 
-fn desktop_rules(mode: AssistMode) -> String {
+fn mode_managed_rules(policy: ExecutionPolicy, mode: AssistMode) -> String {
     let files = "Use the native file tools directly for paths inside and outside the workspace. Relative paths use the working directory. Loading a skill does not grant file access. Never use scripts, commands, MCP or another agent to bypass checks. Report refusals without retrying.";
     let access = match mode {
         AssistMode::Plan => {
             "Read-only access includes outside files. Only read, search, glob and load skills. Never modify files or run commands."
         }
-        AssistMode::Off => {
+        AssistMode::Off if policy.one_time_command_approval => {
             "Approval required. The host asks before outside reads, searches, directory listings and edits. Directory read and edit grants are separate. Edits, web, memory and MCP require approval unless already authorized. Every shell command and project check needs separate one-time approval. Commands run as the current OS user and may access files outside the project. Never use shell to retry denied file access. After a file refusal stop requesting shell for this turn."
+        }
+        AssistMode::Off => {
+            "Approval required. The host asks before outside reads, searches, directory listings and edits. Directory read and edit grants are separate. Edits, web, memory and MCP require approval unless already authorized."
         }
         AssistMode::Yolo => {
             "Full access was explicitly enabled. Routine actions are automatically approved under the current OS account. Respect prior refusals, version and safety checks."
@@ -202,8 +205,8 @@ fn desktop_rules(mode: AssistMode) -> String {
 }
 
 fn worker_access(policy: ExecutionPolicy, mode: AssistMode) -> String {
-    if policy.desktop_files {
-        let rules = desktop_rules(mode);
+    if policy.uses_mode_managed_external_files() {
+        let rules = mode_managed_rules(policy, mode);
         return match mode {
             AssistMode::Plan => format!("Read-only subagent. {rules}"),
             _ => format!(
@@ -215,7 +218,7 @@ fn worker_access(policy: ExecutionPolicy, mode: AssistMode) -> String {
     if mode == AssistMode::Plan {
         READ_ONLY_RULES.to_owned()
     } else {
-        execution_rules(true)
+        execution_rules(policy.check_shell(mode).is_ok())
     }
 }
 
@@ -288,9 +291,9 @@ pub(crate) fn build_workspace_context(
 ) -> String {
     let mut out = workspace_context(workspace, policy.project_scope);
     out.push_str("\n\n## Session rules");
-    if policy.desktop_files {
+    if policy.uses_mode_managed_external_files() {
         out.push('\n');
-        out.push_str(&desktop_rules(mode));
+        out.push_str(&mode_managed_rules(policy, mode));
     } else if policy.restrict_files || mode == AssistMode::Plan {
         out.push_str("\nUse read, search and glob inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots.");
     }
@@ -304,7 +307,7 @@ pub(crate) fn build_workspace_context(
     }
     if mode == AssistMode::Plan {
         out.push_str("\nSubagents may only read, search, glob and load skills.\n\n");
-        if !policy.desktop_files {
+        if !policy.uses_mode_managed_external_files() {
             out.push_str("Only read files inside the workspace.\n");
         }
         out.push_str(plan::PLAN_MODE_ASSIST_CONTEXT_APPENDIX);
@@ -315,9 +318,11 @@ pub(crate) fn build_workspace_context(
         out.push_str(
             "\nWhen asked to plan implementation, use set_mode to enter plan mode before planning.",
         );
-    } else if !policy.desktop_files {
+    } else if !policy.uses_mode_managed_external_files() {
         out.push_str(if mode == AssistMode::Yolo {
             "\nYolo mode is enabled. Routine tool calls are automatically approved. Respect safety checks and previous refusals."
+        } else if policy.one_time_command_approval {
+            "\nAgent mode is enabled. File edits, web, memory and MCP calls require approval. Every shell command and project check needs separate one-time approval. Never bypass a refusal."
         } else {
             "\nAgent mode is enabled. Shell, file edits, web, memory and MCP calls require approval. The user may remember a decision for this session. Never bypass a refusal."
         });
@@ -433,7 +438,7 @@ mod tests {
     fn desktop_main_and_resumed_workers_describe_only_current_permissions() {
         let root = workspace();
         let store = ProjectStore::new(&root, &root);
-        let policy = crate::SessionPolicy::goldesk().to_execution_policy();
+        let policy = crate::SessionPolicy::desktop_interactive().to_execution_policy();
         let mut worker = worker_access(policy, AssistMode::Plan);
         for mode in [AssistMode::Yolo, AssistMode::Off, AssistMode::Plan] {
             let main = build_workspace_context(&root, mode, &store, policy);

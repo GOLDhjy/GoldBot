@@ -183,7 +183,8 @@ impl AgentState {
             !write || !self.workspace.join(&*path).is_symlink(),
             "不能通过符号链接修改文件"
         );
-        let target = if !policy.desktop_files && (policy.restrict_files || mode == AssistMode::Plan)
+        let target = if !policy.uses_mode_managed_external_files()
+            && (policy.restrict_files || mode == AssistMode::Plan)
         {
             self.additional_directories
                 .resolve(&self.workspace, path)
@@ -192,7 +193,7 @@ impl AgentState {
             crate::tools::resolve_unrestricted(&self.workspace, path)
                 .context("目标路径无效或无法访问，请检查路径和系统权限，禁止用脚本绕过")?
         };
-        let file = if policy.desktop_files {
+        let file = if policy.uses_mode_managed_external_files() {
             Some(Arc::new(FilePermit::capture(
                 path.clone(),
                 target.clone(),
@@ -267,7 +268,7 @@ impl AgentState {
                 ensure!(risk != RiskLevel::Block, reason);
                 self.profile.policy().check_shell(mode)?;
                 let verification = worker.is_none() && self.verification.is_running();
-                if self.profile.policy().desktop_files {
+                if self.profile.policy().one_time_command_approval {
                     ensure!(
                         verification
                             || mode != AssistMode::Off
@@ -294,7 +295,7 @@ impl AgentState {
                         RiskLevel::Confirm => approval.confirm_shell,
                         RiskLevel::Block => true,
                     };
-                    if !requires_confirm && !self.profile.policy().desktop_files {
+                    if !requires_confirm && !self.profile.policy().one_time_command_approval {
                         auto_approve = AutoApproval::Policy;
                     }
                     ApprovalScope::Shell(command.clone())
@@ -613,7 +614,8 @@ impl AgentState {
         files: &mut FileEdits,
     ) -> Result<WorkerPermit> {
         ensure!(
-            (self.profile.policy().desktop_files && action.file_operation().is_some())
+            (self.profile.policy().uses_mode_managed_external_files()
+                && action.file_operation().is_some())
                 || action.is_file_edit()
                 || matches!(
                     action,

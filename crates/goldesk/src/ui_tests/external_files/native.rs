@@ -36,7 +36,7 @@ fn windows_file_permissions() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let mut req = OpenSessionRequest::goldesk(&project);
+    let mut req = OpenSessionRequest::desktop_interactive(&project);
     req.policy.mcp = McpPolicy::Disabled;
     let session = runtime.block_on(engine.create_session(req)).unwrap();
     runtime

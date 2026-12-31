@@ -149,7 +149,7 @@ impl AgentState {
 
     fn ensure_undo_allowed(&self) -> Result<()> {
         self.ensure_idle()?;
-        if self.profile.policy().desktop_files
+        if self.profile.policy().plan_blocks_shell_and_undo
             && self.current_mode() == crate::types::AssistMode::Plan
         {
             return Err(SessionError::Invalid("计划模式不能撤销文件修改"));

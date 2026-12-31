@@ -45,7 +45,7 @@ pub use policy::{
 pub use reqwest::Client as HttpClient;
 pub use tokio::runtime::Handle as RuntimeHandle;
 
-pub use crate::agent::profile::{ApprovalPolicy, ProjectScope};
+pub use crate::agent::profile::{ApprovalPolicy, FileBoundaryPolicy, ProjectScope};
 pub use crate::tools::mcp::CodexServerInfo;
 pub use crate::types::{Question, ToolOrigin};
 use crate::{
@@ -661,13 +661,13 @@ impl CoreEngine {
         } = req;
 
         let opening_existing = id.is_some();
-        // 历史 Yolo、默认值、工作树复制和旧偏好都不能静默开启完全访问。
-        let desktop_files = policy.desktop_files;
+        // 开启 reset_yolo_on_open 时，历史 Yolo、默认值、工作树复制和旧偏好都不能静默开启完全访问。
+        let reset_yolo_on_open = policy.reset_yolo_on_open;
         let apply_settings = move |settings: &mut SessionSettings| {
             if let Some(override_fn) = &settings_override {
                 override_fn(settings);
             }
-            if desktop_files && settings.mode == AssistMode::Yolo {
+            if reset_yolo_on_open && settings.mode == AssistMode::Yolo {
                 settings.mode = AssistMode::Off;
             }
         };

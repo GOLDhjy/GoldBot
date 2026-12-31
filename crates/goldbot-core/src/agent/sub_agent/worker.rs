@@ -109,26 +109,27 @@ impl WorkerConfig {
         call: &str,
     ) -> Result<WorkerPermit> {
         // 桌面文件读取也可能需要用户授予外部目录；子代理不得自行放行。
-        let (name, needs_review, confirm) = if self.profile.policy().desktop_files
-            && let Some(op) = action.file_operation()
-        {
-            (op.tool_name(), true, false)
-        } else {
-            let tool = self.prepare(action, false)?;
-            let confirm = matches!(
-                tool,
-                Tool::Shell {
-                    risk: RiskLevel::Confirm,
-                    ..
-                }
-            );
-            let review = if self.profile.is_hosted() {
-                action.is_file_edit() || matches!(tool, Tool::Shell { .. } | Tool::Web(_))
+        let (name, needs_review, confirm) =
+            if self.profile.policy().uses_mode_managed_external_files()
+                && let Some(op) = action.file_operation()
+            {
+                (op.tool_name(), true, false)
             } else {
-                confirm && self.session_settings.borrow().mode != AssistMode::Yolo
+                let tool = self.prepare(action, false)?;
+                let confirm = matches!(
+                    tool,
+                    Tool::Shell {
+                        risk: RiskLevel::Confirm,
+                        ..
+                    }
+                );
+                let review = if self.profile.is_hosted() {
+                    action.is_file_edit() || matches!(tool, Tool::Shell { .. } | Tool::Web(_))
+                } else {
+                    confirm && self.session_settings.borrow().mode != AssistMode::Yolo
+                };
+                (tool.name(), review, confirm)
             };
-            (tool.name(), review, confirm)
-        };
         let permit = if needs_review {
             ensure!(
                 !self.profile.is_headless(),

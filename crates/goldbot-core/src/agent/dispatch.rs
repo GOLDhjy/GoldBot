@@ -424,7 +424,7 @@ pub(super) struct ShellAccess {
 
 impl ShellAccess {
     fn check(&self, root: &Path, command: &str, verification: bool) -> Result<()> {
-        if self.policy.desktop_files {
+        if self.policy.one_time_command_approval {
             self.permit.as_ref().context("未取得本次命令授权")?.check(
                 root,
                 command,
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn desktop_execution_requires_a_permit_even_for_safe_commands() {
         let access = ShellAccess {
-            policy: crate::SessionPolicy::goldesk().to_execution_policy(),
+            policy: crate::SessionPolicy::desktop_interactive().to_execution_policy(),
             permit: None,
         };
         for verification in [false, true] {
@@ -519,6 +519,20 @@ mod tests {
                     .is_err()
             );
         }
+
+        // 正交验证：仅开启 one_time_command_approval（无需启用外部文件策略）同样要求命令凭据。
+        let command_only = ShellAccess {
+            policy: ExecutionPolicy {
+                one_time_command_approval: true,
+                ..ExecutionPolicy::INTERACTIVE_LOCAL
+            },
+            permit: None,
+        };
+        assert!(
+            command_only
+                .check(Path::new("."), "echo ok", false)
+                .is_err()
+        );
     }
 
     #[tokio::test]

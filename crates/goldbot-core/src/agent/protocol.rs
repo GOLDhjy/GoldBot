@@ -205,38 +205,43 @@ pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
 
 /// 声明与运行时检查使用相同的宿主和模式。第三方工具不参与内置路径授权。
 pub(crate) fn apply_file_rules(tools: &mut Vec<Value>, policy: ExecutionPolicy, mode: AssistMode) {
-    if !policy.desktop_files {
-        return;
-    }
     if policy.check_shell(mode).is_err() {
         tools.retain(|tool| tool["function"]["name"] != ToolName::SHELL);
     }
-    let rule = match mode {
-        AssistMode::Plan => " Read-only access includes paths outside the workspace.",
-        AssistMode::Off => {
-            " For outside paths, call this tool directly. The host requests consent before access."
-        }
-        AssistMode::Yolo => {
-            " Full access includes paths outside the workspace under the current OS account."
-        }
-    };
+    let external_rule = policy
+        .uses_mode_managed_external_files()
+        .then_some(match mode {
+            AssistMode::Plan => " Read-only access includes paths outside the workspace.",
+            AssistMode::Off => {
+                " For outside paths, call this tool directly. The host requests consent before access."
+            }
+            AssistMode::Yolo => {
+                " Full access includes paths outside the workspace under the current OS account."
+            }
+        });
+    let one_time_shell = mode == AssistMode::Off && policy.one_time_command_approval;
+    if external_rule.is_none() && !one_time_shell {
+        return;
+    }
     for tool in tools {
         let function = &mut tool["function"];
-        if mode == AssistMode::Off && function["name"] == ToolName::SHELL {
+        if one_time_shell && function["name"] == ToolName::SHELL {
             function["description"] = json!(
                 "Request one specific shell command. Each call needs explicit one-time approval. The command runs as the current OS user and can access files outside the workspace. Use native file tools for files. Never bypass a denial with a script."
             );
         }
-        if matches!(
-            function["name"].as_str(),
-            Some(
-                ToolName::READ
-                    | ToolName::SEARCH
-                    | ToolName::GLOB
-                    | ToolName::WRITE
-                    | ToolName::UPDATE
+        if let Some(rule) = external_rule
+            && matches!(
+                function["name"].as_str(),
+                Some(
+                    ToolName::READ
+                        | ToolName::SEARCH
+                        | ToolName::GLOB
+                        | ToolName::WRITE
+                        | ToolName::UPDATE
+                )
             )
-        ) && let Some(Value::String(description)) = function.get_mut("description")
+            && let Some(Value::String(description)) = function.get_mut("description")
         {
             description.push_str(rule);
         }

@@ -20,7 +20,7 @@ const A: &str = "\u{feff}技能甲\r\n核对编码 🦀\r\n";
 const B: &str = "技能乙\n未公开正文\n";
 
 fn request(cwd: &Path) -> OpenSessionRequest {
-    let mut request = OpenSessionRequest::goldesk(cwd);
+    let mut request = OpenSessionRequest::desktop_interactive(cwd);
     request.policy.mcp = McpPolicy::Disabled;
     request
 }
