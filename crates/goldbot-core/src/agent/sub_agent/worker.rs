@@ -110,9 +110,9 @@ impl WorkerConfig {
     ) -> Result<WorkerPermit> {
         // 桌面文件读取也可能需要用户授予外部目录；子代理不得自行放行。
         let (name, needs_review, confirm) = if self.profile.policy().desktop_files
-            && let Some(name) = action.file_operation()
+            && let Some(op) = action.file_operation()
         {
-            (name, true, false)
+            (op.tool_name(), true, false)
         } else {
             let tool = self.prepare(action, false)?;
             let confirm = matches!(

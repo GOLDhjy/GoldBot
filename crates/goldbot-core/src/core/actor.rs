@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     agent::{
-        approval::{ApprovalScope, Choice, Reviewer},
+        approval::{ApprovalScope, Choice, CommandApproval, Reviewer},
         events::EventSink,
         runtime::{AgentRuntime, Host, Interjection, TurnStart},
         state::AgentState,
@@ -827,6 +827,7 @@ impl Reviewer for ActorHost {
         &mut self,
         event: HistoryEvent,
         scope: &ApprovalScope,
+        command: Option<&CommandApproval>,
         worker: Option<Uuid>,
     ) -> Choice {
         if self.control.non_interactive {
@@ -860,7 +861,7 @@ impl Reviewer for ActorHost {
         };
         let request = ApprovalRequest {
             id,
-            kind: ApprovalKind::from_scope(scope),
+            kind: ApprovalKind::from_scope(scope, command),
             tool_call,
             worker_id: worker,
         };

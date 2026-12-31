@@ -295,11 +295,11 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
         }
         CoreEvent::ApprovalRequested(req) => {
             let (command, reason, is_create_mcp) = match &req.kind {
-                ApprovalKind::ShellCommand(cmd) => {
-                    (cmd.clone(), "需要确认后执行的 Shell 命令".into(), false)
+                ApprovalKind::ShellCommand { command, .. } => {
+                    (command.clone(), "需要确认后执行的 Shell 命令".into(), false)
                 }
-                ApprovalKind::VerificationCommand(cmd) => {
-                    (cmd.clone(), "需要确认后执行的验证命令".into(), false)
+                ApprovalKind::VerificationCommand { command, .. } => {
+                    (command.clone(), "需要确认后执行的验证命令".into(), false)
                 }
                 ApprovalKind::CreateMcp { summary } => (
                     summary.clone(),

@@ -83,7 +83,7 @@ fn windows_file_permissions() {
                                     assert!(w.find("command-detail").label().unwrap().contains("Test-Path"));
                                     assert!(w.try_find(("decision", 2usize)).is_none());
                                 } else if !chat.history.approvals.iter().any(|r| {
-                                    matches!(r.kind, ApprovalKind::ExternalFile { operation, .. } if operation == stage)
+                                    matches!(r.kind, ApprovalKind::ExternalFile { operation, .. } if operation.tool_name() == stage)
                                 }) || w.try_find("external-paths").is_none() {
                                     return false;
                                 }

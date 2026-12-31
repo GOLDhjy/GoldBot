@@ -1,6 +1,9 @@
 #[cfg(windows)]
 mod native;
 mod preview;
+
+use std::path::PathBuf;
+
 use goldbot_core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, QuestionId, QuestionRequest,
     ToolCallRecord, ToolOrigin, ToolStatus,
@@ -44,7 +47,11 @@ fn completed(reply: &str) -> CoreEvent {
 fn approval() -> ApprovalRequest {
     ApprovalRequest {
         id: ApprovalId(uuid::Uuid::new_v4()),
-        kind: ApprovalKind::ShellCommand("cargo test -p desktop".into()),
+        kind: ApprovalKind::ShellCommand {
+            command: "cargo test -p desktop".into(),
+            cwd: Some(PathBuf::from("demo")),
+            once_only: true,
+        },
         worker_id: None,
         tool_call: ToolCallRecord {
             id: "tests".into(),
@@ -53,7 +60,7 @@ fn approval() -> ApprovalRequest {
             category: Some(ToolCategory::Execute),
             origin: ToolOrigin::Builtin,
             status: ToolStatus::InProgress,
-            input: Some(json!({"cwd":"demo","requiresOneTimeApproval":true})),
+            input: Some(json!({"command":"cargo test -p desktop"})),
             locations: vec![],
             outputs: vec![],
         },
@@ -91,14 +98,20 @@ fn open_row(id: &str) -> SharedString {
 fn project_verification_displays_core_approval_scope(cx: &mut TestAppContext) {
     let host = Fixture::start(cx);
     let id = cx.read(|cx| host.view.read(cx).active.clone().unwrap());
-    for (input, count) in [
-        (json!({"cwd":"demo","requiresOneTimeApproval":true}), 2usize),
-        (json!({"cwd":"demo","requiresOneTimeApproval":false}), 4),
-        (json!({"requiresOneTimeApproval":false}), 1),
+    for (cwd, once_only, count) in [
+        (Some(PathBuf::from("demo")), true, 2usize),
+        (Some(PathBuf::from("demo")), false, 4),
+        (None, false, 1),
+        (Some(PathBuf::new()), false, 1),
     ] {
         let mut req = approval();
-        req.kind = ApprovalKind::VerificationCommand("cargo check".into());
-        req.tool_call.input = Some(input);
+        req.kind = ApprovalKind::VerificationCommand {
+            command: "cargo check".into(),
+            cwd,
+            once_only,
+        };
+        // 即使 tool_call.input 不含审批键或与强类型字段相反，前端也只按强类型字段决策。
+        req.tool_call.input = Some(json!({"command":"cargo check"}));
         emit(
             &host,
             cx,

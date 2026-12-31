@@ -53,6 +53,7 @@ impl Agent {
 
     fn set_phase(&mut self, phase: WorkerPhase) {
         self.report.phase = phase;
+        self.view.phase = phase;
         self.view.status = phase.label();
     }
 
@@ -120,7 +121,8 @@ impl AgentView {
                     id: index as u64 + 1,
                     worker_id: id.clone(),
                     title: "子任务".into(),
-                    status: "未完成",
+                    status: WorkerPhase::Incomplete.label(),
+                    phase: WorkerPhase::Incomplete,
                     ..Self::default()
                 });
                 index
@@ -135,7 +137,7 @@ impl AgentView {
                 } => {
                     view.title = Self::label(title, 120);
                     view.report = report.clone();
-                    view.status = match state {
+                    view.phase = match state {
                         ActivityState::Running => {
                             view.context_usage = None;
                             view.record(if view.history.is_empty() {
@@ -143,18 +145,20 @@ impl AgentView {
                             } else {
                                 "继续工作"
                             });
-                            "未完成"
+                            WorkerPhase::Incomplete
                         }
-                        ActivityState::Completed => "已完成",
-                        ActivityState::Failed => "失败",
-                        ActivityState::Cancelled => "已取消",
+                        ActivityState::Completed => WorkerPhase::Completed,
+                        ActivityState::Failed => WorkerPhase::Failed,
+                        ActivityState::Cancelled => WorkerPhase::Cancelled,
                     };
                     if !matches!(state, ActivityState::Running) {
                         if let Some(report) = &view.report {
-                            view.status = report.phase.label();
+                            view.phase = report.phase;
                         }
+                        view.status = view.phase.label();
                         view.record(view.status);
                     } else {
+                        view.status = view.phase.label();
                         // 历史只有登记没有结束回执时，不能把初始零值当作最终统计。
                         view.report = None;
                     }
@@ -304,11 +308,16 @@ impl Manager {
         {
             *name = AgentView::label(name, 120);
         }
+        report.role = report
+            .role
+            .map(|role| AgentView::label(&role, 120))
+            .filter(|role| !role.is_empty());
         let view = AgentView {
             id,
             worker_id: runtime_id.to_string(),
             title,
             status: report.phase.label(),
+            phase: report.phase,
             active: true,
             ..Default::default()
         };

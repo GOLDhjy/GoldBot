@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use crate::{
     tools::safety::{RiskLevel, assess_command_in},
-    types::{AssistMode, LlmAction, SessionSettings, ToolName},
+    types::{AssistMode, ExternalFileOp, LlmAction, SessionSettings},
 };
 
 /// 不可克隆。由本次审批生成并移交唯一的命令执行者，不能缓存为目录或会话权限。
@@ -80,7 +80,7 @@ pub(super) struct FilePermit {
     requested: String,
     before: TargetVersion,
     target: PathBuf,
-    operation: &'static str,
+    operation: ExternalFileOp,
     settings: watch::Receiver<SessionSettings>,
     write: bool,
 }
@@ -99,9 +99,8 @@ impl FilePermit {
     pub(super) fn capture(
         requested: String,
         target: PathBuf,
-        operation: &'static str,
+        operation: ExternalFileOp,
         settings: watch::Receiver<SessionSettings>,
-        write: bool,
     ) -> Result<Self> {
         Ok(Self {
             before: Self::metadata(&target)?,
@@ -109,7 +108,7 @@ impl FilePermit {
             target,
             operation,
             settings,
-            write,
+            write: operation.is_write(),
         })
     }
 
@@ -117,7 +116,7 @@ impl FilePermit {
         &self.target
     }
 
-    pub(super) fn operation(&self) -> &'static str {
+    pub(super) fn operation(&self) -> ExternalFileOp {
         self.operation
     }
 
@@ -164,7 +163,10 @@ impl FilePermit {
     }
 
     pub(super) fn resolve(&self, cwd: &Path, action: &LlmAction, path: &str) -> Result<PathBuf> {
-        ensure!(self.operation == action.tool_name(), "授权操作不匹配");
+        ensure!(
+            action.file_operation() == Some(self.operation),
+            "授权操作不匹配"
+        );
         self.check(cwd, Path::new(path))?;
         Ok(self.target.clone())
     }
@@ -172,7 +174,7 @@ impl FilePermit {
     pub(super) fn grant_directory(&self) -> Result<PathBuf> {
         // 不存在的搜索目标不能把一次失败请求扩大为父目录授权。
         ensure!(
-            self.before != TargetVersion::Missing || self.operation == ToolName::WRITE,
+            self.before != TargetVersion::Missing || self.operation == ExternalFileOp::Write,
             "外部目标不存在，无法读取或修改"
         );
         if self.before == TargetVersion::Directory {

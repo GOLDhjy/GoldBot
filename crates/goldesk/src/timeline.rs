@@ -1797,7 +1797,11 @@ mod tests {
 
         let approval = ApprovalRequest {
             id: ApprovalId(uuid::Uuid::new_v4()),
-            kind: ApprovalKind::ShellCommand("cargo test".into()),
+            kind: ApprovalKind::ShellCommand {
+                command: "cargo test".into(),
+                cwd: None,
+                once_only: false,
+            },
             worker_id: None,
             tool_call: ToolCallRecord {
                 id: "call-1".into(),

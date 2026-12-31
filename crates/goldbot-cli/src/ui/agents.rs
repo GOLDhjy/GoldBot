@@ -5,7 +5,7 @@ use crossterm::style::Stylize;
 use unicode_width::UnicodeWidthChar;
 
 use crate::ui::screen::{rendered_text_width as width, strip_ansi};
-use goldbot_core::AgentView;
+use goldbot_core::{AgentView, WorkerPhase};
 
 const SUMMARY_ROWS: usize = 3;
 const HISTORY_ROWS: usize = 5;
@@ -41,7 +41,7 @@ impl AgentPanel {
             self.selected = self.selected.is_none().then(|| {
                 self.agents
                     .iter()
-                    .position(|agent| agent.status == "运行中")
+                    .position(|agent| agent.phase().is_running())
                     .or_else(|| self.agents.iter().position(|agent| agent.active))
                     .unwrap_or(0)
             });
@@ -102,9 +102,13 @@ impl AgentPanel {
         let title = if active == 0 {
             let commands: usize = self.agents.iter().map(|a| a.commands).sum();
             let summary = if total == 1 {
-                self.agents[0].status.to_owned()
+                self.agents[0].phase().label().to_owned()
             } else {
-                let completed = self.agents.iter().filter(|a| a.status == "已完成").count();
+                let completed = self
+                    .agents
+                    .iter()
+                    .filter(|a| a.phase() == WorkerPhase::Completed)
+                    .count();
                 format!("已结束  成功 {completed}/{total}")
             };
             format!("子代理  {summary}  共 {commands} 条命令")
@@ -112,12 +116,12 @@ impl AgentPanel {
             format!("子代理  活跃 {active}/{total}")
         };
         let mut lines = vec![header(&title, false, cols)];
-        // 优先显示正在工作的代理，避免被等待依赖的 DAG 节点占满。
-        let running = self.agents.iter().filter(|a| a.status == "运行中");
+        // 优先显示正在工作的代理（含重试中与取消中），避免被等待依赖的 DAG 节点占满。
+        let running = self.agents.iter().filter(|a| a.phase().is_running());
         let waiting = self
             .agents
             .iter()
-            .filter(|a| a.active && a.status != "运行中");
+            .filter(|a| a.active && !a.phase().is_running());
         for agent in running.chain(waiting).take(SUMMARY_ROWS.min(rows - 1)) {
             lines.push(agent_line(agent, cols));
         }
@@ -149,12 +153,14 @@ fn header(title: &str, expanded: bool, cols: usize) -> String {
 
 fn agent_line(agent: &AgentView, cols: usize) -> String {
     let label = format!("  #{}  {}", agent.id, agent.title);
-    let state = match (agent.status, agent.current.as_str()) {
-        ("运行中", action) if !action.is_empty() && cols < 60 => action.to_owned(),
-        ("运行中", action) if !action.is_empty() => format!("运行中 · {action}"),
-        (status, _) => status.to_owned(),
+    let phase = agent.phase();
+    let status_label = phase.label();
+    let state = match (phase.is_running(), agent.current.as_str()) {
+        (true, action) if !action.is_empty() && cols < 60 => action.to_owned(),
+        (true, action) if !action.is_empty() => format!("{status_label} · {action}"),
+        _ => status_label.to_owned(),
     };
-    let counters = if agent.active && agent.tools == 0 && agent.status != "运行中" {
+    let counters = if agent.active && agent.tools == 0 && !phase.is_running() {
         String::new()
     } else {
         let full = format!("  工具 {} 次  命令 {} 条", agent.tools, agent.commands);
@@ -172,11 +178,17 @@ fn agent_line(agent: &AgentView, cols: usize) -> String {
     }
     let label = clip(&label, budget);
     let gap = " ".repeat(budget - width(&label) + 2);
-    let state = match agent.status {
-        "运行中" => state.cyan(),
-        "已完成" => state.green(),
-        "失败" | "已超时" => state.red(),
-        _ => state.dark_yellow(),
+    let state = match phase {
+        WorkerPhase::Running => state.cyan(),
+        WorkerPhase::Completed => state.green(),
+        WorkerPhase::Failed | WorkerPhase::TimedOut => state.red(),
+        WorkerPhase::Retrying
+        | WorkerPhase::Cancelling
+        | WorkerPhase::Waiting
+        | WorkerPhase::Queued
+        | WorkerPhase::Incomplete
+        | WorkerPhase::Cancelled
+        | WorkerPhase::Skipped => state.dark_yellow(),
     };
     format!("{}{gap}{state}{}", label.white(), counters.grey())
 }
@@ -207,12 +219,13 @@ mod tests {
     use crate::App;
     use crate::ui::{input::handle_key, screen::Screen};
 
-    fn running(id: u64) -> AgentView {
+    fn with_phase(id: u64, phase: WorkerPhase, active: bool) -> AgentView {
         AgentView {
             id,
             title: format!("审查模块 {id}"),
-            status: "运行中",
-            active: true,
+            status: phase.label(),
+            phase,
+            active,
             context_usage: None,
             tools: 12,
             commands: 8,
@@ -220,6 +233,10 @@ mod tests {
             history: (1..=11).map(|i| format!("操作 {i}")).collect(),
             ..Default::default()
         }
+    }
+
+    fn running(id: u64) -> AgentView {
+        with_phase(id, WorkerPhase::Running, true)
     }
 
     fn text(panel: &mut AgentPanel) -> String {
@@ -230,7 +247,8 @@ mod tests {
     fn summary_prioritizes_running_nodes_and_keeps_finished_history() {
         let mut panel = AgentPanel::default();
         let waiting = AgentView {
-            status: "等待依赖",
+            status: WorkerPhase::Waiting.label(),
+            phase: WorkerPhase::Waiting,
             active: true,
             ..Default::default()
         };
@@ -242,7 +260,8 @@ mod tests {
         assert_eq!(live.lines().count(), 1 + SUMMARY_ROWS);
         panel.update(vec![AgentView {
             active: false,
-            status: "已完成",
+            phase: WorkerPhase::Completed,
+            status: WorkerPhase::Completed.label(),
             ..running(7)
         }]);
         let done = text(&mut panel);
@@ -253,6 +272,71 @@ mod tests {
         panel.update(Vec::new());
         assert!(text(&mut panel).is_empty());
         assert!(!panel.handle_key(KeyCode::Down, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn retrying_and_cancelling_phases_are_prioritized_selected_and_styled() {
+        for (phase, current, expected_text) in [
+            (
+                WorkerPhase::Retrying,
+                "重试模型请求",
+                "重试中 · 重试模型请求",
+            ),
+            (WorkerPhase::Cancelling, "", "取消中"),
+        ] {
+            let mut panel = AgentPanel::default();
+            let waiting = AgentView {
+                id: 1,
+                title: "等待节点".into(),
+                phase: WorkerPhase::Waiting,
+                status: WorkerPhase::Waiting.label(),
+                active: true,
+                ..Default::default()
+            };
+            let target = AgentView {
+                id: 9,
+                title: "活跃异常节点".into(),
+                report: Some(Box::new(goldbot_core::WorkerReport {
+                    phase,
+                    ..Default::default()
+                })),
+                // 故意留空 status，验证完全依赖结构化 WorkerPhase 而非中文状态字面量。
+                status: "",
+                active: true,
+                current: current.into(),
+                ..Default::default()
+            };
+            panel.update(vec![
+                waiting.clone(),
+                waiting.clone(),
+                waiting,
+                target.clone(),
+            ]);
+
+            // 摘要排序优先展示 Retrying / Cancelling，不会被 3 个等待节点挤出。
+            let lines = panel.lines(90, 12);
+            let plain_lines: Vec<_> = lines.iter().map(|line| strip_ansi(line)).collect();
+            assert!(plain_lines[1].contains("#9") && plain_lines[1].contains(expected_text));
+
+            // Ctrl+G 优先选中 Retrying / Cancelling 节点。
+            assert!(panel.handle_key(KeyCode::Char('g'), KeyModifiers::CONTROL));
+            let expanded = text(&mut panel);
+            assert!(expanded.contains("子代理  4/4"));
+            assert!(expanded.contains("#9") && expanded.contains(expected_text));
+
+            // 配色校验：Retrying / Cancelling 使用 dark_yellow，与 Running(cyan)/Completed(green)/Failed(red) 区分。
+            let rendered = agent_line(&target, 90);
+            assert!(rendered.contains(&expected_text.dark_yellow().to_string()));
+        }
+
+        let running_line = agent_line(&running(1), 90);
+        assert!(running_line.contains(&"运行中 · 读取文件".cyan().to_string()));
+        let completed_line = agent_line(&with_phase(2, WorkerPhase::Completed, false), 90);
+        assert!(completed_line.contains(&"已完成".green().to_string()));
+        for fail_phase in [WorkerPhase::Failed, WorkerPhase::TimedOut] {
+            let line = agent_line(&with_phase(3, fail_phase, false), 90);
+            assert!(line.contains(&fail_phase.label().red().to_string()));
+        }
     }
 
     #[tokio::test]

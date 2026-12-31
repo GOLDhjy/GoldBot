@@ -279,6 +279,40 @@ pub fn tool_action_verb(name: &str) -> Option<&'static str> {
     }
 }
 
+/// 工作区外原生文件审批支持的操作类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExternalFileOp {
+    Read,
+    Search,
+    Glob,
+    Write,
+    Update,
+}
+
+impl ExternalFileOp {
+    /// 对应的内置工具名（与 `ToolName` 保持一致）。
+    pub fn tool_name(self) -> &'static str {
+        match self {
+            Self::Read => ToolName::READ,
+            Self::Search => ToolName::SEARCH,
+            Self::Glob => ToolName::GLOB,
+            Self::Write => ToolName::WRITE,
+            Self::Update => ToolName::UPDATE,
+        }
+    }
+
+    /// 是否属于写入或修改文件内容的编辑操作。
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::Write | Self::Update)
+    }
+}
+
+impl std::fmt::Display for ExternalFileOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.tool_name())
+    }
+}
+
 /// 工具来源分类，区分内置工具与 MCP 外部工具，避免前端通过标题前缀猜测语义。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -445,8 +479,12 @@ impl AgentIdentity {
             })
     }
 
+    pub(crate) fn display_role(&self) -> Option<&str> {
+        self.name.as_deref().or(self.template.as_deref())
+    }
+
     pub(crate) fn title(&self, description: &str) -> String {
-        match self.name.as_deref().or(self.template.as_deref()) {
+        match self.display_role() {
             Some(name) => format!("{name} · {description}"),
             None => description.to_owned(),
         }
@@ -589,14 +627,14 @@ impl LlmAction {
         ToolCategory::from_tool_name(self.tool_name()).unwrap_or(ToolCategory::Other)
     }
 
-    /// 原生文件操作的固定名称。动态工具名称不参与文件授权。
-    pub(crate) fn file_operation(&self) -> Option<&'static str> {
+    /// 原生文件操作的强类型枚举。动态工具名称不参与文件授权。
+    pub(crate) fn file_operation(&self) -> Option<ExternalFileOp> {
         Some(match self {
-            Self::ReadFile { .. } => ToolName::READ,
-            Self::SearchFiles { .. } => ToolName::SEARCH,
-            Self::GlobFiles { .. } => ToolName::GLOB,
-            Self::WriteFile { .. } => ToolName::WRITE,
-            Self::UpdateFile { .. } => ToolName::UPDATE,
+            Self::ReadFile { .. } => ExternalFileOp::Read,
+            Self::SearchFiles { .. } => ExternalFileOp::Search,
+            Self::GlobFiles { .. } => ExternalFileOp::Glob,
+            Self::WriteFile { .. } => ExternalFileOp::Write,
+            Self::UpdateFile { .. } => ExternalFileOp::Update,
             _ => return None,
         })
     }
@@ -608,7 +646,7 @@ impl LlmAction {
 
 #[cfg(test)]
 mod tests {
-    use super::{AssistMode, LlmAction, ToolCategory, ToolName, tool_action_verb};
+    use super::{AssistMode, ExternalFileOp, LlmAction, ToolCategory, ToolName, tool_action_verb};
 
     #[test]
     fn assist_mode_default_is_yolo() {
@@ -721,5 +759,19 @@ mod tests {
         };
         assert_eq!(read.tool_name(), ToolName::READ);
         assert_eq!(read.tool_category(), ToolCategory::Read);
+        assert_eq!(read.file_operation(), Some(ExternalFileOp::Read));
+
+        let ops = [
+            (ExternalFileOp::Read, ToolName::READ, false),
+            (ExternalFileOp::Search, ToolName::SEARCH, false),
+            (ExternalFileOp::Glob, ToolName::GLOB, false),
+            (ExternalFileOp::Write, ToolName::WRITE, true),
+            (ExternalFileOp::Update, ToolName::UPDATE, true),
+        ];
+        for (op, name, is_write) in ops {
+            assert_eq!(op.tool_name(), name);
+            assert_eq!(op.to_string(), name);
+            assert_eq!(op.is_write(), is_write);
+        }
     }
 }

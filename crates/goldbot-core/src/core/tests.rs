@@ -100,17 +100,43 @@ fn interactive_local_policy_decouples_hosted_runtime_from_acp_restrictions() {
 #[test]
 fn approval_kind_maps_every_scope_to_clear_label() {
     let cases = [
+        (
+            ApprovalKind::ExternalFile {
+                operation: ExternalFileOp::Read,
+                target: PathBuf::from("ext/a.rs"),
+                directory: PathBuf::from("ext"),
+                write: false,
+            },
+            "读取此目录及子目录中的文件",
+        ),
+        (
+            ApprovalKind::ExternalFile {
+                operation: ExternalFileOp::Update,
+                target: PathBuf::from("ext/a.rs"),
+                directory: PathBuf::from("ext"),
+                write: true,
+            },
+            "修改此目录及子目录中的文件",
+        ),
         (ApprovalKind::WriteFile(PathBuf::from("a.rs")), "写入此文件"),
         (
             ApprovalKind::UpdateFile(PathBuf::from("a.rs")),
             "修改此文件",
         ),
         (
-            ApprovalKind::ShellCommand("cargo test".into()),
+            ApprovalKind::ShellCommand {
+                command: "cargo test".into(),
+                cwd: Some(PathBuf::from("demo")),
+                once_only: true,
+            },
             "执行完全相同的命令",
         ),
         (
-            ApprovalKind::VerificationCommand("cargo check".into()),
+            ApprovalKind::VerificationCommand {
+                command: "cargo check".into(),
+                cwd: Some(PathBuf::from("demo")),
+                once_only: false,
+            },
             "执行完全相同的项目验证命令",
         ),
         (
@@ -125,6 +151,72 @@ fn approval_kind_maps_every_scope_to_clear_label() {
     ];
     for (kind, expected) in cases {
         assert_eq!(kind.session_scope_label(), expected);
+    }
+}
+
+#[test]
+fn approval_kind_from_scope_preserves_command_metadata_and_external_file_op() {
+    use crate::agent::approval::{ApprovalScope, CommandApproval};
+
+    let cwd = PathBuf::from("workspace");
+    let once = CommandApproval {
+        cwd: cwd.clone(),
+        once_only: true,
+    };
+    let reusable = CommandApproval {
+        cwd: cwd.clone(),
+        once_only: false,
+    };
+
+    assert_eq!(
+        ApprovalKind::from_scope(&ApprovalScope::Shell("cargo test".into()), Some(&once)),
+        ApprovalKind::ShellCommand {
+            command: "cargo test".into(),
+            cwd: Some(cwd.clone()),
+            once_only: true,
+        }
+    );
+    assert_eq!(
+        ApprovalKind::from_scope(
+            &ApprovalScope::Verification("cargo check".into()),
+            Some(&reusable)
+        ),
+        ApprovalKind::VerificationCommand {
+            command: "cargo check".into(),
+            cwd: Some(cwd),
+            once_only: false,
+        }
+    );
+    assert_eq!(
+        ApprovalKind::from_scope(&ApprovalScope::Shell("echo hi".into()), None),
+        ApprovalKind::ShellCommand {
+            command: "echo hi".into(),
+            cwd: None,
+            once_only: false,
+        }
+    );
+    for op in [
+        ExternalFileOp::Read,
+        ExternalFileOp::Search,
+        ExternalFileOp::Glob,
+        ExternalFileOp::Write,
+        ExternalFileOp::Update,
+    ] {
+        let scope = ApprovalScope::ExternalFile {
+            operation: op,
+            target: PathBuf::from("outside/file.txt"),
+            directory: PathBuf::from("outside"),
+            write: op.is_write(),
+        };
+        assert_eq!(
+            ApprovalKind::from_scope(&scope, None),
+            ApprovalKind::ExternalFile {
+                operation: op,
+                target: PathBuf::from("outside/file.txt"),
+                directory: PathBuf::from("outside"),
+                write: op.is_write(),
+            }
+        );
     }
 }
 

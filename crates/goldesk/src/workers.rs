@@ -375,9 +375,17 @@ pub(crate) fn task_label(
     index: Option<usize>,
 ) -> String {
     if let Some(node) = report.and_then(|r| r.node.as_deref()) {
-        // 节点名和依赖都来自结构化报告，只从公开标题里取可选的角色名。
-        return match title.split_once(" · DAG · ") {
-            Some((name, _)) => format!("{node} · {name}"),
+        // 优先使用结构化角色名；旧历史缺失 role 时仅保留最小标题回退。
+        let role = report
+            .and_then(|r| r.role.as_deref())
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                (!title.starts_with("DAG · "))
+                    .then(|| title.split_once(" · DAG · ").map(|(name, _)| name))
+                    .flatten()
+            });
+        return match role {
+            Some(name) => format!("{node} · {name}"),
             None => node.to_owned(),
         };
     }
@@ -405,7 +413,9 @@ fn worker_row(
         unreachable!("子智能体面板索引应指向子任务")
     };
     let report = view.report.as_deref();
-    let (name, task) = title.split_once(" · ").unwrap_or((title, ""));
+    let legacy = report
+        .is_none()
+        .then(|| title.split_once(" · ").unwrap_or((title, "")));
     let status = report.map_or(status_label(*state), |r| r.phase.label());
     let color = report.map_or_else(
         || match state {
@@ -415,7 +425,10 @@ fn worker_row(
         },
         |r| phase_color(r.phase, p),
     );
-    let label = report.map_or_else(|| name.to_owned(), |_| task_label(title, report, index));
+    let label = match legacy {
+        Some((name, _)) => name.to_owned(),
+        None => task_label(title, report, index),
+    };
     let ordinal = chat.history.worker_rows.binary_search(&i).unwrap();
     let heading = row()
         .gap_2()
@@ -456,7 +469,7 @@ fn worker_row(
         .or_else(|| (!view.current.is_empty()).then_some(view.current.as_str()))
         .or_else(|| view.reply.map(|(n, _)| details[n].as_str()))
         .or_else(|| view.latest.and_then(|n| details.get(n)).map(String::as_str))
-        .or_else(|| (report.is_none() && !task.is_empty()).then_some(task))
+        .or_else(|| legacy.and_then(|(_, task)| (!task.is_empty()).then_some(task)))
         .and_then(|text| text.lines().find(|line| !line.trim().is_empty()));
     let time = view
         .duration()
@@ -725,7 +738,7 @@ fn worker_details(
 
 #[cfg(test)]
 mod tests {
-    use super::{Counts, WorkerPhase, WorkerReport, reason, usage};
+    use super::{Counts, WorkerPhase, WorkerReport, reason, task_label, usage};
 
     #[test]
     fn token_receipts_distinguish_unknown_missing_and_zero() {
@@ -776,5 +789,31 @@ mod tests {
         assert_eq!(reason(&report).as_deref(), Some("等待 test"));
         report.phase = WorkerPhase::Skipped;
         assert_eq!(reason(&report).as_deref(), Some("上游未成功 · test"));
+    }
+
+    #[test]
+    fn task_label_prefers_structured_role_and_falls_back_for_legacy_history() {
+        let structured = WorkerReport {
+            node: Some("review".into()),
+            role: Some("代码评审".into()),
+            dispatch: 1,
+            ..Default::default()
+        };
+        // 新派发记录不再依赖标题中的 " · DAG · " 分隔符。
+        assert_eq!(
+            task_label("自定义标题格式", Some(&structured), Some(0)),
+            "review · 代码评审"
+        );
+
+        let legacy = WorkerReport {
+            node: Some("report".into()),
+            role: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            task_label("汇总 · DAG · report", Some(&legacy), None),
+            "report · 汇总"
+        );
+        assert_eq!(task_label("DAG · report", Some(&legacy), None), "report");
     }
 }

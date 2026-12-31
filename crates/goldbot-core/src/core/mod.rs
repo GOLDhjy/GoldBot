@@ -30,8 +30,8 @@ use anyhow::Result;
 
 pub use events::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreEvent,
-    McpConsentId, McpConsentRequest, McpStatusSummary, NoticeKind, NoticeLevel, QuestionId,
-    QuestionRequest, QueuedMessage, SessionSnapshot,
+    ExternalFileOp, McpConsentId, McpConsentRequest, McpStatusSummary, NoticeKind, NoticeLevel,
+    QuestionId, QuestionRequest, QueuedMessage, SessionSnapshot,
 };
 pub use handle::{EventReceiver, SessionHandle};
 pub use history::{

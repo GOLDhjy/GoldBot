@@ -1431,6 +1431,7 @@ mod tests {
         });
         let agent = AgentView {
             active: true,
+            phase: goldbot_core::WorkerPhase::Running,
             status: "运行中",
             ..Default::default()
         };

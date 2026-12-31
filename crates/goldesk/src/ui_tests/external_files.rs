@@ -4,7 +4,7 @@ mod native;
 
 use std::path::{Path, PathBuf};
 
-use goldbot_core::{ApprovalKind, types::AssistMode};
+use goldbot_core::{ApprovalKind, ExternalFileOp, types::AssistMode};
 
 use super::*;
 
@@ -69,10 +69,10 @@ fn external_card_displays_real_paths_and_separates_directory_read_from_edits(
         w.click("send", cx);
     });
     for (path, operation, choice) in [
-        (&a, "read", 1usize),
-        (&a, "update", 0),
-        (&b, "read", 0),
-        (&b, "update", 2),
+        (&a, ExternalFileOp::Read, 1usize),
+        (&a, ExternalFileOp::Update, 0),
+        (&b, ExternalFileOp::Read, 0),
+        (&b, ExternalFileOp::Update, 2),
     ] {
         host.until(cx, |desk| {
             let chat = desk.chat().unwrap();
@@ -88,7 +88,7 @@ fn external_card_displays_real_paths_and_separates_directory_read_from_edits(
                     operation,
                     target: path.canonicalize().unwrap(),
                     directory: path.parent().unwrap().canonicalize().unwrap(),
-                    write: operation == "update",
+                    write: operation.is_write(),
                 }
             );
             let detail = w.find("external-paths");
@@ -140,7 +140,11 @@ fn shell_approval_is_single_use_in_chat_and_activity(cx: &mut TestAppContext) {
             assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Off);
             assert_eq!(
                 chat.history.approvals[0].kind,
-                ApprovalKind::ShellCommand(cmd.into())
+                ApprovalKind::ShellCommand {
+                    command: cmd.into(),
+                    cwd: Some(cwd.clone()),
+                    once_only: true,
+                }
             );
             if round == 1 {
                 w.click("activity", cx);

@@ -182,16 +182,18 @@ impl DagRun {
             .nodes
             .iter()
             .map(|node| {
+                let identity = node.identity();
                 let title = if node.depends_on.is_empty() {
                     format!("DAG · {}", node.id)
                 } else {
                     format!("DAG · {} ← {}", node.id, node.depends_on.join(", "))
                 };
                 manager.register(
-                    node.identity().title(&title),
+                    identity.title(&title),
                     WorkerReport {
                         group_id: group_id.clone(),
                         node: Some(node.id.clone()),
+                        role: identity.display_role().map(str::to_owned),
                         dependencies: node.depends_on.clone(),
                         waiting_for: node.depends_on.clone(),
                         phase: if node.depends_on.is_empty() {
@@ -378,16 +380,22 @@ mod tests {
     fn graph_titles_preserve_names_node_ids_and_dependencies() {
         let graph = graph(json!([
             {"id":"a","task":"准备"},
-            {"id":"b","task":"检查","name":"评审员","depends_on":["a"]}
+            {"id":"b","task":"检查","name":"评审员","depends_on":["a"]},
+            {"id":"c","task":"核对","template":"verifier","depends_on":["a"]}
         ]));
         let mut manager = Manager::default();
         DagRun::start(graph, &mut manager).unwrap();
         let views = manager.snapshot().unwrap();
         assert_eq!(views[0].title, "DAG · a");
         assert_eq!(views[1].title, "评审员 · DAG · b ← a");
+        assert_eq!(views[2].title, "verifier · DAG · c ← a");
         let root = views[0].report.as_ref().unwrap();
         let dep = views[1].report.as_ref().unwrap();
+        let templated = views[2].report.as_ref().unwrap();
         assert_eq!(root.group_id, dep.group_id);
+        assert_eq!(root.role, None);
+        assert_eq!(dep.role.as_deref(), Some("评审员"));
+        assert_eq!(templated.role.as_deref(), Some("verifier"));
         assert_eq!(dep.dependencies, ["a"]);
         assert_eq!(dep.phase, WorkerPhase::Waiting);
         assert_eq!(root.phase, WorkerPhase::Queued);

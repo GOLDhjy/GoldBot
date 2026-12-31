@@ -22,7 +22,10 @@ use crate::{
         file_edits::{Change, Edit, FileEdits},
         safety::{RiskLevel, assess_command_in},
     },
-    types::{AgentAction, AgentEvent, AssistMode, LlmAction, SessionSettings, ToolCategory},
+    types::{
+        AgentAction, AgentEvent, AssistMode, ExternalFileOp, LlmAction, SessionSettings,
+        ToolCategory,
+    },
 };
 
 #[derive(Default)]
@@ -50,11 +53,18 @@ fn external_file_scope(file: &FilePermit) -> Result<ApprovalScope> {
     })
 }
 
+/// 供宿主渲染与决定命令审批按钮的只读元信息（不作为会话记忆键）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommandApproval {
+    pub cwd: PathBuf,
+    pub once_only: bool,
+}
+
 // 命令包括所有参数，不做前缀匹配。不同来源的同名操作不能借用授权。
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ApprovalScope {
     ExternalFile {
-        operation: &'static str,
+        operation: ExternalFileOp,
         target: PathBuf,
         directory: PathBuf,
         write: bool,
@@ -156,11 +166,11 @@ impl AgentState {
         action: &mut LlmAction,
         worker: Option<&mut FileEdits>,
         settings: watch::Receiver<SessionSettings>,
-        operation: &'static str,
+        operation: ExternalFileOp,
     ) -> Result<Review> {
         let mode = settings.borrow().mode;
         let policy = self.profile.policy();
-        let write = action.is_file_edit();
+        let write = operation.is_write();
         let path = match action {
             LlmAction::ReadFile { path, .. }
             | LlmAction::SearchFiles { path, .. }
@@ -188,7 +198,6 @@ impl AgentState {
                 target.clone(),
                 operation,
                 settings,
-                write,
             )?))
         } else {
             None
@@ -422,7 +431,16 @@ impl AgentState {
                 AutoApproval::Yolo => Choice::Yolo,
                 AutoApproval::Policy => Choice::PolicyAuto,
                 AutoApproval::None => {
-                    let choose = ui.choose(event, scope, worker.as_ref().map(|(id, _)| *id));
+                    let command_meta = command.map(|permit| CommandApproval {
+                        cwd: permit.cwd().to_path_buf(),
+                        once_only: permit.is_once(),
+                    });
+                    let choose = ui.choose(
+                        event,
+                        scope,
+                        command_meta.as_ref(),
+                        worker.as_ref().map(|(id, _)| *id),
+                    );
                     if let Some(settings) = file
                         .map(FilePermit::settings)
                         .or_else(|| command.map(CommandPermit::settings))
@@ -650,6 +668,7 @@ pub trait Reviewer {
         &mut self,
         event: HistoryEvent,
         scope: &ApprovalScope,
+        command: Option<&CommandApproval>,
         worker: Option<uuid::Uuid>,
     ) -> Choice;
     fn present_event(&mut self, event: AgentEvent) -> Result<(), Self::Error>;
@@ -669,12 +688,7 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
     };
     match action {
         LlmAction::Shell { command } => {
-            let mut input = json!({"command":command});
-            if let Some(permit) = review.and_then(|r| r.command.as_ref()) {
-                input["cwd"] = json!(crate::paths::display_path(permit.cwd()));
-                input["requiresOneTimeApproval"] = json!(permit.is_once());
-            }
-            call(command.clone()).with_input(input)
+            call(command.clone()).with_input(json!({"command": command}))
         }
         LlmAction::ReadFile { path, .. }
         | LlmAction::SearchFiles { path, .. }

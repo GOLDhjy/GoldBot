@@ -38,6 +38,7 @@ pub struct AgentView {
     pub report: Option<Box<WorkerReport>>,
     pub title: String,
     pub status: &'static str,
+    pub phase: WorkerPhase,
     pub active: bool,
     pub resumable: bool,
     pub current: String,
@@ -45,6 +46,13 @@ pub struct AgentView {
     pub tools: usize,
     pub commands: usize,
     pub history: Vec<String>,
+}
+
+impl AgentView {
+    /// 返回结构化执行阶段；优先读取报告中的阶段，缺失报告时回退至 `self.phase`。
+    pub fn phase(&self) -> WorkerPhase {
+        self.report.as_ref().map_or(self.phase, |r| r.phase)
+    }
 }
 
 /// 发送和最终确认共用一个短临界区。没有新消息时才封口，否则继续接受后续指令。
@@ -264,6 +272,7 @@ impl SubAgents {
                     identity.title(&description),
                     WorkerReport {
                         group_id: batch.worker_group(),
+                        role: identity.display_role().map(str::to_owned),
                         ..Default::default()
                     },
                 );
@@ -432,5 +441,10 @@ mod tests {
             .unwrap();
         let views = agents.manager.snapshot().unwrap();
         assert_eq!(views[0].title, "回归测试 · 检查单元测试");
+        assert_eq!(
+            views[0].report.as_ref().and_then(|r| r.role.as_deref()),
+            Some("回归测试")
+        );
+        assert_eq!(views[0].phase(), WorkerPhase::Queued);
     }
 }

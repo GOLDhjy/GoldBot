@@ -514,7 +514,11 @@ mod tests {
         };
         let request = ApprovalRequest {
             id,
-            kind: ApprovalKind::ShellCommand("example".into()),
+            kind: ApprovalKind::ShellCommand {
+                command: "example".into(),
+                cwd: None,
+                once_only: false,
+            },
             tool_call,
             worker_id: Some(Uuid::new_v4()),
         };

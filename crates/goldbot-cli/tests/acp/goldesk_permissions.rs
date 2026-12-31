@@ -5,7 +5,8 @@ use std::{fs, path::Path, process::Command, sync::Arc};
 use goldbot_core::{
     ApprovalDecision::{AllowOnce, AllowSession, RejectOnce},
     ApprovalId, ApprovalKind, ApprovalRequest, AssistMode, CoreConfig, CoreEngine, CoreEvent,
-    HistoryItem, McpPolicy, OpenSessionRequest, OpenedSession, ToolOutputPart, TurnStatus,
+    ExternalFileOp, HistoryItem, McpPolicy, OpenSessionRequest, OpenedSession, ToolOutputPart,
+    TurnStatus,
     paths::display_path,
 };
 use serde_json::{Value, json};
@@ -89,7 +90,7 @@ async fn next_approval(session: &mut OpenedSession) -> ApprovalRequest {
 
 async fn approval(
     session: &mut OpenedSession,
-    op: &str,
+    op: ExternalFileOp,
     target: &Path,
     worker: bool,
 ) -> ApprovalId {
@@ -106,7 +107,7 @@ async fn approval(
         panic!("期望外部文件审批，实际为 {:?}", req.kind);
     };
     assert_eq!(operation, op);
-    assert_eq!(write, matches!(op, "write" | "update"));
+    assert_eq!(write, op.is_write());
     let expected = if target.is_dir() {
         target
     } else {
@@ -296,10 +297,10 @@ async fn agent_denial_never_previews_data_or_exposes_a_shell_fallback() {
         fs::write(folder.join("隐藏文件名.txt"), "隐私文本").unwrap();
         reply_batch(stream, &calls);
         for (op, path) in [
-            ("read", b),
-            ("search", folder),
-            ("glob", folder),
-            ("update", b),
+            (ExternalFileOp::Read, b),
+            (ExternalFileOp::Search, folder),
+            (ExternalFileOp::Glob, folder),
+            (ExternalFileOp::Update, b),
         ] {
             let id = approval(s, op, path, false).await;
             assert_eq!(fs::read_to_string(b).unwrap(), B);
@@ -333,7 +334,7 @@ async fn agent_denial_never_previews_data_or_exposes_a_shell_fallback() {
         let new = a.parent().unwrap().join("待添加/新文件.txt");
         s.handle.submit_text("取消新建").await.unwrap();
         c.tool("write", json!({"path":new,"content":"不应写入"}));
-        let id = approval(s, "write", &new, false).await;
+        let id = approval(s, ExternalFileOp::Write, &new, false).await;
         assert!(!new.parent().unwrap().exists());
         s.handle.cancel_turn();
         desktop_finished(&mut s.events, TurnStatus::Cancelled).await;
@@ -367,20 +368,30 @@ async fn command_approval(
     worker: bool,
 ) -> ApprovalId {
     let req = next_approval(s).await;
-    let expected = if verification {
-        ApprovalKind::VerificationCommand(command.into())
-    } else {
-        ApprovalKind::ShellCommand(command.into())
+    let expected_once = s.handle.snapshot().settings.mode == AssistMode::Off;
+    let (actual_cmd, actual_cwd, actual_once) = match req.kind {
+        ApprovalKind::VerificationCommand {
+            command,
+            cwd,
+            once_only,
+        } if verification => (command, cwd, once_only),
+        ApprovalKind::ShellCommand {
+            command,
+            cwd,
+            once_only,
+        } if !verification => (command, cwd, once_only),
+        other => panic!("意外的命令审批类型: {other:?}"),
     };
-    assert_eq!(req.kind, expected);
+    assert_eq!(actual_cmd, command);
+    assert_eq!(
+        actual_cwd.as_deref().map(display_path),
+        Some(display_path(s.handle.cwd()))
+    );
+    assert_eq!(actual_once, expected_once);
     assert_eq!(req.worker_id.is_some(), worker);
     let input = req.tool_call.input.unwrap();
     assert_eq!(input["command"], command);
-    assert_eq!(input["cwd"], json!(display_path(s.handle.cwd())));
-    assert_eq!(
-        input["requiresOneTimeApproval"],
-        s.handle.snapshot().settings.mode == AssistMode::Off
-    );
+    assert!(input.get("requiresOneTimeApproval").is_none());
     req.id
 }
 
@@ -394,7 +405,7 @@ async fn identical_commands_require_distinct_one_time_approval_even_with_a_direc
             function_call("shell", json!({"command":CHECK})),
         ];
         reply_batch(c.accept().0, &calls);
-        let read = approval(s, "read", a, false).await;
+        let read = approval(s, ExternalFileOp::Read, a, false).await;
         s.handle.respond_approval(read, AllowSession).unwrap();
         let first = command_approval(s, CHECK, false, false).await;
         assert_eq!(checks(s), 0);
@@ -544,7 +555,7 @@ async fn agent_separates_read_and_edit_grants_and_revokes_them_on_mode_change_or
         for choice in [AllowOnce, AllowSession] {
             s.handle.submit_text("读取甲").await.unwrap();
             c.tool("read", json!({"path":"../alpha/./SKILL.md"}));
-            let id = approval(s, "read", a, false).await;
+            let id = approval(s, ExternalFileOp::Read, a, false).await;
             s.handle.respond_approval(id, choice).unwrap();
             assert!(last(&c.answer("已读"), true).contains("核对编码"));
             desktop_finished(&mut s.events, TurnStatus::Completed).await;
@@ -559,10 +570,10 @@ async fn agent_separates_read_and_edit_grants_and_revokes_them_on_mode_change_or
             function_call("read", json!({"path":b})),
         ];
         reply_batch(c.accept().0, &calls);
-        let change = approval(s, "update", a, false).await;
+        let change = approval(s, ExternalFileOp::Update, a, false).await;
         assert_eq!(fs::read_to_string(a).unwrap(), A);
         s.handle.respond_approval(change, AllowSession).unwrap();
-        let denied = approval(s, "read", b, false).await;
+        let denied = approval(s, ExternalFileOp::Read, b, false).await;
         s.handle.respond_approval(denied, RejectOnce).unwrap();
         let messages = c.answer("仅甲更新");
         let replies = batch_replies(&messages, &calls);
@@ -595,7 +606,7 @@ async fn agent_separates_read_and_edit_grants_and_revokes_them_on_mode_change_or
             .unwrap();
         other.handle.submit_text("另一个会话").await.unwrap();
         c.tool("read", json!({"path":a}));
-        let read = approval(&mut other, "read", a, false).await;
+        let read = approval(&mut other, ExternalFileOp::Read, a, false).await;
         other.handle.respond_approval(read, RejectOnce).unwrap();
         assert!(!last(&c.answer("拒绝"), false).contains("修订甲"));
         desktop_finished(&mut other.events, TurnStatus::Completed).await;
@@ -603,7 +614,7 @@ async fn agent_separates_read_and_edit_grants_and_revokes_them_on_mode_change_or
 
         s.handle.submit_text("审批期间切换模式").await.unwrap();
         c.tool("update", update(b, "技能乙", "过期"));
-        let pending = approval(s, "update", b, false).await;
+        let pending = approval(s, ExternalFileOp::Update, b, false).await;
         s.handle.set_mode(AssistMode::Plan).await.unwrap();
         loop {
             match desktop_event(&mut s.events).await {
@@ -624,12 +635,12 @@ async fn agent_separates_read_and_edit_grants_and_revokes_them_on_mode_change_or
         for choice in [AllowSession, RejectOnce] {
             s.handle.submit_text("重新授权").await.unwrap();
             c.tool("read", json!({"path":a}));
-            let read = approval(s, "read", a, false).await;
+            let read = approval(s, ExternalFileOp::Read, a, false).await;
             let allowed = choice == AllowSession;
             s.handle.respond_approval(read, choice).unwrap();
             let messages = c.tool("update", update(a, "修订甲", "不允许"));
             assert_eq!(last(&messages, allowed).contains("修订甲"), allowed);
-            let edit = approval(s, "update", a, false).await;
+            let edit = approval(s, ExternalFileOp::Update, a, false).await;
             s.handle.respond_approval(edit, RejectOnce).unwrap();
             last(&c.answer("编辑未获授权"), false);
             desktop_finished(&mut s.events, TurnStatus::Completed).await;
@@ -686,11 +697,11 @@ async fn resumed_worker_uses_the_current_mode_and_cannot_keep_a_directory_grant(
                 s.handle
                     .respond_approval(shell, if i == 0 { AllowOnce } else { RejectOnce })
                     .unwrap();
-                let read = approval(s, "read", a, true).await;
+                let read = approval(s, ExternalFileOp::Read, a, true).await;
                 s.handle
                     .respond_approval(read, if i == 0 { AllowSession } else { RejectOnce })
                     .unwrap();
-                let edit = approval(s, "update", a, true).await;
+                let edit = approval(s, ExternalFileOp::Update, a, true).await;
                 s.handle.respond_approval(edit, RejectOnce).unwrap();
             }
             let child = c.answer("已核对");
@@ -726,7 +737,7 @@ async fn changed_external_targets_cancel_pending_edits_without_remembering_conse
     desktop(async |c, _, s, a, _| {
         s.handle.submit_text("修改一个外部文件").await.unwrap();
         c.tool("update", update(a, "技能甲", "不应写入"));
-        let id = approval(s, "update", a, false).await;
+        let id = approval(s, ExternalFileOp::Update, a, false).await;
         // 原匹配项仍然成立，不能在未展示的另一版本上套用批准。
         let changed = format!("{A}其他编辑器写入的正文");
         fs::write(a, &changed).unwrap();
@@ -738,7 +749,7 @@ async fn changed_external_targets_cancel_pending_edits_without_remembering_conse
         let new = a.parent().unwrap().join("创建冲突.txt");
         s.handle.submit_text("创建新文件").await.unwrap();
         c.tool("write", json!({"path":new,"content":"不应覆盖"}));
-        let id = approval(s, "write", &new, false).await;
+        let id = approval(s, ExternalFileOp::Write, &new, false).await;
         fs::write(&new, "原有文件").unwrap();
         s.handle.respond_approval(id, AllowOnce).unwrap();
         last(&c.answer("创建冲突"), false);
@@ -781,7 +792,7 @@ async fn redirected_external_link_is_rejected_even_if_the_original_target_still_
         let path = alias.join("SKILL.md");
         s.handle.submit_text("在审批期间改指向").await.unwrap();
         c.tool("update", update(&path, "技能甲", "不应写入"));
-        let id = approval(s, "update", a, false).await;
+        let id = approval(s, ExternalFileOp::Update, a, false).await;
         unlink();
         link("../beta");
         s.handle.respond_approval(id, AllowSession).unwrap();

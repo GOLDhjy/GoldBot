@@ -6,8 +6,8 @@ pub(crate) use question::AnswerForm;
 use std::path::Path;
 
 use goldbot_core::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, McpConsentId, McpConsentRequest,
-    QuestionId,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ExternalFileOp, McpConsentId,
+    McpConsentRequest, QuestionId,
 };
 use gpui_kit::*;
 
@@ -22,7 +22,8 @@ fn describe(kind: &ApprovalKind) -> String {
                 .display()
                 .to_string()
         }
-        ApprovalKind::ShellCommand(cmd) | ApprovalKind::VerificationCommand(cmd) => cmd.clone(),
+        ApprovalKind::ShellCommand { command, .. }
+        | ApprovalKind::VerificationCommand { command, .. } => command.clone(),
         ApprovalKind::McpTool { name, arguments } => format!("{name}\n{arguments}"),
         ApprovalKind::CreateMcp { summary } => summary.clone(),
         ApprovalKind::WebSearch(query) | ApprovalKind::SaveMemory(query) => query.clone(),
@@ -73,23 +74,28 @@ enum CommandChoices {
 }
 
 fn command_detail(req: &ApprovalRequest, p: Palette) -> Option<(Div, CommandChoices)> {
-    let (action, command) = match &req.kind {
-        ApprovalKind::ShellCommand(cmd) => ("执行 Shell 命令", cmd),
-        ApprovalKind::VerificationCommand(cmd) => ("运行项目验证命令", cmd),
+    let (action, command, cwd, once_only) = match &req.kind {
+        ApprovalKind::ShellCommand {
+            command,
+            cwd,
+            once_only,
+        } => ("执行 Shell 命令", command, cwd.as_deref(), *once_only),
+        ApprovalKind::VerificationCommand {
+            command,
+            cwd,
+            once_only,
+        } => ("运行项目验证命令", command, cwd.as_deref(), *once_only),
         _ => return None,
     };
-    let input = req.tool_call.input.as_ref();
-    let cwd = input
-        .and_then(|v| v.get("cwd")?.as_str())
-        .filter(|v| !v.is_empty());
+    let cwd = cwd.filter(|path| !path.as_os_str().is_empty());
     let choices = if cwd.is_none() {
         CommandChoices::RejectOnly
-    } else if input.and_then(|v| v.get("requiresOneTimeApproval")?.as_bool()) == Some(false) {
-        CommandChoices::Standard
-    } else {
+    } else if once_only {
         CommandChoices::Once
+    } else {
+        CommandChoices::Standard
     };
-    let cwd = approval_text(cwd.unwrap_or("缺少工作目录，无法批准"), false);
+    let cwd = cwd.map_or_else(|| "缺少工作目录，无法批准".to_owned(), approval_path);
     let command = approval_text(command, true);
     let who = if req.worker_id.is_some() {
         "子任务请求"
@@ -143,13 +149,12 @@ fn external_detail(req: &ApprovalRequest, p: Palette) -> Option<Div> {
     else {
         return None;
     };
-    let action = match *operation {
-        "read" => "读取文件",
-        "search" => "搜索文件内容",
-        "glob" => "列举文件",
-        "write" => "写入文件",
-        "update" => "修改文件",
-        other => other,
+    let action = match operation {
+        ExternalFileOp::Read => "读取文件",
+        ExternalFileOp::Search => "搜索文件内容",
+        ExternalFileOp::Glob => "列举文件",
+        ExternalFileOp::Write => "写入文件",
+        ExternalFileOp::Update => "修改文件",
     };
     let who = if req.worker_id.is_some() {
         "子任务请求"

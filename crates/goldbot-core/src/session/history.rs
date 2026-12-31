@@ -130,6 +130,8 @@ pub struct WorkerReport {
     pub group_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub dependencies: Vec<String>,
     /// 等待中的上游，或导致跳过的上游。
     pub waiting_for: Vec<String>,
@@ -860,5 +862,39 @@ impl Record {
             });
         }
         self.history.push(turn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_report_role_deserializes_legacy_json_and_round_trips() {
+        let legacy = json!({
+            "group_id": "dag-1",
+            "node": "review",
+            "dependencies": ["build"],
+            "waiting_for": [],
+            "phase": "completed",
+            "dispatch": 1,
+            "runs": 1,
+            "elapsed_ms": 420,
+            "usage": { "tokens": 100, "reported": 1, "missing": 0 }
+        });
+        let decoded: WorkerReport = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.node.as_deref(), Some("review"));
+        assert_eq!(decoded.role, None);
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert!(encoded.get("role").is_none());
+
+        let with_role = WorkerReport {
+            role: Some("代码评审".into()),
+            ..decoded
+        };
+        let encoded = serde_json::to_value(&with_role).unwrap();
+        assert_eq!(encoded["role"], "代码评审");
+        let roundtrip: WorkerReport = serde_json::from_value(encoded).unwrap();
+        assert_eq!(roundtrip, with_role);
     }
 }

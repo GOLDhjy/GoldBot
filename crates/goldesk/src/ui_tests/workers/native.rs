@@ -35,6 +35,7 @@ fn finished() -> Vec<CoreEvent> {
         let report = WorkerReport {
             group_id: if graph { "build" } else { "review" }.to_owned(),
             node: graph.then(|| id.to_owned()),
+            role: None,
             dependencies: deps.clone(),
             waiting_for: deps,
             phase,

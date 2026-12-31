@@ -10,9 +10,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::history::{HistoryItem, ToolCallRecord};
+pub use crate::types::ExternalFileOp;
 use crate::{
     agent::{
-        approval::{ApprovalScope, Choice},
+        approval::{ApprovalScope, Choice, CommandApproval},
         provider::{LlmError, Usage},
         sub_agent::AgentView,
     },
@@ -44,15 +45,27 @@ pub struct McpConsentRequest {
 pub enum ApprovalKind {
     /// 外部文件在用户允许前不可读取或生成差异。会话授权仅适用于同类操作。
     ExternalFile {
-        operation: &'static str,
+        operation: ExternalFileOp,
         target: PathBuf,
         directory: PathBuf,
         write: bool,
     },
     WriteFile(PathBuf),
     UpdateFile(PathBuf),
-    ShellCommand(String),
-    VerificationCommand(String),
+    ShellCommand {
+        command: String,
+        /// 由核心绑定并复核的实际命令工作目录；未绑定时交互端应拒绝批准。
+        cwd: Option<PathBuf>,
+        /// 为 `true` 时只允许单次批准（`ApprovalDecision::AllowOnce`）。
+        once_only: bool,
+    },
+    VerificationCommand {
+        command: String,
+        /// 由核心绑定并复核的实际命令工作目录；未绑定时交互端应拒绝批准。
+        cwd: Option<PathBuf>,
+        /// 为 `true` 时只允许单次批准（`ApprovalDecision::AllowOnce`）。
+        once_only: bool,
+    },
     McpTool {
         name: String,
         arguments: Value,
@@ -65,7 +78,7 @@ pub enum ApprovalKind {
 }
 
 impl ApprovalKind {
-    pub(crate) fn from_scope(scope: &ApprovalScope) -> Self {
+    pub(crate) fn from_scope(scope: &ApprovalScope, command: Option<&CommandApproval>) -> Self {
         match scope {
             ApprovalScope::ExternalFile {
                 operation,
@@ -73,15 +86,23 @@ impl ApprovalKind {
                 directory,
                 write,
             } => Self::ExternalFile {
-                operation,
+                operation: *operation,
                 target: target.clone(),
                 directory: directory.clone(),
                 write: *write,
             },
             ApprovalScope::Write(path) => Self::WriteFile(path.clone()),
             ApprovalScope::Update(path) => Self::UpdateFile(path.clone()),
-            ApprovalScope::Shell(cmd) => Self::ShellCommand(cmd.clone()),
-            ApprovalScope::Verification(cmd) => Self::VerificationCommand(cmd.clone()),
+            ApprovalScope::Shell(cmd) => Self::ShellCommand {
+                command: cmd.clone(),
+                cwd: command.map(|meta| meta.cwd.clone()),
+                once_only: command.is_some_and(|meta| meta.once_only),
+            },
+            ApprovalScope::Verification(cmd) => Self::VerificationCommand {
+                command: cmd.clone(),
+                cwd: command.map(|meta| meta.cwd.clone()),
+                once_only: command.is_some_and(|meta| meta.once_only),
+            },
             ApprovalScope::Mcp(name, args) => Self::McpTool {
                 name: name.clone(),
                 arguments: args.clone(),
@@ -101,8 +122,8 @@ impl ApprovalKind {
             Self::ExternalFile { write: false, .. } => "读取此目录及子目录中的文件",
             Self::WriteFile(_) => "写入此文件",
             Self::UpdateFile(_) => "修改此文件",
-            Self::ShellCommand(_) => "执行完全相同的命令",
-            Self::VerificationCommand(_) => "执行完全相同的项目验证命令",
+            Self::ShellCommand { .. } => "执行完全相同的命令",
+            Self::VerificationCommand { .. } => "执行完全相同的项目验证命令",
             Self::McpTool { .. } => "以相同参数调用此工具",
             Self::CreateMcp { .. } => "保存此 MCP 服务配置",
             Self::WebSearch(_) => "搜索相同内容",
