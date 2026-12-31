@@ -68,13 +68,14 @@ flowchart TD
 
 ### 模式与审批
 
-终端、单次任务、ACP 和同进程 GUI 共用新会话默认值。未指定模式时使用 `yolo`，自动批准文件读写、Shell、MCP 调用、联网搜索和记忆写入。重开时保留 `agent` 和 `plan`，将 `yolo` 恢复为 `agent`，清空审批记忆。模型不能自行退出只读的 `plan` 或开启 `yolo`。
+终端、单次任务和 ACP 新会话未指定模式时使用 `yolo`。重开时保留 `agent` 和 `plan`，将 `yolo` 恢复为 `agent`，清空审批记忆。模型不能自行退出只读的 `plan` 或开启 `yolo`。
 
-Goldesk 另在本机记住用户手动选择的自动批准。重开同一会话且主目录和附加目录未变时，桌面端可在核心恢复 `agent` 后应用这项选择。终端、ACP 和自动化均不读取此偏好。
+Goldesk 交互会话使用专用 `goldesk` 策略，默认 `agent`。打开时即使旧偏好或工作树设置请求 `yolo` 也回到 `agent`，保留 `plan`。完全访问只能由用户在当前打开的会话中设置，模型不能切换模式。详见[文件访问与审批](goldesk.md#文件访问与审批)。
 
 `agent` 模式下的审批类别和文件边界由 `ExecutionPolicy` / `SessionPolicy` 显式声明：
-- **审批类别（`ApprovalPolicy`）**：ACP 与 `goldesk` 使用 `HOSTED_STRICT`，在 `agent` 模式下对文件编辑、Shell 命令、联网搜索、项目记忆和 MCP 调用逐项审批；终端与 `-p` 使用 `LOCAL_SHELL_CONFIRM`，在 `agent` 模式下仅拦截需确认的 Shell 命令（含脚本文件/解释器与写操作），其余常规工具直接执行。
-- **文件边界（`restrict_files`）**：ACP 与 `goldesk` 启用 `restrict_files = true`，文件工具严格限制在工作区与本次打开授予的 `additionalDirectories` 内；终端本地模式默认 `restrict_files = false`（便于在非 `plan` 模式下读写 `~/.goldbot/memory/` 项目记忆与本地文件），`plan` 模式仍强制限制在工作区内，且审批后的写入路径均执行规范化与防符号链接/漂移复核。
+- **审批类别**　ACP 与 Goldesk 使用 `HOSTED_STRICT`。在 `agent` 模式下，文件编辑、联网搜索、项目记忆和 MCP 调用需审批。ACP 也审批 Shell，Goldesk 在 `agent` 和 `plan` 下禁用 Shell 和项目验证命令。终端与 `-p` 使用 `LOCAL_SHELL_CONFIRM`，仅拦截需确认的 Shell 命令。
+- **文件边界**　ACP 和通用 `interactive_local` 的文件范围限于工作区与本次打开授予的附加目录。终端本地默认 `restrict_files = false`，在 `plan` 下仍强制限制在工作区内。
+- **桌面文件策略**　只有 `goldesk` 预设启用 `desktop_files`。工作区外的原生读取、搜索、列举和修改在 `agent` 下先按规范目标申请一次授权，获准后才可读内容或预览编辑。目录授权按读和编辑分开，仅存于当前运行时，会话设置变化后失效。`plan` 可只读访问内外文件，`yolo` 在当前系统用户权限下读写内外文件。授权后复查原路径、目标、设置和原生文件版本。
 - **项目级 MCP 信任**：按会话工作区（而非进程 CWD）发现项目内 `mcp.json` / `.kiro/settings/mcp.json` / `mcp_servers.json`，且本地 MCP 子进程的默认与相对工作目录均相对该会话工作区解析。未经确认不会自动拉起进程：`CoreEngine` 通过 `CoreEvent::McpConsentRequested` 请求宿主授权并按配置内容 SHA-256 同步记录信任（配置变更后需重新确认）；终端仅在已信任、执行 `/mcp trust` 或显式传入 `-y` 时加载。
 
 执行器在操作前和审批后复核权限。切换到 `yolo` 仍遵守当前会话记住的拒绝、命令拦截和文件版本检查。终端仅在显式传入 `-y` 且仍处于 Yolo 时，才会自动批准保存 MCP 配置。
@@ -87,7 +88,7 @@ Goldesk 另在本机记住用户手动选择的自动批准。重开同一会话
 - 只有项目提供有效命令且本任务记录到主工作区改动（排除 `.git` 与 `target`）时，Core 才在主代理提交答复后、交付前按顺序检查。子代理改动并入主任务。模型主动测试或用户让模型跳过测试都不会改写项目规则，需要停用时请设 `enabled = false`。
 - 项目命令单独审批，不能沿用同名 Shell 授权。Plan、未落盘的编辑器改动、拦截、拒绝或非交互模式无法确认时，报告未完成。单次任务 `-p` 传入 `-y` 也不能代替这项审批。命令执行失败时可按 `max_repairs`（0–5，默认 2）交回原对话修复并从首项重验，0 表示只执行检查。
 
-动态子代理和 DAG 节点使用同一组工具。`plan` 只允许读取、搜索、查找路径和加载技能，其他模式还允许写入、按行修改、Shell 和联网搜索。ACP 在 `agent` 模式下向客户端请求授权，主代理和子代理共享本会话记住的决定。各代理分别跟踪读取版本，同一轮的编辑器写入依次复核并提交。尚未保存的子代理修改也会影响项目自动验证。
+动态子代理和 DAG 节点沿用当前宿主和会话模式。`plan` 只允许读取、搜索、查找路径和加载技能。ACP 在 `agent` 模式下向客户端请求授权，主代理和子代理共享本会话记住的决定。各代理分别跟踪读取版本，同一轮的编辑器写入依次复核并提交。尚未保存的子代理修改也会影响项目自动验证。
 
 **同一打开会话内的续派。** 关联追问时，主代理可用 `list_agents` 查找原成员。运行中或排队中用 `send_message` 补充，已结束且 `resumable` 为真时，用 `resume_agent(agent_id, message)` 接续原任务、消息和成对的工具回执。可选的 `description` 是本次派发的公开标题。独立任务应另用 `spawn_agent`。任务图（`sub_agent`）的节点不进入可续派列表，节点完成后释放消息，汇总结果仍可回看。
 
@@ -135,7 +136,7 @@ Goldesk 和 TUI 空闲时输入 `/compact` 并按 Enter，可以在低于自动�
 
 ## 桌面端续聊
 
-在原工作区运行 `goldbot gui --session ID`，或从桌面侧栏选中会话。左侧列表由 `CoreEngine::list_conversations` 提供。选中会话后，桌面端使用 `OpenSessionRequest::interactive_local` 打开工作区，从 `SessionHandle::history()` 获取历史，并持续消费本会话的 `CoreEvent`。切换会话保留后台的事件接收任务和草稿。
+在原工作区运行 `goldbot gui --session ID`，或从桌面侧栏选中会话。左侧列表由 `CoreEngine::list_conversations` 提供。选中会话后，桌面端使用 `OpenSessionRequest::goldesk` 打开工作区，从 `SessionHandle::history()` 获取历史，并持续消费本会话的 `CoreEvent`。切换会话保留后台的事件接收任务和草稿。
 
 当终端或编辑器已经提交了新版本，请在会话菜单选择「重新加载」。窗口会保留未发送的文字和附件，重新建立句柄和授权。旧的撤销栈不会转移。用菜单中的「复制续聊命令」可将已提交会话交回终端。
 
@@ -147,7 +148,7 @@ Goldesk 和 TUI 空闲时输入 `/compact` 并按 Enter，可以在低于自动�
 
 TUI（`crates/goldbot-cli`）、桌面端（`crates/goldesk`）与 ACP 适配器（`crates/goldbot-acp`）均通过 `goldbot-core` 的公开异步门面 `CoreEngine` / `SessionHandle` 接入（内部 `agent` / `session` / `memory` / `tools` 模块均为 `pub(crate)`）：
 
-1. 创建 `CoreEngine`（非 Tokio 宿主用 `CoreEngine::start`，已有 Tokio 运行时用 `CoreEngine::with_runtime`）。按入口构造 `OpenSessionRequest` 与 `SessionPolicy`（如 `interactive_local`、`terminal_local`、`headless`、`unattended_readonly`、`acp_hosted`），需要自定义编辑器缓冲区或终端桥接时附加 `HostBridges`，按需附带附加目录与追加指令，再调用 `create_session` 或 `open_session` 取得 `OpenedSession`（`SessionHandle`、`EventReceiver` 与初始 `SessionSnapshot`）。
+1. 创建 `CoreEngine`（非 Tokio 宿主用 `CoreEngine::start`，已有 Tokio 运行时用 `CoreEngine::with_runtime`）。按入口构造 `OpenSessionRequest` 与 `SessionPolicy`（如 `goldesk`、`interactive_local`、`terminal_local`、`headless`、`unattended_readonly`、`acp_hosted`），需要自定义编辑器缓冲区或终端桥接时附加 `HostBridges`，按需附带附加目录与追加指令，再调用 `create_session` 或 `open_session` 取得 `OpenedSession`（`SessionHandle`、`EventReceiver` 与初始 `SessionSnapshot`）。
 2. 用 `SessionHandle::history()`（或 TUI 使用的 `raw_history()`）构造初始视图。提交输入前用 `TurnInput::new` 校验按顺序排列的内容块（含图片时在阻塞线程解码），再调用 `SessionHandle::submit_turn` / `submit_text`；运行中同轮插话调用 `interject_input` / `interject`，终端排队追问调用 `enqueue_followup`。
 3. 持续消费 `EventReceiver::recv` / `try_recv` 推送的 `CoreEvent` 更新界面状态；收到 `ApprovalRequested`、`QuestionRequested` 或 `McpConsentRequested` 时，分别通过 `respond_approval`、`respond_question` 与 `respond_mcp_consent` 无阻塞回传结果。工具 ID、预览、审批记忆、回执配对与中断收尾均由核心内部的 `SessionActor` 和 `AgentRuntime` 负责。
 4. 会话配置与维护统一经 `SessionHandle` 调用：`set_mode`、`set_model`、`set_thought_level`、`toggle_thinking`、`clear_context`、`compact`、`undo`、`archive`、`delete`、`close`；应用退出前调用 `CoreEngine::shutdown().await` 并行回收并落盘。独立压缩取得写锁并提交，取消或丢弃摘要请求会释放写锁，原对话仍可继续；轮内压缩沿用当前轮次。

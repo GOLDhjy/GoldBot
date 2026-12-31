@@ -55,6 +55,8 @@ impl ApprovalPolicy {
 pub struct ExecutionPolicy {
     pub project_scope: ProjectScope,
     pub restrict_files: bool,
+    /// 用户可在交互桌面切换本机文件访问范围。其他宿主不隐式获得此能力。
+    pub desktop_files: bool,
     pub allow_model_mode_change: bool,
     pub mcp_source: McpSource,
     pub allow_worker_model_override: bool,
@@ -67,6 +69,7 @@ impl ExecutionPolicy {
     pub const LOCAL: Self = Self {
         project_scope: ProjectScope::GitRoot,
         restrict_files: false,
+        desktop_files: false,
         allow_model_mode_change: true,
         mcp_source: McpSource::Local { allow_setup: true },
         allow_worker_model_override: true,
@@ -77,6 +80,7 @@ impl ExecutionPolicy {
     pub const HOSTED: Self = Self {
         project_scope: ProjectScope::WorkspaceOnly,
         restrict_files: true,
+        desktop_files: false,
         allow_model_mode_change: false,
         mcp_source: McpSource::HostProvided,
         allow_worker_model_override: false,
@@ -88,12 +92,22 @@ impl ExecutionPolicy {
     pub const INTERACTIVE_LOCAL: Self = Self {
         project_scope: ProjectScope::GitRoot,
         restrict_files: true,
+        desktop_files: false,
         allow_model_mode_change: false,
         mcp_source: McpSource::Local { allow_setup: false },
         allow_worker_model_override: true,
         approval: ApprovalPolicy::HOSTED_STRICT,
         suggest_followup: true,
     };
+
+    /// 本机 Shell 没有目录隔离能力，不能凭工作目录或命令文本推断文件访问。
+    pub fn check_shell(self, mode: crate::types::AssistMode) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.desktop_files || mode == crate::types::AssistMode::Yolo,
+            "当前模式无法隔离 Shell 的文件访问，未执行命令。请使用原生文件工具，不得通过脚本绕过授权。"
+        );
+        Ok(())
+    }
 
     pub fn uses_local_mcp(self) -> bool {
         matches!(self.mcp_source, McpSource::Local { .. })

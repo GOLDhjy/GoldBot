@@ -1162,11 +1162,11 @@ mod tests {
         let mut action = LlmAction::Shell {
             command: "echo test".into(),
         };
-        let rejection = state
-            .authorize(&mut host, &mut action)
-            .await
-            .unwrap()
-            .unwrap();
+        let crate::agent::approval::Authorization::Denied(rejection) =
+            state.authorize(&mut host, &mut action).await.unwrap()
+        else {
+            panic!("应拒绝未获授权的操作")
+        };
         let mut events = VecDeque::new();
         emit_tool_result_event(&mut state, &mut events, -1, rejection);
         runtime

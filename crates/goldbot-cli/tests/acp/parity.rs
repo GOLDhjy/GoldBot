@@ -16,6 +16,9 @@ use super::{
     tool_schema,
 };
 
+#[path = "goldesk_permissions.rs"]
+mod goldesk_permissions;
+
 fn only_session(c: &mut Client, cwd: &Path) -> String {
     c.request(50, "session/list", json!({"cwd":cwd}));
     let listed = c.result(50);

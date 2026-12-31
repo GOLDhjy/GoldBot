@@ -551,15 +551,15 @@ fn file_results_scroll_past_five_entries_and_escape_preserves_draft(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-fn reopening_remembers_only_the_mode_chosen_for_that_chat(cx: &mut TestAppContext) {
+fn full_access_is_explicit_and_never_restored_from_an_old_preference(cx: &mut TestAppContext) {
     use goldbot_core::types::AssistMode;
 
     let model = TestModel::new(vec![json!({"role":"assistant","content":"收到"}); 2]);
     let host = Fixture::open(cx, Some(&model));
-    let send = |cx: &mut TestAppContext, text: &str| {
+    let send = |cx: &mut TestAppContext, text: &str, expected: AssistMode| {
         let id = host.window(cx, |w, cx| {
             let chat = host.view.read(cx).chat().unwrap();
-            assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Yolo);
+            assert_eq!(chat.handle.snapshot().settings.mode, expected);
             let id = chat.handle.id().to_owned();
             w.input(text, cx);
             w.click("send", cx);
@@ -590,28 +590,48 @@ fn reopening_remembers_only_the_mode_chosen_for_that_chat(cx: &mut TestAppContex
         });
     };
 
-    // 自动批准已是新会话默认值，主动点击同一个选项也应算作明确选择。
+    // 初始只提供三种模式，完全访问必须主动选择。
     host.window(cx, |w, cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Off);
         w.click("mode", cx);
+        for (i, title) in ["计划模式", "需要审批", "完全访问"].into_iter().enumerate() {
+            assert!(w.find(("option", i)).label().unwrap().contains(title));
+        }
+        assert!(w.try_find(("option", 3usize)).is_none());
         w.click(("option", 2usize), cx);
     });
     host.until(cx, |d| !d.chat().unwrap().changing);
-    let explicit = send(cx, "手动选择自动批准");
-    reopen(cx, &explicit, AssistMode::Yolo);
+    let explicit = send(cx, "手动选择完全访问", AssistMode::Yolo);
+    let (engine, root) = cx.read(|cx| {
+        let desk = host.view.read(cx);
+        (
+            desk.engine.clone(),
+            desk.chat().unwrap().handle.cwd().to_owned(),
+        )
+    });
+    assert!(!engine.matches_session_auto_approval(&explicit, &root, &[]));
+    reopen(cx, &explicit, AssistMode::Off);
+    // 模拟升级之前留下的同会话、同工作区自动批准记录。
+    engine
+        .save_session_auto_approval(&explicit, AssistMode::Yolo, &root, &[])
+        .unwrap();
+    assert!(engine.matches_session_auto_approval(&explicit, &root, &[]));
+    reopen(cx, &explicit, AssistMode::Off);
     host.window(cx, |w, cx| w.click("new", cx));
     host.ready(cx);
-    let other = send(cx, "同一项目的另一条会话");
+    let other = send(cx, "同一项目的另一条会话", AssistMode::Off);
     assert_ne!(explicit, other);
     reopen(cx, &other, AssistMode::Off);
 
     host.window(cx, |w, cx| {
         w.click(SharedString::from(format!("thread-{explicit}")), cx);
     });
-    reopen(cx, &explicit, AssistMode::Yolo);
-    for (index, expected) in [
-        (1usize, AssistMode::Off),
-        (2, AssistMode::Yolo),
-        (0, AssistMode::Plan),
+    reopen(cx, &explicit, AssistMode::Off);
+    for (index, selected, expected) in [
+        (1usize, AssistMode::Off, AssistMode::Off),
+        (2, AssistMode::Yolo, AssistMode::Off),
+        (0, AssistMode::Plan, AssistMode::Plan),
     ] {
         host.window(cx, |w, cx| {
             w.click("settings", cx);
@@ -619,6 +639,19 @@ fn reopening_remembers_only_the_mode_chosen_for_that_chat(cx: &mut TestAppContex
             w.press("escape", cx);
         });
         host.until(cx, |d| !d.chat().unwrap().changing);
+        cx.read(|cx| {
+            assert_eq!(
+                host.view
+                    .read(cx)
+                    .chat()
+                    .unwrap()
+                    .handle
+                    .snapshot()
+                    .settings
+                    .mode,
+                selected
+            )
+        });
         reopen(cx, &explicit, expected);
     }
     host.close(cx);

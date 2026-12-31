@@ -203,6 +203,41 @@ pub(crate) fn worker_tools(read_only: bool) -> Vec<Value> {
     tools
 }
 
+/// 声明与运行时检查使用相同的宿主和模式。第三方工具不参与内置路径授权。
+pub(crate) fn apply_file_rules(tools: &mut Vec<Value>, policy: ExecutionPolicy, mode: AssistMode) {
+    if !policy.desktop_files {
+        return;
+    }
+    if policy.check_shell(mode).is_err() {
+        tools.retain(|tool| tool["function"]["name"] != ToolName::SHELL);
+    }
+    let rule = match mode {
+        AssistMode::Plan => " Read-only access includes paths outside the workspace.",
+        AssistMode::Off => {
+            " For outside paths, call this tool directly. The host requests consent before access."
+        }
+        AssistMode::Yolo => {
+            " Full access includes paths outside the workspace under the current OS account."
+        }
+    };
+    for tool in tools {
+        let function = &mut tool["function"];
+        if matches!(
+            function["name"].as_str(),
+            Some(
+                ToolName::READ
+                    | ToolName::SEARCH
+                    | ToolName::GLOB
+                    | ToolName::WRITE
+                    | ToolName::UPDATE
+            )
+        ) && let Some(Value::String(description)) = function.get_mut("description")
+        {
+            description.push_str(rule);
+        }
+    }
+}
+
 pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
     let mut tools = worker_tools(read_only);
     let positive = json!({"type":"integer","minimum":1});

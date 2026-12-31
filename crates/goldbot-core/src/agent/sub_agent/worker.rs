@@ -108,19 +108,26 @@ impl WorkerConfig {
         action: &LlmAction,
         call: &str,
     ) -> Result<WorkerPermit> {
-        let tool = self.prepare(action, false)?;
-        let name = tool.name();
-        let confirm = matches!(
-            tool,
-            Tool::Shell {
-                risk: RiskLevel::Confirm,
-                ..
-            }
-        );
-        let needs_review = if self.profile.is_hosted() {
-            action.is_file_edit() || matches!(tool, Tool::Shell { .. } | Tool::Web(_))
+        // 桌面文件读取也可能需要用户授予外部目录；子代理不得自行放行。
+        let (name, needs_review, confirm) = if self.profile.policy().desktop_files
+            && let Some(name) = action.file_operation()
+        {
+            (name, true, false)
         } else {
-            confirm && self.session_settings.borrow().mode != AssistMode::Yolo
+            let tool = self.prepare(action, false)?;
+            let confirm = matches!(
+                tool,
+                Tool::Shell {
+                    risk: RiskLevel::Confirm,
+                    ..
+                }
+            );
+            let review = if self.profile.is_hosted() {
+                action.is_file_edit() || matches!(tool, Tool::Shell { .. } | Tool::Web(_))
+            } else {
+                confirm && self.session_settings.borrow().mode != AssistMode::Yolo
+            };
+            (tool.name(), review, confirm)
         };
         let permit = if needs_review {
             ensure!(
@@ -171,6 +178,33 @@ impl WorkerConfig {
         )
     }
 
+    async fn read(
+        &mut self,
+        request: &WorkerRequest,
+        read: dispatch::Read,
+        scope: DispatchScope,
+    ) -> Result<(i32, String)> {
+        let context = dispatch::ReadContext {
+            workspace: self.workspace.clone(),
+            directories: self.additional_directories.clone(),
+            settings: self.session_settings.clone(),
+            scope,
+            reader: self.file_edits.reader(),
+            cancel: request.cancel.clone(),
+            on_scan: if matches!(read, dispatch::Read::File { .. }) {
+                None
+            } else {
+                let events = request.events.clone();
+                let id = request.id;
+                Some(Box::new(move |count| {
+                    let _ = events.send((id, Activity::Scan(count)));
+                }))
+            },
+        };
+        let result = read.run(context).await;
+        Ok(dispatch::read_reply(&mut self.file_edits, result))
+    }
+
     fn local_tool(
         &mut self,
         action: &LlmAction,
@@ -188,8 +222,20 @@ impl WorkerConfig {
                 Ok(local.run(&mut self.file_edits, &self.skills)?.into_reply())
             }
             Tool::Shell { command, .. } => {
-                let result =
-                    dispatch::shell(&self.workspace, command, false, cancel, None, terminal)?;
+                let desktop = self.profile.policy().desktop_files.then(|| {
+                    let mut settings = self.session_settings.clone();
+                    settings.mark_unchanged();
+                    settings
+                });
+                let result = dispatch::shell(
+                    &self.workspace,
+                    command,
+                    false,
+                    cancel,
+                    None,
+                    terminal,
+                    desktop,
+                )?;
                 Ok((result.exit_code, result.output))
             }
             _ => bail!("不支持的子代理工具"),
@@ -461,7 +507,11 @@ async fn run_loop(
             previous_backend = Some(backend.clone());
         }
         let read_only = settings.mode == AssistMode::Plan;
-        sync_worker_access(&mut messages[0].content, read_only);
+        sync_worker_access(
+            &mut messages[0].content,
+            config.profile.policy(),
+            settings.mode,
+        );
         // 剩余步数包含当前请求。最后一步留给汇报，即使上一步刚用完工具。
         let remaining = config.max_steps - engine.steps;
         let summary_only = remaining == 1;
@@ -475,7 +525,9 @@ async fn run_loop(
         let tools = if summary_only {
             Vec::new()
         } else {
-            protocol::worker_tools(read_only)
+            let mut tools = protocol::worker_tools(read_only);
+            protocol::apply_file_rules(&mut tools, config.profile.policy(), settings.mode);
+            tools
         };
         request.report(if engine.retry.is_some() {
             Activity::Retrying
@@ -569,6 +621,7 @@ async fn run_loop(
             let result = match config.permit(request, &action, &call).await {
                 Err(error) => Err(error),
                 Ok(WorkerPermit::Edited(result)) => Ok(result),
+                Ok(WorkerPermit::Read(read, scope)) => config.read(request, read, scope).await,
                 Ok(WorkerPermit::Revise(note)) => {
                     let reason = "用户拒绝执行命令，并补充了新指令";
                     request.tool_finished(call, -1, reason);
@@ -579,25 +632,13 @@ async fn run_loop(
                 Ok(WorkerPermit::Run { terminal, auto }) => match config.prepare(&action, auto) {
                     Err(error) => Err(error),
                     Ok(Tool::Read(read)) => {
-                        let context = dispatch::ReadContext {
-                            workspace: config.workspace.clone(),
-                            directories: config.additional_directories.clone(),
-                            settings: config.session_settings.clone(),
-                            scope: DispatchScope::Worker(config.profile.policy()),
-                            reader: config.file_edits.reader(),
-                            cancel: request.cancel.clone(),
-                            on_scan: if matches!(read, dispatch::Read::File { .. }) {
-                                None
-                            } else {
-                                let events = request.events.clone();
-                                let id = request.id;
-                                Some(Box::new(move |count| {
-                                    let _ = events.send((id, Activity::Scan(count)));
-                                }))
-                            },
-                        };
-                        let result = read.run(context).await;
-                        Ok(dispatch::read_reply(&mut config.file_edits, result))
+                        config
+                            .read(
+                                request,
+                                read,
+                                DispatchScope::Worker(config.profile.policy()),
+                            )
+                            .await
                     }
                     Ok(Tool::Web(query)) => tokio::select! {
                         biased;

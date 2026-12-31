@@ -37,16 +37,24 @@ pub fn effort_label(raw: &'static str) -> &'static str {
     }
 }
 
-const MODES: [AssistMode; 3] = [AssistMode::Plan, AssistMode::Off, AssistMode::Yolo];
+pub(crate) const MODES: [AssistMode; 3] = [AssistMode::Plan, AssistMode::Off, AssistMode::Yolo];
 
 pub fn mode_info(mode: AssistMode) -> (&'static str, &'static str, &'static str) {
     match mode {
-        AssistMode::Plan => ("list-checks", "计划模式", "仅读取和分析项目"),
-        AssistMode::Off => ("shield-check", "需要审批", "编辑和执行前请求审批"),
+        AssistMode::Plan => (
+            "list-checks",
+            "计划模式",
+            "可读取工作区内外文件，禁止写入和 Shell",
+        ),
+        AssistMode::Off => (
+            "shield-check",
+            "需要审批",
+            "编辑和访问外部文件前询问，禁用 Shell",
+        ),
         AssistMode::Yolo => (
             "shield-alert",
-            "自动批准",
-            "仅用于可信项目。手动选择后，Goldesk 会为本会话记住此模式",
+            "完全访问",
+            "以当前用户权限读写内外文件、执行命令",
         ),
     }
 }
@@ -270,10 +278,34 @@ pub(super) fn render_items(
                 let (glyph, name, description) = mode_info(mode);
                 items = items.child(
                     option(i)
-                        .child(icon(glyph, 15.))
-                        .child(label(name.into()))
+                        .h(px(55.))
+                        .aria_label(format!("{name}，{description}"))
+                        .child(icon(glyph, 17.).text_color(if mode == AssistMode::Yolo {
+                            p.warn
+                        } else {
+                            p.muted
+                        }))
+                        .child(
+                            col()
+                                .flex_1()
+                                .gap(px(2.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.muted)
+                                        .child(description),
+                                ),
+                        )
                         .child(check(settings.mode == mode))
-                        .tooltip(move |w, cx| Tooltip::new(description).build(w, cx)),
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(if mode == AssistMode::Yolo {
+                                "常规操作无需审批。仅用于可信任务，重开后恢复需要审批。"
+                            } else {
+                                "切换模式将清除外部目录授权，受限模式不执行 Shell 或项目验证命令。"
+                            })
+                            .build(w, cx)
+                        }),
                 );
             }
         }

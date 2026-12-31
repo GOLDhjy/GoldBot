@@ -147,8 +147,18 @@ impl AgentState {
         }
     }
 
-    pub fn undo_preview(&self) -> Result<Vec<(PathBuf, bool)>> {
+    fn ensure_undo_allowed(&self) -> Result<()> {
         self.ensure_idle()?;
+        if self.profile.policy().desktop_files
+            && self.current_mode() == crate::types::AssistMode::Plan
+        {
+            return Err(SessionError::Invalid("计划模式不能撤销文件修改"));
+        }
+        Ok(())
+    }
+
+    pub fn undo_preview(&self) -> Result<Vec<(PathBuf, bool)>> {
+        self.ensure_undo_allowed()?;
         self.file_edits
             .undo_preview()
             .map_err(|_| SessionError::Storage)
@@ -156,7 +166,7 @@ impl AgentState {
 
     /// 只撤销当前运行时记录的磁盘编辑。编辑器缓冲区沿用宿主自己的撤销栈。
     pub fn undo(&mut self, out: &mut dyn EventSink) -> Result<String> {
-        self.ensure_idle()?;
+        self.ensure_undo_allowed()?;
         self.session.begin_edit(vec![HistoryEvent::user("/undo")])?;
         let result = llm_worker::run_blocking_compat(|| self.file_edits.undo())
             .map(|count| format!("已撤销本轮原生文件工具对 {count} 个文件的修改。"))

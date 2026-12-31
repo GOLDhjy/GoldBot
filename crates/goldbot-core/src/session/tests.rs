@@ -967,7 +967,7 @@ fn parallel_calls_keep_their_identity_across_chunks_and_interruption() {
         };
         ids.push(id.clone());
         session.record(call).unwrap();
-        session.start_tool().unwrap();
+        session.start_tool(None).unwrap();
         session
             .record_chunk(HistoryEvent::assistant("进度"))
             .unwrap();
@@ -1056,7 +1056,7 @@ fn record_todo_updates_in_place_without_shifting_pending_tool_indices() {
     };
     let call_id = id.clone();
     session.record(call).unwrap();
-    session.start_tool().unwrap();
+    session.start_tool(None).unwrap();
     session
         .record_todo(vec![
             TodoItem {

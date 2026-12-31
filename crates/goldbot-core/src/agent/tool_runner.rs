@@ -259,6 +259,11 @@ pub(super) fn execute_command(app: &mut AgentState, out: &mut dyn EventSink, cmd
     let cmd_owned = cmd.to_string();
     let root = app.workspace.clone();
     let terminal = app.client_run.as_mut().and_then(|r| r.terminal.take());
+    let desktop = app
+        .profile
+        .policy()
+        .desktop_files
+        .then(|| app.session.subscribe());
     tokio::task::spawn_blocking(move || {
         let result = dispatch::shell(
             &root,
@@ -267,6 +272,7 @@ pub(super) fn execute_command(app: &mut AgentState, out: &mut dyn EventSink, cmd
             &cancel,
             preview.as_ref(),
             terminal,
+            desktop,
         )
         .map_err(|e| format!("{e:#}"));
         let _ = tx.send(ShellExecResult::Command { result });
@@ -482,12 +488,13 @@ pub(super) fn execute_read(
     out: &mut dyn EventSink,
     read: Read,
     call: AgentEvent,
+    scope: dispatch::DispatchScope,
 ) {
     app.task_event(out, call);
     let context = dispatch::ReadContext {
         workspace: app.workspace.clone(),
         directories: app.additional_directories.clone(),
-        scope: app.file_scope(),
+        scope,
         settings: app.session.subscribe(),
         reader: app.file_edits.reader(),
         cancel: app.turn_cancel.clone(),

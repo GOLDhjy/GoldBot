@@ -42,12 +42,24 @@ pub struct McpConsentRequest {
 /// 供界面展示与分组的审批范围摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalKind {
+    /// 外部文件在用户允许前不可读取或生成差异。会话授权仅适用于同类操作。
+    ExternalFile {
+        operation: &'static str,
+        target: PathBuf,
+        directory: PathBuf,
+        write: bool,
+    },
     WriteFile(PathBuf),
     UpdateFile(PathBuf),
     ShellCommand(String),
     VerificationCommand(String),
-    McpTool { name: String, arguments: Value },
-    CreateMcp { summary: String },
+    McpTool {
+        name: String,
+        arguments: Value,
+    },
+    CreateMcp {
+        summary: String,
+    },
     WebSearch(String),
     SaveMemory(String),
 }
@@ -55,6 +67,17 @@ pub enum ApprovalKind {
 impl ApprovalKind {
     pub(crate) fn from_scope(scope: &ApprovalScope) -> Self {
         match scope {
+            ApprovalScope::ExternalFile {
+                operation,
+                target,
+                directory,
+                write,
+            } => Self::ExternalFile {
+                operation,
+                target: target.clone(),
+                directory: directory.clone(),
+                write: *write,
+            },
             ApprovalScope::Write(path) => Self::WriteFile(path.clone()),
             ApprovalScope::Update(path) => Self::UpdateFile(path.clone()),
             ApprovalScope::Shell(cmd) => Self::ShellCommand(cmd.clone()),
@@ -74,6 +97,8 @@ impl ApprovalKind {
     /// 用于交互界面“本会话允许/拒绝…”按钮的中文动作说明。
     pub fn session_scope_label(&self) -> &'static str {
         match self {
+            Self::ExternalFile { write: true, .. } => "修改此目录及子目录中的文件",
+            Self::ExternalFile { write: false, .. } => "读取此目录及子目录中的文件",
             Self::WriteFile(_) => "写入此文件",
             Self::UpdateFile(_) => "修改此文件",
             Self::ShellCommand(_) => "执行完全相同的命令",

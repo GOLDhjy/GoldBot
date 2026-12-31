@@ -1,10 +1,14 @@
 //! 共用的工具分派和执行。身份文本不参与权限判断，审批、展示和后台调度留给宿主。
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 
+use super::approval::FilePermit;
 use crate::agent::profile::ExecutionPolicy;
 use crate::cancel::TurnCancel;
 use crate::tools::{
@@ -17,18 +21,19 @@ use crate::tools::{
 };
 use crate::types::{AssistMode, LlmAction, SessionSettings, ToolName};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) enum DispatchScope {
+    Approved(Arc<FilePermit>),
     Main,
     Workspace,
     Worker(ExecutionPolicy),
 }
 
 impl DispatchScope {
-    fn restricts_files(self, mode: AssistMode) -> bool {
+    fn restricts_files(&self, mode: AssistMode) -> bool {
         mode == AssistMode::Plan
             || match self {
-                Self::Main => false,
+                Self::Main | Self::Approved(_) => false,
                 Self::Workspace => true,
                 Self::Worker(policy) => policy.restrict_files,
             }
@@ -53,7 +58,7 @@ pub(super) fn action_denial(mode: AssistMode, action: &LlmAction) -> Option<&'st
         | LlmAction::WebSearch { .. }
         | LlmAction::Memory { .. }
         | LlmAction::Mcp { .. }
-        | LlmAction::CreateMcp { .. } => Some("计划模式仅允许工作区内的只读分析"),
+        | LlmAction::CreateMcp { .. } => Some("计划模式仅允许只读分析"),
         LlmAction::ReadFile { .. }
         | LlmAction::SearchFiles { .. }
         | LlmAction::GlobFiles { .. }
@@ -112,7 +117,9 @@ pub(super) fn prepare<'a>(
         bail!(reason);
     }
     let resolve = |path: &str| {
-        if scope.restricts_files(settings.mode) {
+        if let DispatchScope::Approved(file) = &scope {
+            file.resolve(workspace, action, path)
+        } else if scope.restricts_files(settings.mode) {
             additional_directories
                 .resolve(workspace, path)
                 .context("当前模式不能访问工作区外的路径")
@@ -158,7 +165,8 @@ pub(super) fn prepare<'a>(
         LlmAction::WebSearch { query } => Tool::Web(query),
         LlmAction::Shell { command } => {
             let (risk, reason) = assess_command_in(workspace, command);
-            if matches!(scope, DispatchScope::Worker(_)) {
+            if let DispatchScope::Worker(policy) = scope {
+                policy.check_shell(settings.mode)?;
                 ensure!(risk != RiskLevel::Block, reason);
             }
             Tool::Shell { command, risk }
@@ -308,6 +316,15 @@ impl Read {
             cancel,
             on_scan,
         } = context;
+        let target = match &self {
+            Self::File { target, .. } | Self::Search { target, .. } | Self::Glob { target, .. } => {
+                target
+            }
+        };
+        if let DispatchScope::Approved(file) = &scope {
+            file.check(&workspace, target)?;
+            ensure!(!cancel.is_cancelled(), "读取已取消");
+        }
         let source = match (&self, reader) {
             (Self::File { target, .. }, Some(reader)) => {
                 ensure!(!cancel.is_cancelled(), "读取已取消");
@@ -322,7 +339,9 @@ impl Read {
         tokio::task::spawn_blocking(move || {
             ensure!(!cancel.is_cancelled(), "读取已取消");
             // 等待阻塞线程或编辑器时模式、路径都可能变化。受限读取必须仍指向原目标。
-            if source.is_some() || scope.restricts_files(settings.borrow().mode) {
+            if let DispatchScope::Approved(file) = &scope {
+                file.check(&workspace, &file.target)?;
+            } else if source.is_some() || scope.restricts_files(settings.borrow().mode) {
                 let target = match &self {
                     Self::File { target, .. }
                     | Self::Search { target, .. }
@@ -334,9 +353,11 @@ impl Read {
                     "读取期间目标路径已变化或超出工作区，请重新 read"
                 );
             }
-            let walk =
-                |target| FileWalk::new(target, Some(cancel.flag())).map(|w| w.on_scan(on_scan));
-            match self {
+            let walk = |target| {
+                FileWalk::new(target, Some(cancel.flag()))
+                    .map(|w| w.within(&workspace, &directories).on_scan(on_scan))
+            };
+            let result = match self {
                 Self::File {
                     target,
                     offset,
@@ -373,7 +394,12 @@ impl Read {
                         r.output
                     )))
                 }
+            };
+            if let DispatchScope::Approved(file) = &scope {
+                ensure!(!cancel.is_cancelled(), "读取已取消");
+                file.check(&workspace, &file.target)?;
             }
+            result
         })
         .await?
     }
@@ -390,6 +416,39 @@ pub(super) fn read_reply(files: &mut FileEdits, result: Result<ReadOutput>) -> (
     }
 }
 
+/// 工作目录不是沙箱。完全访问失效时撤销当前命令，不取消整轮或其他子任务。
+struct ShellGuard {
+    cancel: TurnCancel,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl ShellGuard {
+    fn new(parent: TurnCancel, mut settings: watch::Receiver<SessionSettings>) -> Result<Self> {
+        ensure!(
+            !parent.is_cancelled()
+                && settings.borrow().mode == AssistMode::Yolo
+                && !settings.has_changed().unwrap_or(true),
+            "完全访问授权已失效，未执行命令"
+        );
+        let cancel = TurnCancel::default();
+        let command = cancel.clone();
+        let listener = tokio::spawn(async move {
+            tokio::select! {
+                _ = parent.cancelled() => {},
+                _ = settings.changed() => {},
+            }
+            command.cancel();
+        });
+        Ok(Self { cancel, listener })
+    }
+}
+
+impl Drop for ShellGuard {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
 pub(super) fn shell(
     root: &Path,
     cmd: &str,
@@ -397,7 +456,12 @@ pub(super) fn shell(
     cancel: &TurnCancel,
     preview: Option<&watch::Sender<String>>,
     terminal: Option<crate::tools::terminal::Terminal>,
+    desktop: Option<watch::Receiver<SessionSettings>>,
 ) -> Result<CommandResult> {
+    let guard = desktop
+        .map(|settings| ShellGuard::new(cancel.clone(), settings))
+        .transpose()?;
+    let cancel = guard.as_ref().map_or(cancel, |guard| &guard.cancel);
     run_for_session(root, cmd, verify, cancel, preview, terminal).context("execution failed")
 }
 
@@ -414,6 +478,24 @@ pub(super) async fn web(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn switching_away_from_full_access_revokes_only_the_command() {
+        let parent = TurnCancel::default();
+        let (settings, version) = watch::channel(SessionSettings {
+            mode: AssistMode::Yolo,
+            ..SessionSettings::defaults()
+        });
+        let guard = ShellGuard::new(parent.clone(), version.clone()).unwrap();
+        settings.send_modify(|s| s.mode = AssistMode::Off);
+        assert!(ShellGuard::new(parent.clone(), settings.subscribe()).is_err());
+        settings.send_modify(|s| s.mode = AssistMode::Yolo);
+        assert!(ShellGuard::new(parent.clone(), version).is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(2), guard.cancel.cancelled())
+            .await
+            .unwrap();
+        assert!(!parent.is_cancelled());
+    }
 
     #[test]
     fn main_and_worker_cannot_remove_their_own_worktree_in_yolo() {
@@ -456,8 +538,8 @@ mod tests {
             content: "data".into(),
         };
         let writable_worker = DispatchScope::Worker(ExecutionPolicy::HOSTED);
-        for scope in [DispatchScope::Workspace, writable_worker] {
-            assert!(allowed(scope, write("inside.txt")));
+        for scope in [DispatchScope::Workspace, writable_worker.clone()] {
+            assert!(allowed(scope.clone(), write("inside.txt")));
             assert!(!allowed(scope, write("../outside.txt")));
         }
         let plan = || LlmAction::Plan {

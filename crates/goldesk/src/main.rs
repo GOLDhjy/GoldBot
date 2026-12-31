@@ -117,7 +117,10 @@ impl Chat {
     }
 
     pub(crate) fn is_blank_reusable(&self, path: &Path, sources: &[PathBuf], cx: &App) -> bool {
+        let snapshot = self.handle.snapshot();
         self.handle.cwd() == path
+            // 新对话不能沿用另一空白草稿的工作区外访问权限。
+            && snapshot.settings.mode == goldbot_core::types::AssistMode::Off
             && !self.stale
             && self.planned_tree.is_none()
             && !self.has_conversation()
@@ -126,7 +129,7 @@ impl Chat {
             && !self.attaching
             && !self.busy()
             && self.input.read(cx).value().is_empty()
-            && self.handle.snapshot().additional_directories == sources
+            && snapshot.additional_directories == sources
     }
 
     pub(crate) fn can_delete(&self, cx: &App) -> Result<(), &'static str> {

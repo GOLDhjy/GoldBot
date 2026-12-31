@@ -2,13 +2,10 @@
 //! 侧栏/标题栏渲染拆至 `navigation/sidebar.rs`，纯状态机编排收敛至 `workspace.rs`。
 mod sidebar;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use goldbot_core::{OpenSessionRequest, SessionError, SessionHandle, types::AssistMode, workspace};
+use goldbot_core::{OpenSessionRequest, SessionError, SessionHandle, workspace};
 use gpui_kit::{
     component::{
         TitleBar,
@@ -335,22 +332,10 @@ impl Goldesk {
                         })
                         .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?,
                 };
-                let mut req = OpenSessionRequest::interactive_local(&cwd)
-                    .with_additional_directories(sources.clone());
+                // 旧版记录仅代表自动批准工作区操作，不授予完全访问。
+                let mut req =
+                    OpenSessionRequest::goldesk(&cwd).with_additional_directories(sources.clone());
                 req.policy.mcp = mcp;
-                if let Some(id) = id.clone() {
-                    let engine = engine.clone();
-                    let root = cwd.clone();
-                    let dirs = sources.clone();
-                    // 核心在后台读完最新版本才调用覆盖函数。不能覆盖其他入口后来设置的只读模式。
-                    req = req.with_settings_override(Arc::new(move |settings| {
-                        if settings.mode == AssistMode::Off
-                            && engine.matches_session_auto_approval(&id, &root, &dirs)
-                        {
-                            settings.mode = AssistMode::Yolo;
-                        }
-                    }));
-                }
                 if let Some(previous) = &replace {
                     previous.close().await?;
                 }

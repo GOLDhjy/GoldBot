@@ -615,10 +615,10 @@ impl FileEdits {
             return Ok(None);
         }
 
-        atomic_file::replace(&path, before.as_deref(), &after)?;
+        atomic_file::replace_checked(&path, before.as_deref(), &after)?;
         let change = Change { before, after };
         // 若用户在两次写入之间自行编辑，撤销只能回到用户最后编辑的版本。
-        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let key = path.clone();
         let mut cumulative = change.clone();
         if let Some(previous) = changes.get(&key)
             && change.before.as_ref() == Some(&previous.after)
@@ -658,18 +658,23 @@ impl FileEdits {
         self.versions.clear();
         self.pending_update = None;
         let mut changes = self.changes()?;
+        // 即使另一目录含有同名同内容文件，也不能经替换过的目录链接撤销到那里。
+        let verify = |path: &Path, expected: &str| {
+            ensure!(path.canonicalize()? == path, "撤销目标路径已变化");
+            check_current(path, expected)
+        };
         // 先检查整批，避免已知冲突造成部分撤销。发布时再次检查。
         for (path, change) in changes.iter() {
-            check_current(path, &change.after)?;
+            verify(path, &change.after)?;
         }
         let mut count = 0;
         while let Some(entry) = changes.first_entry() {
             let path = entry.key();
             let change = entry.get();
             let restored = if let Some(before) = &change.before {
-                atomic_file::replace(path, Some(&change.after), before)
+                atomic_file::replace_checked(path, Some(&change.after), before)
             } else {
-                check_current(path, &change.after).and_then(|_| Ok(fs::remove_file(path)?))
+                verify(path, &change.after).and_then(|_| Ok(fs::remove_file(path)?))
             };
             restored
                 .with_context(|| format!("已撤销 {count} 个文件，无法撤销 {}", path.display()))?;
@@ -731,7 +736,7 @@ mod tests {
     fn workspace() -> PathBuf {
         let root = std::env::temp_dir().join(format!("goldbot-edits-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        root
+        root.canonicalize().unwrap()
     }
 
     fn text_edit(old: &str, new: &str) -> TextEdit {

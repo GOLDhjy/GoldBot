@@ -16,6 +16,7 @@ mod picker;
 mod queue;
 pub use menus::Menu;
 pub use picker::Picker;
+pub(crate) use picker::{MODES, mode_info};
 pub(crate) use queue::Drafts;
 
 pub(crate) const DEFAULT_COMPOSER_PLACEHOLDER: &str =
@@ -344,20 +345,9 @@ impl Goldesk {
     }
 
     pub(crate) fn choose_mode(&mut self, mode: AssistMode, cx: &mut Context<Self>) {
-        let engine = self.engine.clone();
-        let executor = cx.background_executor().clone();
         self.request(cx, move |handle| async move {
             handle.set_mode(mode).await?;
-            // 只有用户亲自选择且核心已接受的模式才会写入，点击已选中的默认值也算。
-            let result = executor
-                .spawn(async move {
-                    let dirs = handle.snapshot().additional_directories;
-                    engine.save_session_auto_approval(handle.id(), mode, handle.cwd(), &dirs)
-                })
-                .await;
-            Ok(result
-                .err()
-                .map(|_| "当前模式已切换，但未能保存本机偏好。重新打开后请核对权限。".into()))
+            Ok(None)
         });
     }
 
@@ -480,7 +470,7 @@ impl Goldesk {
         let chat = self.chat().unwrap();
         let snapshot = chat.handle.snapshot();
         let backend = &snapshot.settings.backend;
-        let (mode_icon, mode_label, _) = picker::mode_info(snapshot.settings.mode);
+        let (mode_icon, mode_label, mode_hint) = mode_info(snapshot.settings.mode);
         let mode_color = if snapshot.settings.mode == AssistMode::Yolo {
             p.warn
         } else {
@@ -588,6 +578,7 @@ impl Goldesk {
                         .gap(px(5.))
                         .rounded_full()
                         .text_color(mode_color)
+                        .tooltip(move |w, cx| Tooltip::new(mode_hint).build(w, cx))
                         .child(icon(mode_icon, 15.))
                         .child(mode_label)
                         .child(icon("chevron-down", 12.)),

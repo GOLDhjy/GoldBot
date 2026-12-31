@@ -3,6 +3,8 @@ mod question;
 
 pub(crate) use question::AnswerForm;
 
+use std::path::Path;
+
 use goldbot_core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, McpConsentId, McpConsentRequest,
     QuestionId,
@@ -13,7 +15,9 @@ use crate::{Chat, Goldesk, conversation::outputs, style::*};
 
 fn describe(kind: &ApprovalKind) -> String {
     match kind {
-        ApprovalKind::WriteFile(path) | ApprovalKind::UpdateFile(path) => {
+        ApprovalKind::WriteFile(path)
+        | ApprovalKind::UpdateFile(path)
+        | ApprovalKind::ExternalFile { target: path, .. } => {
             goldbot_core::paths::display_path(path)
                 .display()
                 .to_string()
@@ -23,6 +27,93 @@ fn describe(kind: &ApprovalKind) -> String {
         ApprovalKind::CreateMcp { summary } => summary.clone(),
         ApprovalKind::WebSearch(query) | ApprovalKind::SaveMemory(query) => query.clone(),
     }
+}
+
+// 审批卡只展示 Core 解析的目标，不能让换行或双向控制符伪装成其他路径或按钮文案。
+fn approval_path(path: &Path) -> String {
+    let mut text = String::new();
+    for c in goldbot_core::paths::display_path(path)
+        .to_string_lossy()
+        .chars()
+    {
+        if c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            text.extend(c.escape_unicode());
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
+fn external_detail(req: &ApprovalRequest, p: Palette) -> Option<Div> {
+    let ApprovalKind::ExternalFile {
+        operation,
+        target,
+        directory,
+        write,
+    } = &req.kind
+    else {
+        return None;
+    };
+    let action = match *operation {
+        "read" => "读取文件",
+        "search" => "搜索文件内容",
+        "glob" => "列举文件",
+        "write" => "写入文件",
+        "update" => "修改文件",
+        other => other,
+    };
+    let field = |title: &'static str, path: &Path| {
+        let value = approval_path(path);
+        row()
+            .items_start()
+            .gap_3()
+            .child(div().flex_shrink_0().text_color(p.muted).child(title))
+            .child(div().flex_1().min_w_0().child(value))
+    };
+    let who = if req.worker_id.is_some() {
+        "子任务请求"
+    } else {
+        "请求"
+    };
+    let title = format!("{who}在工作区外{action}");
+    let note = if *write {
+        "允许目录后，可在该目录及子目录内写入和修改文件。切换模式或重开会话后失效。"
+    } else {
+        "允许目录后，可在该目录及子目录内读取、搜索和列举文件，不能写入。切换模式或重开会话后失效。"
+    };
+    // 获得许可前不展示文件内容或差异，操作与范围均以本次请求为准。
+    Some(
+        col()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                row()
+                    .gap_2()
+                    .child(icon("shield-question-mark", 17.).text_color(p.warn))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title)),
+            )
+            .child(
+                col()
+                    .id("external-paths")
+                    .bg(p.rail)
+                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .overflow_y_scroll()
+                    .max_h(px(138.))
+                    .aria_label(format!(
+                        "本次目标 {}，授权目录 {}",
+                        approval_path(target),
+                        approval_path(directory)
+                    ))
+                    .child(field("本次目标", target))
+                    .child(field("授权目录", directory))
+                    .test_support(),
+            )
+            .child(div().text_size(px(12.)).text_color(p.muted).child(note)),
+    )
 }
 
 impl Chat {
@@ -171,25 +262,22 @@ impl Goldesk {
     fn approval_card(key: &str, req: &ApprovalRequest, p: Palette, cx: &mut Context<Self>) -> Div {
         let id = req.id;
         let mut actions = row().gap_1().flex_wrap().justify_end();
-        let scope = describe(&req.kind);
-        let preview = outputs(&req.tool_call.outputs);
-        // 文件差异的首行通常已经是完整路径，路径不同时仍须显示实际授权范围。
-        let detail = if preview.is_empty() {
-            scope
-        } else if preview.lines().next() == Some(scope.as_str()) {
-            preview
+        let external = external_detail(req, p);
+        let decisions = if external.is_some() {
+            &[
+                (ApprovalDecision::RejectOnce, "拒绝"),
+                (ApprovalDecision::AllowSession, "本会话允许该目录"),
+                (ApprovalDecision::AllowOnce, "仅本次"),
+            ][..]
         } else {
-            format!("{scope}\n{preview}")
+            &[
+                (ApprovalDecision::RejectSession, "本会话拒绝相同操作"),
+                (ApprovalDecision::AllowSession, "本会话允许相同操作"),
+                (ApprovalDecision::RejectOnce, "拒绝"),
+                (ApprovalDecision::AllowOnce, "允许一次"),
+            ][..]
         };
-        for (idx, (choice, title)) in [
-            (ApprovalDecision::RejectSession, "本会话拒绝相同操作"),
-            (ApprovalDecision::AllowSession, "本会话允许相同操作"),
-            (ApprovalDecision::RejectOnce, "拒绝"),
-            (ApprovalDecision::AllowOnce, "允许一次"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (idx, (choice, title)) in decisions.iter().cloned().enumerate() {
             let el = if choice == ApprovalDecision::AllowOnce {
                 primary(("decision", idx), title, p)
             } else {
@@ -203,6 +291,19 @@ impl Goldesk {
                 .test_support(),
             );
         }
+        if let Some(detail) = external {
+            return Self::card(p).child(detail).child(actions);
+        }
+        let scope = describe(&req.kind);
+        let preview = outputs(&req.tool_call.outputs);
+        // 文件差异的首行通常已经是完整路径，路径不同时仍须显示实际授权范围。
+        let detail = if preview.is_empty() {
+            scope
+        } else if preview.lines().next() == Some(scope.as_str()) {
+            preview
+        } else {
+            format!("{scope}\n{preview}")
+        };
         Self::card(p)
             .child(
                 row()

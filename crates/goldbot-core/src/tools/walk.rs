@@ -7,12 +7,18 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use ignore::{DirEntry, WalkBuilder, WalkState};
+use ignore::{
+    DirEntry, WalkBuilder, WalkState,
+    gitignore::{Gitignore, GitignoreBuilder},
+};
+
+use super::AdditionalDirectories;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 pub(crate) struct FileWalk<'a> {
     root: PathBuf,
+    rules_root: Option<PathBuf>,
     cancel: Option<&'a AtomicBool>,
     started: Instant,
     timeout: Duration,
@@ -33,6 +39,7 @@ impl<'a> FileWalk<'a> {
             root.display()
         );
         Ok(Self {
+            rules_root: None,
             root,
             cancel,
             started: Instant::now(),
@@ -41,6 +48,18 @@ impl<'a> FileWalk<'a> {
             prefix: PathBuf::new(),
             on_scan: None,
         })
+    }
+
+    /// 仅继承已授权根内的上级忽略规则。外部路径的审批只包含本次指定的子树。
+    pub fn within(mut self, cwd: &Path, directories: &AdditionalDirectories) -> Self {
+        let root = self
+            .root
+            .ancestors()
+            .take_while(|p| directories.contains(cwd, p))
+            .last()
+            .unwrap_or(&self.root);
+        self.rules_root = Some(root.to_owned());
+        self
     }
 
     pub fn include_pattern(mut self, pattern: &'a str) -> Self {
@@ -69,12 +88,12 @@ impl<'a> FileWalk<'a> {
     }
 
     // 显式指定 path 或模式中的目录名可查生成物。普通项目的 Content 目录照常遍历。
-    fn skip_dir(&self, entry: &DirEntry) -> bool {
+    fn skip_dir(&self, root: &Path, entry: &DirEntry) -> bool {
         if entry.depth() == 0 {
             return false;
         }
         if !self.prefix.as_os_str().is_empty()
-            && let Ok(rel) = entry.path().strip_prefix(&self.root)
+            && let Ok(rel) = entry.path().strip_prefix(root)
             && !rel.starts_with(&self.prefix)
             && !self.prefix.starts_with(rel)
         {
@@ -114,8 +133,23 @@ impl<'a> FileWalk<'a> {
         let scanned = AtomicUsize::new(0);
         let last_report = AtomicUsize::new(0);
         if !self.stopped() {
-            WalkBuilder::new(&self.root).build_parallel().run(|| {
+            let root = self.root.canonicalize()?;
+            ensure!(
+                self.rules_root.is_none() || root == self.root,
+                "搜索目标路径已变化，请重新选择"
+            );
+            let root = root.as_path();
+            let rules_root = self.rules_root.as_deref().unwrap_or(root);
+            let mut builder = WalkBuilder::new(root);
+            // 接管忽略文件的读取，防止遍历器自动打开父目录、全局或链接到外部的规则文件。
+            builder
+                .standard_filters(false)
+                .hidden(true)
+                .follow_links(false)
+                .filter_entry(|entry| !entry.path_is_symlink() && !reparse_point(entry));
+            builder.build_parallel().run(|| {
                 let mut visit = make_visit();
+                let mut rules = Vec::new();
                 let scanned = &scanned;
                 let last_report = &last_report;
                 Box::new(move |result| {
@@ -128,7 +162,12 @@ impl<'a> FileWalk<'a> {
                     let Some(kind) = entry.file_type() else {
                         return WalkState::Continue;
                     };
-                    if kind.is_dir() && self.skip_dir(&entry) {
+                    if entry.depth() > 0
+                        && ignored(rules_root, &mut rules, entry.path(), kind.is_dir())
+                    {
+                        return WalkState::Skip;
+                    }
+                    if kind.is_dir() && self.skip_dir(root, &entry) {
                         return WalkState::Skip;
                     }
                     if !kind.is_file() {
@@ -145,10 +184,7 @@ impl<'a> FileWalk<'a> {
                     let rel = if entry.depth() == 0 {
                         Path::new(entry.file_name())
                     } else {
-                        entry
-                            .path()
-                            .strip_prefix(&self.root)
-                            .unwrap_or(entry.path())
+                        entry.path().strip_prefix(root).unwrap_or(entry.path())
                     };
                     let path = rel
                         .to_string_lossy()
@@ -170,6 +206,103 @@ impl<'a> FileWalk<'a> {
         );
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn reparse_point(entry: &DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    // 目录联接不一定被标记为符号链接。必须在排入子目录遍历队列之前剪枝。
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    !entry
+        .metadata()
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+#[cfg(not(windows))]
+fn reparse_point(_: &DirEntry) -> bool {
+    false
+}
+
+struct Rules {
+    dir: PathBuf,
+    ignore: Option<Gitignore>,
+    git_ignore: Option<Gitignore>,
+    repository: bool,
+    exclude: Option<Gitignore>,
+}
+
+impl Rules {
+    fn load(dir: PathBuf) -> Self {
+        let read = |name: &str| {
+            let path = dir.join(name);
+            if !path.symlink_metadata().is_ok_and(|m| m.is_file())
+                || !path.canonicalize().is_ok_and(|p| p == path)
+            {
+                return None;
+            }
+            let mut builder = GitignoreBuilder::new(&dir);
+            builder.add(path);
+            builder.build().ok()
+        };
+        let git = dir.join(".git").symlink_metadata().ok();
+        let repository = git.is_some() || dir.join(".jj").symlink_metadata().is_ok();
+        Self {
+            ignore: read(".ignore"),
+            git_ignore: read(".gitignore"),
+            exclude: git
+                .filter(|m| m.is_dir())
+                .and_then(|_| read(".git/info/exclude")),
+            repository,
+            dir,
+        }
+    }
+}
+
+/// 每个遍历线程仅保留当前路径的规则，跨目录时复用共同祖先。最近的嵌套仓库重置 Git 规则。
+fn ignored(root: &Path, stack: &mut Vec<Rules>, path: &Path, is_dir: bool) -> bool {
+    let Some(parent) = path.parent() else {
+        return true;
+    };
+    while stack.last().is_some_and(|r| !parent.starts_with(&r.dir)) {
+        stack.pop();
+    }
+    if stack.is_empty() {
+        stack.push(Rules::load(root.to_owned()));
+    }
+    let base = &stack.last().unwrap().dir;
+    if base != parent {
+        let Ok(relative) = parent.strip_prefix(base) else {
+            return true;
+        };
+        let mut current = base.clone();
+        for component in relative {
+            current.push(component);
+            stack.push(Rules::load(current.clone()));
+        }
+    }
+    let matches = |rule: &Gitignore| {
+        let result = rule.matched(path, is_dir);
+        (!result.is_none()).then(|| result.is_ignore())
+    };
+    if let Some(found) = stack
+        .iter()
+        .rev()
+        .filter_map(|r| r.ignore.as_ref())
+        .find_map(matches)
+    {
+        return found;
+    }
+    let Some(repo) = stack.iter().rposition(|r| r.repository) else {
+        return false;
+    };
+    stack[repo..]
+        .iter()
+        .rev()
+        .filter_map(|r| r.git_ignore.as_ref())
+        .chain(stack[repo].exclude.as_ref())
+        .find_map(matches)
+        .unwrap_or(false)
 }
 
 fn unreal_root(path: &Path) -> bool {
@@ -194,6 +327,40 @@ mod tests {
 
     use super::*;
     use crate::tools::glob::glob_files;
+
+    #[test]
+    fn ignore_rules_stay_inside_the_approved_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let workspace = base.join("project");
+        let child = workspace.join("src");
+        fs::create_dir_all(&child)?;
+        fs::create_dir(workspace.join(".git"))?;
+        fs::write(base.join(".ignore"), "outside.txt\n")?;
+        fs::write(workspace.join(".gitignore"), "git.txt\n")?;
+        fs::write(workspace.join(".ignore"), "project.txt\n")?;
+        fs::write(child.join(".ignore"), "local.txt\n")?;
+        for name in ["outside", "git", "project", "local"] {
+            fs::write(child.join(format!("{name}.txt")), name)?;
+        }
+        let glob = |cwd: &Path| {
+            let walk = FileWalk::new(&child, None)?.within(cwd, &AdditionalDirectories::default());
+            glob_files("*.txt", walk)
+        };
+        let local = glob(&workspace)?;
+        assert_eq!(local.match_count, 1, "{}", local.output);
+        assert!(local.output.contains("outside.txt"));
+        let external = glob(&base.join("different"))?;
+        assert_eq!(external.match_count, 3, "{}", external.output);
+        assert!(!external.output.contains("local.txt"));
+        #[cfg(unix)]
+        {
+            fs::remove_file(child.join(".ignore"))?;
+            std::os::unix::fs::symlink(base.join(".ignore"), child.join(".ignore"))?;
+            assert_eq!(glob(&workspace)?.match_count, 2);
+        }
+        Ok(())
+    }
 
     #[test]
     fn progress_is_throttled_and_cancellation_stops_a_live_walk() -> Result<()> {

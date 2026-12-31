@@ -31,7 +31,7 @@ const GLOBAL_SUBDIRS: &[&str] = &[
 #[allow(dead_code)]
 const CREATE_SKILL_ASSIST_PROMPT_APPENDIX_TEMPLATE: &str = "\
 ## Creating skills
-Use shell commands to create a skill directory and SKILL.md file:
+Use native file tools to create SKILL.md within your permissions. Never bypass checks with shell:
   Skills directory: {SKILLS_DIR}
   Structure: {SKILLS_DIR}/<name>/SKILL.md
   SKILL.md format:

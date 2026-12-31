@@ -1,7 +1,7 @@
 //! 主代理 ReAct 回合响应处理、工具批次调度以及验证状态机的薄驱动壳。
 
 use super::{
-    approval::Reviewer,
+    approval::{Authorization, Reviewer},
     batch::ToolBatch,
     compaction::report_context_budget,
     dispatch::{self, DispatchScope, Observation, Tool},
@@ -27,11 +27,22 @@ use crate::{
 impl AgentState {
     /// 声明工具只影响模型可见性。审批和执行时都重新读取会话模式、检查宿主边界。
     pub(super) fn prepare_tool<'a>(&self, action: &'a LlmAction) -> anyhow::Result<Tool<'a>> {
+        self.prepare_in_scope(action, self.file_scope())
+    }
+
+    pub(super) fn prepare_in_scope<'a>(
+        &self,
+        action: &'a LlmAction,
+        scope: DispatchScope,
+    ) -> anyhow::Result<Tool<'a>> {
+        if matches!(action, LlmAction::Shell { .. }) {
+            self.profile.policy().check_shell(self.current_mode())?;
+        }
         dispatch::prepare(
             &self.workspace,
             &self.additional_directories,
             &self.session.settings(),
-            self.file_scope(),
+            scope,
             action,
         )
     }
@@ -250,14 +261,19 @@ pub(super) async fn resume_batch<R: Reviewer>(
     ui: &mut R,
     mut action: LlmAction,
 ) -> Result<(), R::Error> {
-    if let Some(reason) = app.authorize(ui, &mut action).await? {
-        record_tool_result(app, out, "Tool result (exit=-1):", -1, reason);
-        if action.is_file_edit() {
-            app.batch.fail_edit();
+    let scope = match app.authorize(ui, &mut action).await? {
+        Authorization::Allowed(scope) => scope,
+        Authorization::Denied(reason) => {
+            record_tool_result(app, out, "Tool result (exit=-1):", -1, reason);
+            if action.is_file_edit() {
+                app.batch.fail_edit();
+            }
+            app.needs_agent_executor = true;
+            return Ok(());
         }
-        app.needs_agent_executor = true;
-    } else if action.is_file_edit() {
-        let observed = match app.prepare_tool(&action) {
+    };
+    if action.is_file_edit() {
+        let observed = match app.prepare_in_scope(&action, scope) {
             Ok(Tool::Local(edit)) => edit.apply_approved(&mut app.file_edits).await,
             Ok(_) => Err(anyhow::anyhow!("仅支持文件编辑")),
             Err(error) => Err(error),
@@ -272,6 +288,17 @@ pub(super) async fn resume_batch<R: Reviewer>(
             app.batch.fail_edit();
         }
         app.needs_agent_executor = true;
+    } else if matches!(scope, DispatchScope::Approved(_)) {
+        match app.prepare_in_scope(&action, scope.clone()) {
+            Ok(Tool::Read(read)) => execute_read(app, out, read, local_call(&action), scope),
+            result => {
+                let reason = result
+                    .err()
+                    .map_or_else(|| "文件授权操作不匹配".into(), |e| e.to_string());
+                record_tool_result(app, out, "Tool result (exit=-1):", -1, reason);
+                app.needs_agent_executor = true;
+            }
+        }
     } else if let LlmAction::Mcp { tool, arguments } = action {
         if app.profile.policy().uses_local_mcp() {
             execute_mcp_tool(app, out, &tool, &arguments);
@@ -299,7 +326,7 @@ pub(crate) async fn review_verification<R: Reviewer>(
         let mut action = LlmAction::Shell {
             command: command.clone(),
         };
-        if let Some(reason) = app.authorize(ui, &mut action).await? {
+        if let Authorization::Denied(reason) = app.authorize(ui, &mut action).await? {
             emit_tool_result_event(app, out, -1, reason.clone());
             skip_verification(app, out, &reason);
         } else {
@@ -390,7 +417,7 @@ pub(super) fn execute_batch(
                 continue;
             }
             Ok(Tool::Read(read)) => {
-                execute_read(app, out, read, local_call(&action));
+                execute_read(app, out, read, local_call(&action), app.file_scope());
                 return;
             }
             Ok(Tool::Web(query)) => {
@@ -565,6 +592,10 @@ fn before_finish(app: &mut AgentState, out: &mut dyn EventSink, summary: String)
 
 fn schedule_verification(app: &mut AgentState, out: &mut dyn EventSink) {
     let mode = app.current_mode();
+    if let Err(reason) = app.profile.policy().check_shell(mode) {
+        skip_verification(app, out, &reason.to_string());
+        return;
+    }
     match app.verification.next_command(
         &app.workspace,
         mode,

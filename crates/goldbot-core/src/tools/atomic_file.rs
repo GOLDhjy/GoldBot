@@ -19,7 +19,12 @@ pub(crate) enum ReplaceError {
 
 /// 先在同一目录写完并同步数据，再替换原文件。没有预期原文时只允许新建。
 pub(crate) fn replace(path: &Path, expected: Option<&str>, content: &str) -> Result<()> {
-    write_atomic(path, expected, content, false)
+    write_atomic(path, expected, content, Target::General)
+}
+
+/// 原生编辑和撤销持有已核准的规范路径。创建临时文件和发布之前都要复核。
+pub(crate) fn replace_checked(path: &Path, expected: Option<&str>, content: &str) -> Result<()> {
+    write_atomic(path, expected, content, Target::Approved)
 }
 
 /// 按 SHA-256 指纹核对后原子替换，避免长期在内存中持有整份大文件副本，并准确区分并发写冲突。
@@ -77,19 +82,40 @@ fn write_overwrite_io(path: &Path, content: &[u8], private: bool) -> io::Result<
 
 /// 新会话历史可能包含聊天原文和文件差异，在 Unix 上只允许本人读取。
 pub(crate) fn create_private(path: &Path, content: &str) -> Result<()> {
-    write_atomic(path, None, content, true)
+    write_atomic(path, None, content, Target::Private)
 }
 
 /// 本机配置可以包含密钥。写入时复核读到的版本，并强制使用私有文件权限。
 pub(crate) fn replace_private(path: &Path, expected: Option<&str>, content: &str) -> Result<()> {
-    write_atomic(path, expected, content, true)
+    write_atomic(path, expected, content, Target::Private)
 }
 
-fn write_atomic(path: &Path, expected: Option<&str>, content: &str, private: bool) -> Result<()> {
+enum Target {
+    General,
+    Private,
+    Approved,
+}
+
+fn write_atomic(path: &Path, expected: Option<&str>, content: &str, target: Target) -> Result<()> {
     let parent = path.parent().context("无法确定目标文件的父目录")?;
+    let private = matches!(target, Target::Private);
+    let check = || -> Result<()> {
+        if matches!(target, Target::Approved) {
+            let resolved = path
+                .to_str()
+                .and_then(|p| super::resolve_unrestricted(parent, p));
+            ensure!(
+                resolved.as_deref() == Some(path),
+                "写入目标路径已变化，请重新 read"
+            );
+        }
+        Ok(())
+    };
+    check()?;
     let permissions = expected.map(|_| writable_permissions(path)).transpose()?;
     if expected.is_none() {
         fs::create_dir_all(parent).context("无法创建目标文件的父目录")?;
+        check()?;
     }
 
     let (mut temp, mut file) = create_temp(path, private || permissions.is_some())?;
@@ -102,6 +128,7 @@ fn write_atomic(path: &Path, expected: Option<&str>, content: &str, private: boo
     file.sync_all().context("同步临时文件失败")?;
     drop(file);
 
+    check()?;
     if let Some(original) = expected {
         ensure!(
             Some(writable_permissions(path)?) == permissions,

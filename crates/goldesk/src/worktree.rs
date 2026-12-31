@@ -748,9 +748,9 @@ impl Goldesk {
                 if proceed != Some(true) {
                     return Ok(None);
                 }
-                // 继承本次选择的模型、模式、思考等级和记忆偏好；新路径不继承原项目授权。
-                let mut req = OpenSessionRequest::interactive_local(&path)
-                    .with_initial_settings(snapshot.settings);
+                // 保留模型、计划模式和记忆偏好。Core 在新工作树重新建立权限，不沿用完全访问。
+                let mut req =
+                    OpenSessionRequest::goldesk(&path).with_initial_settings(snapshot.settings);
                 req.policy.mcp = mcp;
                 req.policy.use_memory_by_default = snapshot.use_memory;
                 let opened = engine.create_session(req).await?;

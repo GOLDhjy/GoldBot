@@ -5,6 +5,7 @@ mod attachments;
 #[cfg(windows)]
 mod compaction_native;
 mod composer;
+mod external_files;
 mod find;
 mod links;
 mod mermaid;
@@ -404,9 +405,9 @@ fn popup_keyboard_selection_and_ime_keep_the_draft(cx: &mut TestAppContext) {
         let chat = desk.chat().unwrap();
         assert!(!chat.busy() && chat.history.lines.is_empty());
         assert_eq!(chat.input.read(cx).value().as_str(), "保留中文草稿");
-        assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Yolo);
+        assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Off);
         w.click("mode", cx);
-        w.press("down", cx);
+        w.press("up", cx);
         w.press("enter", cx);
         assert!(host.view.read(cx).ui.menu.is_none());
     });

@@ -510,7 +510,16 @@ impl HistoryEvent {
         path: &std::path::Path,
         change: Option<&crate::tools::file_edits::Change>,
     ) -> Self {
-        if let Self::Tool { extra, .. } = &mut self {
+        self.set_target(path, change);
+        self
+    }
+
+    pub(super) fn set_target(
+        &mut self,
+        path: &std::path::Path,
+        change: Option<&crate::tools::file_edits::Change>,
+    ) {
+        if let Self::Tool { extra, .. } = self {
             let path = crate::paths::display_path(path);
             extra.insert("locations".into(), json!([{"path":path}]));
             if let Some(change) = change {
@@ -521,7 +530,6 @@ impl HistoryEvent {
                 extra.insert("content".into(), Value::Array(vec![diff]));
             }
         }
-        self
     }
 
     pub fn named_tool(name: &str, title: String) -> Self {

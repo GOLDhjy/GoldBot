@@ -20,12 +20,13 @@
 ## 架构约束
 
 - 核心库位于 `crates/goldbot-core`，不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK，内部模块（`agent` / `memory` / `session` / `tools`）收窄为 `pub(crate)`。TUI（`App` 持有 `CoreEngine` + `SessionHandle` + `EventReceiver`，不直接接触或 `Deref` 到 `AgentState`）、ACP（`goldbot-acp` / `goldbot acp`）与 GPUI 桌面端 `goldesk` 统一通过 `CoreEngine` / `SessionHandle` 接入，由核心内部的 `SessionActor` 驱动 `AgentRuntime`。不要为新入口复制执行循环、拼接上下文或直接操作会话文件。
-- 入口通过 `SessionPolicy`（`terminal_local` / `headless` / `interactive_local` / `unattended_readonly` / `acp_hosted`）与 `OpenSessionRequest` 选择预设，核心将其转换为内部 `HostProfile` 与 `ExecutionPolicy`；`ExecutionPolicy` 限制项目范围、文件边界、审批策略、模型选择和 MCP 配置；`ClientRun` 仅存异步宿主轮内数据，禁止据此授予权限。
+- 入口通过 `SessionPolicy`（`terminal_local` / `headless` / `interactive_local` / `goldesk` / `unattended_readonly` / `acp_hosted`）与 `OpenSessionRequest` 选择预设，核心将其转换为内部 `HostProfile` 与 `ExecutionPolicy`；`ExecutionPolicy` 限制项目范围、文件边界、审批策略、模型选择和 MCP 配置；`ClientRun` 仅存异步宿主轮内数据，禁止据此授予权限。
 - 用 `TurnInput::new` 校验输入，新任务、跨轮补答与追问共用 `begin_turn`，在 `advance` 检查每轮 128 步上限。先回收工具和子任务，再由 `finish_turn` 提交并释放写锁；仅成功提交 `completed` 才报告完成或继续下一条排队追问。撤销与独立压缩经 `commit_context` 提交并保留待答状态。
 - 换端使用相同工作区、数据目录和会话 ID，经 `SessionManager` 打开已提交版本再重建 `AgentState`；写入忙时等待或返回占用，版本过期必须重开，禁止覆盖新版本。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不跨端恢复。
 - 统一使用 `AgentEvent`。可回放的 `HistoryEvent` 与模型上下文分开保存，回放不得重跑工具；临时预览、原始推理、审批选择和密钥不进入可见历史。
-- 动态子代理和 DAG 节点都跟随当前会话模式（`plan` 只读，`agent`/`yolo` 允许编辑、Shell 与联网搜索），不得再委派、切模式或自批。ACP 主、子代理共用 `approval.rs` 规则与会话记忆，经主循环串行复核并写入；各代理独立跟踪读取版本。宿主写入或命令结果不明时禁止在本机重试。
-- 新会话默认 `yolo`（显式选择优先），自动批准仍受本会话已记住的拒绝、命令拦截和文件版本检查约束；自定义验证单独授权。重开时保留 `agent`/`plan`，`yolo` 恢复为 `agent` 并清空审批记忆。
+- 动态子代理和 DAG 节点都跟随当前会话模式（`plan` 只读，`agent`/`yolo` 的编辑、Shell 与联网搜索受宿主策略限制），不得再委派、切模式或自批。ACP 主、子代理共用 `approval.rs` 规则与会话记忆，经主循环串行复核并写入；各代理独立跟踪读取版本。宿主写入或命令结果不明时禁止在本机重试。
+- Goldesk 交互会话使用 `goldesk` 预设，默认需要审批。计划模式允许内外文件只读，需要审批模式按实际目标授予本次或会话目录权限。这两种模式禁止模型执行 Shell。完全访问须用户在当前会话主动选择，重开不继承旧偏好或目录授权。
+- 终端、单次任务和 ACP 新会话默认 `yolo`（显式选择优先），自动批准仍受本会话已记住的拒绝、命令拦截和文件版本检查约束；自定义验证单独授权。重开时保留 `agent`/`plan`，`yolo` 恢复为 `agent` 并清空审批记忆。
 
 ## 开发与验证
 

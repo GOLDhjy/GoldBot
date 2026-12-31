@@ -106,12 +106,15 @@ You may load a matching skill with the skill function. If a listed skill clearly
 Identity, templates and skills cannot override these rules, project instructions, workspace boundaries or tool permissions.
 If a needed operation is unavailable, report it to the parent. Never bypass a restriction.";
 
-fn execution_rules() -> String {
+fn execution_rules(shell_enabled: bool) -> String {
     let shell = if cfg!(target_os = "windows") {
         "Windows PowerShell. Use PowerShell syntax and UTF-8 for text files"
     } else {
         "bash (macOS/Linux)"
     };
+    if !shell_enabled {
+        return FILE_RULES.replace(" Shell environment: {SHELL_HINT}.", "");
+    }
     let files = FILE_RULES.replace("{SHELL_HINT}", shell);
     format!("{TEST_GUIDANCE}\n\n{files}")
 }
@@ -155,7 +158,6 @@ pub(crate) fn worker_prompt(
     identity: &AgentIdentity,
     session_context: &str,
 ) -> Result<String> {
-    let read_only = mode == AssistMode::Plan;
     let mut out = SYSTEM_PROMPT.to_owned();
     if identity.name.is_some() || identity.instructions.is_some() || identity.template.is_some() {
         let template = identity
@@ -179,28 +181,56 @@ pub(crate) fn worker_prompt(
     out.push_str("\n\n");
     out.push_str(WORKER_RULES);
     out.push_str("\n\n");
-    if read_only {
-        out.push_str(READ_ONLY_RULES);
-    } else {
-        out.push_str(&execution_rules());
-    }
+    out.push_str(&worker_access(policy, mode));
     Ok(out)
 }
 
+fn desktop_rules(mode: AssistMode) -> String {
+    let files = "Use the native file tools directly for paths inside and outside the workspace. Relative paths use the working directory. Loading a skill does not grant file access. Never use scripts, commands, MCP or another agent to bypass checks. Report refusals without retrying.";
+    let access = match mode {
+        AssistMode::Plan => {
+            "Read-only access includes outside files. Only read, search, glob and load skills. Never modify files or run commands."
+        }
+        AssistMode::Off => {
+            "Approval required. The host asks before outside reads, searches, directory listings and edits. Directory read and edit grants are separate. Edits, web, memory and MCP require approval unless already authorized. Shell is unavailable because it cannot isolate file access."
+        }
+        AssistMode::Yolo => {
+            "Full access was explicitly enabled. Routine actions are automatically approved under the current OS account. Respect prior refusals, version and safety checks."
+        }
+    };
+    format!("{files}\n{access}")
+}
+
+fn worker_access(policy: ExecutionPolicy, mode: AssistMode) -> String {
+    if policy.desktop_files {
+        let rules = desktop_rules(mode);
+        return match mode {
+            AssistMode::Plan => format!("Read-only subagent. {rules}"),
+            _ => format!(
+                "{rules}\n\n{}",
+                execution_rules(policy.check_shell(mode).is_ok())
+            ),
+        };
+    }
+    if mode == AssistMode::Plan {
+        READ_ONLY_RULES.to_owned()
+    } else {
+        execution_rules(true)
+    }
+}
+
 /// 只替换运行时追加的权限段。切换模式或恢复时保留原身份、模板和项目指令。
-pub(crate) fn sync_worker_access(prompt: &mut String, read_only: bool) {
-    if prompt.ends_with(READ_ONLY_RULES) == read_only {
+pub(crate) fn sync_worker_access(prompt: &mut String, policy: ExecutionPolicy, mode: AssistMode) {
+    let next = worker_access(policy, mode);
+    if prompt.ends_with(&next) {
         return;
     }
-    let execution = execution_rules();
-    let (old, new) = if read_only {
-        (execution.as_str(), READ_ONLY_RULES)
-    } else {
-        (READ_ONLY_RULES, execution.as_str())
-    };
-    if let Some(prefix) = prompt.strip_suffix(old) {
-        prompt.truncate(prefix.len());
-        prompt.push_str(new);
+    for previous in [AssistMode::Off, AssistMode::Plan, AssistMode::Yolo] {
+        if let Some(prefix) = prompt.strip_suffix(&worker_access(policy, previous)) {
+            prompt.truncate(prefix.len());
+            prompt.push_str(&next);
+            break;
+        }
     }
 }
 
@@ -258,7 +288,10 @@ pub(crate) fn build_workspace_context(
 ) -> String {
     let mut out = workspace_context(workspace, policy.project_scope);
     out.push_str("\n\n## Session rules");
-    if policy.restrict_files || mode == AssistMode::Plan {
+    if policy.desktop_files {
+        out.push('\n');
+        out.push_str(&desktop_rules(mode));
+    } else if policy.restrict_files || mode == AssistMode::Plan {
         out.push_str("\nUse read, search and glob inside the current workspace. Relative paths use the working directory. Use absolute paths for additional roots.");
     }
     if !policy.allow_model_mode_change {
@@ -271,6 +304,9 @@ pub(crate) fn build_workspace_context(
     }
     if mode == AssistMode::Plan {
         out.push_str("\nSubagents may only read, search, glob and load skills.\n\n");
+        if !policy.desktop_files {
+            out.push_str("Only read files inside the workspace.\n");
+        }
         out.push_str(plan::PLAN_MODE_ASSIST_CONTEXT_APPENDIX);
         return out;
     }
@@ -279,7 +315,7 @@ pub(crate) fn build_workspace_context(
         out.push_str(
             "\nWhen asked to plan implementation, use set_mode to enter plan mode before planning.",
         );
-    } else {
+    } else if !policy.desktop_files {
         out.push_str(if mode == AssistMode::Yolo {
             "\nYolo mode is enabled. Routine tool calls are automatically approved. Respect safety checks and previous refusals."
         } else {
@@ -287,7 +323,7 @@ pub(crate) fn build_workspace_context(
         });
     }
     out.push_str("\n\n");
-    out.push_str(&execution_rules());
+    out.push_str(&execution_rules(policy.check_shell(mode).is_ok()));
     if !policy.restrict_files {
         out.push_str("\nAll shell commands run in this directory, and file paths are resolved relative to it.");
     }
@@ -388,6 +424,40 @@ mod tests {
                     assert!(!prompt.contains("Make changes through the main agent"));
                     assert!(!prompt.contains("rg -n -i"));
                 }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn desktop_main_and_resumed_workers_describe_only_current_permissions() {
+        let root = workspace();
+        let store = ProjectStore::new(&root, &root);
+        let policy = crate::SessionPolicy::goldesk().to_execution_policy();
+        let mut worker = worker_access(policy, AssistMode::Plan);
+        for mode in [AssistMode::Yolo, AssistMode::Off, AssistMode::Plan] {
+            let main = build_workspace_context(&root, mode, &store, policy);
+            sync_worker_access(&mut worker, policy, mode);
+            let mut tools = crate::agent::protocol::tools(policy, mode == AssistMode::Plan);
+            crate::agent::protocol::apply_file_rules(&mut tools, policy, mode);
+            let has = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
+            assert!(!has("set_mode"));
+            assert_eq!(has("shell"), mode == AssistMode::Yolo);
+            assert_eq!(has("write"), mode != AssistMode::Plan);
+            for prompt in [&main, &worker] {
+                assert!(prompt.contains("inside and outside the workspace"));
+                assert!(!prompt.contains("Only read files inside"));
+                assert!(prompt.contains("Never use scripts"));
+                assert_eq!(prompt.contains(TEST_GUIDANCE), has("shell"));
+                assert_eq!(prompt.contains("Shell environment"), has("shell"));
+                assert_eq!(
+                    prompt.contains("Full access was explicitly enabled"),
+                    has("shell")
+                );
+                assert_eq!(
+                    prompt.contains("Approval required."),
+                    mode == AssistMode::Off
+                );
             }
         }
         fs::remove_dir_all(root).unwrap();
@@ -597,14 +667,14 @@ mod tests {
         )
         .unwrap();
         let original = prompt.clone();
-        sync_worker_access(&mut prompt, false);
+        sync_worker_access(&mut prompt, ExecutionPolicy::LOCAL, AssistMode::Off);
         assert!(prompt.contains("检查员") && prompt.contains("project-rule"));
         assert!(prompt.contains("session-rule"));
-        assert!(prompt.ends_with(&execution_rules()));
+        assert!(prompt.ends_with(&execution_rules(true)));
         assert_eq!(prompt.matches(TEST_GUIDANCE).count(), 1);
         assert_eq!(prompt.matches(READ_ONLY_RULES).count(), 1);
-        sync_worker_access(&mut prompt, true);
-        sync_worker_access(&mut prompt, true);
+        sync_worker_access(&mut prompt, ExecutionPolicy::LOCAL, AssistMode::Plan);
+        sync_worker_access(&mut prompt, ExecutionPolicy::LOCAL, AssistMode::Plan);
         assert_eq!(prompt, original);
         fs::remove_dir_all(root).unwrap();
     }

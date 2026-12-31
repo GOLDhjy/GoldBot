@@ -671,19 +671,14 @@ impl Goldesk {
         }
         panel = panel.child(worktree::render_location(self, p, cx));
         if let Some(chat) = self.chat() {
-            use goldbot_core::types::AssistMode;
+            use crate::composer::{MODES, mode_info};
             let mode = chat.handle.snapshot().settings.mode;
             let mut options = row().gap_2().flex_wrap();
-            for (i, (value, name)) in [
-                (AssistMode::Plan, "计划"),
-                (AssistMode::Off, "需要审批"),
-                (AssistMode::Yolo, "自动批准"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (i, value) in MODES.into_iter().enumerate() {
+                let (glyph, name, _) = mode_info(value);
                 options = options.child(
                     control(("mode", i), p)
+                        .child(icon(glyph, 15.))
                         .child(name)
                         .when(mode == value, |el| el.bg(p.selected))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -692,10 +687,9 @@ impl Goldesk {
                         .test_support(),
                 );
             }
-            panel = panel.child(card(p).child("当前会话权限").child(options).child(hint(
-                "Goldesk 会记住你为本会话手动选择的模式。计划模式只读，请仅对可信工作区选择自动批准。",
-                p,
-            )));
+            panel = panel.child(card(p).child("当前会话权限").child(options)
+                .child(hint("计划模式可只读访问工作区内外文件。需要审批时，编辑及访问工作区外文件前会询问。两种模式均禁用 Shell 和项目验证命令。", p))
+                .child(hint("完全访问可按当前用户权限直接读写工作区内外文件、执行命令，仅用于可信任务。切换模式会清除外部目录授权，重开会话不保留完全访问。", p)));
         }
         panel.child(
             card(p)

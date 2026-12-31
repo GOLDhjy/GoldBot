@@ -323,11 +323,12 @@ impl AgentState {
     /// 同步模型可用的工具和工作区上下文。
     pub fn rebuild_system_message(&mut self) {
         let mode = self.current_mode();
-        let tools = agent::react::model_tools(
+        let mut tools = agent::react::model_tools(
             self.profile.policy(),
             &self.mcp_registry,
             mode == AssistMode::Plan,
         );
+        agent::protocol::apply_file_rules(&mut tools, self.profile.policy(), mode);
         self.engine.set_tools(&tools);
         self.llm_tools = tools.into();
         let system = &self.base_prompt;

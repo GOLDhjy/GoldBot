@@ -687,6 +687,16 @@ impl CoreEngine {
         } = req;
 
         let opening_existing = id.is_some();
+        // 历史 Yolo、默认值、工作树复制和旧偏好都不能静默开启完全访问。
+        let desktop_files = policy.desktop_files;
+        let apply_settings = move |settings: &mut SessionSettings| {
+            if let Some(override_fn) = &settings_override {
+                override_fn(settings);
+            }
+            if desktop_files && settings.mode == AssistMode::Yolo {
+                settings.mode = AssistMode::Off;
+            }
+        };
         // 预先验证工作区、附加目录和历史会话空闲状态，避免在无效或占用会话上启动 MCP。
         let (cwd, extra_dirs, session, pending_settings) = runtime
             .spawn_blocking(move || -> session::Result<_> {
@@ -701,16 +711,12 @@ impl CoreEngine {
                     None => {
                         let mut settings =
                             initial_settings.unwrap_or_else(SessionSettings::defaults);
-                        if let Some(override_fn) = &settings_override {
-                            override_fn(&mut settings);
-                        }
+                        apply_settings(&mut settings);
                         manager.draft(cwd.clone(), settings)?
                     }
                 };
                 let mut pending_settings = session.settings();
-                if let Some(override_fn) = &settings_override {
-                    override_fn(&mut pending_settings);
-                }
+                apply_settings(&mut pending_settings);
                 Ok((cwd, extra_dirs, session, pending_settings))
             })
             .await

@@ -589,6 +589,18 @@ impl LlmAction {
         ToolCategory::from_tool_name(self.tool_name()).unwrap_or(ToolCategory::Other)
     }
 
+    /// 原生文件操作的固定名称。动态工具名称不参与文件授权。
+    pub(crate) fn file_operation(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::ReadFile { .. } => ToolName::READ,
+            Self::SearchFiles { .. } => ToolName::SEARCH,
+            Self::GlobFiles { .. } => ToolName::GLOB,
+            Self::WriteFile { .. } => ToolName::WRITE,
+            Self::UpdateFile { .. } => ToolName::UPDATE,
+            _ => return None,
+        })
+    }
+
     pub(crate) fn is_file_edit(&self) -> bool {
         matches!(self, Self::WriteFile { .. } | Self::UpdateFile { .. })
     }

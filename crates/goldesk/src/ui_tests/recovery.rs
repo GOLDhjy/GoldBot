@@ -333,6 +333,10 @@ fn retry_once_after_write_reuses_receipt_and_image_without_consuming_new_draft(
         w.click("send", cx);
     });
     host.until(cx, |desk| {
+        !desk.chat().unwrap().history.approvals.is_empty()
+    });
+    host.window(cx, |w, cx| w.click(("decision", 3usize), cx));
+    host.until(cx, |desk| {
         let chat = desk.chat().unwrap();
         chat.history.last_failed() && !chat.busy()
     });
@@ -453,6 +457,10 @@ fn rejected_tool_on_retry_can_only_restore_input(cx: &mut TestAppContext) {
         w.input("写入文件", cx);
         w.click("send", cx);
     });
+    host.until(cx, |desk| {
+        !desk.chat().unwrap().history.approvals.is_empty()
+    });
+    host.window(cx, |w, cx| w.click(("decision", 3usize), cx));
     host.until(cx, |desk| {
         let chat = desk.chat().unwrap();
         !chat.busy() && chat.history.last_failed() && chat.handle.model_retry().is_some()

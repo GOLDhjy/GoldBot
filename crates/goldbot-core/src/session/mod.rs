@@ -695,11 +695,19 @@ impl Session {
         Ok(self.state()?.runtime.current()?.complete(result))
     }
 
-    pub fn start_tool(&self) -> Result<HistoryEvent> {
+    pub fn start_tool(
+        &self,
+        delayed_diff: Option<(&Path, &crate::tools::file_edits::Change)>,
+    ) -> Result<HistoryEvent> {
         let mut state = self.state()?;
         let active = state.runtime.current()?;
         let pending = active.tools.back_mut().ok_or(SessionError::Corrupt)?;
-        let HistoryEvent::Tool { id, extra, .. } = &active.events[pending.index] else {
+        let event = &mut active.events[pending.index];
+        // 工作区外的编辑获准后才有预览。成功回执仍沿用同一调用的结构化差异。
+        if let Some((path, change)) = delayed_diff {
+            event.set_target(path, Some(change));
+        }
+        let HistoryEvent::Tool { id, extra, .. } = event else {
             return Err(SessionError::Corrupt);
         };
         if extra.get("name").and_then(|v| v.as_str()) == Some("shell") {

@@ -84,7 +84,13 @@ fn interactive_local_policy_decouples_hosted_runtime_from_acp_restrictions() {
     assert_eq!(exec.mcp_source, McpSource::Local { allow_setup: false });
     assert!(local.to_host_profile().is_hosted());
 
+    assert!(!exec.desktop_files);
+    assert!(SessionPolicy::goldesk().to_execution_policy().desktop_files);
+    assert!(!SessionPolicy::terminal_local(false).desktop_files);
+    assert!(!SessionPolicy::headless(false).desktop_files);
+    assert!(!SessionPolicy::unattended_readonly().desktop_files);
     let acp = SessionPolicy::acp_hosted(BTreeMap::new());
+    assert!(!acp.desktop_files);
     let acp_exec = acp.to_execution_policy();
     assert_eq!(acp_exec.project_scope, ProjectScope::WorkspaceOnly);
     assert!(!acp_exec.allow_worker_model_override);

@@ -108,6 +108,7 @@ impl WorkerReview {
 }
 
 pub(super) enum WorkerPermit {
+    Read(super::dispatch::Read, super::dispatch::DispatchScope),
     Edited((i32, String)),
     /// 拒绝命令并补充新指令，停止上一条回复中尚未执行的操作。
     Revise(String),

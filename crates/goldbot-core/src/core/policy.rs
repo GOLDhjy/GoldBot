@@ -40,6 +40,8 @@ pub enum McpPolicy {
 pub struct SessionPolicy {
     pub project_scope: ProjectScope,
     pub restrict_files: bool,
+    /// 用户可在交互桌面切换本机文件访问范围。其他宿主不隐式获得此能力。
+    pub desktop_files: bool,
     pub allow_model_mode_change: bool,
     pub allow_worker_model_override: bool,
     pub allow_mcp_setup: bool,
@@ -63,6 +65,7 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::GitRoot,
             restrict_files: true,
+            desktop_files: false,
             allow_model_mode_change: false,
             allow_worker_model_override: true,
             allow_mcp_setup: false,
@@ -78,11 +81,20 @@ impl SessionPolicy {
         }
     }
 
+    /// 仅 Goldesk 交互窗口启用按模式管理的外部文件权限。
+    pub fn goldesk() -> Self {
+        Self {
+            desktop_files: true,
+            ..Self::interactive_local()
+        }
+    }
+
     /// 无人值守只读策略：限定工作区范围、禁用 MCP、无交互且禁止子代理覆写模型。
     pub fn unattended_readonly() -> Self {
         Self {
             project_scope: ProjectScope::WorkspaceOnly,
             restrict_files: true,
+            desktop_files: false,
             allow_model_mode_change: false,
             allow_worker_model_override: false,
             allow_mcp_setup: false,
@@ -103,6 +115,7 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::WorkspaceOnly,
             restrict_files: true,
+            desktop_files: false,
             allow_model_mode_change: false,
             allow_worker_model_override: false,
             allow_mcp_setup: false,
@@ -123,6 +136,7 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::GitRoot,
             restrict_files: false,
+            desktop_files: false,
             allow_model_mode_change: true,
             allow_worker_model_override: true,
             allow_mcp_setup: true,
@@ -143,6 +157,7 @@ impl SessionPolicy {
         Self {
             project_scope: ProjectScope::GitRoot,
             restrict_files: false,
+            desktop_files: false,
             allow_model_mode_change: true,
             allow_worker_model_override: true,
             allow_mcp_setup: true,
@@ -168,6 +183,7 @@ impl SessionPolicy {
         ExecutionPolicy {
             project_scope: self.project_scope,
             restrict_files: self.restrict_files,
+            desktop_files: self.desktop_files,
             allow_model_mode_change: self.allow_model_mode_change,
             mcp_source,
             allow_worker_model_override: self.allow_worker_model_override,
@@ -255,6 +271,11 @@ impl OpenSessionRequest {
             policy: SessionPolicy::interactive_local(),
             bridges: HostBridges::default(),
         }
+    }
+
+    /// 新窗口和重开均从受限模式开始，完全访问只接受打开后的显式选择。
+    pub fn goldesk(cwd: impl Into<PathBuf>) -> Self {
+        Self::interactive_local(cwd).with_policy(SessionPolicy::goldesk())
     }
 
     /// 终端（TUI 或 `-p` 无头模式）会话预设。

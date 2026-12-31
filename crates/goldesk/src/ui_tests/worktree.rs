@@ -281,6 +281,24 @@ fn disabling_local_changes_checks_out_only_the_current_commit(cx: &mut TestAppCo
     let host = Fixture::open(cx, Some(&model));
     let root = repository(&host, cx);
     fs::write(root.join("本地新增.txt"), "仅在本地").unwrap();
+    host.window(cx, |w, cx| {
+        w.click("mode", cx);
+        w.click(("option", 2usize), cx);
+    });
+    host.until(cx, |desk| !desk.chat().unwrap().changing);
+    cx.read(|cx| {
+        assert_eq!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .handle
+                .snapshot()
+                .settings
+                .mode,
+            AssistMode::Yolo
+        )
+    });
     open_menu(&host, cx);
     host.window(cx, |w, cx| {
         w.click("new-tree", cx);
@@ -297,7 +315,11 @@ fn disabling_local_changes_checks_out_only_the_current_commit(cx: &mut TestAppCo
     host.until(cx, |desk| {
         !desk.chat().unwrap().busy() && !desk.workspace.sessions.is_empty()
     });
-    let checkout = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.cwd().to_owned());
+    let checkout = cx.read(|cx| {
+        let chat = host.view.read(cx).chat().unwrap();
+        assert_eq!(chat.handle.snapshot().settings.mode, AssistMode::Off);
+        chat.handle.cwd().to_owned()
+    });
     assert_eq!(
         fs::read_to_string(checkout.join("note.txt")).unwrap(),
         "主线版本"

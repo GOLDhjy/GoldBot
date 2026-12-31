@@ -40,15 +40,16 @@ flowchart TD
 
 - 执行规则改在核心，界面负责输入、展示与授权交互，ACP 只做协议适配。终端（TUI / `-p`）、GPUI Kit 桌面客户端 `goldesk` 与规划中的 Rust 本地 Web 服务均经 `CoreEngine / SessionHandle` 直接链接 `goldbot-core`，第三方编辑器通过 `goldbot-acp` 或兼容命令 `goldbot acp`（内部同样经 `CoreEngine`）接入。不要为新入口复制执行循环、拼接模型上下文或直接操作会话文件。
 - 换端时使用相同工作区、数据目录和会话 ID。由 `SessionManager` 打开已提交的版本，再创建新的 `AgentState`。写入忙时等待或返回占用，版本过期时重新打开，禁止覆盖新版本。
-- 所有入口通过 `SessionPolicy`（`terminal_local` / `headless` / `interactive_local` / `unattended_readonly` / `acp_hosted`）与 `OpenSessionRequest` 选择预设，核心将其转换为内部 `HostProfile` 与 `ExecutionPolicy`。`ExecutionPolicy` 显式声明项目范围、文件边界（`restrict_files`）、`ApprovalPolicy`、模型选择和 MCP 配置。`ClientRun` 只存异步宿主的轮内数据，禁止根据它是否存在授予权限。
+- 所有入口通过 `SessionPolicy`（`terminal_local` / `headless` / `interactive_local` / `goldesk` / `unattended_readonly` / `acp_hosted`）与 `OpenSessionRequest` 选择预设，核心将其转换为内部 `HostProfile` 与 `ExecutionPolicy`。`ExecutionPolicy` 显式声明项目范围、文件边界（`restrict_files`）、`ApprovalPolicy`、模型选择和 MCP 配置。`ClientRun` 只存异步宿主的轮内数据，禁止根据它是否存在授予权限。
 - UI 通过 `SessionSnapshot` 与 `CoreEvent` 读取状态，所有写操作经 `CoreEngine / SessionHandle` 进入核心（思考等级经 `toggle_thinking` / `set_thought_level` 修改，切换会话由 `CoreEngine` 打开或新建并关闭旧句柄；核心内部在 `clear_context` 时经 `AgentState::replace_session` 重置运行态）。清空当前上下文保留本次授权，重新打开时重建权限。附加目录、审批记忆、MCP 实例、撤销栈和后台任务不得跨端恢复。
 - 核心库位于 `crates/goldbot-core`，编译期不依赖 `App`、`Screen`、`crossterm`、`gpui` 或 ACP SDK，内部模块（`agent` / `memory` / `session` / `tools`）收窄为 `pub(crate)`。TUI（`App` 持有 `CoreEngine` + `SessionHandle` + `EventReceiver`，不直接接触或 `Deref` 到 `AgentState`）、ACP 与 GPUI Kit 桌面客户端 `goldesk` 统一通过 `CoreEngine` / `SessionHandle` 接入，由核心内部的 `SessionActor` 驱动 `AgentRuntime`（参见 [docs/core-architecture.md](docs/core-architecture.md)）。
 - 用 `TurnInput::new` 校验输入。新任务、跨轮补答和插话在核心内部共用 `begin_turn`，并在 `AgentRuntime::advance` 检查每轮 128 步上限。活动轮次内的回答或插话不重置预算。各入口经 `SessionHandle::submit_turn` / `interject_input`（终端另通过 `enqueue_followup` 排队追问）驱动 `SessionActor` 调用 `AgentRuntime::run_turn_with_interjections`，会话占用时返回忙碌。
 - 先回收工具和子任务，再由 `finish_turn` 提交并释放写锁。只有成功提交 `completed` 才报告完成或启动下一条追问。待答、取消、失败或超限时退回未发送的消息。撤销和独立压缩通过 `commit_context` 提交，保留待答状态。
 - 统一使用 `AgentEvent`。工具回执通过 `task_event` 交给 `Session::tool_result` 配对并限制回放文本长度。可回放的 `HistoryEvent` 与模型上下文分开保存。回放不得重跑工具。临时预览、原始推理、审批选择和密钥不进入可见历史。
-- 动态子代理和 DAG 节点都跟随当前会话模式。`plan` 只读，`agent` 和 `yolo` 允许编辑、Shell 和联网搜索。子代理不能再委派、切换模式或自行批准。TUI 复用命令确认菜单，非交互入口拒绝需要确认的命令。
+- 动态子代理和 DAG 节点都跟随当前会话模式。`plan` 只读，`agent` 和 `yolo` 的编辑、Shell 和联网搜索还须遵守宿主策略。子代理不能再委派、切换模式或自行批准。TUI 复用命令确认菜单，非交互入口拒绝需要确认的命令。
 - ACP 主、子代理共用 `approval.rs` 的审批规则和会话记忆。子任务通过 `Manager` 交回待审操作，沿用子任务调用 ID。主循环串行复核权限、路径、缓冲区和磁盘版本并执行写入。各代理独立记录读取版本，共享本轮撤销和编辑器写入状态。宿主写入或命令执行结果不明时禁止在本机重试。
-- 新会话默认 `yolo`，显式选择优先。自动批准仍受本会话已记住的拒绝、命令拦截和文件版本检查约束。自定义验证单独授权。重开时保留 `agent` 和 `plan`，`yolo` 恢复为 `agent`，清空审批记忆。
+- Goldesk 交互会话使用 `goldesk` 预设，默认需要审批。计划模式允许内外文件只读，需要审批模式按实际目标授予本次或会话目录权限。这两种模式禁止模型执行 Shell。完全访问须用户在当前会话主动选择，重开不继承旧偏好或目录授权。
+- 终端、单次任务和 ACP 新会话默认 `yolo`，显式选择优先。自动批准仍受本会话已记住的拒绝、命令拦截和文件版本检查约束。自定义验证单独授权。重开时保留 `agent` 和 `plan`，`yolo` 恢复为 `agent`，清空审批记忆。
 
 ## 开发与验证
 

@@ -306,6 +306,16 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                     "保存或覆盖 MCP 配置，重启时将运行此命令".into(),
                     true,
                 ),
+                ApprovalKind::ExternalFile {
+                    operation, target, ..
+                } => (
+                    format!(
+                        "{operation} {}",
+                        goldbot_core::paths::display_path(target).display()
+                    ),
+                    "工作区外文件操作".into(),
+                    false,
+                ),
                 ApprovalKind::WriteFile(path) => (
                     goldbot_core::paths::display_path(path)
                         .display()

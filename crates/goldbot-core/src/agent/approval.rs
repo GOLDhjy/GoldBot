@@ -3,13 +3,15 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use super::{
-    dispatch::action_denial,
+    dispatch::{self, DispatchScope, action_denial},
     sub_agent::{WorkerPermit, WorkerReview},
 };
 use crate::{
@@ -19,15 +21,116 @@ use crate::{
         file_edits::{Change, Edit, FileEdits},
         safety::{RiskLevel, assess_command_in},
     },
-    types::{AgentAction, AgentEvent, AssistMode, LlmAction, ToolCategory},
+    types::{AgentAction, AgentEvent, AssistMode, LlmAction, SessionSettings, ToolCategory},
 };
 
 #[derive(Default)]
-pub(crate) struct Approvals(HashMap<ApprovalScope, bool>);
+pub(crate) struct Approvals {
+    decisions: HashMap<ApprovalScope, bool>,
+    // 随会话设置版本失效，即使等待审批期间切回同一模式也不能复用。
+    directories: HashMap<(PathBuf, bool), watch::Receiver<SessionSettings>>,
+}
+
+pub(super) enum Authorization {
+    Denied(String),
+    Allowed(DispatchScope),
+}
+
+/// 仅由主循环生成。审批与执行都绑定规范目标，并复查用户原始路径，防止联接漂移。
+pub(super) struct FilePermit {
+    requested: String,
+    before: TargetVersion,
+    pub(super) target: PathBuf,
+    operation: &'static str,
+    settings: watch::Receiver<SessionSettings>,
+    write: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum TargetVersion {
+    Missing,
+    Directory,
+    File {
+        len: u64,
+        modified: std::time::SystemTime,
+    },
+}
+
+impl FilePermit {
+    fn metadata(path: &Path) -> Result<TargetVersion> {
+        match path.metadata() {
+            Ok(info) if info.is_dir() => Ok(TargetVersion::Directory),
+            Ok(info) if info.is_file() => Ok(TargetVersion::File {
+                len: info.len(),
+                modified: info.modified().context("不能检查文件修改时间")?,
+            }),
+            Ok(_) => bail!("仅允许访问普通文件和目录"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TargetVersion::Missing),
+            Err(e) => Err(e).context("不能检查文件属性"),
+        }
+    }
+
+    pub(super) fn check(&self, cwd: &Path, target: &Path) -> Result<()> {
+        ensure!(
+            !self.settings.has_changed().unwrap_or(true),
+            "会话设置已改变，文件授权已失效"
+        );
+        ensure!(
+            target == self.target
+                && Self::metadata(target)? == self.before
+                && !(self.write && cwd.join(&self.requested).is_symlink())
+                && crate::tools::resolve_unrestricted(cwd, &self.requested).as_deref()
+                    == Some(target)
+                && target
+                    .to_str()
+                    .and_then(|p| crate::tools::resolve_unrestricted(cwd, p))
+                    .as_deref()
+                    == Some(target),
+            "授权期间目标路径已变化，已取消操作，请重新核对路径"
+        );
+        Ok(())
+    }
+
+    pub(super) fn resolve(&self, cwd: &Path, action: &LlmAction, path: &str) -> Result<PathBuf> {
+        ensure!(self.operation == action.tool_name(), "授权操作不匹配");
+        self.check(cwd, Path::new(path))?;
+        Ok(self.target.clone())
+    }
+
+    fn approval_scope(&self) -> Result<ApprovalScope> {
+        // 不存在的搜索目标不能把一次失败请求扩大为父目录授权。
+        ensure!(
+            self.before != TargetVersion::Missing
+                || self.operation == crate::types::ToolName::WRITE,
+            "外部目标不存在，无法读取或修改"
+        );
+        let directory = if self.before == TargetVersion::Directory {
+            ensure!(!self.write, "不能把目录作为文件修改");
+            self.target.clone()
+        } else {
+            self.target
+                .parent()
+                .context("没有有效的授权目录")?
+                .to_owned()
+        };
+        Ok(ApprovalScope::ExternalFile {
+            operation: self.operation,
+            target: self.target.clone(),
+            directory,
+            write: self.write,
+        })
+    }
+}
 
 // 命令包括所有参数，不做前缀匹配。不同来源的同名操作不能借用授权。
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ApprovalScope {
+    ExternalFile {
+        operation: &'static str,
+        target: PathBuf,
+        directory: PathBuf,
+        write: bool,
+    },
     Write(PathBuf),
     Update(PathBuf),
     Shell(String),
@@ -69,14 +172,26 @@ enum AutoApproval {
 }
 
 struct Review {
+    file: Option<Arc<FilePermit>>,
     auto_approve: AutoApproval,
     pub change: Option<Change>,
     pub scope: Option<ApprovalScope>,
 }
 
 impl Approvals {
-    fn remembered(&self, scope: &ApprovalScope) -> Option<Choice> {
-        self.0.get(scope).map(|allowed| {
+    fn remembered(&mut self, scope: &ApprovalScope) -> Option<Choice> {
+        if let ApprovalScope::ExternalFile { target, write, .. } = scope {
+            self.directories
+                .retain(|_, version| !version.has_changed().unwrap_or(true));
+            if self
+                .directories
+                .keys()
+                .any(|(dir, edit)| edit == write && target.starts_with(dir))
+            {
+                return Some(Choice::AllowOnce);
+            }
+        }
+        self.decisions.get(scope).map(|allowed| {
             if *allowed {
                 Choice::AllowOnce
             } else {
@@ -86,18 +201,105 @@ impl Approvals {
     }
 }
 
+async fn preview(
+    files: &mut FileEdits,
+    cwd: &Path,
+    target: &Path,
+    action: &LlmAction,
+) -> Result<Change> {
+    let display = target
+        .strip_prefix(cwd)
+        .unwrap_or(target)
+        .display()
+        .to_string();
+    let edit = match action {
+        LlmAction::WriteFile { content, .. } => Edit::Write(content),
+        LlmAction::UpdateFile { edits, .. } => Edit::Update(edits),
+        _ => unreachable!(),
+    };
+    files.preview_edit(target, &display, edit).await
+}
+
 impl AgentState {
-    fn resolve_tool_path(&self, path: &mut String, mode: AssistMode) -> Result<PathBuf> {
-        let resolved = if self.profile.policy().restrict_files || mode == AssistMode::Plan {
+    /// 外部路径仅检查元数据，禁止在用户同意前通过差异预览读取正文。
+    async fn review_file(
+        &mut self,
+        action: &mut LlmAction,
+        worker: Option<&mut FileEdits>,
+        settings: watch::Receiver<SessionSettings>,
+        operation: &'static str,
+    ) -> Result<Review> {
+        let mode = settings.borrow().mode;
+        let policy = self.profile.policy();
+        let write = action.is_file_edit();
+        let path = match action {
+            LlmAction::ReadFile { path, .. }
+            | LlmAction::SearchFiles { path, .. }
+            | LlmAction::GlobFiles { path, .. }
+            | LlmAction::WriteFile { path, .. }
+            | LlmAction::UpdateFile { path, .. } => path,
+            _ => unreachable!(),
+        };
+        ensure!(
+            !write || !self.workspace.join(&*path).is_symlink(),
+            "不能通过符号链接修改文件"
+        );
+        let target = if !policy.desktop_files && (policy.restrict_files || mode == AssistMode::Plan)
+        {
             self.additional_directories
                 .resolve(&self.workspace, path)
                 .context("不能访问工作区外的文件，文件工具只能访问当前工作区内的有效路径")?
         } else {
             crate::tools::resolve_unrestricted(&self.workspace, path)
-                .context("目标路径无效或无法访问")?
+                .context("目标路径无效或无法访问，请检查路径和系统权限，禁止用脚本绕过")?
         };
-        *path = resolved.to_str().context("工作区路径无效")?.to_owned();
-        Ok(resolved)
+        let file = if policy.desktop_files {
+            Some(Arc::new(FilePermit {
+                before: FilePermit::metadata(&target)?,
+                requested: path.clone(),
+                target: target.clone(),
+                operation,
+                settings,
+                write,
+            }))
+        } else {
+            None
+        };
+        *path = target.to_str().context("工作区路径无效")?.to_owned();
+        let mut review = Review {
+            file,
+            scope: None,
+            change: None,
+            auto_approve: AutoApproval::None,
+        };
+        if let Some(file) = &review.file {
+            file.check(&self.workspace, &target)?;
+            if mode == AssistMode::Off
+                && !self
+                    .additional_directories
+                    .contains(&self.workspace, &target)
+            {
+                review.scope = Some(file.approval_scope()?);
+                return Ok(review);
+            }
+        }
+        if write {
+            let files = worker.unwrap_or(&mut self.file_edits);
+            review.change = Some(preview(files, &self.workspace, &target, action).await?);
+            review.auto_approve = if !policy.approval.file_edits {
+                AutoApproval::Policy
+            } else if mode == AssistMode::Yolo {
+                AutoApproval::Yolo
+            } else {
+                AutoApproval::None
+            };
+            review.scope = Some(if matches!(action, LlmAction::WriteFile { .. }) {
+                ApprovalScope::Write(target)
+            } else {
+                ApprovalScope::Update(target)
+            });
+        }
+        Ok(review)
     }
 
     /// 直接规范化待执行的动作，确保展示、授权和实际调用指向同一个目标。
@@ -106,54 +308,25 @@ impl AgentState {
         action: &mut LlmAction,
         worker: Option<&mut FileEdits>,
     ) -> Result<Review> {
-        let settings = self.session.settings();
-        if let Some(reason) = action_denial(settings.mode, action) {
+        let settings = self.session.subscribe();
+        let mode = settings.borrow().mode;
+        if let Some(reason) = action_denial(mode, action) {
             bail!(reason);
         }
+        if let Some(operation) = action.file_operation() {
+            return self.review_file(action, worker, settings, operation).await;
+        }
         let approval = self.profile.policy().approval;
-        let mut auto_approve = if settings.mode == AssistMode::Yolo {
+        let mut auto_approve = if mode == AssistMode::Yolo {
             AutoApproval::Yolo
         } else {
             AutoApproval::None
         };
-        let mut change = None;
         let scope = match action {
-            LlmAction::ReadFile { path, .. }
-            | LlmAction::SearchFiles { path, .. }
-            | LlmAction::GlobFiles { path, .. } => {
-                self.resolve_tool_path(path, settings.mode)?;
-                None
-            }
-            LlmAction::WriteFile { path, .. } | LlmAction::UpdateFile { path, .. } => {
-                ensure!(
-                    !self.workspace.join(&*path).is_symlink(),
-                    "不能通过符号链接修改文件"
-                );
-                let target = self.resolve_tool_path(path, settings.mode)?;
-                let display = target
-                    .strip_prefix(&self.workspace)
-                    .unwrap_or(&target)
-                    .display()
-                    .to_string();
-                let edit = match &*action {
-                    LlmAction::WriteFile { content, .. } => Edit::Write(content),
-                    LlmAction::UpdateFile { edits, .. } => Edit::Update(edits),
-                    _ => unreachable!(),
-                };
-                let files = worker.unwrap_or(&mut self.file_edits);
-                change = Some(files.preview_edit(&target, &display, edit).await?);
-                if !approval.file_edits {
-                    auto_approve = AutoApproval::Policy;
-                }
-                Some(if matches!(action, LlmAction::WriteFile { .. }) {
-                    ApprovalScope::Write(target)
-                } else {
-                    ApprovalScope::Update(target)
-                })
-            }
             LlmAction::Shell { command } => {
                 let (risk, reason) = assess_command_in(&self.workspace, command);
                 ensure!(risk != RiskLevel::Block, reason);
+                self.profile.policy().check_shell(mode)?;
                 Some(if worker.is_none() && self.verification.is_running() {
                     // 项目提供的命令始终使用独立审批范围，即使同名 Shell 命令已获准。
                     auto_approve = AutoApproval::None;
@@ -201,7 +374,7 @@ impl AgentState {
                     self.profile.policy().allows_mcp_setup(),
                     "当前模式不允许配置 MCP 服务"
                 );
-                if !(self.explicit_yes && settings.mode == AssistMode::Yolo) {
+                if !(self.explicit_yes && mode == AssistMode::Yolo) {
                     auto_approve = AutoApproval::None;
                 }
                 let name = config
@@ -225,7 +398,8 @@ impl AgentState {
         };
         Ok(Review {
             auto_approve,
-            change,
+            change: None,
+            file: None,
             scope,
         })
     }
@@ -235,6 +409,7 @@ impl AgentState {
         action: &LlmAction,
         scope: &ApprovalScope,
         choice: &Choice,
+        file: Option<&FilePermit>,
     ) -> Result<()> {
         ensure!(!self.turn_cancel.is_cancelled(), "操作已取消");
         let settings = self.session.settings();
@@ -246,6 +421,12 @@ impl AgentState {
             !matches!(choice, Choice::Yolo) || settings.mode == AssistMode::Yolo,
             "已退出 Yolo 模式，自动批准已取消"
         );
+        if matches!(action, LlmAction::Shell { .. }) {
+            self.profile.policy().check_shell(settings.mode)?;
+        }
+        if let Some(file) = file {
+            return file.check(&self.workspace, &file.target);
+        }
         if let ApprovalScope::Write(path) | ApprovalScope::Update(path) = scope {
             ensure!(!path.is_symlink(), "不能通过符号链接修改文件");
             let current = path.to_str().and_then(|p| {
@@ -268,25 +449,38 @@ impl AgentState {
         &mut self,
         ui: &mut R,
         action: &LlmAction,
-        review: Review,
+        review: &mut Review,
         event: HistoryEvent,
         worker: Option<(uuid::Uuid, &mut FileEdits)>,
     ) -> Result<ConfirmOutcome> {
-        let Some(scope) = review.scope else {
+        let file = review.file.as_deref();
+        let Some(scope) = review.scope.as_ref() else {
+            if let Some(file) = file {
+                file.check(&self.workspace, &file.target)?;
+            }
             return Ok(ConfirmOutcome::Allowed { auto: false });
         };
-        let choice = match self.approvals.remembered(&scope) {
+        let choice = match self.approvals.remembered(scope) {
             Some(choice) => choice,
             None => match review.auto_approve {
                 AutoApproval::Yolo => Choice::Yolo,
                 AutoApproval::Policy => Choice::PolicyAuto,
                 AutoApproval::None => {
-                    ui.choose(event, &scope, worker.as_ref().map(|(id, _)| *id))
-                        .await
+                    let choose = ui.choose(event, scope, worker.as_ref().map(|(id, _)| *id));
+                    if let Some(file) = file {
+                        let mut version = file.settings.clone();
+                        tokio::select! {
+                            biased;
+                            _ = version.changed() => bail!("会话设置已改变，文件审批已取消"),
+                            choice = choose => choice,
+                        }
+                    } else {
+                        choose.await
+                    }
                 }
             },
         };
-        self.check_approval(action, &scope, &choice)?;
+        self.check_approval(action, scope, &choice, file)?;
         if let Choice::Revise(note) = choice {
             return Ok(ConfirmOutcome::Revised(note));
         }
@@ -305,15 +499,34 @@ impl AgentState {
             choice,
             Choice::Yolo | Choice::PolicyAuto | Choice::AllowOnce | Choice::AllowSession
         );
-        if allowed && let ApprovalScope::Write(path) | ApprovalScope::Update(path) = &scope {
+        if allowed && action.is_file_edit() {
             let files = worker
                 .map(|(_, files)| files)
                 .unwrap_or(&mut self.file_edits);
+            let path = match scope {
+                ApprovalScope::Write(path) | ApprovalScope::Update(path) => path,
+                ApprovalScope::ExternalFile { target, .. } => {
+                    // 外部编辑的首次内容读取严格晚于授权，随后复用原生版本和发布检查。
+                    review.change = Some(preview(files, &self.workspace, target, action).await?);
+                    target
+                }
+                _ => bail!("文件审批范围不匹配"),
+            };
             files.verify_buffer(path).await?;
-            self.check_approval(action, &scope, &choice)?;
+            self.check_approval(action, scope, &choice, file)?;
         }
-        if matches!(choice, Choice::AllowSession | Choice::RejectSession) {
-            self.approvals.0.insert(scope, allowed);
+        if let ApprovalScope::ExternalFile {
+            directory, write, ..
+        } = scope
+        {
+            if matches!(choice, Choice::AllowSession) {
+                let file = file.context("缺少外部文件授权")?;
+                self.approvals
+                    .directories
+                    .insert((directory.clone(), *write), file.settings.clone());
+            }
+        } else if matches!(choice, Choice::AllowSession | Choice::RejectSession) {
+            self.approvals.decisions.insert(scope.clone(), allowed);
         }
         ensure!(allowed, "未获得用户授权，请勿绕过或重复执行");
         Ok(ConfirmOutcome::Allowed {
@@ -326,32 +539,43 @@ impl AgentState {
         &mut self,
         ui: &mut R,
         action: &mut LlmAction,
-    ) -> Result<Option<String>, R::Error> {
+    ) -> Result<Authorization, R::Error> {
         let review = self.review(action, None).await;
         let event = describe(self, action, review.as_ref().ok());
         self.session.record(event.clone())?;
         ui.present_event(AgentEvent::History(event.clone()))?;
-        let review = match review {
+        let mut review = match review {
             Ok(review) => review,
-            Err(error) => return Ok(Some(error.to_string())),
+            Err(error) => return Ok(Authorization::Denied(error.to_string())),
         };
-        match self.confirm(ui, action, review, event, None).await {
+        match self.confirm(ui, action, &mut review, event, None).await {
             Ok(ConfirmOutcome::Allowed { .. }) => {}
             Ok(ConfirmOutcome::Revised(note)) => {
-                return Ok(Some(format!(
+                return Ok(Authorization::Denied(format!(
                     "User declined to run this command and added a note: {note}"
                 )));
             }
-            Err(error) => return Ok(Some(error.to_string())),
+            Err(error) => return Ok(Authorization::Denied(error.to_string())),
         }
-        ui.present_event(AgentEvent::History(self.session.start_tool()?))?;
+        let delayed_diff = match (&review.scope, &review.change) {
+            (Some(ApprovalScope::ExternalFile { target, .. }), Some(change)) => {
+                Some((target.as_path(), change))
+            }
+            _ => None,
+        };
+        ui.present_event(AgentEvent::History(self.session.start_tool(delayed_diff)?))?;
         if matches!(action, LlmAction::Shell { .. })
             && let Some(run) = &mut self.client_run
         {
             let id = self.session.active_shell().ok_or(SessionError::Corrupt)?;
             run.terminal = ui.terminal(&id, None);
         }
-        Ok(None)
+        Ok(Authorization::Allowed(
+            review
+                .file
+                .map(DispatchScope::Approved)
+                .unwrap_or_else(|| self.file_scope()),
+        ))
     }
 
     /// 主、子代理在同一驱动中串行完成预览、授权、复核和写入，避免同时通过旧缓冲区检查。
@@ -387,27 +611,33 @@ impl AgentState {
         files: &mut FileEdits,
     ) -> Result<WorkerPermit> {
         ensure!(
-            action.is_file_edit()
+            (self.profile.policy().desktop_files && action.file_operation().is_some())
+                || action.is_file_edit()
                 || matches!(
                     action,
                     LlmAction::Shell { .. } | LlmAction::WebSearch { .. }
                 ),
             "子代理不支持该工具"
         );
-        let review = self.review(action, Some(files)).await?;
+        let mut review = self.review(action, Some(files)).await?;
         let mut event = describe(self, action, Some(&review));
         if let HistoryEvent::Tool { id, title, .. } = &mut event {
             *id = call_id.to_owned();
             title.insert_str(0, "子任务 · ");
         }
         let auto = match self
-            .confirm(ui, action, review, event, Some((id, files)))
+            .confirm(ui, action, &mut review, event, Some((id, files)))
             .await?
         {
             ConfirmOutcome::Allowed { auto } => auto,
             ConfirmOutcome::Revised(note) => return Ok(WorkerPermit::Revise(note)),
         };
-        match self.prepare_tool(action)? {
+        let scope = review
+            .file
+            .map(DispatchScope::Approved)
+            .unwrap_or_else(|| self.file_scope());
+        match self.prepare_in_scope(action, scope.clone())? {
+            dispatch::Tool::Read(read) => Ok(WorkerPermit::Read(read, scope)),
             super::dispatch::Tool::Local(edit) => {
                 let observed = edit.apply_approved(files).await?;
                 self.record_edit(&observed);

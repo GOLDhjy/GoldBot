@@ -28,7 +28,7 @@ pub enum Menu {
 impl Menu {
     fn width(self) -> f32 {
         match self {
-            Self::Mode => 192.,
+            Self::Mode => 328.,
             Self::Thinking => 166.,
             Self::Model => 300.,
             Self::Open => 195.,
@@ -222,6 +222,7 @@ fn menu_panel(desk: &Goldesk, menu: Menu, p: Palette, cx: &mut Context<Goldesk>)
             items = super::picker::render_items(desk, menu, items, p, cx);
             match menu {
                 Menu::Model => "选择模型",
+                Menu::Mode => "当前会话权限",
                 Menu::Thinking => "推理强度",
                 Menu::TreeBranch => "选择基础分支",
                 _ => "",
