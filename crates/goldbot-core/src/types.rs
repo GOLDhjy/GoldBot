@@ -234,6 +234,21 @@ impl ToolName {
     pub const SET_MODE: &'static str = "set_mode";
     pub const QUESTION: &'static str = "question";
     pub const FINAL: &'static str = "final";
+
+    /// 判断是否为子智能体或任务图内部调度控制工具。
+    /// 前端据此区分普通工具调用与由公开子任务事件呈现的控制协议，避免手工维护工具名白名单。
+    pub fn is_worker_control(name: &str) -> bool {
+        matches!(
+            name,
+            Self::SUB_AGENT
+                | Self::SPAWN_AGENT
+                | Self::SEND_MESSAGE
+                | Self::RESUME_AGENT
+                | Self::LIST_AGENTS
+                | Self::WAIT_AGENT
+                | Self::CANCEL_AGENT
+        )
+    }
 }
 
 impl ToolCategory {
@@ -772,6 +787,42 @@ mod tests {
             assert_eq!(op.tool_name(), name);
             assert_eq!(op.to_string(), name);
             assert_eq!(op.is_write(), is_write);
+        }
+    }
+
+    #[test]
+    fn tool_name_is_worker_control_covers_only_delegation_tools() {
+        for name in [
+            ToolName::SUB_AGENT,
+            ToolName::SPAWN_AGENT,
+            ToolName::SEND_MESSAGE,
+            ToolName::RESUME_AGENT,
+            ToolName::LIST_AGENTS,
+            ToolName::WAIT_AGENT,
+            ToolName::CANCEL_AGENT,
+        ] {
+            assert!(ToolName::is_worker_control(name), "{name}");
+        }
+        for name in [
+            ToolName::READ,
+            ToolName::WRITE,
+            ToolName::UPDATE,
+            ToolName::SEARCH,
+            ToolName::GLOB,
+            ToolName::SHELL,
+            ToolName::WEB_SEARCH,
+            ToolName::MEMORY,
+            ToolName::SKILL,
+            ToolName::CREATE_MCP,
+            ToolName::PLAN,
+            ToolName::TODO,
+            ToolName::SET_MODE,
+            ToolName::QUESTION,
+            ToolName::FINAL,
+            "mcp_spawn_agent",
+            "",
+        ] {
+            assert!(!ToolName::is_worker_control(name), "{name}");
         }
     }
 }
