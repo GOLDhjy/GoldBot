@@ -187,7 +187,7 @@ impl Goldesk {
         };
         let mut state = Settings {
             page,
-            usage: (page == Page::Usage).then(|| cx.new(|cx| usage::Panel::new(self, cx))),
+            usage: (page == Page::Usage).then(|| cx.new(|cx| usage::Panel::new(self, w, cx))),
             providers,
             provider,
             name: cx.new(|cx| InputState::new(w, cx).placeholder(name)),

@@ -610,13 +610,24 @@ fn full_access_is_explicit_and_never_restored_from_an_old_preference(cx: &mut Te
             desk.chat().unwrap().handle.cwd().to_owned(),
         )
     });
-    assert!(!engine.matches_session_auto_approval(&explicit, &root, &[]));
+    let legacy_mode = engine
+        .data_dir()
+        .join("session-modes")
+        .join(format!("{explicit}.json"));
+    assert!(!legacy_mode.exists());
     reopen(cx, &explicit, AssistMode::Off);
-    // 模拟升级之前留下的同会话、同工作区自动批准记录。
-    engine
-        .save_session_auto_approval(&explicit, AssistMode::Yolo, &root, &[])
-        .unwrap();
-    assert!(engine.matches_session_auto_approval(&explicit, &root, &[]));
+    // 模拟升级之前留下的同会话、同工作区自动批准记录，重开仍应回到需要审批。
+    fs::create_dir_all(legacy_mode.parent().unwrap()).unwrap();
+    fs::write(
+        &legacy_mode,
+        serde_json::to_vec(&json!({
+            "cwd": root,
+            "additional_directories": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(legacy_mode.is_file());
     reopen(cx, &explicit, AssistMode::Off);
     host.window(cx, |w, cx| w.click("new", cx));
     host.ready(cx);

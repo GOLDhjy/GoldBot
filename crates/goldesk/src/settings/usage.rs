@@ -20,11 +20,16 @@ pub(super) struct Panel {
     models: bool,
     scroll: ScrollHandle,
     width: Pixels,
+    _bounds: Subscription,
     _refresh: Task<()>,
 }
 
+fn panel_width(w: &Window) -> Pixels {
+    (w.viewport_size().width - super::rail_width(w) - px(48.)).min(px(WIDTH))
+}
+
 impl Panel {
-    pub(super) fn new(desk: &Goldesk, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(desk: &Goldesk, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let engine = desk.engine.clone();
         let refresh = cx.spawn(async move |this, cx| {
             loop {
@@ -32,18 +37,20 @@ impl Panel {
                 if this
                     .update(cx, |panel, cx| {
                         if panel.report.as_ref() != Some(&report) {
-                            if panel
+                            let align = panel
                                 .report
                                 .as_ref()
-                                .is_some_and(|r| r.today != report.today)
-                            {
-                                // 跨午夜后列可能前移，重新对齐原选择或今天。
-                                panel.width = px(0.);
-                            }
+                                .is_none_or(|r| r.today != report.today);
                             panel.selected = panel
                                 .selected
                                 .filter(|d| (report.today - YEAR..report.today).contains(d));
+                            let today = report.today;
+                            let target = panel.selected.unwrap_or(today);
                             panel.report = Some(report);
+                            if align {
+                                // 首次加载或跨午夜后列可能前移，重新对齐原选择或今天。
+                                panel.scroll.scroll_to_item(calendar::column(today, target));
+                            }
                             cx.notify();
                         }
                     })
@@ -54,6 +61,9 @@ impl Panel {
                 // 也要看到其他进程的写入、跨午夜和系统时区变化。
                 cx.background_executor().timer(Duration::from_secs(5)).await;
             }
+        });
+        let bounds = cx.observe_window_bounds(w, |panel, w, _| {
+            panel.sync_width(w);
         });
         let prefs = &desk.workspace.prefs;
         let names = desk
@@ -70,8 +80,22 @@ impl Panel {
             selected: None,
             models: false,
             scroll: ScrollHandle::new(),
-            width: px(0.),
+            width: panel_width(w),
+            _bounds: bounds,
             _refresh: refresh,
+        }
+    }
+
+    fn sync_width(&mut self, w: &Window) {
+        let width = panel_width(w);
+        if self.width != width {
+            self.width = width;
+            if let Some(report) = &self.report {
+                self.scroll.scroll_to_item(calendar::column(
+                    report.today,
+                    self.selected.unwrap_or(report.today),
+                ));
+            }
         }
     }
 
@@ -214,13 +238,7 @@ impl Render for Panel {
         let Some(report) = &self.report else {
             return body.child(super::hint("正在读取本机用量…", p));
         };
-        let today = report.today;
-        let width = (w.viewport_size().width - super::rail_width(w) - px(48.)).min(px(WIDTH));
-        if self.width != width {
-            self.width = width;
-            self.scroll
-                .scroll_to_item(calendar::column(today, self.selected.unwrap_or(today)));
-        }
+        let width = panel_width(w);
         if report.degraded {
             body = body.child(
                 div()

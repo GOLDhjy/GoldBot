@@ -579,31 +579,20 @@ async fn delete_session_cleans_up_new_and_legacy_auto_approval_files() {
         .finish(TurnStatus::Completed, SessionContext::default())
         .unwrap();
     let id = saved.id().to_owned();
-    let cwd = saved.info().unwrap().cwd;
     drop(saved);
 
-    engine
-        .save_session_auto_approval(&id, AssistMode::Yolo, &cwd, &[])
-        .unwrap();
+    let mode_file = data.join("session-modes").join(format!("{id}.json"));
     let legacy = data.join("goldesk-modes").join(format!("{id}.json"));
+    std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
     std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(&mode_file, br#"{"cwd":"x","additional_directories":[]}"#).unwrap();
     std::fs::write(&legacy, br#"{"cwd":"x","additional_directories":[]}"#).unwrap();
-    assert!(
-        data.join("session-modes")
-            .join(format!("{id}.json"))
-            .is_file()
-    );
+    assert!(mode_file.is_file());
     assert!(legacy.is_file());
 
     engine.delete_session(id.clone()).await.unwrap();
-    assert!(
-        !data
-            .join("session-modes")
-            .join(format!("{id}.json"))
-            .exists()
-    );
+    assert!(!mode_file.exists());
     assert!(!legacy.exists());
-    assert!(!engine.matches_session_auto_approval(&id, &cwd, &[]));
 
     // 2. 通过活动句柄 SessionHandle::delete 删除会话，同样自动清理模式记录。
     let opened = engine
@@ -611,19 +600,23 @@ async fn delete_session_cleans_up_new_and_legacy_auto_approval_files() {
         .await
         .unwrap();
     let active_id = opened.handle.id().to_owned();
-    let active_cwd = opened.handle.cwd().to_path_buf();
-    engine
-        .save_session_auto_approval(&active_id, AssistMode::Yolo, &active_cwd, &[])
-        .unwrap();
-    assert!(engine.matches_session_auto_approval(&active_id, &active_cwd, &[]));
+    let active_mode_file = data.join("session-modes").join(format!("{active_id}.json"));
+    let active_legacy = data.join("goldesk-modes").join(format!("{active_id}.json"));
+    std::fs::write(
+        &active_mode_file,
+        br#"{"cwd":"x","additional_directories":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &active_legacy,
+        br#"{"cwd":"x","additional_directories":[]}"#,
+    )
+    .unwrap();
+    assert!(active_mode_file.is_file());
+    assert!(active_legacy.is_file());
     opened.handle.delete().await.unwrap();
-    assert!(
-        !data
-            .join("session-modes")
-            .join(format!("{active_id}.json"))
-            .exists()
-    );
-    assert!(!engine.matches_session_auto_approval(&active_id, &active_cwd, &[]));
+    assert!(!active_mode_file.exists());
+    assert!(!active_legacy.exists());
 }
 
 #[test]

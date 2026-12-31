@@ -37,9 +37,9 @@ pub use crate::credentials::{
 };
 pub use crate::memory::project::ProjectStore;
 pub use crate::session::{
-    ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionAutoApproval,
-    SessionError, SessionInfo, Turn, TurnInput, TurnStatus, WorkerEvent, WorkerFailure,
-    WorkerMessageKind, WorkerPhase, WorkerReport, workspace,
+    ActivityState, EmbeddedText, HistoryEvent, Result as SessionResult, SessionError, SessionInfo,
+    Turn, TurnInput, TurnStatus, WorkerEvent, WorkerFailure, WorkerMessageKind, WorkerPhase,
+    WorkerReport, workspace,
 };
 pub use crate::tools::AdditionalDirectories;
 pub use crate::tools::atomic_file::write_private_file;

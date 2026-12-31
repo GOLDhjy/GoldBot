@@ -334,7 +334,7 @@ impl SessionStore {
     pub fn delete(&self, id: &str, expected: Option<&Revision>) -> Result<()> {
         let path = self.path(id)?;
         if self.deleted(id) {
-            let _ = super::modes::SessionAutoApproval::forget(&self.base, id);
+            let _ = super::modes::forget(&self.base, id);
             return Ok(());
         }
         let legacy = !path.exists()
@@ -364,7 +364,7 @@ impl SessionStore {
             atomic_file::create_private(&deleted, "").map_err(|_| SessionError::Storage)?;
         }
         let _ = fs::remove_file(self.meta_path(id));
-        let _ = super::modes::SessionAutoApproval::forget(&self.base, id);
+        let _ = super::modes::forget(&self.base, id);
         Ok(())
     }
 }
