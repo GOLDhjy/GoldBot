@@ -25,7 +25,7 @@ VIAddVersionKey "LegalCopyright" "GoldBot contributors"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_NODESC
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 GoldBot ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "此向导将为当前用户安装 Goldesk 桌面应用和 GoldBot 终端工具，并将安装目录添加到用户 PATH。$\r$\n$\r$\n升级前请退出 Goldesk 并关闭正在运行的 GoldBot。更新会保留你的配置和会话。$\r$\n$\r$\n单击“下一步”继续。"
+!define MUI_WELCOMEPAGE_TEXT "此向导将为当前用户安装 Goldesk 和 GoldBot，并将安装目录添加到用户 PATH。$\r$\n$\r$\n请先退出 Goldesk 和 GoldBot。向导会自动清理默认目录中识别到的旧版单独安装的终端程序，保留配置和会话。$\r$\n$\r$\n单击“下一步”继续。"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_DIRECTORYPAGE_TEXT_TOP "选择安装目录。升级时请保留原安装位置。解压后直接运行的便携副本应存放在其他目录。"
 !insertmacro MUI_PAGE_DIRECTORY
@@ -36,7 +36,7 @@ VIAddVersionKey "LegalCopyright" "GoldBot contributors"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "GoldBot ${VERSION} 安装完成"
-!define MUI_FINISHPAGE_TEXT "现在可以启动 Goldesk，或打开新终端运行 goldbot。"
+!define MUI_FINISHPAGE_TEXT "现在可以启动 Goldesk。$\r$\n$\r$\n要使用终端工具，请关闭并重新打开终端应用，再运行 goldbot --version 确认版本。"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\goldesk.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 Goldesk"
 !insertmacro MUI_PAGE_FINISH

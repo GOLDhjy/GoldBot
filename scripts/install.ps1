@@ -8,7 +8,8 @@ param(
     [ValidateNotNullOrEmpty()][string]$ShortcutDir,
     [switch]$NoPath,
     [switch]$NoShortcut,
-    [switch]$MachinePath
+    [switch]$MachinePath,
+    [switch]$FunctionsOnly
 )
 $ErrorActionPreference = "Stop"
 
@@ -262,6 +263,47 @@ function Get-GoldBotKnownFolder {
     [Environment]::GetFolderPath($Folder, 'DoNotVerify')
 }
 
+function Get-LegacyGoldBotCli {
+    param(
+        [string]$ProfileDir = (Get-GoldBotKnownFolder UserProfile),
+        [string]$PathValue = ([Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User'))
+    )
+
+    # 旧安装脚本只在默认目录安装单个 CLI，可能同时写入用户和系统 PATH。
+    $homeDir = Join-Path $ProfileDir '.goldbot'
+    $bin = Join-Path $homeDir 'bin'
+    $cli = Join-Path $bin 'goldbot.exe'
+    if (!(Path-ContainsDir -PathValue $PathValue -Dir $bin) -or
+        !(Test-Path -LiteralPath $cli -PathType Leaf)) { return }
+    foreach ($path in $homeDir, $bin, $cli) {
+        if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { return }
+    }
+    foreach ($name in 'goldesk.exe', '.goldbot-install.lock', 'Uninstall-GoldBot.exe') {
+        if (Test-Path -LiteralPath (Join-Path $bin $name)) { return }
+    }
+
+    # 1.0.0 不支持 --version，执行它会进入交互界面。只读取内置更新地址和版本。
+    if ((Get-Item -LiteralPath $cli -Force).Length -gt 64MB) { return }
+    $image = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($cli))
+    if ($image.StartsWith('MZ') -and
+        $image.Contains('https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1') -and
+        $image -cmatch 'goldbot/(0\.\d+|1\.0)\.\d+(?![\d.])') {
+        return $cli
+    }
+}
+
+function Remove-LegacyGoldBotCli {
+    param([string]$InstallDir, [string]$Legacy)
+
+    if (!$legacy -or [IO.Path]::GetDirectoryName($legacy) -ieq $InstallDir.TrimEnd('\')) { return }
+    try {
+        Remove-Item -LiteralPath $legacy -ErrorAction Stop
+        Write-Host "Removed legacy GoldBot CLI: $legacy"
+    } catch {
+        throw "Could not remove $legacy. Close the old GoldBot terminal and retry installation."
+    }
+}
+
 function Install-GoldeskShortcuts {
     param([string]$InstallDir, [string]$ShortcutDir)
     $directories = if ($ShortcutDir) {
@@ -360,6 +402,9 @@ function Install-GoldBot {
         if (!$NoShortcut) {
             Install-GoldeskShortcuts -InstallDir $InstallDir -ShortcutDir $ShortcutDir
         }
+        if (!$NoPath) {
+            Remove-LegacyGoldBotCli -InstallDir $InstallDir -Legacy (Get-LegacyGoldBotCli)
+        }
         Write-Host "Installed goldbot.exe and goldesk.exe in $InstallDir" -ForegroundColor Green
         Write-Host "Run 'goldbot' in a terminal or 'goldbot gui' to open this directory in Goldesk."
     } finally {
@@ -370,6 +415,7 @@ function Install-GoldBot {
     }
 }
 
+if ($FunctionsOnly) { return }
 $bundle = $null
 if ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript' -and $PSScriptRoot -and !$ArchivePath -and $Version -eq 'latest') {
     if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'goldbot.exe')) -or (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'goldesk.exe'))) {

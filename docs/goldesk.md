@@ -18,7 +18,11 @@ Windows x64 提供两种下载，选一种即可。已有的旧版本可能只�
 
 **ZIP**　`goldbot-v<版本>-windows-x86_64.zip` 包含终端、桌面端、安装脚本、许可及离线文档。解压后可直接双击 `goldesk.exe` 试用，不会改动 PATH 或创建快捷方式。要离线安装，在解压目录打开 PowerShell 并执行 `.\install.ps1`。仅使用脚本安装不会登记系统卸载入口。
 
-两种安装方式默认把程序放在 `%USERPROFILE%\.goldbot\bin`，更新当前用户 PATH，并在 Windows 指定的当前用户桌面和开始菜单各创建一个指向 `goldesk.exe` 的 `Goldesk.lnk`。新开一个终端以使用新的 PATH。脚本支持以下参数。
+两种安装方式默认把程序放在 `%USERPROFILE%\.goldbot\bin`，更新当前用户 PATH，并在 Windows 指定的当前用户桌面和开始菜单各创建一个指向 `goldesk.exe` 的 `Goldesk.lnk`。安装后关闭并重新打开终端应用，运行 `goldbot --version` 确认版本。若版本仍不对，用 `where.exe goldbot` 检查其他目录中的同名程序。
+
+从旧版单独安装的终端升级时，向导和脚本会检查用户或系统 PATH 中的默认目录。识别出 1.1.0 之前的单文件版 GoldBot 后，在原目录安装会直接升级，改装到其他目录会在安装成功后移除旧的 `goldbot.exe`。其他目录中的副本和用户数据会保留。脚本使用 `-NoPath` 时不清理其他目录。
+
+脚本支持以下参数。
 
 - `-InstallDir` 指定安装目录，`-NoPath` 跳过 PATH 更新。
 - `-NoShortcut` 跳过两处快捷方式，不删除已有快捷方式。`-ShortcutDir <目录>` 将快捷方式仅写入指定目录。两者同时使用时以 `-NoShortcut` 为准。

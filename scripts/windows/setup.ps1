@@ -89,16 +89,21 @@ if ($Uninstall) {
     return
 }
 
+# 与独立脚本共用旧版识别和双程序替换逻辑，向导自行管理 PATH 和快捷方式。
+. (Join-Path $PSScriptRoot 'install.ps1') -InstallDir $InstallDir -FunctionsOnly
+$legacyOptions = @{}
+if ($TestId) { $legacyOptions = @{ ProfileDir = $sandbox; PathValue = $userPath } }
 foreach ($name in $programs) {
     if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf)) { throw 'Incomplete offline installer.' }
-    if (!$managed -and (Test-Path -LiteralPath (Join-Path $InstallDir $name))) {
+    $target = Join-Path $InstallDir $name
+    if (!$managed -and (Test-Path -LiteralPath $target) -and
+        $target -ine (Get-LegacyGoldBotCli @legacyOptions)) {
         throw 'Choose a separate directory for the installed copy.'
     }
 }
 $uninstallPath = Join-Path $InstallDir $uninstaller
 if (!$info -and (Test-Path -LiteralPath $uninstallPath)) { throw 'Unrecognized uninstaller in the selected directory.' }
-# 指定本地程序所在目录中的脚本。向导单独管理快捷方式和可撤销的 PATH 项。
-. (Join-Path $PSScriptRoot 'install.ps1') -InstallDir $InstallDir -NoPath -NoShortcut
+Install-GoldBotPair -SourceDir $PSScriptRoot -InstallDir $InstallDir
 # 先登记归属和卸载入口，PATH 或快捷方式写入失败后仍可修复或卸载。
 if (!$info) { New-Item -Path $key -Force | Out-Null }
 Set-ItemProperty -LiteralPath $key -Name InstallLocation -Value $InstallDir
@@ -131,3 +136,5 @@ foreach ($directory in @($menu, $desktop) | Sort-Object -Unique) {
         Remove-GoldeskLink $directory
     }
 }
+# 快捷方式或登记失败时保留旧入口，修复成功后再清理。
+Remove-LegacyGoldBotCli -InstallDir $InstallDir -Legacy (Get-LegacyGoldBotCli @legacyOptions)

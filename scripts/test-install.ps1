@@ -42,6 +42,48 @@ try {
     if ($env:PATH -cne $originalPath) { throw 'Unexpected PATH update.' }
     Assert-GoldeskShortcut $custom $desk
 
+    & {
+        . $offline -FunctionsOnly
+        $legacyDir = (New-Item -ItemType Directory -Path (Join-Path $work '.goldbot\bin') -Force).FullName
+        $legacyCli = Join-Path $legacyDir 'goldbot.exe'
+        $legacy = @{ ProfileDir = $work; PathValue = "$legacyDir\;$bin" }
+        $image = 'MZ goldbot/1.0.0GOLDhjy/GoldBot https://raw.githubusercontent.com/GOLDhjy/GoldBot/master/scripts/install.ps1'
+        foreach ($other in 'MZ goldbot/1.0.0', $image.Replace('1.0.0', '1.1.0'), $image.Replace('1.0.0', '2.0.0')) {
+            [IO.File]::WriteAllText($legacyCli, $other)
+            if (Get-LegacyGoldBotCli @legacy) { throw 'Unrelated or newer program marked for removal.' }
+        }
+        [IO.File]::WriteAllText($legacyCli, $image)
+        if (Get-LegacyGoldBotCli -ProfileDir $work -PathValue $bin) { throw 'Off-PATH CLI marked for removal.' }
+        foreach ($name in 'goldesk.exe', '.goldbot-install.lock', 'Uninstall-GoldBot.exe') {
+            $sibling = Join-Path $legacyDir $name
+            [IO.File]::WriteAllText($sibling, 'keep')
+            if (Get-LegacyGoldBotCli @legacy) { throw "Ignored protected installation: $name" }
+            Remove-Item -LiteralPath $sibling
+        }
+        if ((Get-LegacyGoldBotCli @legacy) -ine $legacyCli) { throw 'Legacy CLI not detected.' }
+        Remove-LegacyGoldBotCli -InstallDir $legacyDir -Legacy (Get-LegacyGoldBotCli @legacy)
+        if (!(Test-Path -LiteralPath $legacyCli)) { throw 'In-place CLI was deleted.' }
+
+        # 隔离 PATH 读写，在旧文件被占用时必须提示失败，重试后才能报告成功。
+        $lookup = (Get-Command Get-LegacyGoldBotCli).ScriptBlock
+        function Get-LegacyGoldBotCli { & $lookup @legacy }
+        function Ensure-UserPathContains { param($InstallDir) }
+        $upgradeDir = Join-Path $work 'upgrade'
+        $env:Path = "$legacyDir;$upgradeDir;$originalPath"
+        try {
+            $upgrade = @{ InstallDir = $upgradeDir; SourceDir = $extract; NoShortcut = $true }
+            Install-GoldBot @upgrade -NoPath
+            $locked = [IO.File]::Open($legacyCli, 'Open', 'Read', 'Read')
+            $failed = $false
+            try { Install-GoldBot @upgrade } catch {
+                $failed = $_.Exception.Message -like '*Close the old GoldBot terminal*'
+            } finally { $locked.Dispose() }
+            if (!$failed) { throw 'Locked legacy CLI did not block cleanup.' }
+            Install-GoldBot @upgrade
+            if (Test-Path -LiteralPath $legacyCli) { throw 'Legacy CLI survived a successful retry.' }
+        } finally { $env:Path = $originalPath }
+    }
+
     # Windows 在版本查询退出后可能仍占用映像。等到可独占打开再测试原地升级。
     foreach ($exe in $cli, $desk) {
         for ($attempt = 0; ; $attempt++) {
