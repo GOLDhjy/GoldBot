@@ -10,8 +10,8 @@ use gpui_kit::{Entity, Image, ImageFormat, Pixels, component::diff::DiffState};
 use goldbot_core::{
     ActivityState, ApprovalId, ApprovalRequest, CompactionDetails, CoreEvent, HistoryItem,
     ImageInput, LlmError, McpConsentId, McpConsentRequest, NoticeKind, QuestionId, QuestionRequest,
-    ToolCallRecord, ToolName, ToolStatus, TurnHistory, TurnStatus, WorkerEvent, WorkerPhase,
-    WorkerReport, tool_action_verb,
+    ToolCallRecord, ToolName, ToolStatus, TurnHistory, TurnStatus, WorkerEvent, WorkerMessageKind,
+    WorkerPhase, WorkerReport, tool_action_verb,
     types::{TodoItem, TodoStatus},
 };
 
@@ -180,10 +180,16 @@ pub enum WorkerStep {
     Tool,
     Receipt(bool),
     Message,
+    Compaction,
 }
 
 #[derive(Default)]
 pub struct WorkerView {
+    pub id: String,
+    /// 答复只引用原文位置。旧消息和压缩提示始终作为过程展示。
+    pub reply: Option<(usize, WorkerMessageKind)>,
+    /// 新派发重置过程折叠状态，普通进度刷新不覆盖用户的手动选择。
+    pub steps_expanded: bool,
     pub group_head: usize,
     pub report: Option<Box<WorkerReport>>,
     /// 缺少终态时保留分组与公开步骤，不能把启动快照当作最终用量。
@@ -198,6 +204,24 @@ pub struct WorkerView {
 }
 
 impl WorkerView {
+    pub fn kind(&self) -> &'static str {
+        match self.report.as_deref() {
+            Some(r) if r.node.is_some() => "任务图",
+            Some(r) if !r.group_id.is_empty() => "子智能体",
+            _ => "子任务",
+        }
+    }
+
+    pub fn dynamic(&self) -> bool {
+        self.report
+            .as_ref()
+            .is_some_and(|r| r.dispatch > 0 && r.node.is_none() && !r.group_id.is_empty())
+    }
+
+    fn dispatch(&self) -> u32 {
+        self.report.as_ref().map_or(0, |r| r.dispatch)
+    }
+
     fn transition(&mut self, state: ActivityState, report: Option<Box<WorkerReport>>, live: bool) {
         self.current.clear();
         if let Some(report) = report {
@@ -306,6 +330,8 @@ pub struct Timeline {
     // 同一会话串行压缩。按活动 ID 更新原行，圆环只引用最近一次状态。
     last_compaction: Option<(String, usize)>,
     workers: HashMap<String, usize>,
+    /// 只按核心持有的动态成员身份归并。旧记录和任务图只展示本行。
+    latest_members: HashMap<String, usize>,
     active_groups: HashMap<String, usize>,
     worker_commands: HashMap<String, Option<usize>>,
     /// 两处视图共用的原文索引，保留派发顺序，只有组首占据聊天行。
@@ -423,6 +449,15 @@ impl Timeline {
 
     pub fn needs_attention(&self) -> bool {
         self.waiting().is_some()
+    }
+
+    pub fn latest_worker(&self, line: usize) -> usize {
+        match &self.lines[line] {
+            Line::Worker { view, .. } if view.dynamic() => {
+                self.latest_members.get(&view.id).copied().unwrap_or(line)
+            }
+            _ => line,
+        }
     }
 
     pub fn active_workers(&self) -> usize {
@@ -767,54 +802,91 @@ impl Timeline {
                 report,
             } => {
                 let live = self.started.is_some();
+                let dispatch = report.as_ref().map_or(0, |r| r.dispatch);
                 if let Some(&i) = self.workers.get(&id)
                     && let Line::Worker {
                         state: old, view, ..
                     } = &mut self.lines[i]
+                    && dispatch <= view.dispatch()
                 {
-                    view.transition(state, report, live);
-                    *old = state;
-                } else {
-                    let index = self.lines.len();
-                    let head =
-                        report
-                            .as_ref()
-                            .filter(|r| !r.group_id.is_empty())
-                            .map_or(index, |r| {
-                                *self
-                                    .active_groups
-                                    .entry(r.group_id.clone())
-                                    .or_insert(index)
-                            });
-                    let mut view = Box::new(WorkerView {
-                        group_head: head,
-                        ..Default::default()
-                    });
-                    view.transition(state, report, live);
-                    self.workers.insert(id, index);
-                    self.worker_rows.push(index);
-                    self.worker_groups.entry(head).or_default().push(index);
-                    if head == index {
-                        self.rows.push(Row::Line(index));
+                    // 旧派发的迟到状态不得覆盖新派发。
+                    if dispatch == view.dispatch()
+                        && (dispatch == 0 || matches!(*old, ActivityState::Running))
+                    {
+                        view.transition(state, report, live);
+                        *old = state;
                     }
-                    self.lines.push(Line::Worker {
-                        title,
-                        state,
-                        details: vec![],
-                        view,
-                    });
+                    return;
                 }
+                // 重开时也按核心派发序号择新，跨轮迟到状态不能占据新一轮的入口。
+                if let Some(&last) = self.latest_members.get(&id)
+                    && let Line::Worker { view: previous, .. } = &self.lines[last]
+                    && dispatch <= previous.dispatch()
+                {
+                    return;
+                }
+                let index = self.lines.len();
+                let head = report
+                    .as_ref()
+                    .filter(|r| !r.group_id.is_empty())
+                    .map_or(index, |r| {
+                        *self
+                            .active_groups
+                            .entry(r.group_id.clone())
+                            .or_insert(index)
+                    });
+                let mut view = Box::new(WorkerView {
+                    id: id.clone(),
+                    group_head: head,
+                    ..Default::default()
+                });
+                view.transition(state, report, live);
+                if view.dynamic() {
+                    if let Some(&last) = self.latest_members.get(&id)
+                        && let Line::Worker { view: previous, .. } = &self.lines[last]
+                    {
+                        view.expanded = previous.expanded;
+                    }
+                    self.latest_members.insert(id.clone(), index);
+                }
+                self.workers.insert(id, index);
+                self.worker_rows.push(index);
+                self.worker_groups.entry(head).or_default().push(index);
+                if head == index {
+                    self.rows.push(Row::Line(index));
+                }
+                self.lines.push(Line::Worker {
+                    title,
+                    state,
+                    details: vec![],
+                    view,
+                });
             }
-            HistoryItem::WorkerDetail { id, detail, .. } => {
+            HistoryItem::WorkerDetail {
+                id,
+                dispatch,
+                detail,
+            } => {
                 if let Some(&i) = self.workers.get(&id)
                     && let Line::Worker { details, view, .. } = &mut self.lines[i]
+                    && dispatch == view.dispatch()
                 {
                     let step = match &detail {
                         WorkerEvent::ToolStarted { .. } => Some(WorkerStep::Tool),
                         WorkerEvent::ToolFinished { exit_code, .. } => {
                             Some(WorkerStep::Receipt(*exit_code == 0))
                         }
-                        WorkerEvent::Message { .. } => Some(WorkerStep::Message),
+                        WorkerEvent::Message { kind, text } => match kind {
+                            WorkerMessageKind::Progress => Some(WorkerStep::Message),
+                            WorkerMessageKind::Compaction => Some(WorkerStep::Compaction),
+                            WorkerMessageKind::Final | WorkerMessageKind::Incomplete => {
+                                if !text.trim().is_empty() {
+                                    view.reply = Some((details.len(), *kind));
+                                }
+                                view.current.clear();
+                                None
+                            }
+                        },
                         WorkerEvent::Usage { used, size } => {
                             view.context = Some((*used, *size));
                             None
@@ -998,6 +1070,9 @@ impl Timeline {
                             ..
                         } = &mut self.lines[i]
                     {
+                        if agent.report.as_ref().map_or(0, |r| r.dispatch) != view.dispatch() {
+                            continue;
+                        }
                         if let Some(report) = agent.report {
                             view.transition(ActivityState::Running, Some(report), true);
                         }

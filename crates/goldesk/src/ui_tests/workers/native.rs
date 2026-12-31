@@ -15,7 +15,7 @@ fn finished() -> Vec<CoreEvent> {
     let mut events = vec![CoreEvent::HistoryAppended(detail(
         "perm",
         WorkerEvent::Message {
-            kind: goldbot_core::WorkerMessageKind::Progress,
+            kind: goldbot_core::WorkerMessageKind::Incomplete,
             text: "已检查本地导出，远程路径仍需确认。".into(),
         },
     ))];
@@ -39,7 +39,7 @@ fn finished() -> Vec<CoreEvent> {
             waiting_for: deps,
             phase,
             failure: (phase == Failed).then_some(goldbot_core::WorkerFailure::ToolExit),
-            dispatch: 1,
+            dispatch: 0,
             runs,
             elapsed_ms,
             usage: Counts {
@@ -71,7 +71,11 @@ fn windows_worker_panel() {
     let root = std::env::temp_dir().join(format!("goldesk-workers-{}", uuid::Uuid::new_v4()));
     let project = root.join("Atlas");
     fs::create_dir_all(&project).unwrap();
-    let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/verify-worker-panel");
+    let shots = std::env::var_os("GOLDESK_WORKER_PANEL_SHOTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/verify-worker-panel")
+        });
     fs::create_dir_all(&shots).unwrap();
     let engine = CoreEngine::start(CoreConfig::with_data_dir(root.join("data")))
         .unwrap()

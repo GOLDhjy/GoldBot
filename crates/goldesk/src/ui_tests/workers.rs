@@ -2,7 +2,8 @@
 mod native;
 
 use goldbot_core::{
-    ActivityState, AgentView, TurnHistory, WorkerEvent, WorkerPhase, WorkerReport, usage::Counts,
+    ActivityState, AgentView, TurnHistory, WorkerEvent, WorkerMessageKind, WorkerPhase,
+    WorkerReport, usage::Counts,
 };
 
 use super::*;
@@ -29,7 +30,7 @@ fn worker_summary_groups_live_and_finished_jobs_and_keeps_details(cx: &mut TestA
                 dispatch: 0,
                 id: "Trace ui".into(),
                 detail: WorkerEvent::Message {
-                    kind: goldbot_core::WorkerMessageKind::Progress,
+                    kind: WorkerMessageKind::Progress,
                     text: "检查结束".into(),
                 },
             }),
@@ -116,7 +117,7 @@ fn detail(id: &str, detail: WorkerEvent) -> HistoryItem {
     }
 }
 
-// 同名任务来自一次动态派发；任务图有自己的分组和依赖。所有事件均为本地构造。
+// 模拟派发编号引入前的旧记录，任务图与同名动态成员有独立分组。
 pub(crate) fn sample() -> Vec<CoreEvent> {
     let batch = WorkerReport {
         group_id: "review".into(),
@@ -149,7 +150,7 @@ pub(crate) fn sample() -> Vec<CoreEvent> {
         }),
         detail("perm", WorkerEvent::Usage { used: 17495, size: 128000 }),
         detail("format", WorkerEvent::Message {
-            kind: goldbot_core::WorkerMessageKind::Progress,
+            kind: WorkerMessageKind::Progress,
             text: "CSV 与 JSON 均保留了中文字段名。".into(),
         }),
         job("format", "代码审查 · 文件格式", WorkerReport {
@@ -505,6 +506,24 @@ fn worker_panel_replays_ended_graph_and_legacy_rows_without_inventing_metrics(
         assert!(w.try_find("workers-active").is_none());
         assert!(w.find("workers-ended").visible());
         assert!(w.find(("worker-group", 0usize)).visible());
+        assert!(
+            w.find(("detail", 0usize))
+                .label()
+                .unwrap()
+                .contains("任务图 · 2 项")
+        );
+        assert!(
+            w.find(("worker", 0usize))
+                .label()
+                .unwrap()
+                .contains("任务图 · check")
+        );
+        assert!(
+            w.find(("worker", 2usize))
+                .label()
+                .unwrap()
+                .starts_with("子任务 · ")
+        );
         assert!(w.try_find(("worker-group", 2usize)).is_none());
         assert!(
             w.find(("worker", 3usize))
@@ -531,6 +550,260 @@ fn worker_panel_replays_ended_graph_and_legacy_rows_without_inventing_metrics(
                 .contains("模型请求失败")
         );
         assert!(log.started.is_none());
+    });
+    host.close(cx);
+}
+
+fn dispatch(number: u32, phase: WorkerPhase) -> WorkerReport {
+    WorkerReport {
+        dispatch: number,
+        group_id: format!("batch-{number}"),
+        runs: number,
+        phase,
+        ..Default::default()
+    }
+}
+
+fn message(dispatch: u32, kind: WorkerMessageKind, text: &str) -> HistoryItem {
+    HistoryItem::WorkerDetail {
+        id: "member".into(),
+        dispatch,
+        detail: WorkerEvent::Message {
+            kind,
+            text: text.into(),
+        },
+    }
+}
+
+#[test]
+fn worker_only_accepts_activity_for_the_current_dispatch() {
+    use CoreEvent::{AgentsChanged, HistoryAppended};
+    use WorkerMessageKind::{Compaction, Final, Progress};
+    use WorkerPhase::*;
+    let mut log = Timeline::default();
+    log.apply(CoreEvent::TurnStarted { input: vec![] });
+    let event = |number, phase| HistoryAppended(job("member", "检查", dispatch(number, phase)));
+    log.apply(event(1, Running));
+    log.apply(HistoryAppended(message(1, Progress, "不是最终答复")));
+    log.apply(event(1, Retrying));
+    log.apply(HistoryAppended(message(1, Compaction, "已压缩上下文")));
+    log.apply(event(1, TimedOut));
+    log.apply(event(2, Queued));
+    log.apply(event(2, Running));
+    for stale in [0, 1] {
+        log.apply(event(stale, TimedOut));
+        log.apply(HistoryAppended(message(stale, Final, "晚到的上轮答复")));
+        log.apply(HistoryAppended(message(stale, Progress, "上轮步骤")));
+        log.apply(HistoryAppended(HistoryItem::WorkerDetail {
+            id: "member".into(),
+            dispatch: stale,
+            detail: WorkerEvent::Usage {
+                used: 123,
+                size: 1234,
+            },
+        }));
+    }
+    log.apply(AgentsChanged(vec![
+        progress("member", dispatch(1, Running), "过期进度"),
+        AgentView {
+            report: None,
+            ..progress("member", dispatch(2, Running), "缺失身份")
+        },
+    ]));
+    assert_eq!(log.active_workers(), 1);
+    let current = view(&log, 1);
+    assert!(current.current.is_empty() && current.steps.is_empty());
+    assert!(current.reply.is_none() && current.context.is_none());
+    log.apply(HistoryAppended(message(
+        2,
+        WorkerMessageKind::Incomplete,
+        "仅完成初查",
+    )));
+    log.apply(event(2, WorkerPhase::Incomplete));
+    log.apply(HistoryAppended(job(
+        "other",
+        "检查",
+        dispatch(1, Completed),
+    )));
+    assert_eq!(log.latest_worker(0), 1);
+    assert_eq!(log.latest_worker(2), 2);
+    assert_eq!(view(&log, 0).steps.len(), 2);
+    assert_eq!(view(&log, 0).reply, None);
+    assert_eq!(
+        view(&log, 1).reply,
+        Some((0, WorkerMessageKind::Incomplete))
+    );
+    log.apply(CoreEvent::TurnFinished {
+        status: TurnStatus::Completed,
+        duration_ms: None,
+        final_reply: None,
+    });
+    log.apply(CoreEvent::TurnStarted { input: vec![] });
+    log.apply(event(1, Running));
+    log.apply(HistoryAppended(message(1, Final, "跨轮迟到")));
+    assert_eq!(log.active_workers(), 0);
+    assert_eq!(log.latest_worker(0), 1);
+    assert_eq!(log.worker_rows.len(), 3);
+}
+
+#[gpui_kit::test]
+fn worker_replay_always_links_and_copies_the_latest_reply(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let full = format!("**范围**\n\n{}\n\n末行内容。", "已核对边界。".repeat(50));
+    let turn = |number, task: &str, reply: &str| TurnHistory {
+        duration_ms: Some(5000),
+        status: TurnStatus::Completed,
+        items: vec![
+            job("member", task, dispatch(number, WorkerPhase::Running)),
+            message(number, WorkerMessageKind::Final, reply),
+            message(number, WorkerMessageKind::Compaction, "仅是压缩提醒"),
+            job("member", task, dispatch(number, WorkerPhase::Completed)),
+            HistoryItem::AssistantText {
+                text: "主代理的回复".into(),
+            },
+        ],
+    };
+    let history = Timeline::replay(vec![
+        turn(1, "核对订单", "第一次结果"),
+        turn(2, "复查运费", &full),
+    ]);
+    let [first, latest] = history.worker_rows[..] else {
+        unreachable!()
+    };
+    assert_eq!(history.latest_worker(first), latest);
+    host.window(cx, |w, cx| {
+        host.view.update(cx, |desk, cx| {
+            let chat = desk.active_chat_mut().unwrap();
+            chat.scroll.reset(history.rows.len() + 1);
+            chat.history = history;
+            desk.show_tab(crate::summary::Tab::Workers, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("worker", first)).is_none());
+        let header = w.find(("worker", latest));
+        let label = header.label().unwrap();
+        assert!(label.contains("仅可回看") && label.contains("复查运费"));
+        assert!(
+            w.find(("detail", first))
+                .label()
+                .unwrap()
+                .contains("子智能体 · 核对订单")
+        );
+        w.click(("detail", first), cx);
+        w.click(("worker-link", first), cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("worker-result", first)).is_none());
+        assert!(w.try_find(("worker-copy", first)).is_none());
+        assert!(w.find(("worker-result", latest)).visible());
+        assert!(w.try_find(("worker-process", latest)).is_none());
+        w.click(("worker-copy", latest), cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), full);
+        w.click(("worker-steps", latest), cx);
+        assert!(w.find(("worker-process", latest)).visible());
+        w.click(("worker", latest), cx);
+        w.click(("worker", latest), cx);
+        assert!(w.find(("worker-process", latest)).visible());
+    });
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn worker_progress_is_live_then_folds_once_per_dispatch_even_without_reply(
+    cx: &mut TestAppContext,
+) {
+    use CoreEvent::HistoryAppended;
+    use WorkerMessageKind::{Final, Progress};
+    use WorkerPhase::*;
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        let key = host.view.read(cx).active.clone().unwrap();
+        let event = |n, phase| HistoryAppended(job("member", "检查", dispatch(n, phase)));
+        let apply = |events: Vec<CoreEvent>, w: &mut Window, cx: &mut App| {
+            host.view
+                .update(cx, |desk, cx| desk.receive(&key, events, cx));
+            w.render_frame(cx);
+        };
+        apply(
+            vec![
+                CoreEvent::TurnStarted { input: vec![] },
+                event(1, Running),
+                HistoryAppended(message(1, Progress, "旧步骤")),
+                HistoryAppended(message(1, Final, "旧答复")),
+                event(1, Completed),
+            ],
+            w,
+            cx,
+        );
+        host.view
+            .update(cx, |desk, cx| crate::workers::reveal(desk, &key, 0, w, cx));
+        w.render_frame(cx);
+        assert!(w.find(("worker-result", 0usize)).visible());
+        w.click(("worker-steps", 0usize), cx);
+        assert!(w.find(("worker-process", 0usize)).visible());
+        apply(vec![event(2, Queued)], w, cx);
+        assert!(w.try_find(("worker-result", 0usize)).is_none());
+        assert!(w.try_find(("worker-copy", 1usize)).is_none());
+        assert!(w.try_find(("worker-empty", 1usize)).is_none());
+        assert!(w.find(("worker-details", 1usize)).visible());
+        assert!(
+            view(&host.view.read(cx).chat().unwrap().history, 1)
+                .steps
+                .is_empty()
+        );
+        apply(
+            vec![
+                event(2, Running),
+                HistoryAppended(message(2, Progress, "正在核对")),
+                CoreEvent::AgentsChanged(vec![progress(
+                    "member",
+                    dispatch(2, Running),
+                    "读取目录",
+                )]),
+            ],
+            w,
+            cx,
+        );
+        assert!(w.find(("worker-process", 1usize)).visible());
+        assert!(w.try_find(("worker-steps", 1usize)).is_none());
+        w.click(("worker", 1usize), cx);
+        assert_eq!(
+            w.find(("worker-preview", 1usize)).label().unwrap(),
+            "读取目录"
+        );
+        host.view
+            .update(cx, |desk, cx| crate::workers::reveal(desk, &key, 0, w, cx));
+        w.render_frame(cx);
+        assert!(w.find(("worker-process", 1usize)).visible());
+        apply(vec![event(2, Failed)], w, cx);
+        assert!(w.try_find(("worker-process", 1usize)).is_none());
+        assert!(w.try_find(("worker-empty", 1usize)).is_none());
+        assert!(
+            w.find(("worker-steps", 1usize))
+                .label()
+                .unwrap()
+                .contains("1 条记录")
+        );
+        w.click(("worker-steps", 1usize), cx);
+        apply(
+            vec![event(2, Failed), CoreEvent::AgentsChanged(vec![])],
+            w,
+            cx,
+        );
+        assert!(w.find(("worker-process", 1usize)).visible());
+        apply(
+            vec![event(3, Queued), event(3, Running), event(3, Completed)],
+            w,
+            cx,
+        );
+        assert!(w.find(("worker-empty", 2usize)).visible());
+        assert!(w.try_find(("worker-copy", 2usize)).is_none());
+        assert!(
+            w.find(("worker-steps", 2usize))
+                .label()
+                .unwrap()
+                .contains("0 条记录")
+        );
+        assert!(w.try_find(("worker-process", 2usize)).is_none());
     });
     host.close(cx);
 }

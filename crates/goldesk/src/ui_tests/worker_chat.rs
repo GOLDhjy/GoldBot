@@ -17,6 +17,7 @@ fn worker(id: &str, phase: WorkerPhase) -> HistoryItem {
         },
         report: Some(Box::new(WorkerReport {
             group_id: "batch".into(),
+            dispatch: 1,
             phase,
             runs: 1,
             elapsed_ms: 3400,
@@ -30,6 +31,18 @@ fn replay_keeps_group_heads_across_turns_and_hides_dispatch_payloads() {
     use goldbot_core::{HistoryEvent, TurnHistory};
     let command =
         |value| HistoryItem::from_event(&serde_json::from_value::<HistoryEvent>(value).unwrap());
+    // 旧记录可能跨轮重复 ID 和组名，不能把缺少派发编号的记录当成可续派成员。
+    let worker = |id, phase| {
+        let mut item = worker(id, phase);
+        if let HistoryItem::Worker {
+            report: Some(report),
+            ..
+        } = &mut item
+        {
+            report.dispatch = 0;
+        }
+        item
+    };
     let turn = TurnHistory {
         status: TurnStatus::Completed,
         duration_ms: Some(1234),
@@ -100,7 +113,7 @@ fn streaming_worker_updates_keep_the_reading_position(cx: &mut TestAppContext) {
                     HistoryAppended(worker("b", WorkerPhase::Running)),
                     HistoryAppended(worker("a", WorkerPhase::Completed)),
                     HistoryAppended(HistoryItem::WorkerDetail {
-                        dispatch: 0,
+                        dispatch: 1,
                         id: "b".into(),
                         detail: goldbot_core::WorkerEvent::Message {
                             kind: goldbot_core::WorkerMessageKind::Progress,
@@ -183,6 +196,7 @@ fn worker_summary_keyboard_selection_survives_receipts_and_locates_member(cx: &m
         assert!(w.find(link).visible());
         assert!(w.try_find(("detail", 2usize)).is_none());
         w.click(header, cx);
+        assert!(w.find(header).label().unwrap().contains("子智能体 · 2 项"));
         assert!(w.find(header).label().unwrap().contains("超时 1"));
         assert!(w.try_find(link).is_none());
         w.click(header, cx);

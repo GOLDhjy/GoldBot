@@ -1,4 +1,6 @@
 //! 并行场景注入公开事件，单任务由本机回环模型驱动并重开。仅截取隔离测试窗口的原生帧缓冲。
+mod continuation;
+
 use std::path::PathBuf;
 
 use goldbot_core::{
@@ -36,6 +38,7 @@ fn scenario(large: bool) -> (Vec<CoreEvent>, Vec<CoreEvent>) {
         let mut report = WorkerReport {
             group_id: group.into(),
             node: Some(name.into()),
+            dispatch: 1,
             phase,
             runs: u32::from(!waiting),
             elapsed_ms,
@@ -68,8 +71,8 @@ fn scenario(large: bool) -> (Vec<CoreEvent>, Vec<CoreEvent>) {
     };
     let step = |name, detail| {
         HistoryAppended(HistoryItem::WorkerDetail {
-            dispatch: 0,
             id: format!("{group}-{name}"),
+            dispatch: 1,
             detail,
         })
     };
@@ -77,8 +80,8 @@ fn scenario(large: bool) -> (Vec<CoreEvent>, Vec<CoreEvent>) {
         step(
             name,
             Message {
-                text: text.into(),
                 kind: goldbot_core::WorkerMessageKind::Final,
+                text: text.into(),
             },
         )
     };
@@ -371,6 +374,10 @@ fn windows_worker_chat() {
                             );
                             if frame == "single-linked" {
                                 assert!(w.find(("worker-details", index)).visible());
+                                assert!(w.find(("worker-result", index)).visible());
+                                assert!(w.find(("worker-copy", index)).visible());
+                                assert!(w.find(("worker-steps", index)).visible());
+                                assert!(w.try_find(("worker-process", index)).is_none());
                                 assert!(
                                     w.find(("worker", index))
                                         .label()

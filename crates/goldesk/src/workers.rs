@@ -1,14 +1,17 @@
 //! 子智能体面板只读取当前会话的公开时间线，展开记录不会向核心发起请求。
 use std::time::Duration;
 
-use goldbot_core::{ActivityState, WorkerFailure, WorkerPhase, WorkerReport, usage::Counts};
+use goldbot_core::{
+    ActivityState, WorkerFailure, WorkerMessageKind, WorkerPhase, WorkerReport, usage::Counts,
+};
 use gpui_kit::{prelude::FluentBuilder, *};
 
 use crate::{
     Chat, Goldesk,
+    conversation::{copy_button, markdown},
     style::*,
     summary::Tab,
-    timeline::{Line, Timeline, WorkerStep, WorkerView},
+    timeline::{Line, Timeline, WorkerStep},
 };
 
 pub(crate) fn status_label(state: ActivityState) -> &'static str {
@@ -79,16 +82,19 @@ fn running(line: &Line) -> bool {
 pub(crate) fn render_summary(chat: &Chat, p: Palette, cx: &mut Context<Goldesk>) -> Div {
     let log = &chat.history;
     let count = log.active_workers();
-    let total = log.worker_rows.len();
+    let members = log
+        .worker_rows
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, i)| log.latest_worker(i) == i);
+    let total = members.clone().count();
     let mut link = control("worker-summary", p).w_full().gap_1();
     if total == 0 {
         link = link.child(icon("bot", 16.)).text_color(p.muted);
     }
-    for (ordinal, _) in log
-        .worker_rows
-        .iter()
-        .enumerate()
-        .filter(|&(_, &i)| count == 0 || running(&log.lines[i]))
+    for (ordinal, _) in members
+        .filter(|&(_, i)| count == 0 || running(&log.lines[i]))
         .take(4)
     {
         link = link.child(badge(ordinal, 16., p));
@@ -116,17 +122,23 @@ pub(crate) fn render_summary(chat: &Chat, p: Palette, cx: &mut Context<Goldesk>)
         )
 }
 
-struct Group<'a> {
+struct Group {
     label: Option<String>,
     active: usize,
-    rows: &'a [usize],
+    rows: Vec<usize>,
 }
 
 // 同一组只要有一项未结束，就整体保留在活跃区。旧记录不按标题或相邻位置猜测批次。
-fn groups(log: &Timeline) -> impl Iterator<Item = Group<'_>> {
-    let (mut graphs, mut batches) = (0, 0);
-    log.worker_groups.values().map(move |rows| {
-        let Line::Worker { view, .. } = &log.lines[rows[0]] else {
+fn groups(log: &Timeline) -> impl Iterator<Item = Group> {
+    let mut graphs = 0;
+    log.worker_groups.values().filter_map(move |all| {
+        let rows = all
+            .iter()
+            .copied()
+            .filter(|&i| log.latest_worker(i) == i)
+            .collect::<Vec<_>>();
+        let &first = rows.first()?;
+        let Line::Worker { view, .. } = &log.lines[first] else {
             unreachable!()
         };
         let label = view
@@ -138,16 +150,15 @@ fn groups(log: &Timeline) -> impl Iterator<Item = Group<'_>> {
                     graphs += 1;
                     format!("任务图 {graphs}")
                 } else {
-                    batches += 1;
-                    format!("批次 {batches}")
+                    "子智能体".to_owned()
                 }
             });
         let active = rows.iter().filter(|&&i| running(&log.lines[i])).count();
-        Group {
+        Some(Group {
             label,
             active,
             rows,
-        }
+        })
     })
 }
 
@@ -163,7 +174,7 @@ enum PanelItem {
         total: usize,
     },
     Worker {
-        index: usize,
+        index: Option<usize>,
         line: usize,
     },
 }
@@ -195,7 +206,10 @@ fn panel_items(log: &Timeline) -> Vec<PanelItem> {
                 });
             }
             for (index, &line) in group.rows.iter().enumerate() {
-                rows.push(PanelItem::Worker { index, line });
+                rows.push(PanelItem::Worker {
+                    index: (group.rows.len() > 1).then_some(index),
+                    line,
+                });
             }
         }
     }
@@ -215,13 +229,17 @@ pub(crate) fn reveal(
     let Some(chat) = desk.chats.get_mut(key) else {
         return;
     };
+    if !matches!(chat.history.lines.get(i), Some(Line::Worker { .. })) {
+        return;
+    }
+    let latest = chat.history.latest_worker(i);
     let Some(position) = panel_items(&chat.history)
         .iter()
-        .position(|row| matches!(row, PanelItem::Worker { line, .. } if *line == i))
+        .position(|row| matches!(row, PanelItem::Worker { line, .. } if *line == latest))
     else {
         return;
     };
-    if let Line::Worker { view, .. } = &mut chat.history.lines[i] {
+    if let Line::Worker { view, .. } = &mut chat.history.lines[latest] {
         view.expanded = true;
         chat.summary.worker_scroll.scroll_to_top_of_item(position);
         desk.show_tab(Tab::Workers, w, cx);
@@ -252,6 +270,7 @@ pub(crate) fn render_panel(chat: &Chat, p: Palette, cx: &mut Context<Goldesk>) -
                 .child("当前会话还没有子智能体"),
         );
     }
+    let available = chat.handle.snapshot().resumable_workers;
     for item in panel_items(log) {
         let row = match item {
             PanelItem::Section { active, count } => {
@@ -303,7 +322,7 @@ pub(crate) fn render_panel(chat: &Chat, p: Palette, cx: &mut Context<Goldesk>) -
                     .test_support()
                     .into_any_element()
             }
-            PanelItem::Worker { index, line } => worker_row(chat, index, line, p, cx)
+            PanelItem::Worker { index, line } => worker_row(chat, index, line, &available, p, cx)
                 .max_w(px(800.))
                 .into_any_element(),
         };
@@ -368,7 +387,14 @@ pub(crate) fn task_label(
     }
 }
 
-fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<Goldesk>) -> Div {
+fn worker_row(
+    chat: &Chat,
+    index: Option<usize>,
+    i: usize,
+    available: &[String],
+    p: Palette,
+    cx: &mut Context<Goldesk>,
+) -> Div {
     let Line::Worker {
         title,
         state,
@@ -389,11 +415,7 @@ fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<
         },
         |r| phase_color(r.phase, p),
     );
-    let label = report.map_or_else(
-        || name.to_owned(),
-        |_| task_label(title, report, Some(index)),
-    );
-    // 与摘要图标一致，不因任务图分组、结束或恢复而改变。
+    let label = report.map_or_else(|| name.to_owned(), |_| task_label(title, report, index));
     let ordinal = chat.history.worker_rows.binary_search(&i).unwrap();
     let heading = row()
         .gap_2()
@@ -401,7 +423,7 @@ fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
+                .when(!view.expanded, |el| el.truncate())
                 .font_weight(FontWeight::MEDIUM)
                 .child(label.clone()),
         )
@@ -432,6 +454,7 @@ fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<
     let preview = explanation
         .as_deref()
         .or_else(|| (!view.current.is_empty()).then_some(view.current.as_str()))
+        .or_else(|| view.reply.map(|(n, _)| details[n].as_str()))
         .or_else(|| view.latest.and_then(|n| details.get(n)).map(String::as_str))
         .or_else(|| (report.is_none() && !task.is_empty()).then_some(task))
         .and_then(|text| text.lines().find(|line| !line.trim().is_empty()));
@@ -448,6 +471,16 @@ fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<
         Some(r) if r.runs == 0 => tokens,
         _ => format!("{time} · {tokens}"),
     };
+    let metadata = if view.dynamic() && !running(&chat.history.lines[i]) {
+        let state = if available.contains(&view.id) {
+            "可续派"
+        } else {
+            "仅可回看"
+        };
+        format!("{metadata} · {state}")
+    } else {
+        metadata
+    };
     let key = chat.handle.id().to_owned();
     let head = control(("worker", i), p)
         .w_full()
@@ -456,7 +489,7 @@ fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<
         .gap_2()
         .items_start()
         .role(Role::Button)
-        .aria_label(format!("{label} · {status} · {metadata}"))
+        .aria_label(format!("{} · {label} · {status} · {metadata}", view.kind()))
         .tab_index(0)
         .focus(move |el| el.bg(p.selected))
         .when(view.expanded, |el| el.bg(p.hover))
@@ -466,11 +499,15 @@ fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<
                 .flex_1()
                 .gap(px(2.))
                 .child(heading)
-                .when_some(preview, |el, text| {
+                .when_some(preview.filter(|_| !view.expanded), |el, text| {
+                    let text = text.chars().take(180).collect::<String>();
                     el.child(
                         div()
+                            .id(("worker-preview", i))
                             .truncate()
-                            .child(text.chars().take(180).collect::<String>()),
+                            .aria_label(text.clone())
+                            .child(text)
+                            .test_support(),
                     )
                 })
                 .child(
@@ -493,18 +530,26 @@ fn worker_row(chat: &Chat, index: usize, i: usize, p: Palette, cx: &mut Context<
         .test_support();
     let mut block = col().w_full().flex_shrink_0().child(head);
     if view.expanded {
-        block = block.child(worker_details(i, title, view, details, p));
+        block = block.child(worker_details(chat, i, p, cx));
     }
     block
 }
 
 fn worker_details(
+    chat: &Chat,
     i: usize,
-    title: &str,
-    view: &WorkerView,
-    details: &[String],
     p: Palette,
+    cx: &mut Context<Goldesk>,
 ) -> impl IntoElement + use<> {
+    let Line::Worker {
+        title,
+        view,
+        state,
+        details,
+    } = &chat.history.lines[i]
+    else {
+        unreachable!()
+    };
     let mut body = col()
         .id(("worker-details", i))
         .ml_4()
@@ -519,26 +564,15 @@ fn worker_details(
         .text_size(px(12.))
         .text_color(p.muted);
     if let Some(r) = view.report.as_deref() {
-        if let Some(node) = &r.node {
-            body = body.child(div().text_color(p.text).child(format!("节点 · {node}")));
-        } else {
-            body = body.child(div().text_color(p.text).child(title.to_owned()));
-        }
         if !r.dependencies.is_empty() {
             body = body.child(div().child(format!("依赖 · {}", r.dependencies.join("、"))));
         }
-        let mut info = vec![];
-        if r.runs > 1 {
-            info.push(format!("运行 {} 次", r.runs));
-        }
         if let Some(note) = reason(r) {
-            body = body.child(div().child(note));
+            body = body.child(div().text_color(phase_color(r.phase, p)).child(note));
         }
         if !view.interrupted && r.usage.reported > 0 {
-            info.push(format!("用量已报 {} 次", r.usage.reported));
-        }
-        if !info.is_empty() {
-            body = body.child(div().child(info.join(" · ")));
+            let scope = if r.runs > 1 { "累计" } else { "" };
+            body = body.child(div().child(format!("{scope}用量已报 {} 次", r.usage.reported)));
         }
     } else {
         body = body.child(div().text_color(p.text).child(title.to_owned()));
@@ -555,26 +589,136 @@ fn worker_details(
                 .test_support(),
         );
     }
-    for &(n, step) in &view.steps {
-        let (glyph, color) = match step {
-            WorkerStep::Tool => ("square-terminal", p.muted),
-            WorkerStep::Receipt(true) => ("check", p.good),
-            WorkerStep::Receipt(false) => ("circle-alert", p.bad),
-            WorkerStep::Message => ("message-square", p.accent),
-        };
+    // 运行时直接展示公开步骤。只从终态判断是否折叠，刷新和重绘不重置用户选择。
+    let ended = !matches!(state, ActivityState::Running);
+    if ended {
+        let key = chat.handle.id().to_owned();
+        let label = format!("执行过程 · {} 条记录", view.steps.len());
         body = body.child(
-            row()
-                .items_start()
+            control(("worker-steps", i), p)
+                .w_full()
+                .px_0()
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label(label.clone())
                 .gap_2()
-                .child(div().pt(px(3.)).child(icon(glyph, 14.).text_color(color)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(p.text)
-                        .child(details[n].clone()),
-                ),
+                .focus(move |el| el.bg(p.selected))
+                .child(icon("list-tree", 14.))
+                .child(div().min_w_0().truncate().child(label))
+                .child(icon(
+                    if view.steps_expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    14.,
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(chat) = this.chats.get_mut(&key)
+                        && let Some(Line::Worker { view, .. }) = chat.history.lines.get_mut(i)
+                    {
+                        view.steps_expanded = !view.steps_expanded;
+                        cx.notify();
+                    }
+                }))
+                .test_support(),
         );
+    } else if !view.steps.is_empty() || !view.current.is_empty() {
+        body = body.child(
+            div()
+                .pt_1()
+                .font_weight(FontWeight::MEDIUM)
+                .child("执行过程"),
+        );
+    }
+    if !ended || view.steps_expanded {
+        let mut process = col().id(("worker-process", i)).gap_1().flex_shrink_0();
+        if ended && view.steps.is_empty() {
+            process = process.child("没有公开步骤");
+        }
+        for &(n, step) in &view.steps {
+            let (glyph, color) = match step {
+                WorkerStep::Tool => ("square-terminal", p.muted),
+                WorkerStep::Receipt(true) => ("check", p.good),
+                WorkerStep::Receipt(false) => ("circle-alert", p.bad),
+                WorkerStep::Message => ("message-square", p.accent),
+                WorkerStep::Compaction => ("archive", p.muted),
+            };
+            process = process.child(
+                row()
+                    .items_start()
+                    .gap_2()
+                    .child(div().pt(px(3.)).child(icon(glyph, 14.).text_color(color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(p.text)
+                            .child(details[n].clone()),
+                    ),
+            );
+        }
+        if !view.current.is_empty() && view.latest.is_none_or(|n| details[n] != view.current) {
+            process = process.child(div().text_color(p.accent).child(view.current.clone()));
+        }
+        body = body.child(process.test_support());
+    }
+    if let Some((n, kind)) = view.reply {
+        let partial = kind == WorkerMessageKind::Incomplete;
+        let label = if partial {
+            "阶段答复 · 未完成"
+        } else {
+            "最终答复"
+        };
+        let text = &details[n];
+        body = body.child(
+            col()
+                .id(("worker-result", i))
+                .flex_shrink_0()
+                .mt_1()
+                .pt_1()
+                .pb_2()
+                .border_t_1()
+                .border_color(p.line)
+                .text_color(p.text)
+                .text_size(px(13.))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(partial, |el| el.text_color(p.warn))
+                                .child(label),
+                        )
+                        .child(
+                            copy_button(("worker-copy", i), text.clone(), p)
+                                .role(Role::Button)
+                                .tab_index(0)
+                                .focus(move |el| el.bg(p.selected))
+                                .aria_label(format!("复制{label}"))
+                                .test_support(),
+                        ),
+                )
+                .child(markdown(
+                    format!("worker-result-{}-{i}", view.id).into(),
+                    text.clone(),
+                    p,
+                ))
+                .test_support(),
+        );
+    } else if ended
+        && view
+            .report
+            .as_ref()
+            .is_some_and(|r| matches!(r.phase, WorkerPhase::Completed | WorkerPhase::Incomplete))
+    {
+        let label = if view.report.as_ref().is_some_and(|r| r.dispatch == 0) {
+            "旧记录未单独标记答复"
+        } else {
+            "未收到最终答复"
+        };
+        body = body.child(div().id(("worker-empty", i)).child(label).test_support());
     }
     body.test_support()
 }

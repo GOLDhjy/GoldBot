@@ -50,7 +50,13 @@ impl<'a> Member<'a> {
         if self.view.report.as_ref().is_some_and(|r| r.runs == 0) {
             return None;
         }
-        self.view.duration().map(elapsed)
+        self.view.duration().map(|time| {
+            if self.view.report.as_ref().is_some_and(|r| r.runs > 1) {
+                format!("累计 {}", elapsed(time))
+            } else {
+                elapsed(time)
+            }
+        })
     }
 
     fn summary(&self) -> String {
@@ -67,7 +73,7 @@ impl<'a> Member<'a> {
             .steps
             .iter()
             .rev()
-            .find(|(_, step)| !matches!(step, WorkerStep::Receipt(_)))
+            .find(|(_, step)| matches!(step, WorkerStep::Tool | WorkerStep::Message))
             .and_then(|(i, _)| self.details.get(*i))
             .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
             .map(|text| text.chars().take(160).collect())
@@ -120,7 +126,7 @@ impl<'a> Member<'a> {
             .gap_2()
             .focus(move |el| el.bg(p.selected))
             .role(Role::Button)
-            .aria_label(format!("查看子任务 {} · {label}", self.title))
+            .aria_label(format!("查看{} {} · {label}", self.view.kind(), self.title))
             .child(div().size(px(6.)).rounded_full().bg(color).flex_shrink_0())
             .child(
                 col()
@@ -134,7 +140,9 @@ impl<'a> Member<'a> {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(p.muted)
-                            .child(if note.is_empty() {
+                            .child(if note.is_empty() && self.view.reply.is_some() {
+                                "查看答复".to_owned()
+                            } else if note.is_empty() {
                                 "暂无公开步骤".to_owned()
                             } else {
                                 note
@@ -220,19 +228,11 @@ pub(super) fn render(
         if let Some(time) = one.time() {
             label.push_str(&format!(" · {time}"));
         }
-        (one.title.clone(), label, phase_color(one.phase, p), vec![])
+        let title = format!("{} · {}", one.view.kind(), one.title);
+        (title, label, phase_color(one.phase, p), vec![])
     } else {
         let (summary, highlights) = counts(&members, p);
-        let kind = if members[0]
-            .view
-            .report
-            .as_ref()
-            .is_some_and(|r| r.node.is_some())
-        {
-            "任务图"
-        } else {
-            "并行任务"
-        };
+        let kind = members[0].view.kind();
         (
             format!("{kind} · {} 项", members.len()),
             summary,
