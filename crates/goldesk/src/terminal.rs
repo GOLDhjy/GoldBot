@@ -53,7 +53,7 @@ fn display(screen: &Screen, focused: bool) -> StyledText {
             let mut bg = color(cell.bgcolor());
             if cell.inverse() {
                 (fg, bg) = (
-                    Some(bg.unwrap_or(rgb(0x181818).into())),
+                    Some(bg.unwrap_or(rgb(0x1c1c1c).into())),
                     Some(fg.unwrap_or(rgb(0xd0d0d0).into())),
                 );
             }
@@ -218,18 +218,24 @@ impl Terminal {
 impl Render for Terminal {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let parser = self.shell.display.lock().unwrap_or_else(|e| e.into_inner());
-        let content = display(parser.screen(), self.focus.is_focused(w));
+        let screen = parser.screen();
+        let content = display(screen, self.focus.is_focused(w));
+        let scrolled = (!self.finished && screen.scrollback() > 0).then_some(screen.scrollback());
         drop(parser);
         let mut area = col()
             .id("terminal-screen")
             .w_full()
             .flex_1()
-            .bg(rgb(0x181818))
+            .bg(rgb(0x1c1c1c))
             .text_color(rgb(0xdddddd))
+            .border_1()
+            .border_color(rgb(0x303030))
+            .rounded(px(8.))
             .track_focus(&self.focus)
             .cursor_text()
             .px_3()
-            .py_1()
+            .pt_1()
+            .pb_2()
             .overflow_hidden()
             .font_family(mono())
             .text_size(px(13.))
@@ -254,14 +260,54 @@ impl Render for Terminal {
                 cx.notify();
             }))
             .child(div().whitespace_nowrap().child(content));
+        if let Some(lines) = scrolled {
+            area = area.child(
+                div()
+                    .id("terminal-scrollback")
+                    .absolute()
+                    .top_2()
+                    .right_2()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(0x404040))
+                    .bg(rgb(0x2b2b2b))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(0xb4b4b4))
+                    .cursor_pointer()
+                    .hover(|el| el.bg(rgb(0x363636)).text_color(rgb(0xe6e6e6)))
+                    .child(format!("已上滚 {lines} 行 · 点击回到底部"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, w, cx| {
+                            cx.stop_propagation();
+                            let mut parser =
+                                this.shell.display.lock().unwrap_or_else(|e| e.into_inner());
+                            parser.screen_mut().set_scrollback(0);
+                            w.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
         if let Some(note) = &self.notice {
             area = area.child(
                 div()
                     .absolute()
                     .right_2()
-                    .bottom_1()
+                    .bottom_2()
                     .px_2()
-                    .bg(rgb(0x383838))
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(0x484848))
+                    .bg(rgb(0x2f2f2f))
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(0xe4e4e4))
+                    .shadow_sm()
                     .child(note.clone()),
             );
         }
@@ -314,10 +360,12 @@ pub(crate) fn render_pane(
         } else {
             252.
         };
-    let cols = ((available - 28.) / 8.1).clamp(32., 330.) as u16;
+    let cols = ((available - 52.) / 8.1).clamp(32., 330.) as u16;
     let rows = ((f32::from(w.viewport_size().height) - 400.) / 24.).clamp(5., 12.) as u16;
     let terminal = term.read(cx);
-    if terminal.size != (rows, cols) {
+    let resized = terminal.size != (rows, cols);
+    let running = terminal.running();
+    if resized {
         term.update(cx, |terminal, _| {
             terminal.size = (rows, cols);
             terminal.shell.resize(rows, cols);
@@ -328,7 +376,7 @@ pub(crate) fn render_pane(
         col()
             .w_full()
             .flex_shrink_0()
-            .h(px(18. * rows as f32 + 48.))
+            .h(px(18. * rows as f32 + 62.))
             .border_t_1()
             .border_color(p.line)
             .child(
@@ -337,13 +385,26 @@ pub(crate) fn render_pane(
                     .h(px(36.))
                     .gap_2()
                     .text_size(px(13.))
-                    .child(icon("square-terminal", 15.))
-                    .child("终端")
-                    .child(div().text_color(p.muted).child(if cfg!(windows) {
-                        "PowerShell"
-                    } else {
-                        "Shell"
-                    }))
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(icon("square-terminal", 15.).text_color(p.muted))
+                            .child(div().font_weight(FontWeight::MEDIUM).child("终端")),
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .child(div().size(px(6.)).rounded_full().bg(if running {
+                                p.good
+                            } else {
+                                p.muted
+                            }))
+                            .child(div().text_color(p.muted).child(if cfg!(windows) {
+                                "PowerShell"
+                            } else {
+                                "Shell"
+                            })),
+                    )
                     .child(div().flex_1())
                     .child(button("copy-terminal", "copy", "复制当前屏幕", p).on_click(
                         move |_, _, cx| {
@@ -373,7 +434,7 @@ pub(crate) fn render_pane(
                             .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
                     ),
             )
-            .child(term.clone()),
+            .child(col().px_3().pb_3().child(term.clone())),
     )
 }
 
