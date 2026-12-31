@@ -5,12 +5,12 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::{
-    approval::CommandPermit,
     compaction::report_context_budget,
     dispatch::{self, Local, Observation, Read, ReadOutput},
     engine,
     events::EventSink,
     executor::on_verification_result,
+    permits::CommandPermit,
     react::reply_to_tool,
     state::AgentState,
     sub_agent::WorkerConfig,

@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 
-use super::approval::{CommandPermit, FilePermit};
+use super::permits::{CommandPermit, FilePermit};
 use crate::agent::profile::ExecutionPolicy;
 use crate::cancel::TurnCancel;
 use crate::tools::{
@@ -340,7 +340,7 @@ impl Read {
             ensure!(!cancel.is_cancelled(), "读取已取消");
             // 等待阻塞线程或编辑器时模式、路径都可能变化。受限读取必须仍指向原目标。
             if let DispatchScope::Approved(file) = &scope {
-                file.check(&workspace, &file.target)?;
+                file.check(&workspace, file.target())?;
             } else if source.is_some() || scope.restricts_files(settings.borrow().mode) {
                 let target = match &self {
                     Self::File { target, .. }
@@ -397,7 +397,7 @@ impl Read {
             };
             if let DispatchScope::Approved(file) = &scope {
                 ensure!(!cancel.is_cancelled(), "读取已取消");
-                file.check(&workspace, &file.target)?;
+                file.check(&workspace, file.target())?;
             }
             result
         })
@@ -481,7 +481,7 @@ pub(super) fn shell(
     let guard = access
         .permit
         .as_ref()
-        .map(|p| ShellGuard::new(cancel.clone(), p.settings.clone()))
+        .map(|p| ShellGuard::new(cancel.clone(), p.settings().clone()))
         .transpose()?;
     let parent = cancel;
     let cancel = guard.as_ref().map_or(cancel, |guard| &guard.cancel);

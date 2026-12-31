@@ -211,7 +211,7 @@ impl WorkerConfig {
         action: &LlmAction,
         cancel: &TurnCancel,
         terminal: Option<Terminal>,
-        permit: Option<crate::agent::approval::CommandPermit>,
+        permit: Option<crate::agent::permits::CommandPermit>,
         auto: bool,
     ) -> Result<(i32, String)> {
         ensure!(!cancel.is_cancelled(), "子任务已取消");

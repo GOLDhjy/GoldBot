@@ -9,6 +9,7 @@ pub mod events;
 pub mod executor;
 pub(crate) mod llm_worker;
 mod operations;
+mod permits;
 pub(crate) mod plan;
 pub mod profile;
 pub(crate) mod protocol;
