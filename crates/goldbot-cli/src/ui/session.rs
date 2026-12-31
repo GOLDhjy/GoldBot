@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Local};
 use goldbot_core::{
-    ActivityState, AgentEvent, AgentView, HistoryEvent, PageRequest, Question, SessionFilter,
-    SessionInfo, SessionResult as Result, TodoStatus, ToolResult,
+    ActivityState, AgentEvent, HistoryItem, PageRequest, Question, SessionFilter, SessionInfo,
+    SessionResult as Result, TodoStatus, ToolResult, ToolStatus, TurnHistory,
 };
 
 use super::{
@@ -186,13 +186,11 @@ pub(crate) async fn replay(app: &App, screen: &mut Screen) -> Result<()> {
         app.handle.id(),
         app.snapshot.settings.backend.model_name()
     )]);
-    let history = app.handle.raw_history().await?;
-    let agents = history
-        .last()
-        .map(|turn| AgentView::from_history(&turn.events));
+    let history = app.handle.history().await?;
+    let agents = history.last().map(TurnHistory::agent_views);
     for turn in history {
-        for event in turn.events {
-            if let Some(display) = display(event) {
+        for item in turn.items {
+            if let Some(display) = display(item) {
                 screen.emit(&format_event(&display));
             }
         }
@@ -236,42 +234,34 @@ pub(crate) fn question_labels(question: &Question) -> Vec<String> {
     labels
 }
 
-fn display(event: HistoryEvent) -> Option<AgentEvent> {
-    if let Some(text) = event.user_text() {
+fn display(item: HistoryItem) -> Option<AgentEvent> {
+    if let Some(text) = item.user_text() {
         return Some(AgentEvent::UserTask { text });
     }
-    match event {
-        HistoryEvent::Assistant { text } => Some(AgentEvent::Final {
+    match item {
+        HistoryItem::AssistantText { text } => Some(AgentEvent::Final {
             summary: safe_text(&text),
         }),
-        HistoryEvent::Tool { title, extra, .. } => Some(AgentEvent::ToolCall {
-            name: extra
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .into(),
-            label: safe_text(&title),
+        HistoryItem::ToolCall(call) => Some(AgentEvent::ToolCall {
+            name: call.name.unwrap_or_default(),
+            label: safe_text(&call.title),
             command: String::new(),
             multiline: false,
         }),
-        HistoryEvent::ToolUpdate { fields, .. } => {
-            let output = HistoryEvent::tool_text(&fields);
-            let failed = fields.get("status").and_then(|v| v.as_str()) == Some("failed");
+        HistoryItem::ToolUpdate(update) => {
+            let output = update.plain_output();
+            let failed = update.status == Some(ToolStatus::Failed);
             (!output.is_empty() || failed).then(|| {
-                let raw = fields.get("rawOutput");
-                let exit_code = raw
-                    .and_then(|v| v["exitCode"].as_i64())
-                    .and_then(|n| i32::try_from(n).ok())
-                    .unwrap_or(if failed { -1 } else { 0 });
+                let exit_code = update.exit_code.unwrap_or(if failed { -1 } else { 0 });
                 AgentEvent::ToolResult(ToolResult {
                     exit_code,
                     output: safe_text(&output),
-                    timing: raw.and_then(|v| serde_json::from_value(v.clone()).ok()),
+                    timing: update.timing,
                 })
             })
         }
         // 回放只显示终态，避免把已经结束的任务显示为正在运行。
-        HistoryEvent::Worker { title, state, .. } => {
+        HistoryItem::Worker { title, state, .. } => {
             let status = match state {
                 ActivityState::Running => return None,
                 ActivityState::Completed => "已完成",
@@ -282,7 +272,7 @@ fn display(event: HistoryEvent) -> Option<AgentEvent> {
                 text: format!("子任务 {} {status}", safe_text(&title)),
             })
         }
-        HistoryEvent::Compaction { state, dropped, .. } => {
+        HistoryItem::Compaction { state, dropped, .. } => {
             let text = match state {
                 ActivityState::Running => return None,
                 ActivityState::Completed => format!("上下文已压缩，合并了 {dropped} 条消息"),
@@ -291,7 +281,7 @@ fn display(event: HistoryEvent) -> Option<AgentEvent> {
             };
             Some(AgentEvent::PhaseSummary { text })
         }
-        HistoryEvent::Todo { items } => (!items.is_empty()).then(|| AgentEvent::PhaseSummary {
+        HistoryItem::Todo { items } => (!items.is_empty()).then(|| AgentEvent::PhaseSummary {
             text: items
                 .into_iter()
                 .map(|item| {
@@ -305,10 +295,14 @@ fn display(event: HistoryEvent) -> Option<AgentEvent> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         }),
-        HistoryEvent::ContextCleared => Some(AgentEvent::PhaseSummary {
+        HistoryItem::ContextCleared => Some(AgentEvent::PhaseSummary {
             text: "会话上下文已清空".into(),
         }),
-        _ => None,
+        HistoryItem::UserText { .. }
+        | HistoryItem::UserImage { .. }
+        | HistoryItem::UserResource { .. }
+        | HistoryItem::UserEmbeddedResource { .. }
+        | HistoryItem::WorkerDetail { .. } => None,
     }
 }
 
@@ -318,8 +312,9 @@ mod tests {
 
     use crossterm::event::{KeyCode, KeyModifiers};
     use goldbot_core::{
-        AssistMode, CoreConfig, CoreEngine, LlmBackend, OpenSessionRequest, SessionError,
-        SessionSettings, workspace,
+        AssistMode, CommandTiming, CoreConfig, CoreEngine, FileDiff, HistoryEvent, LlmBackend,
+        OpenSessionRequest, SessionError, SessionSettings, ToolCallRecord, ToolOrigin,
+        ToolOutputPart, ToolUpdateRecord, workspace,
     };
     use uuid::Uuid;
 
@@ -404,7 +399,7 @@ mod tests {
 
     #[test]
     fn replay_shows_worker_and_compaction_outcomes_without_live_progress() {
-        let worker = |state| HistoryEvent::Worker {
+        let worker = |state| HistoryItem::Worker {
             id: "worker".into(),
             report: None,
             title: "检查\x1b文件".into(),
@@ -415,7 +410,7 @@ mod tests {
             display(worker(ActivityState::Cancelled)),
             Some(AgentEvent::PhaseSummary { text }) if text == "子任务 检查文件 已取消"
         ));
-        let compacted = HistoryEvent::Compaction {
+        let compacted = HistoryItem::Compaction {
             id: "summary".into(),
             state: ActivityState::Completed,
             dropped: 12,
@@ -428,13 +423,17 @@ mod tests {
 
     #[test]
     fn replay_recovers_shell_metadata_and_accepts_legacy_results() {
-        let mut update = HistoryEvent::result("id".into(), false, "failed");
-        let Some(AgentEvent::ToolResult(legacy)) = display(update.clone()) else {
+        let legacy_event = HistoryEvent::result("id".into(), false, "failed");
+        let Some(AgentEvent::ToolResult(legacy)) = display(HistoryItem::from_event(&legacy_event))
+        else {
             panic!()
         };
         assert_eq!(legacy.exit_code, -1);
+        assert_eq!(legacy.output, "failed");
         assert!(legacy.timing.is_none());
-        let HistoryEvent::ToolUpdate { fields, .. } = &mut update else {
+
+        let mut with_timing = legacy_event;
+        let HistoryEvent::ToolUpdate { fields, .. } = &mut with_timing else {
             panic!()
         };
         fields.insert(
@@ -443,11 +442,96 @@ mod tests {
                 "exitCode":37, "durationMs":48, "timedOut":false
             }),
         );
-        let Some(AgentEvent::ToolResult(command)) = display(update) else {
+        let Some(AgentEvent::ToolResult(command)) = display(HistoryItem::from_event(&with_timing))
+        else {
             panic!()
         };
         assert_eq!(command.exit_code, 37);
         assert_eq!(command.timing.unwrap().duration_ms, 48);
+    }
+
+    #[test]
+    fn replay_typed_tool_calls_and_updates_cover_success_failure_diffs_and_empty_status() {
+        let call = HistoryItem::ToolCall(ToolCallRecord {
+            id: "c-1".into(),
+            name: Some("shell".into()),
+            title: "cargo \x1b[31mtest".into(),
+            status: ToolStatus::InProgress,
+            category: None,
+            origin: ToolOrigin::Builtin,
+            input: None,
+            locations: vec![],
+            outputs: vec![],
+        });
+        assert!(matches!(
+            display(call),
+            Some(AgentEvent::ToolCall { name, label, .. }) if name == "shell" && label == "cargo [31mtest"
+        ));
+
+        // 仅状态推进且无输出时不产生空工具回执行。
+        let in_progress = HistoryItem::ToolUpdate(ToolUpdateRecord {
+            id: "c-1".into(),
+            status: Some(ToolStatus::InProgress),
+            outputs: vec![],
+            exit_code: None,
+            timing: None,
+            raw_output: None,
+        });
+        assert!(display(in_progress).is_none());
+
+        // 成功回执保留文本与 diff 摘要并默认 exit_code=0。
+        let succeeded = HistoryItem::ToolUpdate(ToolUpdateRecord {
+            id: "c-2".into(),
+            status: Some(ToolStatus::Completed),
+            outputs: vec![
+                ToolOutputPart::Text("updated".into()),
+                ToolOutputPart::Diff(FileDiff {
+                    path: PathBuf::from("src/main.rs"),
+                    old_text: Some("fn a() {}".into()),
+                    new_text: "fn b() {}".into(),
+                }),
+            ],
+            exit_code: None,
+            timing: Some(CommandTiming {
+                duration_ms: 12,
+                timed_out: false,
+                interrupted: false,
+            }),
+            raw_output: None,
+        });
+        let Some(AgentEvent::ToolResult(ok)) = display(succeeded) else {
+            panic!("expected succeeded ToolResult");
+        };
+        assert_eq!(ok.exit_code, 0);
+        assert_eq!(ok.output, "updated\nsrc/main.rs:\nfn b() {}");
+        assert_eq!(ok.timing.unwrap().duration_ms, 12);
+
+        // 失败且无正文、无显式退出码时仍显示失败回执并回退 exit_code=-1。
+        let empty_failed = HistoryItem::ToolUpdate(ToolUpdateRecord {
+            id: "c-3".into(),
+            status: Some(ToolStatus::Failed),
+            outputs: vec![],
+            exit_code: None,
+            timing: None,
+            raw_output: None,
+        });
+        let Some(AgentEvent::ToolResult(fail)) = display(empty_failed) else {
+            panic!("expected failed ToolResult");
+        };
+        assert_eq!(fail.exit_code, -1);
+        assert!(fail.output.is_empty());
+
+        // 旧历史 JSON 中无 name 字段的 Tool 事件经 HistoryItem::from_event 正常回放。
+        let legacy_tool: HistoryEvent = serde_json::from_value(serde_json::json!({
+            "event": "tool",
+            "toolCallId": "legacy-1",
+            "title": "旧工具调用"
+        }))
+        .unwrap();
+        assert!(matches!(
+            display(HistoryItem::from_event(&legacy_tool)),
+            Some(AgentEvent::ToolCall { name, label, .. }) if name.is_empty() && label == "旧工具调用"
+        ));
     }
 
     #[tokio::test]
@@ -608,8 +692,9 @@ mod tests {
             "resource":{"uri":"untitled:data", "text":"a\u{1b}[2Jb\n\tc\u{7}"}
         }))
         .unwrap();
-        t.app.task = event.user_text().unwrap();
-        let replay = format_event(&display(event).unwrap());
+        let item = HistoryItem::from_event(&event);
+        t.app.task = item.user_text().unwrap();
+        let replay = format_event(&display(item).unwrap());
         for lines in [
             replay,
             crate::ui::format::collapsed_lines(&t.app),

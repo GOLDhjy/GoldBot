@@ -164,6 +164,24 @@ pub struct TurnHistory {
     pub items: Vec<HistoryItem>,
 }
 
+impl TurnHistory {
+    /// 从本轮结构化历史恢复子代理面板快照（不重建运行态任务、收件箱或模型上下文）。
+    pub fn agent_views(&self) -> Vec<crate::agent::sub_agent::AgentView> {
+        let events: Vec<HistoryEvent> = self
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    HistoryItem::Worker { .. } | HistoryItem::WorkerDetail { .. }
+                )
+            })
+            .map(HistoryItem::to_history_event)
+            .collect();
+        crate::agent::sub_agent::AgentView::from_history(&events)
+    }
+}
+
 impl From<&Turn> for TurnHistory {
     fn from(turn: &Turn) -> Self {
         let items = if turn.status == TurnStatus::ContextCleared
@@ -375,6 +393,20 @@ impl ToolCallRecord {
 }
 
 impl ToolUpdateRecord {
+    /// 将结构化输出合并为纯文本摘要（供终端等纯文本宿主展示文本与文件差异）。
+    pub fn plain_output(&self) -> String {
+        self.outputs
+            .iter()
+            .map(|part| match part {
+                ToolOutputPart::Text(text) => text.clone(),
+                ToolOutputPart::Diff(diff) => {
+                    format!("{}:\n{}", diff.path.display(), diff.new_text)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn to_history_event(&self) -> HistoryEvent {
         let mut fields = Map::new();
         if let Some(status) = self.status {
@@ -394,6 +426,24 @@ impl ToolUpdateRecord {
 }
 
 impl HistoryItem {
+    /// 提取用户输入条目的可读文本（覆盖纯文本、图片占位与资源引用）。
+    pub fn user_text(&self) -> Option<String> {
+        match self {
+            Self::UserText { text } => Some(text.clone()),
+            Self::UserImage { .. } => Some(crate::agent::provider::IMAGE_LABEL.into()),
+            Self::UserResource { name, uri } => Some(format!("[资源引用] {name} ({uri})")),
+            Self::UserEmbeddedResource { resource } => {
+                let mime = resource.mime_type().unwrap_or("text/plain");
+                Some(format!(
+                    "[用户引用的文本资源] {} ({mime})\n{}\n[资源引用结束]",
+                    resource.uri(),
+                    resource.text()
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// 转换回 `HistoryEvent`（供 ACP 等兼容层转发实时事件）。
     pub fn to_history_event(&self) -> HistoryEvent {
         match self {
@@ -545,5 +595,61 @@ mod tests {
             legacy_history.items.as_slice(),
             [HistoryItem::ContextCleared]
         ));
+    }
+
+    #[test]
+    fn typed_history_helpers_match_user_text_plain_output_and_agent_views() {
+        let embedded =
+            EmbeddedText::new("untitled:notes", "正文内容", Some("text/markdown".into()));
+        let item = HistoryItem::UserEmbeddedResource {
+            resource: embedded.clone(),
+        };
+        assert_eq!(
+            item.user_text(),
+            HistoryEvent::embedded_resource(embedded).user_text()
+        );
+
+        let update = ToolUpdateRecord {
+            id: "call-1".into(),
+            status: Some(ToolStatus::Completed),
+            outputs: vec![
+                ToolOutputPart::Text("ok".into()),
+                ToolOutputPart::Diff(FileDiff {
+                    path: PathBuf::from("src/lib.rs"),
+                    old_text: Some("old".into()),
+                    new_text: "new".into(),
+                }),
+            ],
+            exit_code: Some(0),
+            timing: None,
+            raw_output: None,
+        };
+        assert_eq!(update.plain_output(), "ok\nsrc/lib.rs:\nnew");
+
+        let turn = TurnHistory {
+            status: TurnStatus::Completed,
+            duration_ms: None,
+            items: vec![
+                HistoryItem::Worker {
+                    id: "w-1".into(),
+                    title: "审查模块".into(),
+                    state: ActivityState::Running,
+                    report: None,
+                },
+                HistoryItem::Worker {
+                    id: "w-1".into(),
+                    title: "审查模块".into(),
+                    state: ActivityState::Completed,
+                    report: Some(Box::new(WorkerReport {
+                        phase: crate::WorkerPhase::Completed,
+                        ..Default::default()
+                    })),
+                },
+            ],
+        };
+        let views = turn.agent_views();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].title, "审查模块");
+        assert_eq!(views[0].phase(), crate::WorkerPhase::Completed);
     }
 }
