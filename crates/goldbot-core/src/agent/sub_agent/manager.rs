@@ -137,6 +137,7 @@ impl AgentView {
                     view.report = report.clone();
                     view.status = match state {
                         ActivityState::Running => {
+                            view.context_usage = None;
                             view.record(if view.history.is_empty() {
                                 "开始工作"
                             } else {
@@ -358,6 +359,8 @@ impl Manager {
         agent.report.failure = None;
         agent.view.current.clear();
         if !agent.view.active {
+            // 同轮续派同样要等待本次预算快照，不能沿用上一派发的上下文占用。
+            agent.view.context_usage = None;
             agent.report.dispatch = agent.report.dispatch.saturating_add(1);
             self.transitions
                 .push(agent.activity(ActivityState::Running));
@@ -972,6 +975,10 @@ mod tests {
         let view = manager.snapshot().unwrap().pop().unwrap();
         assert_eq!(view.report.unwrap().phase, WorkerPhase::Retrying);
         manager.apply_activity(id, Activity::Receipt(Some(19)));
+        manager.apply_activity(
+            id,
+            Activity::Detail(WorkerEvent::Usage { used: 12, size: 20 }),
+        );
         let mut partial =
             SubAgentResult::stopped(SubAgentStatus::Incomplete("部分".into()), "部分");
         partial.messages.push(Message::user("私有指令"));
@@ -984,6 +991,7 @@ mod tests {
         let report = resumed.report.unwrap();
         assert_eq!(resumed.worker_id, view.worker_id);
         assert_eq!(resumed.title, "核对结果");
+        assert!(resumed.context_usage.is_none());
         assert_eq!(
             (report.phase, report.elapsed_ms),
             (WorkerPhase::Queued, 350)
@@ -1021,6 +1029,7 @@ mod tests {
         let replay = AgentView::from_history(&restored);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].worker_id, view.worker_id);
+        assert!(replay[0].context_usage.is_none());
         assert_eq!(replay[0].report.as_ref().unwrap().dispatch, 2);
         let report = replay[0].report.as_ref().unwrap();
         assert_eq!(

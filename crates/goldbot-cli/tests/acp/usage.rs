@@ -499,6 +499,54 @@ fn cross_turn_resume_keeps_worker_evidence_without_replaying_effects_or_usage() 
 }
 
 #[test]
+fn a_cross_turn_worker_refreshes_rules_and_cannot_reuse_yolo_in_plan_mode() {
+    let mut c = Client::new();
+    let id = c.session("resume-mode");
+    let cwd = c.root.join("resume-mode");
+    c.prompt(3, &id, "调查");
+    c.tool(
+        "spawn_agent",
+        json!({"description":"核对","prompt":"检查入口"}),
+    );
+    let agent_id = finish_worker_turn(&c, 3, "检查入口", "已定位入口", 17);
+    fs::write(cwd.join("AGENTS.md"), "只分析结账模块").unwrap();
+    c.request(
+        4,
+        "session/set_mode",
+        json!({"sessionId":id,"modeId":"plan"}),
+    );
+    assert_eq!(c.update("current_mode_update")["currentModeId"], "plan");
+    c.result(4);
+    c.prompt(5, &id, "原成员继续分析");
+    let parent = c.tool(
+        "resume_agent",
+        json!({"agent_id":agent_id,"description":"分析支付","message":"核对支付流程"}),
+    );
+    assert_verification_prompt(&parent, false);
+    let (_, worker, request) = c.wait_for_worker(&c.update("tool_call"));
+    assert!(tool_schema(&request, "write").is_none() && tool_schema(&request, "shell").is_none());
+    let messages = &request["messages"];
+    assert_verification_prompt(messages, false);
+    assert!(
+        messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("只分析结账模块")
+    );
+    assert!(messages.to_string().contains("已定位入口"));
+    // 即使模型伪造上轮允许的工具也不得写入。
+    Client::reply_tool(
+        worker,
+        "write",
+        json!({"path":"bad.txt","content":"unexpected"}),
+    );
+    let blocked = c.answer("只读核对完成");
+    assert!(blocked.to_string().contains("计划模式"));
+    assert_eq!(collect_worker(&c, 5, "只读核对完成"), agent_id);
+    assert!(!cwd.join("bad.txt").exists());
+}
+
+#[test]
 fn graph_node_is_never_resumable_in_the_same_or_following_turn() {
     let mut c = Client::new();
     let id = c.session("graph");
