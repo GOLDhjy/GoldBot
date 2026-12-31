@@ -2,14 +2,6 @@ name: release
 
 on:
   push:
-    # 版本标签之间不能共享缓存。依赖变化时在默认分支预热，路径过滤不影响标签。
-    branches: [master]
-    paths:
-      - "**/Cargo.toml"
-      - Cargo.lock
-      - ".cargo/config*"
-      - "rust-toolchain*"
-      - .github/workflows/release.yml
     tags:
       - "v*"
   workflow_dispatch:
@@ -24,12 +16,11 @@ env:
 
 jobs:
   build:
-    name: ${{ github.event_name == 'push' && github.ref_type == 'branch' && 'warm-cache' || 'build' }}-${{ matrix.target }}
+    name: build-${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     env:
-      WARM_CACHE: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
       # 测试依赖不保留调试符号，减少三平台缓存体积。
       CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
@@ -60,7 +51,6 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache Rust dependencies
-        id: rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-${{ matrix.target }}
@@ -68,27 +58,21 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install Linux desktop build dependencies
-        if: runner.os == 'Linux' && (env.WARM_CACHE != 'true' || steps.rust-cache.outputs.cache-hit != 'true')
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang libfontconfig-dev libwayland-dev \
             libwebkit2gtk-4.1-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libssl-dev \
             libzstd-dev libasound2-dev libvulkan1
 
-      - name: Precompile test dependencies
-        if: env.WARM_CACHE == 'true' && steps.rust-cache.outputs.cache-hit != 'true'
-        run: cargo test --workspace --locked --target ${{ matrix.target }} --no-run
-
       - name: Verify desktop, terminal and core
-        if: env.WARM_CACHE != 'true'
         run: cargo test --workspace --locked --target ${{ matrix.target }}
 
       - name: Build both entry points
-        if: env.WARM_CACHE != 'true' || steps.rust-cache.outputs.cache-hit != 'true'
         run: cargo build --release --locked --target ${{ matrix.target }} -p goldbot-cli -p goldesk
 
       - name: Package and verify (unix)
-        if: env.WARM_CACHE != 'true' && runner.os != 'Windows'
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release"
@@ -105,7 +89,7 @@ jobs:
           bash scripts/test-install.sh "dist/$PKG.tar.gz"
 
       - name: Package and verify (windows)
-        if: env.WARM_CACHE != 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $nsis = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
@@ -127,7 +111,6 @@ jobs:
           ./scripts/test-setup.ps1 -ArchivePath $archive -MakeNSIS $compiler
 
       - name: Upload build artifact
-        if: env.WARM_CACHE != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: goldbot-${{ matrix.suffix }}
