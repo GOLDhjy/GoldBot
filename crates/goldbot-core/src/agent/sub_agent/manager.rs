@@ -622,7 +622,7 @@ impl Manager {
                 .mailbox
                 .as_ref()
                 .is_some_and(|tx| tx.send(message).is_ok()),
-            "子代理已结束或正在结束，请 wait_agent 后使用 resume_agent"
+            "子代理已结束或正在结束，请收到结果后使用 resume_agent"
         );
         Ok(())
     }
@@ -649,6 +649,11 @@ impl Manager {
             .result
             .as_mut()
             .context("子代理仍在运行，请使用 send_message")?;
+        // 本批工具可能在成员刚结束时请求续派。先交付上一派发，不能覆盖待报结果。
+        ensure!(
+            agent.claimed,
+            "本次结果将在工具批次结束后送达，请核对后再续派"
+        );
         ensure!(!result.messages.is_empty(), "子代理没有可恢复的上下文");
         let context = std::mem::take(&mut result.messages);
         agent.result = None;
@@ -658,7 +663,6 @@ impl Manager {
         if let Some(label) = description {
             agent.view.title = AgentView::label(&identity.title(label), 120);
         }
-        self.completed.retain(|v| *v != id);
         self.queue(
             id,
             Job {
@@ -687,14 +691,29 @@ impl Manager {
         }
         let result = agent.result.as_ref()?;
         agent.claimed = true;
-        self.completed.retain(|v| *v != id);
+        if self.completed.front() == Some(&id) {
+            self.completed.pop_front();
+        } else {
+            self.completed.retain(|v| *v != id);
+        }
         Some((
             !result.success(),
             json!({
-                "agent_id":id, "status":agent.view.status, "output":result.output,
+                "agent_id":id, "worker_id":agent.view.worker_id, "dispatch":agent.report.dispatch,
+                "status":agent.view.status, "output":result.output,
             })
             .to_string(),
         ))
+    }
+
+    /// 与显式等待共用同一个领取点。图节点不进入完成队列。
+    pub(in crate::agent) fn take_reports(&mut self) -> Option<String> {
+        let mut reports = Vec::new();
+        while let Some(id) = self.next_completed() {
+            let (_, report) = self.collect(id).expect("完成队列只保存待领取的动态结果");
+            reports.push(report);
+        }
+        (!reports.is_empty()).then(|| reports.join("\n"))
     }
 
     pub(crate) fn resumable_workers(&self) -> Vec<String> {
@@ -984,6 +1003,16 @@ mod tests {
         partial.messages.push(Message::user("私有指令"));
         partial.duration = Some(Duration::from_millis(350));
         manager.finish(id, partial);
+        assert!(
+            manager
+                .resume(id, "过早续派".into(), "第二批".into(), None)
+                .is_err()
+        );
+        let first: serde_json::Value =
+            serde_json::from_str(&manager.take_reports().unwrap()).unwrap();
+        assert_eq!(first["dispatch"], 1);
+        assert_eq!(first["output"], "部分");
+        assert!(manager.collect(id).is_none());
         manager
             .resume(id, "私有补充".into(), "第二批".into(), Some("核对结果"))
             .unwrap();
@@ -1001,6 +1030,12 @@ mod tests {
         let mut result = SubAgentResult::stopped(SubAgentStatus::Completed, "公开结果");
         result.duration = Some(Duration::from_millis(17));
         manager.finish(id, result);
+        let second: serde_json::Value =
+            serde_json::from_str(&manager.take_reports().unwrap()).unwrap();
+        assert_eq!(second["dispatch"], 2);
+        assert_eq!(second["worker_id"], first["worker_id"]);
+        assert_eq!(second["output"], "公开结果");
+        assert!(manager.take_reports().is_none());
         let saved = serde_json::to_string(&manager.transitions()).unwrap();
         assert!(!saved.contains("私有"));
         let decoded: Vec<HistoryEvent> = serde_json::from_str(&saved).unwrap();

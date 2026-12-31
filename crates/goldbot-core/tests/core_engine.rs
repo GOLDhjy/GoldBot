@@ -25,6 +25,9 @@ use goldbot_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "core_engine/worker_reports.rs"]
+mod worker_reports;
+
 static ENV_GUARD: Mutex<()> = Mutex::new(());
 
 /// 最小纯 `std` 执行器（零 Tokio 上下文），模拟 GPUI 前台任务直接 `.await` `goldbot-core` API。
@@ -788,10 +791,16 @@ fn interjection_ends_the_wait_and_lets_the_parent_cancel_a_silent_worker() {
         assert_eq!(input["role"], "user");
         assert_eq!(input["content"], "停止子任务");
         MockModel::reply_tool(parent, "cancel_agent", json!({"agent_id":1}));
-        MockModel::reply_tool(model.accept().0, "wait_agent", json!({}));
-        let (parent, req) = model.accept();
-        let result = req["messages"].as_array().unwrap().last().unwrap();
-        assert!(result["content"].as_str().unwrap().contains("已取消"));
+        // 单停的终态可能与取消请求的回执同到，也可能稍后单独唤醒主模型。
+        let (mut parent, mut req) = model.accept();
+        if worker_reports::reports(&req).is_empty() {
+            MockModel::reply_text(parent, "正在停止");
+            (parent, req) = model.accept();
+        }
+        let reports = worker_reports::reports(&req);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0]["agent_id"], 1);
+        assert_eq!(reports[0]["status"], "已取消");
         MockModel::reply_text(parent, "已停止");
     });
 

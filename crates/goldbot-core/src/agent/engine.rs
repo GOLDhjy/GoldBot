@@ -163,7 +163,6 @@ impl RetryLog {
 pub(super) enum Policy<'a> {
     Main {
         sent: &'a str,
-        unclaimed: bool,
         mcp: &'a McpRegistry,
         suggest_followup: bool,
     },
@@ -280,20 +279,6 @@ impl ReactEngine {
             // 只回传已校验的工具名、序号和预设原因，不能回传原始调用或底层错误链。
             Err(error) => return Ok(self.retry_validation(policy, error, Some(&response.content))),
         };
-        if let Policy::Main { unclaimed, .. } = policy {
-            // 混合批次中可能有收取子代理结果的调用，交给执行器在提问时复核。
-            if unclaimed
-                && actions.iter().all(|action| {
-                    matches!(action, LlmAction::Final { .. } | LlmAction::Question(_))
-                })
-            {
-                self.retry = None;
-                if let Some(preface) = self.take_retry_preface() {
-                    messages.push(Message::assistant(preface));
-                }
-                return Ok(Step::Defer);
-            }
-        }
         self.retry = None;
         if let Policy::Worker { accept_final } = policy
             && matches!(actions.as_slice(), [LlmAction::Final { .. }])
@@ -529,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn unclaimed_results_defer_a_lone_question_but_keep_calls_before_it() {
+    fn main_accepts_a_question_alone_or_after_tool_calls() {
         let mcp = McpRegistry::default();
         let question = ToolCall::new(
             "q",
@@ -541,31 +526,18 @@ mod tests {
             let mut engine = ReactEngine::default();
             let mut messages = vec![Message::user("检查模块")];
             let mut response = Message::assistant("");
-            let lone_question = calls.len() == 1;
+            let count = calls.len();
             response.tool_calls = calls;
             let policy = Policy::Main {
                 sent: "",
-                unclaimed: true,
                 mcp: &mcp,
                 suggest_followup: false,
             };
             let step = engine
                 .advance(&mut messages, Ok((response, Usage::default())), policy)
                 .unwrap();
-            if lone_question {
-                assert!(matches!(step, Step::Defer));
-                assert_eq!(messages.len(), 1);
-            } else {
-                assert!(matches!(
-                    step,
-                    Step::Actions {
-                        actions,
-                        followup: None,
-                        ..
-                    } if actions.len() == 2
-                ));
-                assert_eq!(messages[1].tool_calls.len(), 2);
-            }
+            assert!(matches!(step, Step::Actions { actions, .. } if actions.len() == count));
+            assert_eq!(messages[1].tool_calls.len(), count);
         }
     }
 
@@ -626,18 +598,33 @@ mod tests {
     }
 
     #[test]
-    fn both_drivers_commit_the_same_tool_exchange_and_defer_premature_answers() {
+    fn a_worker_defers_an_answer_when_its_mailbox_has_input() {
+        let mut messages = vec![Message::user("读取样本")];
+        let step = ReactEngine::default()
+            .advance(
+                &mut messages,
+                Ok((Message::assistant("过早完成"), Usage::default())),
+                Policy::Worker {
+                    accept_final: &mut || false,
+                },
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Defer));
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
+    fn both_drivers_commit_the_same_tool_exchange() {
         let mcp = McpRegistry::default();
         let mut histories = Vec::new();
         for main in [true, false] {
             let mut engine = ReactEngine::default();
             let mut messages = vec![Message::user("读取样本")];
-            let mut step = |reply, ready: bool| {
-                let mut accept = || ready;
+            let mut step = |reply| {
+                let mut accept = || true;
                 let policy = if main {
                     Policy::Main {
                         sent: "",
-                        unclaimed: !ready,
                         mcp: &mcp,
                         suggest_followup: false,
                     }
@@ -651,22 +638,15 @@ mod tests {
                     .unwrap()
             };
             assert!(matches!(
-                step(Message::assistant(""), false),
+                step(Message::assistant("")),
                 Step::Retry { preface_tail: None }
-            ));
-            assert!(matches!(
-                step(Message::assistant("过早完成"), false),
-                Step::Defer
             ));
             let mut call = Message::assistant("");
             call.tool_calls
                 .push(ToolCall::new("tool-1", "read", r#"{"path":"sample.txt"}"#));
-            assert!(matches!(
-                step(call, false),
-                Step::Actions { followup: None, .. }
-            ));
+            assert!(matches!(step(call), Step::Actions { followup: None, .. }));
             observe(&mut messages, "Tool result (exit=0):", "样本内容");
-            assert_eq!(engine.steps, 3);
+            assert_eq!(engine.steps, 2);
             assert!(engine.retry.is_none());
             assert_eq!(messages.len(), 3);
             assert_eq!(messages[2].tool_call_id.as_deref(), Some("tool-1"));
@@ -685,7 +665,6 @@ mod tests {
             .push(ToolCall::new("bad", "mcp_unregistered", "{}"));
         let policy = Policy::Main {
             sent: "已显示",
-            unclaimed: false,
             mcp: &McpRegistry::default(),
             suggest_followup: false,
         };
@@ -861,7 +840,6 @@ mod tests {
         let mut messages = vec![Message::user("修改文件")];
         let policy = Policy::Main {
             sent: &streamed,
-            unclaimed: false,
             mcp: &mcp,
             suggest_followup: true,
         };
@@ -897,7 +875,6 @@ mod tests {
                 Ok((tool_msg, Usage::default())),
                 Policy::Main {
                     sent: "先查文件。",
-                    unclaimed: false,
                     mcp: &mcp,
                     suggest_followup: true,
                 },
@@ -932,7 +909,6 @@ mod tests {
                 Ok((bad, Usage::default())),
                 Policy::Main {
                     sent: "先改配置，再刷新锁文件。",
-                    unclaimed: false,
                     mcp: &mcp,
                     suggest_followup: false,
                 },
@@ -970,7 +946,6 @@ mod tests {
                 Ok((recovered, Usage::default())),
                 Policy::Main {
                     sent: "",
-                    unclaimed: false,
                     mcp: &mcp,
                     suggest_followup: false,
                 },
@@ -1011,7 +986,6 @@ mod tests {
                 Err(invalid_json),
                 Policy::Main {
                     sent: "正在检查状态。",
-                    unclaimed: false,
                     mcp: &mcp,
                     suggest_followup: false,
                 },
@@ -1029,7 +1003,6 @@ mod tests {
                 Ok((Message::assistant("无需改动。"), Usage::default())),
                 Policy::Main {
                     sent: "",
-                    unclaimed: false,
                     mcp: &mcp,
                     suggest_followup: false,
                 },
@@ -1056,7 +1029,6 @@ mod tests {
                 Err(incomplete),
                 Policy::Main {
                     sent: "半句话",
-                    unclaimed: false,
                     mcp: &mcp,
                     suggest_followup: false,
                 },
@@ -1080,7 +1052,6 @@ mod tests {
                 Ok((mismatched, Usage::default())),
                 Policy::Main {
                     sent: "已流出的前缀",
-                    unclaimed: false,
                     mcp: &mcp,
                     suggest_followup: false,
                 },

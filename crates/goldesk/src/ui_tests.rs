@@ -804,6 +804,14 @@ pub(super) struct TestModel {
 
 impl TestModel {
     pub(super) fn new(responses: Vec<Value>) -> Self {
+        Self::start(responses, None)
+    }
+
+    // 将指定请求交给测试，允许其余请求照常返回，避免用定时延迟模拟慢成员。
+    fn start(
+        responses: Vec<Value>,
+        hold: Option<(usize, std::sync::mpsc::Sender<std::net::TcpStream>)>,
+    ) -> Self {
         static LOCK: Mutex<()> = Mutex::new(());
         let guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -844,14 +852,13 @@ impl TestModel {
                     // 模拟服务端读完请求后、响应前断开。
                     continue;
                 }
-                let reason = if reply.get("tool_calls").is_some() {
-                    "tool_calls"
+                if let Some((index, sender)) = &hold
+                    && *index == requests.len()
+                {
+                    sender.send(stream.into_inner()).unwrap();
                 } else {
-                    "stop"
-                };
-                let data =
-                    json!({"choices":[{"message":reply,"finish_reason":reason}]}).to_string();
-                write!(stream.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",data.len(),data).unwrap();
+                    Self::reply(stream.into_inner(), reply);
+                }
             }
             requests
         });
@@ -860,6 +867,16 @@ impl TestModel {
             url,
             server,
         }
+    }
+
+    fn reply(mut stream: std::net::TcpStream, reply: Value) {
+        let reason = if reply.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let data = json!({"choices":[{"message":reply,"finish_reason":reason}]}).to_string();
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",data.len(),data).unwrap();
     }
 
     pub(super) fn configure(&self, engine: &CoreEngine) {

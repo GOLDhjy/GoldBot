@@ -1,15 +1,16 @@
 use crossterm::style::Stylize;
 use goldbot_core::{
-    AgentEvent, HistoryEvent, IMAGE_LABEL, QuestionReply, SessionError, SessionResult as Result,
-    TurnInput, command,
+    AgentEvent, CoreEvent, HistoryEvent, IMAGE_LABEL, QuestionReply, SessionError,
+    SessionResult as Result, TurnInput, command,
 };
 
+use crate::ui::events::handle_core_event;
 use crate::ui::format::emit_live_event;
 use crate::ui::screen::Screen;
 use crate::{App, PasteChunk};
 
 use super::{
-    modes::begin_confirm_note_mode,
+    modes::{begin_confirm_note_mode, begin_question_answer},
     pickers::{
         attach_files_to_task, cancel_at_file_mode, cancel_command_mode, dispatch_builtin_command,
         exact_template,
@@ -17,7 +18,7 @@ use super::{
 };
 
 pub(crate) async fn submit_question_answer(app: &mut App, screen: &mut Screen, answer: String) {
-    if let Some(req) = app.pending_live_question.take() {
+    if let Some(req) = &app.pending_live_question {
         if let Err(error) = app
             .handle
             .respond_question(req.id, QuestionReply::Answer(answer.clone()))
@@ -36,14 +37,22 @@ pub(crate) async fn submit_question_answer(app: &mut App, screen: &mut Screen, a
 }
 
 fn show_answer(app: &mut App, screen: &mut Screen, answer: String) {
+    app.pending_live_question = None;
     app.answering_question = false;
+    screen.confirm_selected = None;
+    screen.question_labels.clear();
+    screen.input_focused = true;
     let ev = AgentEvent::Thinking {
         text: format!("用户回答：{answer}"),
     };
     app.task_events.push(ev.clone());
     emit_live_event(screen, &ev);
     screen.status.clear();
-    screen.refresh();
+    if let Some(req) = app.deferred_approval.take() {
+        handle_core_event(app, screen, CoreEvent::ApprovalRequested(req));
+    } else {
+        screen.refresh();
+    }
 }
 
 pub(super) async fn submit_user_input(app: &mut App, screen: &mut Screen) {
@@ -136,7 +145,7 @@ async fn try_submit_user_input(app: &mut App, screen: &mut Screen) -> Result<()>
             .collect::<String>()
     });
     if let Some(answer_text) = &answer
-        && let Some(req) = app.pending_live_question.take()
+        && let Some(req) = &app.pending_live_question
     {
         app.handle
             .respond_question(req.id, QuestionReply::Answer(answer_text.clone()))?;
@@ -203,9 +212,17 @@ pub(crate) fn handle_paste(app: &mut App, screen: &mut Screen, pasted: &str) {
     }
 
     if screen.confirm_selected.is_some() {
-        begin_confirm_note_mode(app, screen, None);
-        if !app.pending_confirm_note {
-            return;
+        if app
+            .pending_live_question
+            .as_ref()
+            .is_some_and(|req| req.question.allow_custom || req.question.options.is_empty())
+        {
+            begin_question_answer(app, screen);
+        } else {
+            begin_confirm_note_mode(app, screen, None);
+            if !app.pending_confirm_note {
+                return;
+            }
         }
     }
 
@@ -333,7 +350,11 @@ fn remove_placeholder(screen: &mut Screen, len: usize) {
 #[cfg(test)]
 mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
-    use goldbot_core::ImageInput;
+    use goldbot_core::{
+        ApprovalId, ApprovalKind, ApprovalRequest, HistoryItem, ImageInput, Question, QuestionId,
+        QuestionRequest, TurnStatus,
+    };
+    use uuid::Uuid;
 
     use super::*;
     use crate::ui::input::{clipboard::attach_image, handle_key};
@@ -467,6 +488,149 @@ mod tests {
         assert!(try_submit_user_input(&mut app, &mut screen).await.is_err());
         assert_eq!(screen.input_images.len(), 1);
         assert!(app.pending_compact.is_none());
+    }
+
+    fn live_question(app: &mut App, screen: &mut Screen) -> QuestionId {
+        let id = QuestionId(Uuid::new_v4());
+        app.snapshot.running = true;
+        let request = QuestionRequest {
+            id,
+            question: Question {
+                text: "选择方案".into(),
+                options: vec!["甲".into()],
+                allow_custom: true,
+                recommended: false,
+            },
+        };
+        handle_core_event(app, screen, CoreEvent::QuestionRequested(request));
+        id
+    }
+
+    fn worker_approval(app: &mut App, screen: &mut Screen) -> ApprovalId {
+        let id = ApprovalId(Uuid::new_v4());
+        let event = HistoryEvent::named_tool("shell", "子任务".into());
+        let HistoryItem::ToolCall(tool_call) = HistoryItem::from_event(&event) else {
+            unreachable!()
+        };
+        let request = ApprovalRequest {
+            id,
+            kind: ApprovalKind::ShellCommand("example".into()),
+            tool_call,
+            worker_id: Some(Uuid::new_v4()),
+        };
+        handle_core_event(app, screen, CoreEvent::ApprovalRequested(request));
+        id
+    }
+
+    #[tokio::test]
+    async fn live_question_keeps_focus_until_the_answer_reveals_worker_approval() {
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        let question = live_question(&mut app, &mut screen);
+        handle_key(&mut app, &mut screen, KeyCode::Down, KeyModifiers::NONE).await;
+        let approval = worker_approval(&mut app, &mut screen);
+        assert_eq!(screen.confirm_selected, Some(1));
+        assert_eq!(screen.question_labels, ["甲", "自定义输入"]);
+        assert!(app.pending_approval.is_none());
+
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(app.answering_question && !app.pending_confirm_note);
+        handle_paste(&mut app, &mut screen, "/compact");
+        // 合成请求尚未在核心登记，失败的答复不能激活审批或丢弃草稿。
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert_eq!(screen.input, "/compact");
+        assert_eq!(app.pending_live_question.as_ref().unwrap().id, question);
+        assert_eq!(app.deferred_approval.as_ref().unwrap().id, approval);
+        assert!(app.pending_approval.is_none());
+
+        // 模拟核心已接收回答。审批必须重新选择，旧问题的取消事件不能关掉审批。
+        app.snapshot.pending_question = app
+            .pending_live_question
+            .as_ref()
+            .map(|r| r.question.clone());
+        clear_input_buffer(&mut app, &mut screen);
+        show_answer(&mut app, &mut screen, "/compact".into());
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::QuestionCancelled { id: question },
+        );
+        assert!(!app.answering_question && app.pending_live_question.is_none());
+        assert!(app.deferred_approval.is_none());
+        assert_eq!(app.pending_approval.as_ref().unwrap().id, approval);
+        assert_eq!(screen.confirm_selected, Some(0));
+        assert!(screen.question_labels.is_empty());
+        assert!(matches!(
+            app.task_events.last(),
+            Some(AgentEvent::NeedsConfirmation { .. })
+        ));
+        // 补答轮次的快照可能仍指向上个问题，不能截获对当前审批的选择。
+        handle_key(&mut app, &mut screen, KeyCode::Down, KeyModifiers::NONE).await;
+        handle_key(&mut app, &mut screen, KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(app.pending_approval.is_none() && !app.answering_question);
+    }
+
+    #[tokio::test]
+    async fn cancelling_worker_approval_preserves_the_question_and_its_draft() {
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        let question = live_question(&mut app, &mut screen);
+        let first = worker_approval(&mut app, &mut screen);
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::ApprovalCancelled { id: first },
+        );
+        assert_eq!(screen.confirm_selected, Some(0));
+        assert_eq!(screen.question_labels, ["甲", "自定义输入"]);
+        assert!(app.deferred_approval.is_none());
+
+        handle_paste(&mut app, &mut screen, "自定义回答");
+        let second = worker_approval(&mut app, &mut screen);
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::ApprovalCancelled { id: first },
+        );
+        assert_eq!(app.deferred_approval.as_ref().unwrap().id, second);
+        assert!(app.answering_question && screen.input_focused);
+        assert!(screen.confirm_selected.is_none() && !app.pending_confirm_note);
+        assert_eq!(screen.input, "自定义回答");
+
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::QuestionCancelled { id: question },
+        );
+        assert!(!app.answering_question && app.pending_approval.is_none());
+        handle_core_event(
+            &mut app,
+            &mut screen,
+            CoreEvent::TurnFinished {
+                status: TurnStatus::Cancelled,
+                final_reply: None,
+                duration_ms: None,
+            },
+        );
+        assert!(app.deferred_approval.is_none() && screen.confirm_selected.is_none());
+    }
+
+    #[tokio::test]
+    async fn deferring_a_question_does_not_present_or_answer_worker_approval() {
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        live_question(&mut app, &mut screen);
+        let id = worker_approval(&mut app, &mut screen);
+        handle_key(&mut app, &mut screen, KeyCode::Esc, KeyModifiers::NONE).await;
+        assert!(app.pending_live_question.is_none() && app.pending_approval.is_none());
+        assert!(screen.confirm_selected.is_none() && screen.input_focused);
+        handle_core_event(&mut app, &mut screen, CoreEvent::ApprovalCancelled { id });
+        assert!(app.deferred_approval.is_none());
+        assert!(
+            !app.task_events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::NeedsConfirmation { .. }))
+        );
     }
 
     #[tokio::test]

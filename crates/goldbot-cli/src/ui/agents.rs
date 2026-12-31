@@ -20,6 +20,10 @@ pub(super) struct AgentPanel {
 }
 
 impl AgentPanel {
+    pub(super) fn has_active(&self) -> bool {
+        self.agents.iter().any(|agent| agent.active)
+    }
+
     pub(super) fn update(&mut self, agents: Vec<AgentView>) {
         // 新任务插入或排序变化时，保持用户正在查看的子代理。
         if let Some(index) = self.selected {

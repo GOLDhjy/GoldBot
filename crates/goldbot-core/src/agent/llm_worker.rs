@@ -70,9 +70,11 @@ pub(super) async fn spawn_llm_worker(
     let text_only = recovery.is_some_and(crate::ModelRetry::text_only);
     let suggest_followup = app.profile.policy().suggest_followup && !text_only;
     let preview = !app.profile.is_hosted();
+    // 有待报成员时纯文字只作阶段答复，不会成为待验证的最终草稿。
     let mut forward_text = !text_only
-        && !app.subagents.manager.has_unclaimed()
-        && (preview || app.verification.can_stream_answer());
+        && (preview
+            || app.subagents.manager.has_unclaimed()
+            || app.verification.can_stream_answer());
     if let Some(run) = &mut app.client_run {
         run.sent.clear();
     }

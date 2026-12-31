@@ -124,7 +124,7 @@ pub(super) async fn handle_confirm_mode(
         return;
     }
 
-    if app.has_pending_question() {
+    if app.has_pending_question() && app.pending_approval.is_none() {
         let opt_count = screen.question_labels.len();
         match key {
             KeyCode::Esc => {
@@ -155,24 +155,16 @@ pub(super) async fn handle_confirm_mode(
                     .map(|req| &req.question)
                     .or(app.snapshot.pending_question.as_ref())
                     .and_then(|question| question.options.get(sel).cloned());
-                screen.confirm_selected = None;
-                screen.question_labels.clear();
-                screen.input_focused = true;
                 if let Some(option) = selected_option {
                     submit_question_answer(app, screen, option).await;
                 } else {
-                    app.answering_question = true;
-                    screen.status = "✍ 请输入你的答案后按 Enter".dark_yellow().to_string();
+                    begin_question_answer(app, screen);
                     screen.refresh();
                 }
             }
             KeyCode::Char(c) if modifiers.is_empty() || modifiers == KeyModifiers::SHIFT => {
-                screen.confirm_selected = None;
-                screen.question_labels.clear();
-                screen.input_focused = true;
-                app.answering_question = true;
+                begin_question_answer(app, screen);
                 screen.insert_char_at_cursor(c);
-                screen.status = "✍ 请输入你的答案后按 Enter".dark_yellow().to_string();
                 screen.refresh();
             }
             _ => {}
@@ -221,6 +213,14 @@ pub(super) async fn handle_confirm_mode(
             _ => {}
         }
     }
+}
+
+pub(super) fn begin_question_answer(app: &mut App, screen: &mut Screen) {
+    screen.confirm_selected = None;
+    screen.question_labels.clear();
+    screen.input_focused = true;
+    app.answering_question = true;
+    screen.status = "✍ 请输入你的答案后按 Enter".dark_yellow().to_string();
 }
 
 pub(super) fn handle_note_mode(
@@ -587,7 +587,7 @@ pub(super) async fn handle_idle_mode(
     }
 }
 
-pub(super) fn handle_running_mode(
+pub(super) async fn handle_running_mode(
     app: &mut App,
     screen: &mut Screen,
     key: KeyCode,
@@ -598,6 +598,10 @@ pub(super) fn handle_running_mode(
             if !modifiers.contains(KeyModifiers::SHIFT)
                 && !modifiers.contains(KeyModifiers::CONTROL) =>
         {
+            // 同轮问题也处于运行中，自定义回答必须发给原问题，不能排入下一轮。
+            if app.answering_question && app.pending_live_question.is_some() {
+                return submit_user_input(app, screen).await;
+            }
             let raw = expand_input_text(app, &screen.input);
             let task = raw.trim().to_string();
             if !task.is_empty() {

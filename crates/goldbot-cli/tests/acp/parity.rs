@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 use super::{
     Client, function_call,
-    session::{agent_receipt, batch_replies, reply_batch, terminal_done, terminal_output},
+    session::{
+        agent_receipt, batch_replies, reply_batch, terminal_done, terminal_output, worker_report,
+    },
     tool_schema,
 };
 
@@ -781,6 +783,90 @@ fn terminal_and_acp_share_the_same_read_and_final_answer() {
 }
 
 #[test]
+fn terminal_and_acp_keep_early_answers_and_wake_for_each_worker_without_waiting() {
+    let mut c = Client::new_with_capabilities(json!({"session":{"notices":{}}}));
+    let cwd = c.root.join("automatic-reports");
+    fs::create_dir(&cwd).unwrap();
+    let read_answer = |c: &Client, session: &str, expected: &str| {
+        let mut text = String::new();
+        while text.trim() != expected {
+            let msg = c.recv();
+            assert_eq!(msg["method"], "session/update", "{msg}");
+            assert_eq!(msg["params"]["sessionId"], session);
+            let update = &msg["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                text.push_str(update["content"]["text"].as_str().unwrap());
+                assert!(expected.starts_with(text.trim()), "{text}");
+            }
+        }
+    };
+    let supervise = |c: &Client, session: Option<&str>| {
+        let [mut parent, first, second] = c.spawn_pair();
+        // ACP 每看到一条阶段答复才释放一位成员。两端都不调用等待工具。
+        for (stream, id, output, answer) in [
+            (second, 2, "second evidence", "先回答用户"),
+            (first, 1, "first evidence", "第二位已完成"),
+        ] {
+            Client::reply(parent, answer);
+            if let Some(session) = session {
+                read_answer(c, session, answer);
+            }
+            assert_no_pending_request(c);
+            Client::reply(stream, output);
+            let (next, request) = c.accept();
+            let [.., reply, report] = request["messages"].as_array().unwrap().as_slice() else {
+                panic!("缺少阶段答复和主动报告");
+            };
+            assert_eq!(reply["role"], "assistant");
+            assert_eq!(reply["content"], answer);
+            let result = worker_report(report);
+            assert_eq!(result["agent_id"], id);
+            assert_eq!(result["dispatch"], 1);
+            assert_eq!(result["status"], "已完成");
+            assert_eq!(result["output"], output);
+            let history = request["messages"].to_string();
+            assert_eq!(history.matches("second evidence").count(), 1);
+            assert_eq!(
+                history.matches("first evidence").count(),
+                usize::from(id == 1)
+            );
+            parent = next;
+        }
+        Client::reply(parent, "汇总完成");
+    };
+    let terminal = c.terminal(&cwd).args(["-p", "delegate"]).spawn().unwrap();
+    supervise(&c, None);
+    let expected = "先回答用户\n\n第二位已完成\n\n汇总完成";
+    terminal_done(terminal, expected);
+    let local_id = only_session(&mut c, &cwd);
+
+    let id = c.session("automatic-reports");
+    c.prompt(3, &id, "delegate");
+    supervise(&c, Some(&id));
+    read_answer(&c, &id, "汇总完成");
+    assert_eq!(c.result(3)["stopReason"], "end_turn");
+
+    for session in [&local_id, &id] {
+        let saved = c.history(session);
+        assert_eq!(saved["history"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["history"][0]["status"], "completed");
+        let (_, replay) = c.reload(session, &cwd);
+        let texts = |kind: &str| {
+            replay
+                .iter()
+                .filter(|e| e["sessionUpdate"] == kind)
+                .map(|e| e["content"]["text"].as_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        // 终端的模型与成员响应可能同时到达，允许历史合并相邻正文。
+        assert_eq!(texts("agent_message_chunk").concat(), expected);
+        assert_eq!(texts("user_message_chunk"), ["delegate"]);
+        assert!(!replay.iter().any(|e| e["name"] == "wait_agent"));
+        assert_no_pending_request(&c);
+    }
+}
+
+#[test]
 fn terminal_and_acp_return_a_timed_wait_batch_before_either_worker_finishes() {
     let mut c = Client::new();
     let cwd = c.root.join("bounded-wait");
@@ -794,8 +880,12 @@ fn terminal_and_acp_return_a_timed_wait_batch_before_either_worker_finishes() {
         let [parent, first, second] = c.spawn_pair();
         // 两个子请求都不回复。同批第二次等待不能再阻塞主模型一个默认超时周期。
         reply_batch(parent, &waits);
-        let messages = c.tool("cancel_agent", json!({"agent_id":1}));
-        let replies = batch_replies(&messages, &waits);
+        let stop = [
+            function_call("cancel_agent", json!({"agent_id":1})),
+            function_call("wait_agent", json!({"agent_id":1})),
+        ];
+        let (parent, request) = c.accept();
+        let replies = batch_replies(&request["messages"], &waits);
         assert!(replies[1]["content"].as_str().unwrap().contains("已跳过"));
         assert!(!cwd.join("pending.txt").exists());
         for (index, reply) in replies.iter().step_by(2).enumerate() {
@@ -813,10 +903,11 @@ fn terminal_and_acp_return_a_timed_wait_batch_before_either_worker_finishes() {
         }
 
         // 等待到期不领取或取消子任务。主模型仍能单独停止第一个，并领取第二个的正常结果。
-        c.tool("wait_agent", json!({"agent_id":1}));
+        reply_batch(parent, &stop);
         let cancelled = c.tool("wait_agent", json!({}));
-        let body = &cancelled.as_array().unwrap().last().unwrap()["content"];
-        assert!(body.as_str().unwrap().contains("已取消"));
+        let replies = batch_replies(&cancelled, &stop);
+        assert_eq!(agent_receipt(&replies[0])["cancellation_requested"], true);
+        assert!(replies[1]["content"].as_str().unwrap().contains("已取消"));
         drop(first);
         Client::reply(second, "second result");
         let messages = c.answer("reviewed");

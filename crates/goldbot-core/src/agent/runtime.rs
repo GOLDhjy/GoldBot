@@ -50,8 +50,12 @@ impl TurnStart {
 impl AgentState {
     /// 只有上一次操作完成后才能继续调度。批次有剩余时先执行工具，整批结束才请求模型。
     fn ready_to_advance(&self) -> bool {
+        self.needs_agent_executor && self.between_actions()
+    }
+
+    // 纯文字答复后主模型可能休息。此时也能在完整批次之间接收消息。
+    fn between_actions(&self) -> bool {
         self.running
-            && self.needs_agent_executor
             && !self.turn_cancel.is_cancelled()
             && !self.llm_calling
             && !self.compacting
@@ -170,7 +174,11 @@ pub trait Host: Reviewer {
         Default::default()
     }
 
-    async fn ask(&mut self, question: &Question) -> QuestionReply;
+    /// 问题独立等候用户选择，宿主仍能转发子任务进度和审批。
+    fn ask(
+        &mut self,
+        question: &Question,
+    ) -> impl Future<Output = QuestionReply> + Send + use<Self>;
 }
 
 /// 压缩和子会话登记须在异步调用开始前送达。其他事件按顺序处理，询问时允许暂停循环。
@@ -309,19 +317,12 @@ impl AgentRuntime {
                 return Err(error);
             }
             let mut finished = false;
+            let mut question = None;
             while let Some(event) = events.pop_front() {
                 match event {
                     // 这些是本地宿主的交互提示。异步宿主已收到带相同调用 ID 的完整审批事件。
                     AgentEvent::ToolCall { .. } | AgentEvent::NeedsConfirmation { .. } => {}
-                    AgentEvent::Question(question) => {
-                        let reply = host.ask(&question).await;
-                        if !matches!(reply, QuestionReply::Answer(_)) {
-                            // 跳过或结束提问不能因插话恢复本批剩余的调用。
-                            inbox = None;
-                            pending = None;
-                        }
-                        state.resolve_question(events, question, reply)?;
-                    }
+                    AgentEvent::Question(request) => question = Some(request),
                     AgentEvent::Cancelled => return Ok(TurnStatus::Cancelled),
                     AgentEvent::Final { summary } => {
                         if !summary.is_empty() {
@@ -347,9 +348,20 @@ impl AgentRuntime {
                     event => host.present_event(event)?,
                 }
             }
+            // 先发完本次轮询的成员快照，避免答题后用旧快照覆盖等待期间的新进度。
+            if let Some(question) = question {
+                let reply = Self::ask_while_workers_run(state, host, &question).await?;
+                if !matches!(reply, QuestionReply::Answer(_)) {
+                    // 跳过或结束提问不能因插话恢复本批剩余的调用。
+                    inbox = None;
+                    pending = None;
+                }
+                state.resolve_question(events, question, reply)?;
+                continue;
+            }
             // 工具批次和审批必须先配齐回执。最后一个验证工具也可能直接产出最终答复。
             if state.batch.is_empty()
-                && (finished || state.ready_to_advance())
+                && (finished || state.between_actions())
                 && let Some(request) = pending.take().or_else(|| inbox.as_mut()?.try_recv().ok())
                 && self.interject(state, events, host, request).await?
             {
@@ -395,6 +407,43 @@ impl AgentRuntime {
                 self.wait_for_progress(state, None).await;
             } else {
                 pending = self.wait_for_progress(state, inbox.as_mut()).await;
+            }
+        }
+    }
+
+    /// 提问不阻止成员继续工作。结果在问题和整批回执配齐后交付主模型。
+    async fn ask_while_workers_run<H: Host>(
+        state: &mut AgentState,
+        host: &mut H,
+        question: &Question,
+    ) -> Result<QuestionReply, H::Error> {
+        let mut answer = std::pin::pin!(host.ask(question));
+        let mut updates = VecDeque::new();
+        loop {
+            if let Some((id, request)) = state.subagents.manager.next_review() {
+                let mut review = std::pin::pin!(state.review_worker(host, id, *request));
+                tokio::select! {
+                    biased;
+                    reply = &mut answer => {
+                        // 只有结束提问并退出本轮时才撤销仍在等待的审批。
+                        if matches!(reply, QuestionReply::Answer(_)) {
+                            review.await;
+                        }
+                        return Ok(reply);
+                    }
+                    _ = &mut review => {}
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    reply = &mut answer => return Ok(reply),
+                    _ = state.turn_cancel.cancelled() => return Ok(QuestionReply::Cancelled),
+                    _ = state.subagents.wait_next(), if state.subagents.has_running_workers() => {}
+                }
+            }
+            poll_subagents(state, &mut updates);
+            for event in updates.drain(..) {
+                host.present_event(event)?;
             }
         }
     }
@@ -474,11 +523,14 @@ impl AgentRuntime {
             tokio::task::yield_now().await;
             return None;
         }
+        let accept_input = state.llm_calling
+            || state.subagents.waiting_for_result()
+            || (state.batch.is_empty() && state.between_actions());
         tokio::select! {
             _ = state.turn_cancel.cancelled(), if !state.turn_cancel.is_cancelled() => {}
             Some(request) = async {
                 inbox.expect("已检查存在").recv().await
-            }, if (state.llm_calling || state.subagents.waiting_for_result()) && inbox.is_some() => return Some(request),
+            }, if accept_input && inbox.is_some() => return Some(request),
             msg = self.rx.recv(), if wait_llm => {
                 match msg {
                     Some(msg) => self.buffered_llm = Some(msg),
@@ -638,7 +690,18 @@ impl AgentRuntime {
             return None;
         }
         app.process_pending_operations(out).await;
-        if !app.batch.is_empty() || !app.ready_to_advance() {
+        if !app.batch.is_empty() || !app.between_actions() {
+            return None;
+        }
+        // 此处没有未配对的工具调用。正在生成的请求不重发，休息时有结果才唤醒。
+        if let Some(reports) = app.subagents.manager.take_reports() {
+            app.messages.push(Message::user(format!(
+                "[后台子代理的工具结果，请核对后继续]\n{reports}"
+            )));
+            app.needs_agent_executor = true;
+            report_context_budget(app, out);
+        }
+        if !app.needs_agent_executor {
             return None;
         }
         if app.engine.steps >= MAX_TURN_REQUESTS {
@@ -1031,8 +1094,8 @@ mod tests {
     }
 
     impl Host for RecordingHost {
-        async fn ask(&mut self, _: &Question) -> QuestionReply {
-            QuestionReply::AwaitText
+        fn ask(&mut self, _: &Question) -> impl Future<Output = QuestionReply> + Send + use<> {
+            std::future::ready(QuestionReply::AwaitText)
         }
     }
 

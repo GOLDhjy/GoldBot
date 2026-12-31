@@ -250,7 +250,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         ),
         tool(
             ToolName::SPAWN_AGENT,
-            "Start a worker with a self-contained prompt. You can start multiple independent workers in one response. Use wait_agent to collect each result.",
+            "Start a background worker with a self-contained prompt. Independent workers can start together. Results arrive automatically.",
             agent_fields(json!({"description":string(),"prompt":string()})),
             &["description","prompt"],
         ),
@@ -276,7 +276,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         ),
         tool(
             ToolName::WAIT_AGENT,
-            "Collect one worker result. Omit agent_id for any uncollected result. At the deadline, status 'waiting' returns progress without collecting a result or stopping the worker.",
+            "Optionally rest until a result, user input or timeout. Omit agent_id for any result. Another worker can wake a targeted wait. Status 'waiting' leaves the target running. Results are delivered once, here or automatically.",
             json!({
                 "agent_id":positive,
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_WAIT_MS,"default":MAX_WAIT_MS}
@@ -285,7 +285,7 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         ),
         tool(
             ToolName::CANCEL_AGENT,
-            "Request cancellation of one background worker.",
+            "Request cancellation of one background worker. Its final status will be reported automatically.",
             json!({"agent_id":positive}),
             &["agent_id"],
         ),

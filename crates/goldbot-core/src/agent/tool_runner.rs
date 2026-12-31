@@ -4,19 +4,18 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-#[cfg(test)]
-use super::executor::skip_verification;
 use super::{
     compaction::report_context_budget,
     dispatch::{self, Local, Observation, Read, ReadOutput},
     engine,
     events::EventSink,
     executor::on_verification_result,
-    provider::Message,
     react::reply_to_tool,
     state::AgentState,
     sub_agent::WorkerConfig,
 };
+#[cfg(test)]
+use super::{executor::skip_verification, provider::Message};
 #[cfg(test)]
 use crate::agent::{dispatch::Tool, sub_agent::WorkerPermit};
 #[cfg(test)]
@@ -750,15 +749,7 @@ pub(crate) fn poll_subagents(app: &mut AgentState, out: &mut dyn EventSink) {
         );
     }
     if let Some(reply) = reply {
-        if reply.automatic {
-            app.messages.push(Message::user(format!(
-                "[后台子代理的工具结果，请核对后继续]\n{}",
-                reply.output
-            )));
-            app.needs_agent_executor = true;
-        } else {
-            record_agent_result(app, out, reply.failed, reply.output);
-        }
+        record_agent_result(app, out, reply.failed, reply.output);
         report_context_budget(app, out);
     }
 }

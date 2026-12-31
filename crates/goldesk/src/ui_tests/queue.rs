@@ -628,3 +628,84 @@ fn late_enqueue_is_rejected_and_limit_event_preserves_duplicate_returns(cx: &mut
     });
     host.close(cx);
 }
+
+#[gpui_kit::test]
+fn immediate_guidance_during_worker_wait_keeps_the_member_and_the_queue(cx: &mut TestAppContext) {
+    let mut dispatch = tool(
+        "spawn_agent",
+        json!({"description":"查证","prompt":"只读查证"}),
+    );
+    dispatch["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(tool("wait_agent", json!({}))["tool_calls"][0].take());
+    let say = |text: &str| json!({"role":"assistant","content":text});
+    let (hold, pending) = std::sync::mpsc::channel();
+    let model = TestModel::start(
+        vec![
+            dispatch,
+            Value::Null,
+            say("先答用户"),
+            say("补充答复"),
+            say("汇报查证结果"),
+            say("队列已处理"),
+        ],
+        Some((2, hold)),
+    );
+    let host = Fixture::open(cx, Some(&model));
+    host.window(cx, |w, cx| {
+        w.input("委派查证", cx);
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| d.chat().unwrap().history.active_workers() == 1);
+    let member = pending.recv_timeout(Duration::from_secs(5)).unwrap();
+    let handle = host.window(cx, |w, cx| {
+        let handle = host.view.read(cx).chat().unwrap().handle.clone();
+        w.input("下一轮再做", cx);
+        w.press("alt-enter", cx);
+        w.input("先答我", cx);
+        w.press("alt-enter", cx);
+        w.render_frame(cx);
+        w.click(handle.snapshot().queued_followups[1].request, cx);
+        handle
+    });
+    let received = |desk: &Goldesk, expected: &str| {
+        let chat = desk.chat().unwrap();
+        !chat.history.submitting
+            && chat
+                .history
+                .lines
+                .iter()
+                .any(|l| matches!(l, Line::Assistant(t) if t.contains(expected)))
+    };
+    host.until(cx, |d| received(d, "先答用户"));
+    host.window(cx, |w, cx| {
+        assert_eq!(handle.snapshot().queued_messages, ["下一轮再做"]);
+        w.input("还有一点", cx);
+        w.press("enter", cx);
+    });
+    host.until(cx, |d| received(d, "补充答复"));
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        let history = &host.view.read(cx).chat().unwrap().history;
+        assert_eq!(history.active_workers(), 1);
+        let row = history.worker_rows[0];
+        assert_eq!(history.live_worker_heads().collect::<Vec<_>>(), [row]);
+        let link = ("worker-link", row);
+        assert_eq!(w.find_all(link).len(), 1);
+        assert!(w.find(link).visible());
+    });
+    TestModel::reply(member, say("成员证据"));
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && received(d, "队列已处理")
+    });
+    assert!(cx.read(|cx| received(host.view.read(cx), "汇报查证结果")));
+    host.close(cx);
+    let requests = model.requests();
+    let last = |i: usize| &requests[i]["messages"].as_array().unwrap().last().unwrap()["content"];
+    assert_eq!(last(1), "只读查证");
+    assert_eq!(last(2), "先答我");
+    assert_eq!(last(3), "还有一点");
+    assert!(last(4).as_str().unwrap().contains("成员证据"));
+    assert_eq!(last(5), "下一轮再做");
+}

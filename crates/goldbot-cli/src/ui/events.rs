@@ -118,6 +118,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
 
             app.task_events.clear();
             app.turn_assistant_text.clear();
+            app.shown_assistant_bytes = 0;
             app.final_summary = None;
             app.turn_finished = false;
             app.last_retry_status = None;
@@ -139,7 +140,9 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             app.last_task_elapsed = app.task_started_at.take().map(|t| t.elapsed());
             app.turn_finished = true;
             app.pending_approval = None;
+            app.deferred_approval = None;
             app.pending_live_question = None;
+            app.answering_question = false;
             app.pending_confirm_note = false;
 
             screen.clear_preview();
@@ -155,7 +158,10 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                         emit_live_event(
                             screen,
                             &AgentEvent::Final {
-                                summary: display_summary(app, &summary),
+                                summary: display_summary(
+                                    app,
+                                    app.turn_assistant_text[app.shown_assistant_bytes..].trim(),
+                                ),
                             },
                         );
                         screen.status = format!(
@@ -227,6 +233,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
         }
         CoreEvent::Status(status) => {
             if status.is_empty() {
+                app.llm_calling = false;
                 screen.clear_preview();
             }
             screen.status = status;
@@ -283,6 +290,9 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                 screen.emit(&[format!("未发送的补充信息：{text}")]);
             }
         }
+        CoreEvent::ApprovalRequested(req) if app.pending_live_question.is_some() => {
+            app.deferred_approval = Some(req);
+        }
         CoreEvent::ApprovalRequested(req) => {
             let (command, reason, is_create_mcp) = match &req.kind {
                 ApprovalKind::ShellCommand(cmd) => {
@@ -330,7 +340,9 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
             screen.refresh();
         }
         CoreEvent::ApprovalCancelled { id } => {
-            if app.pending_approval.as_ref().is_some_and(|r| r.id == id) {
+            if app.deferred_approval.as_ref().is_some_and(|r| r.id == id) {
+                app.deferred_approval = None;
+            } else if app.pending_approval.as_ref().is_some_and(|r| r.id == id) {
                 app.pending_approval = None;
                 app.pending_confirm_note = false;
                 screen.confirm_selected = None;
@@ -359,6 +371,7 @@ pub(crate) fn handle_core_event(app: &mut App, screen: &mut Screen, event: CoreE
                 .is_some_and(|r| r.id == id)
             {
                 app.pending_live_question = None;
+                app.answering_question = false;
                 screen.confirm_selected = None;
                 screen.question_labels.clear();
                 screen.input_focused = true;
@@ -413,7 +426,20 @@ fn handle_history_item(app: &mut App, screen: &mut Screen, item: HistoryItem) {
     match item {
         HistoryItem::AssistantText { text } => {
             app.turn_assistant_text.push_str(&text);
-            if screen.update_preview(&text) {
+            // 模型结束后核心补齐本段末尾。成员仍在工作时，把完整回答放在任务区，
+            // 避免下一条进度提示覆盖状态栏中的流式预览。
+            if !app.llm_calling && screen.agents.has_active() {
+                let reply = app.turn_assistant_text[app.shown_assistant_bytes..].trim();
+                if !reply.is_empty() {
+                    emit_live_event(
+                        screen,
+                        &AgentEvent::Final {
+                            summary: sanitize_final_summary_for_tui(reply),
+                        },
+                    );
+                    app.shown_assistant_bytes = app.turn_assistant_text.len();
+                }
+            } else if screen.update_preview(&text) {
                 refresh_llm_status(app, screen);
             }
         }
@@ -666,6 +692,39 @@ mod tests {
         );
         assert_eq!(screen.llm_preview_shown, "新回复");
         assert!(app.task_events.is_empty() && app.handle.raw_history().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_worker_update_cannot_displace_an_answer_after_streaming_ends() {
+        let mut app = App::new().await;
+        let mut screen = Screen::new_headless().unwrap();
+        let text =
+            |s: &str| CoreEvent::HistoryAppended(HistoryItem::AssistantText { text: s.to_owned() });
+        screen.set_agents(vec![goldbot_core::AgentView {
+            active: true,
+            ..Default::default()
+        }]);
+        for tail in ["答复\n\n", "\n\n"] {
+            handle_core_event(&mut app, &mut screen, CoreEvent::ModelStarted);
+            let shown = app.shown_assistant_bytes;
+            handle_core_event(&mut app, &mut screen, text("阶段"));
+            assert_eq!(app.shown_assistant_bytes, shown);
+            handle_core_event(&mut app, &mut screen, CoreEvent::Status(String::new()));
+            handle_core_event(&mut app, &mut screen, text(tail));
+            handle_core_event(
+                &mut app,
+                &mut screen,
+                CoreEvent::WorkerProgress("读文件".into()),
+            );
+            assert_eq!(app.shown_assistant_bytes, app.turn_assistant_text.len());
+            assert!(!app.turn_finished && !app.llm_calling);
+        }
+        screen.clear_agents();
+        handle_core_event(&mut app, &mut screen, text("最终汇报"));
+        assert_eq!(
+            &app.turn_assistant_text[app.shown_assistant_bytes..],
+            "最终汇报"
+        );
     }
 
     #[test]

@@ -143,7 +143,6 @@ pub fn process_llm_result(
     } else {
         Policy::Main {
             sent: app.client_run.as_ref().map_or("", |run| &run.sent),
-            unclaimed: app.subagents.manager.has_unclaimed(),
             mcp: &app.mcp_registry,
             suggest_followup: app.profile.policy().suggest_followup,
         }
@@ -185,11 +184,7 @@ pub fn process_llm_result(
             };
             return stop_invalid_response(app, out, reason);
         }
-        Ok(Step::Defer) => {
-            app.subagents.collect_before_finish();
-            app.needs_agent_executor = false;
-            return;
-        }
+        Ok(Step::Defer) => unreachable!("仅子代理在收到新指令时推迟答复"),
         Err(e) => {
             if repair_failed(app, out, "模型请求失败。") {
                 return;
@@ -436,13 +431,6 @@ pub(super) fn execute_batch(
                 }
             }
             LlmAction::Question(question) => {
-                if app.subagents.manager.has_unclaimed() {
-                    reply_to_tool(
-                        &mut app.messages,
-                        "[尚有未领取的子代理结果，请先用 wait_agent 领取后再提问]",
-                    );
-                    continue;
-                }
                 if hosted {
                     app.emit(out, AgentEvent::Question(question));
                     return;
@@ -490,6 +478,18 @@ pub(super) fn execute_batch(
                 app.emit(out, AgentEvent::Todo(app.todo_items.clone()));
             }
             LlmAction::Final { summary } => {
+                if app.subagents.manager.has_unclaimed() {
+                    // 阶段答复已在模型上下文中。保留轮次和写锁，休息到有插话或结果。
+                    app.followup_suggestion = None;
+                    if let Some(run) = &app.client_run {
+                        let tail = summary.strip_prefix(&run.sent).unwrap_or(&summary);
+                        app.emit(out, AgentEvent::TextDelta(format!("{tail}\n\n")));
+                    } else {
+                        app.record_history(out, HistoryEvent::assistant(&summary));
+                        app.emit(out, AgentEvent::PlanText(summary));
+                    }
+                    return;
+                }
                 before_finish(app, out, summary);
                 return;
             }

@@ -60,6 +60,8 @@ pub(crate) struct App {
     pub pending_compact: Option<oneshot::Receiver<CompactResult>>,
 
     pub pending_approval: Option<ApprovalRequest>,
+    /// 核心串行审批。回答问题前，后到的子任务审批不能接管按键。
+    pub deferred_approval: Option<ApprovalRequest>,
     pub pending_live_question: Option<QuestionRequest>,
     pub pending_mcp_consent: Option<McpConsentRequest>,
 
@@ -72,6 +74,8 @@ pub(crate) struct App {
     pub task: String,
     pub task_events: Vec<AgentEvent>,
     pub turn_assistant_text: String,
+    /// 已在任务区展示的正文前缀，自动出队时只补印余下的答复。
+    pub shown_assistant_bytes: usize,
     pub final_summary: Option<String>,
     pub turn_finished: bool,
     pub llm_calling: bool,
@@ -215,6 +219,7 @@ impl App {
             model_refresh: None,
             pending_compact: None,
             pending_approval: None,
+            deferred_approval: None,
             pending_live_question: None,
             pending_mcp_consent: None,
             pending_session_list: None,
@@ -223,6 +228,7 @@ impl App {
             task: String::new(),
             task_events: Vec::new(),
             turn_assistant_text: String::new(),
+            shown_assistant_bytes: 0,
             final_summary: None,
             turn_finished: false,
             llm_calling: false,
@@ -288,13 +294,16 @@ impl App {
         self.events = opened.events;
         self.snapshot = opened.snapshot;
         self.pending_approval = None;
+        self.deferred_approval = None;
         self.pending_live_question = None;
+        self.answering_question = false;
         self.pending_mcp_consent = None;
         self.pending_compact = None;
         self.mcp_status_announced = false;
         self.task.clear();
         self.task_events.clear();
         self.turn_assistant_text.clear();
+        self.shown_assistant_bytes = 0;
         self.final_summary = None;
         self.turn_finished = false;
         self.llm_calling = false;

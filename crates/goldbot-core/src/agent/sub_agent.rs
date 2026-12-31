@@ -175,7 +175,6 @@ pub(super) struct Job {
 enum Pending {
     Wait(Option<u64>, Instant),
     Graph(Box<DagRun>),
-    Collect(Instant),
 }
 
 #[derive(Default)]
@@ -191,7 +190,6 @@ pub struct SubAgents {
 pub(super) struct Reply {
     pub output: String,
     pub failed: bool,
-    pub automatic: bool,
 }
 
 impl SubAgents {
@@ -222,26 +220,20 @@ impl SubAgents {
     }
 
     pub(super) fn waiting_for_result(&self) -> bool {
-        matches!(self.pending, Some(Pending::Wait(..) | Pending::Collect(_)))
+        matches!(self.pending, Some(Pending::Wait(..)))
     }
 
     /// 插话只提前结束本批等待，仍按原调用顺序补齐回执，子任务继续运行。
     pub(super) fn wake_for_input(&mut self, batch: &mut ToolBatch) {
-        if let Some(Pending::Wait(_, until) | Pending::Collect(until)) = &mut self.pending {
+        if let Some(Pending::Wait(_, until)) = &mut self.pending {
             *until = batch.interrupt_wait();
         }
-    }
-
-    pub(super) fn collect_before_finish(&mut self) {
-        self.pending = Some(Pending::Collect(
-            Instant::now() + Duration::from_millis(MAX_WAIT_MS),
-        ));
     }
 
     /// 即使子代理没有新事件，也要让主模型有机会检查、调整或取消任务。
     pub(super) async fn wait_next(&mut self) {
         match &self.pending {
-            Some(Pending::Wait(_, until) | Pending::Collect(until)) => {
+            Some(Pending::Wait(_, until)) => {
                 let _ = tokio::time::timeout_at(*until, self.manager.wait_next()).await;
             }
             _ => self.manager.wait_next().await,
@@ -327,7 +319,6 @@ impl SubAgents {
     pub(super) fn poll(&mut self, batch: &mut ToolBatch) -> Option<Reply> {
         let finished = self.manager.poll();
         let manager = &mut self.manager;
-        let mut automatic = false;
         let (failed, output) = match self.pending.as_mut()? {
             Pending::Graph(graph) => graph.advance(&finished, manager)?,
             Pending::Wait(id, until) => {
@@ -335,34 +326,17 @@ impl SubAgents {
                 let ready = (*id).or_else(|| manager.next_completed());
                 match ready.and_then(|id| manager.collect(id)) {
                     Some(result) => result,
-                    None if Instant::now() >= *until => {
+                    // 指定的目标还在运行，其他成员的报告也要及时交给主模型。
+                    None if manager.next_completed().is_some() || Instant::now() >= *until => {
                         batch.interrupt_wait();
                         (false, manager.waiting())
                     }
                     None => return None,
                 }
             }
-            Pending::Collect(until) => {
-                if manager.busy() && Instant::now() < *until {
-                    return None;
-                }
-                automatic = true;
-                let mut results = Vec::new();
-                while let Some(id) = manager.next_completed() {
-                    results.push(manager.collect(id)?.1);
-                }
-                if manager.busy() {
-                    results.push(manager.waiting());
-                }
-                (false, results.join("\n"))
-            }
         };
         self.pending = None;
-        Some(Reply {
-            output,
-            failed,
-            automatic,
-        })
+        Some(Reply { output, failed })
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -404,24 +378,36 @@ mod tests {
     }
 
     #[test]
-    fn automatic_collection_returns_completed_results_and_pending_status_at_deadline() {
+    fn a_sibling_wakes_a_targeted_wait_and_reports_once_without_graph_nodes() {
         let mut agents = SubAgents::default();
-        let queued = agents.manager.reserve("排队".into(), true);
-        agents.manager.queue(queued, Job::default());
-        let done = agents.manager.reserve("完成".into(), true);
-        agents.manager.finish(
-            done,
-            SubAgentResult::stopped(SubAgentStatus::Completed, "结果"),
-        );
-        agents.collect_before_finish();
+        let slow = agents.manager.reserve("慢".into(), true);
+        let sibling = agents.manager.reserve("旁".into(), true);
+        let node = agents.manager.reserve("图".into(), false);
         let mut batch = ToolBatch::default();
+        agents
+            .manage(
+                AgentAction::Wait {
+                    agent_id: Some(slow),
+                    timeout_ms: None,
+                },
+                &mut batch,
+            )
+            .unwrap();
+        agents.manager.finish(
+            node,
+            SubAgentResult::stopped(SubAgentStatus::Completed, "图结果"),
+        );
         assert!(agents.poll(&mut batch).is_none());
-        agents.pending = Some(Pending::Collect(Instant::now()));
-        let reply = agents.poll(&mut batch).unwrap();
-        assert!(reply.automatic && !reply.failed);
-        assert!(reply.output.contains("结果") && reply.output.contains("waiting"));
-        assert!(!agents.blocking() && agents.manager.busy() && agents.manager.has_unclaimed());
-        assert!(agents.manager.next_completed().is_none());
+        agents.manager.cancel_one(sibling).unwrap();
+        let progress = agents.poll(&mut batch).unwrap();
+        assert!(!progress.failed && progress.output.contains("waiting"));
+        let report: serde_json::Value =
+            serde_json::from_str(&agents.manager.take_reports().unwrap()).unwrap();
+        assert_eq!(report["agent_id"], sibling);
+        assert_eq!(report["status"], "已取消");
+        assert!(agents.manager.take_reports().is_none());
+        assert!(agents.manager.check_wait(slow).is_ok());
+        assert!(agents.manager.check_wait(sibling).is_err());
     }
 
     #[test]

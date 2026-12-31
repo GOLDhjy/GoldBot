@@ -167,6 +167,16 @@ pub(super) fn agent_receipt(result: &Value) -> Value {
     serde_json::from_str(body).expect(text)
 }
 
+/// 单次唤醒只应包含这一位已完成成员的报告。多发一条也会导致 JSON 解析失败。
+pub(super) fn worker_report(message: &Value) -> Value {
+    assert_eq!(message["role"], "user");
+    let text = message["content"].as_str().unwrap();
+    let body = text
+        .strip_prefix("[后台子代理的工具结果，请核对后继续]\n")
+        .expect(text);
+    serde_json::from_str(body).expect(text)
+}
+
 pub(super) fn terminal_output(mut child: Child) -> std::process::Output {
     let start = Instant::now();
     while child.try_wait().unwrap().is_none() {
@@ -1641,31 +1651,25 @@ fn terminal_respects_the_dotenv_worker_limit_and_starts_queued_work() {
     assert_eq!(list[0]["status"], "运行中");
     assert_eq!(list[1]["status"], "排队中");
     Client::reply(first, "first result");
-    let second = c.answer("second result");
-    assert_eq!(second.as_array().unwrap().last().unwrap()["content"], "two");
-    let result = c.tool("wait_agent", json!({"agent_id":1}));
+    // 第二位开始执行与第一位报告到达可以乱序。指定等待也应被其他成员的报告唤醒。
+    let [(parent, request), (second, child)] = c.parent_and_worker();
+    assert_eq!(
+        child["messages"].as_array().unwrap().last().unwrap()["content"],
+        "two"
+    );
+    let [.., wait, report] = request["messages"].as_array().unwrap().as_slice() else {
+        panic!("缺少等待回执和第一位的报告");
+    };
+    assert_eq!(agent_receipt(wait)["status"], "waiting");
+    let first = worker_report(report);
+    assert_eq!(first["agent_id"], 1);
+    assert_eq!(first["output"], "first result");
+    Client::reply_tool(parent, "wait_agent", json!({"agent_id":2}));
+    Client::reply(second, "second result");
+    let result = c.answer("done");
     assert_eq!(agent_result(&result)["output"], "second result");
-    assert_eq!(agent_result(&c.answer("done"))["output"], "first result");
+    assert_eq!(result.to_string().matches("first result").count(), 1);
     terminal_done(terminal, "done");
-}
-
-#[test]
-fn terminal_batch_spawn_collects_all_results_before_accepting_a_final_answer() {
-    let c = Client::new();
-    let cwd = c.root.join("collect");
-    fs::create_dir_all(&cwd).unwrap();
-    let terminal = c.terminal(&cwd).args(["-p", "delegate"]).spawn().unwrap();
-    let [parent, first, second] = c.spawn_pair();
-    Client::reply(parent, "premature");
-    Client::reply(second, "second evidence");
-    Client::reply(first, "first evidence");
-    let messages = c.answer("reviewed");
-    let collected = messages.as_array().unwrap().last().unwrap()["content"]
-        .as_str()
-        .unwrap();
-    assert!(collected.contains("first evidence") && collected.contains("second evidence"));
-    assert!(!messages.to_string().contains("premature"));
-    terminal_done(terminal, "reviewed");
 }
 
 #[test]
@@ -1675,11 +1679,16 @@ fn cancelling_one_background_agent_leaves_its_sibling_running() {
     fs::create_dir_all(&cwd).unwrap();
     let terminal = c.terminal(&cwd).args(["-p", "delegate"]).spawn().unwrap();
     let [parent, pending, sibling] = c.spawn_pair();
-    Client::reply_tool(parent, "cancel_agent", json!({"agent_id":1}));
-    c.tool("wait_agent", json!({}));
+    // 一批内完成单停和等待，显式领取不能与下一次模型请求里的主动报告重复。
+    let calls = [
+        function_call("cancel_agent", json!({"agent_id":1})),
+        function_call("wait_agent", json!({})),
+    ];
+    reply_batch(parent, &calls);
     let first = c.tool("wait_agent", json!({"agent_id":2}));
-    let body = &first.as_array().unwrap().last().unwrap()["content"];
-    assert!(body.as_str().unwrap().contains("已取消"));
+    let replies = batch_replies(&first, &calls);
+    assert_eq!(agent_receipt(&replies[0])["cancellation_requested"], true);
+    assert!(replies[1]["content"].as_str().unwrap().contains("已取消"));
     drop(pending);
     Client::reply(sibling, "sibling result");
     let second = c.answer("finished");

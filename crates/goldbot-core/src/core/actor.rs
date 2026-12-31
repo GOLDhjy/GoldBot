@@ -906,45 +906,45 @@ impl Host for ActorHost {
         self.bridges.fs.clone().unwrap_or_default()
     }
 
-    async fn ask(&mut self, question: &Question) -> QuestionReply {
-        if self.control.non_interactive {
-            return QuestionReply::AwaitText;
-        }
-        let id = QuestionId(Uuid::new_v4());
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut map) = self.control.pending_questions.lock() {
-            map.insert(id, tx);
-        } else {
-            return QuestionReply::AwaitText;
-        }
-        let mut guard = PendingQuestionGuard {
-            control: Arc::clone(&self.control),
-            id,
-            active: true,
-        };
-        let request = QuestionRequest {
-            id,
-            question: question.clone(),
-        };
-        if self
-            .control
-            .events_tx
-            .send(CoreEvent::QuestionRequested(request))
-            .is_err()
-        {
-            return QuestionReply::AwaitText;
-        }
-        tokio::select! {
-            biased;
-            _ = self.control.events_tx.closed() => QuestionReply::Cancelled,
-            result = rx => match result {
-                Ok(reply) => {
-                    guard.active = false;
-                    reply
-                }
-                Err(_) => {
-                    guard.active = false;
-                    QuestionReply::Cancelled
+    fn ask(&mut self, question: &Question) -> impl Future<Output = QuestionReply> + Send + use<> {
+        let control = Arc::clone(&self.control);
+        let question = question.clone();
+        async move {
+            if control.non_interactive {
+                return QuestionReply::AwaitText;
+            }
+            let id = QuestionId(Uuid::new_v4());
+            let (tx, rx) = oneshot::channel();
+            if let Ok(mut map) = control.pending_questions.lock() {
+                map.insert(id, tx);
+            } else {
+                return QuestionReply::AwaitText;
+            }
+            let mut guard = PendingQuestionGuard {
+                control: Arc::clone(&control),
+                id,
+                active: true,
+            };
+            let request = QuestionRequest { id, question };
+            if control
+                .events_tx
+                .send(CoreEvent::QuestionRequested(request))
+                .is_err()
+            {
+                return QuestionReply::AwaitText;
+            }
+            tokio::select! {
+                biased;
+                _ = control.events_tx.closed() => QuestionReply::Cancelled,
+                result = rx => match result {
+                    Ok(reply) => {
+                        guard.active = false;
+                        reply
+                    }
+                    Err(_) => {
+                        guard.active = false;
+                        QuestionReply::Cancelled
+                    }
                 }
             }
         }

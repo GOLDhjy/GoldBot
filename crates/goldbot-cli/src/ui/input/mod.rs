@@ -111,7 +111,7 @@ pub(crate) async fn handle_key(
     } else if !app.is_running() {
         handle_idle_mode(app, screen, key, modifiers).await;
     } else {
-        handle_running_mode(app, screen, key, modifiers);
+        handle_running_mode(app, screen, key, modifiers).await;
     }
 
     false
