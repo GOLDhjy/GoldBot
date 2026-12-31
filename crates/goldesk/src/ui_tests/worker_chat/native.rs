@@ -1,5 +1,6 @@
 //! 并行场景注入公开事件，单任务由本机回环模型驱动并重开。仅截取隔离测试窗口的原生帧缓冲。
 mod continuation;
+mod progress;
 
 use std::path::PathBuf;
 

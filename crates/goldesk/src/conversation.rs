@@ -178,7 +178,7 @@ impl Chat {
                 changes.record(&event, updated, &self.history, &self.scroll);
             }
             if let Some(i) = updated
-                && self.history.expanded.contains(&i)
+                && (self.history.expanded.contains(&i) || self.history.live_worker_group(i))
                 && let Some(row) = self.history.row_for_line(i)
                 && row + 1 < unchanged
             {
@@ -249,7 +249,10 @@ impl Goldesk {
                     if this
                         .update(cx, |desk, cx| {
                             if desk.active.as_ref() == Some(&key)
-                                && desk.chat().is_some_and(|c| !c.history.needs_attention())
+                                && desk.chat().is_some_and(|c| {
+                                    !c.history.needs_attention()
+                                        || c.history.live_worker_heads().next().is_some()
+                                })
                             {
                                 cx.notify();
                             }
@@ -377,7 +380,7 @@ impl Goldesk {
         let Some((history, scroll)) = self.playback_mut(id) else {
             return;
         };
-        let Some(visible) = history.row_for_line(row) else {
+        let Some(mut visible) = history.row_for_line(row) else {
             return;
         };
         let opening = match (history.lines.get_mut(row), step) {
@@ -388,7 +391,13 @@ impl Goldesk {
                 step.expanded = !step.expanded;
                 step.expanded
             }
-            (Some(Line::Tools(_) | Line::Worker { .. }), None) => {
+            (Some(Line::Worker { .. }), None) => {
+                if history.live_worker_group(row) {
+                    visible = history.rows.len();
+                }
+                history.toggle_worker(row)
+            }
+            (Some(Line::Tools(_)), None) => {
                 if history.expanded.remove(&row) {
                     false
                 } else {
@@ -528,7 +537,14 @@ impl Goldesk {
                     .child(row().child(copy_button(("copy", i), text.clone(), p).test_support()))
             }
             Line::Tools(steps) => tools::tool_group(id, history, i, steps, marks, p, cx),
-            Line::Worker { .. } => worker_chat::render(id, history, i, chat.is_some(), p, w, cx),
+            Line::Worker { .. } => {
+                let place = if chat.is_some() {
+                    worker_chat::Placement::History
+                } else {
+                    worker_chat::Placement::Preview
+                };
+                worker_chat::render(id, history, i, place, p, w, cx)
+            }
             Line::Note(message) | Line::Compaction(message) => block
                 .py_2()
                 .text_color(p.muted)
@@ -583,6 +599,13 @@ impl Goldesk {
                 let Some(chat) = desk.chats.get(&showing) else {
                     return div().into_any_element();
                 };
+                let history = &chat.history;
+                if let Some(Row::Line(head)) = history.rows.get(i)
+                    && history.live_worker_group(*head)
+                {
+                    // 保留虚拟列表索引，活动期间原位置连行间距也不渲染。
+                    return div().h_0().into_any_element();
+                }
                 let mut container = col()
                     .w_full()
                     .items_center()
@@ -594,10 +617,20 @@ impl Goldesk {
                     container = container.pt_4();
                 }
                 let mut content = col().w_full().max_w(px(748.));
-                if i < chat.history.rows.len() {
-                    content =
-                        content.child(desk.playback_line(&showing, &chat.history, i, p, w, cx));
+                if i < history.rows.len() {
+                    content = content.child(desk.playback_line(&showing, history, i, p, w, cx));
                 } else {
+                    for (n, head) in history.live_worker_heads().enumerate() {
+                        let place = worker_chat::Placement::Tail {
+                            compact: crate::splitter::work_width(&desk.workspace.prefs, w)
+                                < px(460.),
+                            clock: n == 0
+                                && (!tools::running_tool(history) || history.needs_attention()),
+                        };
+                        content = content.child(worker_chat::render(
+                            &showing, history, head, place, p, w, cx,
+                        ));
+                    }
                     content = content.pb_4().children(tools::progress(chat, p));
                 }
                 container.child(content).into_any_element()

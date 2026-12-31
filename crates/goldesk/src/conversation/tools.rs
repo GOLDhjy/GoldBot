@@ -361,7 +361,7 @@ fn step_output(step: &ToolStep, key: &str, marks: Marks<'_>, p: Palette, cx: &mu
         )
 }
 
-fn spinner(p: Palette) -> Spinner {
+pub(super) fn spinner(p: Palette) -> Spinner {
     Spinner::new()
         .icon(icon("loader-circle", 16.))
         .with_size(px(16.))
@@ -386,10 +386,15 @@ fn elapsed(history: &Timeline) -> String {
     )
 }
 
+pub(super) fn running_tool(history: &Timeline) -> bool {
+    matches!(history.lines.last(), Some(Line::Tools(steps)) if steps.iter().any(ToolStep::running))
+}
+
 pub(super) fn progress(chat: &Chat, p: Palette) -> Option<impl IntoElement> {
     let history = &chat.history;
     if !chat.handle.snapshot().running
-        || matches!(history.lines.last(), Some(Line::Tools(steps)) if steps.iter().any(ToolStep::running))
+        || running_tool(history)
+        || (!history.needs_attention() && history.live_worker_heads().next().is_some())
     {
         return None;
     }

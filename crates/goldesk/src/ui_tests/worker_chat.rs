@@ -1,10 +1,23 @@
 use super::*;
+mod live;
 
 #[cfg(windows)]
 mod native;
 
 use crate::timeline::{Line, Row, Timeline};
 use goldbot_core::{ActivityState, WorkerPhase, WorkerReport};
+
+/// 派发和等待同批返回，避免主代理与子智能体竞速消费回环响应。
+fn delegate(name: &str, args: Value) -> Value {
+    let mut calls = tool(name, args);
+    let mut wait = tool("wait_agent", json!({}));
+    wait["tool_calls"][0]["id"] = json!(format!("wait_{name}"));
+    calls["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(wait["tool_calls"][0].take());
+    calls
+}
 
 fn worker(id: &str, phase: WorkerPhase) -> HistoryItem {
     HistoryItem::Worker {
@@ -96,8 +109,7 @@ fn streaming_worker_updates_keep_the_reading_position(cx: &mut TestAppContext) {
             .update(cx, |desk, cx| desk.receive(&key, batch, cx));
         w.render_frame(cx);
         w.click("review", cx);
-        let header = ("detail", 200usize);
-        w.click(header, cx);
+        assert!(w.find(("worker-link", 200usize)).visible());
         let scroll = host.view.read(cx).chat().unwrap().scroll.clone();
         w.scroll(
             SharedString::from(format!("messages-{key}")),
@@ -127,8 +139,29 @@ fn streaming_worker_updates_keep_the_reading_position(cx: &mut TestAppContext) {
         w.render_frame(cx);
         assert_eq!(scroll.logical_scroll_top(), reading);
         assert!(!scroll.is_following_tail());
+        host.view.update(cx, |desk, cx| {
+            desk.receive(
+                &key,
+                vec![
+                    HistoryAppended(HistoryItem::AssistantText {
+                        text: "等最后一项结果。".into(),
+                    }),
+                    HistoryAppended(worker("b", WorkerPhase::TimedOut)),
+                ],
+                cx,
+            )
+        });
+        w.render_frame(cx);
+        assert_eq!(scroll.logical_scroll_top(), reading);
+        assert!(!scroll.is_following_tail());
         w.click("to-end", cx);
-        assert!(w.find(("worker-link", 201usize)).visible());
+        assert!(
+            w.find(("detail", 200usize))
+                .label()
+                .unwrap()
+                .contains("超时 1")
+        );
+        assert!(w.try_find(("worker-link", 201usize)).is_none());
     });
     host.close(cx);
 }
@@ -171,6 +204,9 @@ fn worker_summary_keyboard_selection_survives_receipts_and_locates_member(cx: &m
     }
     host.window(cx, |w, cx| {
         assert_eq!(w.find(header).focused(), Some(true));
+        assert!(w.find(("worker-link", 1usize)).visible());
+        w.press("enter", cx);
+        assert!(w.try_find(("worker-link", 1usize)).is_none());
         w.press("enter", cx);
         assert!(w.find(("worker-link", 1usize)).visible());
         host.view.update(cx, |desk, cx| {

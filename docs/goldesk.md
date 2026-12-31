@@ -212,7 +212,8 @@ flowchart LR
 - 同名项目显示各自的路径。移除项目会关闭桌面端该目录的空闲会话，并在 `goldesk.json` 中记住路径。刷新和重启后仍会隐藏。磁盘文件、Git 仓库和共享会话历史均保留，终端可继续使用原会话 ID。请先处理运行中的任务、未发送的草稿与附件，并关闭项目终端。
 - 新对话在中央显示项目选择器，输入框始终在底部。顶部「打开」可选择外部编辑器或项目文件夹。消息支持 Markdown、代码复制、可折叠的工具过程与内联确认。中文输入法选词不应发送消息。
 - 运行中按顺序显示进度，相邻工具合并为一行。任务成功结束且有最终答复时，自动收起之前的进度文字、工具和计划，保留用户消息、附件与最终答复。重新打开历史时也默认收起。取消、失败、待答或没有最终答复时保留过程。
-- 聊天中单项显示「子智能体」或「任务图」、名称、状态和耗时。同批动态成员或同一个任务图分别汇总成一行。点击或用 Tab 选中后按 Enter 展开短步骤，选择具体任务可在侧栏定位并查看详情。进度更新和轮次结束时保留展开选择，收起时仍优先显示失败和超时数量。重开时按历史中的分组信息恢复，旧记录不会按名称猜测分组。
+- 动态「子智能体」工作时，主聊天末尾默认展开同批成员，主代理继续发言后进度仍在正文下方。每人显示名称、状态、可用耗时和最近公开工具动作，等待模型时仍能看到刚做了什么。整批结束后回到派发位置，默认收为一行，优先显示失败和超时数量。「任务图」始终在派发处显示摘要。
+- 点击摘要或用 Tab 选中后按 Enter 切换收展。手动选择随当前批次保留，新派发独立展示。点击成员可定位到侧栏查看详情。重开时按历史中的分组信息恢复，旧记录不会按名称猜测分组。
 - 只有一组工具时直接显示工具摘要，可查看失败和中断数量。展开长列表时保持点击处的位置，回到底部后自动跟随新消息。
 - 成功完成后，最后一个过程摘要显示本轮总用时，包含模型生成、工具执行和同轮等待审批或回答的时间。重开会话时沿用保存的用时，旧记录缺少计时时省略这一项。
 - 运行中显示旋转指示器和本轮已用时间，执行工具时进度显示在组标题里。等待审批或回答时显示时钟和等待原因，批准与回答入口始终可见。轮次结束或取消后停止计时。
@@ -271,7 +272,8 @@ Unix 从本地源码安装可运行 `RUSTUP_TOOLCHAIN=1.100.0 bash scripts/insta
 
 ### 回归检查
 
-- 在 Windows 桌面运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::worker_chat::native::continuation::windows_worker_continuation -- --ignored --exact`，用隔离回环模型和真实文件读取检查排队、会话切换、跨轮续派及重开后的最新答复，截图在 `target/verify-session-workers/final/`。
+- 在 Windows PowerShell 设置 `$env:GOLDESK_LIVE_WORKER_SHOTS="$PWD/target/verify-live-chat-workers/live"`，运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::worker_chat::native::progress::windows_live_workers -- --ignored --exact`。用合成公开事件复现三个动态成员读文件后等待模型、主代理补充正文、关闭侧栏、点击定位及分批完成，保存原生窗口帧，包含窄窗深色。
+- 在 Windows 桌面运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::worker_chat::native::continuation::windows_worker_continuation -- --ignored --exact`，用隔离回环模型和真实文件读取检查排队、会话切换、跨轮续派及重开后的最新答复，截图默认在 `target/verify-session-workers/final/`，可用 `GOLDESK_CONTINUATION_SHOTS` 指定目录。
 - 在 Windows 桌面运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::workers::native::windows_worker_panel -- --ignored --exact`，用合成事件检查子智能体侧栏的浅色、深色、展开、窄窗和结束状态。截图默认保存到 `target/verify-worker-panel/`，可用环境变量 `GOLDESK_WORKER_PANEL_SHOTS` 指定目录，只取测试窗口的帧缓冲。
 - 在 PowerShell 设置 `$env:GOLDESK_WORKER_CHAT_SHOTS="$PWD/target/verify-worker-chat"` 后运行 `cargo +1.100.0 test --locked -p goldesk ui_tests::worker_chat::native::windows_worker_chat -- --ignored --exact`，使用两个合成会话核对聊天折叠、展开、侧栏定位、完成和超时，另用本地回环模型检查单任务读取临时文件并重开后的展示。
 - Windows 完成通知的回环、开关和点击测试位于 `crates/goldesk/src/ui_tests/activity/preview.rs`。交互桌面上仅为测试进程设置 `GOLDESK_TEST_COMPLETION_PREVIEW=1`，执行 `cargo +1.100.0 test --locked -p goldesk ui_tests::activity::native::windows_activity -- --ignored --exact --nocapture`，会用独立标识发送一条合成原生通知并保存 `target/verify-goldesk-completion-preview/settings.png`。可在测试退出前按输出的测试标识核对系统收到的标题和正文。

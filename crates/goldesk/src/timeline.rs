@@ -342,6 +342,8 @@ pub struct Timeline {
     pub source_rows: Vec<(usize, String)>,
     pub extra_sources: usize,
     pub expanded: HashSet<usize>,
+    // 动态组默认随生命周期收展。显式展开沿用 expanded，手动收起只需记到本轮结束。
+    collapsed_workers: HashSet<usize>,
     pub summary: String,
     pub approvals: Vec<ApprovalRequest>,
     pub question: Option<QuestionRequest>,
@@ -475,6 +477,46 @@ impl Timeline {
             .count()
     }
 
+    /// 仅改变展示位置，保留原行用于查找、回放、归位和侧栏定位。
+    pub fn live_worker_group(&self, head: usize) -> bool {
+        self.started.is_some()
+            && head >= self.turn_start
+            && self.worker_groups.get(&head).is_some_and(|members| {
+                members.iter().any(|&i| {
+                    matches!(
+                        &self.lines[i],
+                        Line::Worker { state: ActivityState::Running, view, .. }
+                            if view.dynamic() && self.latest_worker(i) == i
+                    )
+                })
+            })
+    }
+
+    pub fn live_worker_heads(&self) -> impl Iterator<Item = usize> + '_ {
+        self.worker_groups
+            .range(self.turn_start..)
+            .map(|(&head, _)| head)
+            .filter(|&head| self.live_worker_group(head))
+    }
+
+    pub fn worker_open(&self, head: usize) -> bool {
+        self.expanded.contains(&head)
+            || (self.live_worker_group(head) && !self.collapsed_workers.contains(&head))
+    }
+
+    pub fn toggle_worker(&mut self, head: usize) -> bool {
+        if self.worker_open(head) {
+            self.expanded.remove(&head);
+            if self.live_worker_group(head) {
+                self.collapsed_workers.insert(head);
+            }
+            false
+        } else {
+            self.collapsed_workers.remove(&head);
+            self.expanded.insert(head)
+        }
+    }
+
     pub fn awaiting_approval(&self, step: &ToolStep) -> bool {
         step.running()
             && self
@@ -525,6 +567,7 @@ impl Timeline {
     // 旧历史或被中断的轮次可能没有最后一条子任务回执，不能留下永远运行的行。
     fn stop_workers(&mut self, status: TurnStatus) {
         self.active_groups.clear();
+        self.collapsed_workers.clear();
         self.worker_commands.clear();
         for (_, i) in self.workers.drain() {
             if let Line::Worker { state, view, .. } = &mut self.lines[i]

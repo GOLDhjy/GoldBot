@@ -10,18 +10,6 @@ const SECOND_REPLY: &str = "需求写的是**满 99 元免运费**。\n\n把 `sh
 const ANSWER: &str =
     "将 `total > 99` 改为 `total >= 99`，刚好 **99 元** 就能免运费。会员规则不变。";
 
-/// 派发和等待同批返回，避免主代理与子智能体竞速消费回环响应。
-fn delegate(name: &str, args: Value) -> Value {
-    let mut calls = tool(name, args);
-    let mut wait = tool("wait_agent", json!({}));
-    wait["tool_calls"][0]["id"] = json!(format!("wait_{name}"));
-    calls["tool_calls"]
-        .as_array_mut()
-        .unwrap()
-        .push(wait["tool_calls"][0].take());
-    calls
-}
-
 fn loopback() -> TestModel {
     let say = |text: &str| json!({"role":"assistant","content":text});
     let mut rules = tool("read", json!({"path":"规则.md"}));
@@ -223,8 +211,12 @@ fn windows_worker_continuation() {
         "普通订单实付满 99 元免运费，会员订单免运费。",
     )
     .unwrap();
-    let shots =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/verify-session-workers/final");
+    let shots = std::env::var_os("GOLDESK_CONTINUATION_SHOTS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/verify-session-workers/final")
+        });
     fs::create_dir_all(&shots).unwrap();
     let saved = shots.clone();
     let engine = CoreEngine::start(CoreConfig::with_data_dir(root.join("data")))
@@ -301,6 +293,8 @@ fn windows_worker_continuation() {
                                 .timer(Duration::from_millis(540))
                                 .await;
                             cx.update(|w, _| {
+                                assert!(w.find(("worker-link", second)).visible());
+                                assert!(w.try_find(("worker-link", first)).is_none());
                                 assert!(w.find(("worker-process", second)).visible());
                                 assert!(w.try_find(("worker-steps", second)).is_none());
                                 for i in [first, second] {
