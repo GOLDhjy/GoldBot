@@ -192,13 +192,22 @@ impl Fixture {
         cx.update_window(self.handle.into(), |_, w, cx| action(w, cx))
             .unwrap()
     }
-    fn close(self, cx: &mut TestAppContext) {
+    fn shutdown(&self, cx: &mut TestAppContext) {
         let engine = cx.read(|cx| self.view.read(cx).engine.clone());
-        tokio::runtime::Builder::new_current_thread()
+        let rt = tokio::runtime::Builder::new_current_thread()
             .build()
-            .unwrap()
-            .block_on(engine.shutdown());
-        drop(engine);
+            .unwrap();
+        rt.block_on(engine.shutdown());
+        // GPUI 测试调度器可以在退出回调第一次轮询前超时。重开或清理前显式等到写入完成。
+        cx.run_until_parked();
+        let saved = self.window(cx, |_, cx| {
+            self.view.update(cx, |desk, cx| desk.finish_saving(cx))
+        });
+        rt.block_on(saved).unwrap();
+    }
+
+    fn close(self, cx: &mut TestAppContext) {
+        self.shutdown(cx);
         cx.quit();
         let path = self.root;
         drop(self.view);

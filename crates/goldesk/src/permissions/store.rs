@@ -48,9 +48,21 @@ pub(crate) struct Policy {
     selections: Vec<Selection>,
 }
 
+// 并行启动子进程时，fork 到 exec 之间可能仍有同一打开文件的副本。
+// 必须在临界区结束时主动解锁，不能等最后一份描述符关闭。
+struct PolicyLock(File);
+
+impl Drop for PolicyLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.unlock() {
+            eprintln!("Goldesk 未能释放本机权限文件锁: {err}");
+        }
+    }
+}
+
 // 在核心核对会话版本时继续持有本机文件锁，失败可撤回刚写入的授权。
 pub(super) struct Update {
-    _lock: File,
+    _lock: PolicyLock,
     base: PathBuf,
     previous: Policy,
     pub next: Policy,
@@ -80,7 +92,7 @@ impl Policy {
         let _guard = match File::open(base.join(LOCK)) {
             Ok(file) => {
                 file.try_lock_shared().map_err(io::Error::from)?;
-                Some(file)
+                Some(PolicyLock(file))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -110,6 +122,7 @@ impl Policy {
             .write(true)
             .open(base.join(LOCK))?;
         lock.try_lock().map_err(io::Error::from)?;
+        let lock = PolicyLock(lock);
         let previous = Self::read(base)?;
         let mut next = previous.clone();
         edit(&mut next);
@@ -225,6 +238,27 @@ impl Policy {
 mod tests {
     use super::*;
     use goldbot_core::types::AssistMode::{Off, Plan, Yolo};
+
+    #[test]
+    fn duplicated_descriptor_does_not_extend_a_permission_transaction() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let staged = Policy::stage(&base, |p| p.set_default(Yolo)).unwrap();
+        let inherited = staged._lock.0.try_clone().unwrap();
+        assert_eq!(
+            Policy::load(&base).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            Policy::update(&base, |_| {}).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(staged.rollback().unwrap().pending());
+        assert!(Policy::load(&base).unwrap().pending());
+        Policy::update(&base, |p| p.set_default(Plan)).unwrap();
+        assert_eq!(Policy::load(&base).unwrap().default, Plan);
+        drop(inherited);
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn consent_is_local_and_revocation_survives_reopening() {

@@ -131,6 +131,12 @@ fn lock(file: &File) -> io::Result<()> {
 }
 
 pub(super) fn append(dir: &Path, entry: &Entry) -> io::Result<()> {
+    // 整行写完即可让下一位写者追加。慢盘同步不能占用其他引擎的分片锁预算，
+    // 但当前队列仍须等同步成功，才能处理查询或退出屏障。
+    append_line(dir, entry)?.sync_data()
+}
+
+pub(super) fn append_line(dir: &Path, entry: &Entry) -> io::Result<File> {
     let mut directory = fs::DirBuilder::new();
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -156,7 +162,8 @@ pub(super) fn append(dir: &Path, entry: &Entry) -> io::Result<()> {
     serde_json::to_writer(&mut line, entry)?;
     line.push(b'\n');
     file.write_all(&line)?;
-    file.sync_data()
+    file.unlock()?;
+    Ok(file)
 }
 
 // 用量页面打开时会周期性查询。只比较小量文件元数据，避免每次重放一年的请求。

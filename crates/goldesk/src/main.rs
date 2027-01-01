@@ -153,6 +153,7 @@ struct Goldesk {
     engine: CoreEngine,
     mcp: McpPolicy,
     workspace: workspace::WorkspaceState,
+    preferences_saved: Option<async_channel::Receiver<()>>,
     restore: restore::Restore,
     permissions: permissions::Access,
     _conversation_watch: Task<()>,
@@ -190,14 +191,12 @@ impl Goldesk {
             );
         }
         let (save, finished) = Preferences::writer(engine.data_dir().to_owned());
-        // 断开偏好队列后等待最后一次写入，关闭窗口时也要保留刚更改的置顶和主题。
-        cx.on_app_quit(move |desk, cx| {
-            let pages = desk.flush_pages(cx);
-            desk.workspace.close_saver();
-            let finished = finished.clone();
+        cx.on_app_quit(|desk, cx| {
+            let saved = desk.finish_saving(cx);
             async move {
-                let _ = pages.recv().await;
-                let _ = finished.recv().await;
+                if saved.await.is_err() {
+                    eprintln!("Goldesk 保存线程提前退出，无法确认工作现场和偏好已保存。");
+                }
             }
         })
         .detach();
@@ -210,6 +209,7 @@ impl Goldesk {
             engine,
             mcp,
             workspace: workspace::WorkspaceState::new(prefs, save),
+            preferences_saved: Some(finished),
             git: git_coordinator::GitCoordinator::default(),
             chats: HashMap::new(),
             active: None,
@@ -243,6 +243,23 @@ impl Goldesk {
 
     fn showing_plugins(&self) -> bool {
         self.ui.showing_plugins()
+    }
+
+    // 在视图仍然可读时提交防抖中的草稿，并断开偏好队列，等待两条队列完成。
+    fn finish_saving(
+        &mut self,
+        cx: &App,
+    ) -> impl Future<Output = Result<(), async_channel::RecvError>> + use<> {
+        let pages = self.flush_pages(cx);
+        self.workspace.close_saver();
+        let finished = self.preferences_saved.take();
+        async move {
+            let saved = pages.recv().await;
+            if let Some(finished) = finished {
+                finished.recv().await?;
+            }
+            saved
+        }
     }
 
     fn save_preferences(&self) {

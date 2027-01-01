@@ -43,6 +43,20 @@ fn click(host: &Fixture, cx: &mut TestAppContext, id: impl Into<gpui_kit::Elemen
     host.window(cx, |w, cx| w.click(id, cx));
 }
 
+fn edit_memory(host: &Fixture, cx: &mut TestAppContext, previous: &str, text: &str) {
+    host.window(cx, |w, cx| {
+        w.press("secondary-a", cx);
+        let settings = host.view.read(cx).ui.settings.as_ref().unwrap();
+        let input = settings.memory_input(cx);
+        assert_eq!(input.value().as_ref(), previous);
+        assert_eq!(input.selected_range(), 0..previous.len());
+        w.input(text, cx);
+        let settings = host.view.read(cx).ui.settings.as_ref().unwrap();
+        assert_eq!(settings.memory_input(cx).value().as_ref(), text);
+        w.click("add-memory", cx);
+    });
+}
+
 #[gpui_kit::test]
 fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppContext) {
     let model = TestModel::new(vec![
@@ -76,7 +90,8 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
             .settings
             .as_ref()
             .unwrap()
-            .memory_input(cx)),
+            .memory_input(cx)
+            .value()),
         "保留同步记录"
     );
     click(&host, cx, "cancel-memory");
@@ -84,11 +99,12 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
     click(&host, cx, "back-settings");
     click(&host, cx, ("save-memory", 1usize));
     ready(&host, cx);
-    host.window(cx, |w, cx| {
-        w.press("ctrl-a", cx);
-        w.input("模型目录通过 models.dev 同步", cx);
-        w.click("add-memory", cx);
-    });
+    edit_memory(
+        &host,
+        cx,
+        "目录由 models.dev 同步。",
+        "模型目录通过 models.dev 同步",
+    );
     ready(&host, cx);
     let original = memory.entries().unwrap().remove(0);
     assert_eq!(original.text, "模型目录通过 models.dev 同步。");
@@ -110,12 +126,8 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
     }
     assert_eq!(memory.entries().unwrap(), std::slice::from_ref(&original));
     click(&host, cx, ("memory-replace", 0usize));
-    host.window(cx, |w, cx| {
-        w.press("ctrl-a", cx);
-        w.input("模型目录由本地维护", cx);
-        w.click("add-memory", cx);
-        w.click("cancel-setting", cx);
-    });
+    edit_memory(&host, cx, &original.text, "模型目录由本地维护");
+    click(&host, cx, "cancel-setting");
     assert_eq!(memory.entries().unwrap(), std::slice::from_ref(&original));
     click(&host, cx, "add-memory");
     click(&host, cx, "confirm-setting");
@@ -124,7 +136,8 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
     assert_eq!(entries.len(), 2);
     assert!(!entries[0].active && entries[1].active);
     assert_eq!(entries[0].source, original.source);
-    assert!(entries[1].source.is_none() && entries[1].text.contains("本地维护"));
+    assert!(entries[1].source.is_none());
+    assert_eq!(entries[1].text, "模型目录由本地维护。");
     click(&host, cx, "use-memory");
     ready(&host, cx);
     assert!(!memory.enabled());

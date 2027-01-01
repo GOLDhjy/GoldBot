@@ -177,6 +177,19 @@ fn calendar_pads_both_edges_and_counts_only_known_receipts() {
 }
 
 #[test]
+fn next_writer_can_append_before_previous_sync() {
+    let dir = tempdir().unwrap();
+    let day = "2026-12-30";
+    let pending = store::append_line(dir.path(), &row(day, Some(3))).unwrap();
+    store::append(dir.path(), &row(day, Some(4))).unwrap();
+    pending.sync_data().unwrap();
+    let report = store::read(dir.path(), date(day));
+    assert!(!report.degraded);
+    assert_eq!(report.day(date(day)).reported, 2);
+    assert_eq!(report.day(date(day)).tokens, 7);
+}
+
+#[test]
 fn restart_deduplicates_and_isolates_torn_tail_before_the_next_append() {
     let dir = tempdir().unwrap();
     let path = dir.path();
@@ -244,6 +257,21 @@ async fn shutdown_waits_for_cancelled_call_and_concurrent_writers() {
     );
     let other = Journal::new(&temp.path().join("other")).query().await;
     assert!(other.days.is_empty() && !other.degraded);
+}
+
+#[test]
+fn locked_shard_rejects_append_without_overwriting_existing_receipts() {
+    let temp = tempdir().unwrap();
+    let day = "2026-12-30";
+    store::append(temp.path(), &row(day, Some(5))).unwrap();
+    let shard = fs::File::open(temp.path().join("2026-12.jsonl")).unwrap();
+    shard.lock().unwrap();
+    let error = store::append(temp.path(), &row(day, Some(7))).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    shard.unlock().unwrap();
+    let report = store::read(temp.path(), date(day));
+    assert_eq!(report.day(date(day)).tokens, 5);
+    assert_eq!(report.day(date(day)).reported, 1);
 }
 
 #[tokio::test]

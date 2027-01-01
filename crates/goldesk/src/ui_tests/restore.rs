@@ -12,13 +12,8 @@ impl Fixture {
     }
 
     fn restart(self, cx: &mut TestAppContext, launch: Launch) -> Self {
-        self.flush(cx);
-        let engine = cx.read(|cx| self.view.read(cx).engine.clone());
+        self.shutdown(cx);
         self.window(cx, |w, _| w.remove_window());
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(engine.shutdown());
         drop(self.view);
         cx.run_until_parked();
         Self::launch(cx, self.root, None, McpPolicy::Disabled, launch, None)
@@ -36,6 +31,24 @@ impl Fixture {
                 .to_string()
         })
     }
+}
+
+#[gpui_kit::test]
+fn close_persists_pending_draft_before_gpui_quits(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| w.input("退出前的草稿", cx));
+    let data = host.root.join("data");
+    cx.executor().set_block_on_ticks(0..=0);
+    cx.on_quit(move || {
+        let dir = data.join("goldesk-restore");
+        let read = |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap();
+        let index = read(dir.join("index.json"));
+        let revision = index["entries"][0]["revision"].as_str().unwrap();
+        let record = read(dir.join(format!("{revision}.json")));
+        assert_eq!(record["page"]["text"], "退出前的草稿");
+        assert!(read(data.join("goldesk.json")).is_object());
+    });
+    host.close(cx);
 }
 
 #[gpui_kit::test]

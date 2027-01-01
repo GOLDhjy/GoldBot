@@ -137,8 +137,8 @@ impl Settings {
     }
 
     #[cfg(test)]
-    pub fn memory_input(&self, cx: &App) -> String {
-        self.name.read(cx).value().to_string()
+    pub fn memory_input<'a>(&self, cx: &'a App) -> &'a InputState {
+        self.name.read(cx)
     }
 
     pub fn busy(&self) -> bool {
