@@ -20,9 +20,9 @@ pub use crate::agent::sub_agent::AgentView;
 pub use crate::cancel::TurnCancel;
 pub use crate::core::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalPolicy, ApprovalRequest, AttachmentError,
-    AttachmentInput, CodexServerInfo, ContextUsage, CoreConfig, CoreEngine, CoreEvent,
-    EventReceiver, ExternalFileOp, FileBoundaryPolicy, FileDiff, HistoryItem, HostBridges,
-    HttpClient, LoadedAttachment, MAX_ATTACHMENTS, MAX_IMAGE_ATTACHMENT_BYTES,
+    AttachmentInput, CodexServerInfo, ContextBreakdown, ContextUsage, CoreConfig, CoreEngine,
+    CoreEvent, EventReceiver, ExternalFileOp, FileBoundaryPolicy, FileDiff, HistoryItem,
+    HostBridges, HttpClient, LoadedAttachment, MAX_ATTACHMENTS, MAX_IMAGE_ATTACHMENT_BYTES,
     MAX_TEXT_ATTACHMENT_BYTES, ManagedSkill, McpConsentId, McpConsentRequest, McpPolicy,
     McpStatusSummary, ModelCatalog, ModelEntry, NoticeKind, NoticeLevel, OpenSessionRequest,
     OpenedSession, PageRequest, PreparedSession, ProjectConfiguration, ProjectScope,

@@ -416,10 +416,7 @@ fn report_budget(
     last: &mut Option<(u32, u32)>,
 ) {
     let size = backend.context_window_tokens();
-    let used = engine
-        .meter
-        .budget_for(messages, backend, false)
-        .used_prompt_tokens;
+    let used = engine.meter.budget_for(messages, backend, false).usage.used;
     if last.replace((used, size)) != Some((used, size)) {
         let _ = events.send((id, Activity::Detail(WorkerEvent::Usage { used, size })));
     }
@@ -432,8 +429,15 @@ async fn compact_worker(
     backend: &LlmBackend,
     engine: &mut ReactEngine,
 ) -> Option<String> {
-    let budget = engine.meter.budget_for(messages, backend, false);
-    let reason = budget.auto_reason()?;
+    let (budget, before) = engine.meter.prepare_auto(messages, backend, false);
+    let Some(reason) = budget.auto_reason() else {
+        return before.map(|used| {
+            format!(
+                "已精简重复读取 · 估算 {used} → {} tokens",
+                budget.usage.used
+            )
+        });
+    };
     let mut text = if let Some(plan) = budget.plan(messages, false) {
         let summary = context::summarize(
             &plan.slice(messages),
@@ -458,8 +462,8 @@ async fn compact_worker(
             format!(
                 "{}，已压缩（{source}）· 估算 {} → {} tokens",
                 reason.label(),
-                budget.used_prompt_tokens,
-                after.used_prompt_tokens
+                before.unwrap_or(budget.usage.used),
+                after.usage.used
             )
         } else {
             "未获得有效的短摘要，已保留原上下文".into()
@@ -762,6 +766,64 @@ mod tests {
         assert_eq!(messages[1].content, "补充二");
         assert!(matches!(rx.try_recv(), Ok((10, Activity::Message))));
         assert!(matches!(rx.try_recv(), Ok((10, Activity::Message))));
+    }
+
+    #[tokio::test]
+    async fn automatic_pruning_is_worker_local_and_survives_redispatch() {
+        let config = config(AssistMode::Plan);
+        let (mut first, _) = request();
+        let mut messages = config.initial_messages(&mut first).unwrap();
+        for i in 0..4 {
+            let mut request = Message::assistant("");
+            let id = format!("read-{i}");
+            request
+                .tool_calls
+                .push(crate::agent::provider::ToolCall::new(
+                    &id,
+                    "read",
+                    r#"{"path":"note"}"#,
+                ));
+            messages.push(request);
+            messages.push(Message::tool(
+                id,
+                format!("Tool result (exit=0):\n1: {}\n", "a".repeat(1024)),
+            ));
+        }
+        let parent = messages.clone();
+        let backend = config.session_settings.borrow().backend.clone();
+        let mut engine = ReactEngine::default();
+        let base = engine.meter.budget_for(&messages, &backend, false).usage;
+        // 工具定义只用于构造可重复的临界压力。精简后必须直接返回，不能发出摘要请求。
+        engine.meter.tool_tokens = base.available;
+        let before = engine.meter.budget_for(&messages, &backend, false).usage;
+        assert!(before.should_compact);
+        let status = compact_worker(&config, &mut messages, &backend, &mut engine)
+            .await
+            .unwrap();
+        assert!(status.contains("已精简") && !status.contains("模型摘要"));
+        assert!(
+            !engine
+                .meter
+                .budget_for(&messages, &backend, false)
+                .usage
+                .should_compact
+        );
+        assert!(messages[3].content.contains("已精简旧读取"));
+        assert!(!parent[3].content.contains("已精简旧读取"));
+        let (mut next, _) = request();
+        next.job.context = messages.iter().map(Message::session_snapshot).collect();
+        next.job.prompt = "继续".into();
+        next.job.refresh = true;
+        let resumed = config.initial_messages(&mut next).unwrap();
+        assert_eq!(resumed[3].content, messages[3].content);
+        for batch in resumed[2..10].as_chunks::<2>().0 {
+            assert_eq!(
+                batch[1].tool_call_id.as_ref(),
+                Some(&batch[0].tool_calls[0].id)
+            );
+        }
+        assert_eq!(resumed[9].content, parent[9].content);
+        assert_eq!(resumed[10].content, "继续");
     }
 
     #[tokio::test]

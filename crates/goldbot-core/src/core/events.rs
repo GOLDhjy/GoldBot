@@ -183,12 +183,53 @@ pub enum NoticeKind {
     McpDiscoveryFailed,
 }
 
+/// 单次输入的互斥估算分项。只含数字，不包含原始提示、路径、工具参数或私有推理。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextBreakdown {
+    pub system: u32,
+    pub conversation: u32,
+    pub summaries: u32,
+    pub tool_definitions: u32,
+    pub tool_calls: u32,
+    pub tool_results: u32,
+    pub attachments: u32,
+    /// 消息封装、协议固定成本与当前供应商实际回放的推理。
+    pub overhead: u32,
+}
+
+impl ContextBreakdown {
+    pub fn total(self) -> u32 {
+        [
+            self.system,
+            self.conversation,
+            self.summaries,
+            self.tool_definitions,
+            self.tool_calls,
+            self.tool_results,
+            self.attachments,
+            self.overhead,
+        ]
+        .into_iter()
+        .fold(0, u32::saturating_add)
+    }
+}
+
+/// 会话当前的输入估算。真实用量仅由供应商回执计入 usage。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextUsage {
     pub used: u32,
     pub size: u32,
+    /// 保留旧接口语义，尚未扣除输出预留的输入余量。
     pub left: u32,
     pub should_compact: bool,
+    pub breakdown: ContextBreakdown,
+    /// 最近一次收到正常响应的任务请求，包含临时提示与当次允许的记忆。重开或换模后为空。
+    pub last_request: Option<ContextBreakdown>,
+    pub reserved: u32,
+    pub input_limit: u32,
+    pub available: u32,
+    pub fallback_window: bool,
+    pub output_known: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

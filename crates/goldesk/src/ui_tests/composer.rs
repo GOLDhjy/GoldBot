@@ -259,6 +259,11 @@ fn compact_command_updates_the_ring_without_sending_or_indexing_private_text(
             "{label}"
         );
         assert!(!label.contains(summary));
+        assert_eq!(after.breakdown.total(), after.used);
+        assert!(after.breakdown.summaries > 0);
+        eprintln!("ring_before={before:?} ring_after={after:?}");
+        assert!(after.last_request.is_some_and(|last| last.summaries == 0));
+        assert!(w.try_find("context-usage-details").is_none());
         assert!(chat.history.notice.is_none());
         assert_eq!(chat.history.lines.len(), 11);
         assert!(matches!(
@@ -278,6 +283,16 @@ fn compact_command_updates_the_ring_without_sending_or_indexing_private_text(
     host.window(cx, |w, cx| {
         w.render_frame(cx);
         assert!(w.find("context-summary-preview").visible());
+        let details = w.find("context-usage-details");
+        let preview = w.find("context-summary-preview");
+        assert!(details.visible());
+        assert!(details.bounds().bottom() <= preview.bounds().top());
+        assert!(details.bounds().size.height >= px(18. * 9.));
+        eprintln!(
+            "ring_details={:?} preview={:?}",
+            details.bounds(),
+            preview.bounds()
+        );
         w.press("secondary-f", cx);
         w.input(summary, cx);
     });
@@ -293,7 +308,16 @@ fn compact_command_updates_the_ring_without_sending_or_indexing_private_text(
         let chat = host.view.read(cx).chat().unwrap();
         assert!(chat.history.compaction_status().is_none());
         assert!(chat.handle.context_summary_preview().is_none());
+        assert!(
+            chat.handle
+                .snapshot()
+                .context_usage
+                .unwrap()
+                .last_request
+                .is_none()
+        );
         assert!(w.try_find("context-summary-preview").is_none());
+        assert!(w.try_find("context-usage-details").is_none());
     });
     host.close(cx);
     let requests = model.requests();

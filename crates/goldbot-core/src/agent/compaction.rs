@@ -18,52 +18,31 @@ use crate::{
 };
 
 pub fn sync_context_budget(app: &AgentState, out: &mut dyn EventSink) {
-    emit_budget(app, out, current_context_budget(app));
-}
-
-fn emit_budget(app: &AgentState, out: &mut dyn EventSink, budget: ContextBudget) {
-    app.emit(
-        out,
-        AgentEvent::Usage {
-            used: budget.used_prompt_tokens,
-            size: app.backend.context_window_tokens(),
-            left: budget.hard_left_tokens,
-            compact: budget.should_compact,
-        },
-    );
+    app.emit(out, AgentEvent::Usage(current_context_usage(app)));
 }
 
 pub(super) fn report_context_budget(app: &mut AgentState, out: &mut dyn EventSink) {
-    let budget = current_context_budget(app);
-    let usage = (
-        budget.used_prompt_tokens,
-        app.backend.context_window_tokens(),
-        budget.hard_left_tokens,
-        budget.should_compact,
-    );
+    let usage = current_context_usage(app);
+    report_usage(app, out, usage);
+}
+
+fn report_usage(app: &mut AgentState, out: &mut dyn EventSink, usage: crate::ContextUsage) {
     if let Some(run) = &mut app.client_run
         && run.usage.replace(usage) == Some(usage)
     {
         return;
     }
-    emit_budget(app, out, budget);
+    app.emit(out, AgentEvent::Usage(usage));
 }
 
-pub(super) fn current_context_budget(app: &AgentState) -> ContextBudget {
+pub(super) fn current_context_budget(app: &AgentState) -> ContextBudget<'_> {
     app.engine
         .meter
         .budget_for(&app.messages, &app.backend, app.show_thinking)
 }
 
-/// 供核心门面构造实时上下文占用快照，避免向 `agent` 外部暴露内部预算类型。
-pub(crate) fn current_context_usage(app: &AgentState) -> (u32, u32, u32, bool) {
-    let budget = current_context_budget(app);
-    (
-        budget.used_prompt_tokens,
-        app.backend.context_window_tokens(),
-        budget.hard_left_tokens,
-        budget.should_compact,
-    )
+pub(crate) fn current_context_usage(app: &AgentState) -> crate::ContextUsage {
+    current_context_budget(app).usage
 }
 
 const OVER_LIMIT: &str = "当前上下文估算仍超出限制，请缩短输入、减少图片或切换到更大窗口的模型。";
@@ -92,7 +71,10 @@ impl CompactionSession {
         reason: CompactionReason,
     ) -> session::Result<Option<Self>> {
         app.backend.check_image_context(&app.messages)?;
-        let budget = current_context_budget(app);
+        let budget = app
+            .engine
+            .meter
+            .budget_for(&app.messages, &app.backend, app.show_thinking);
         let Some(plan) = budget.plan(&app.messages, reason.manual()) else {
             if budget.over_limit() {
                 if reason.manual() {
@@ -123,8 +105,8 @@ impl CompactionSession {
             plan,
             details: CompactionDetails {
                 reason,
-                before: budget.used_prompt_tokens,
-                after: budget.used_prompt_tokens,
+                before: budget.usage.used,
+                after: budget.usage.used,
                 fallback: false,
                 over_limit: budget.over_limit(),
             },
@@ -180,9 +162,12 @@ impl CompactionSession {
         }
         // 请求期间可能换模。重新同步并用同一份最新标尺估算替换前后。
         app.sync_session_settings(out);
-        let budget = current_context_budget(app);
-        self.details.before = budget.used_prompt_tokens;
-        self.details.after = budget.used_prompt_tokens;
+        let budget = app
+            .engine
+            .meter
+            .budget_for(&app.messages, &app.backend, app.show_thinking);
+        self.details.before = budget.usage.used;
+        self.details.after = budget.usage.used;
         self.details.over_limit = budget.over_limit();
         self.details.fallback = summary
             .as_ref()
@@ -198,7 +183,7 @@ impl CompactionSession {
             return Err(error);
         };
         let after = current_context_budget(app);
-        self.details.after = after.used_prompt_tokens;
+        self.details.after = after.usage.used;
         self.details.over_limit = after.over_limit();
         self.finish(app, out, dropped)?;
         Ok(summary.map(|s| (s.text, dropped)))
@@ -274,8 +259,25 @@ async fn run_async(
     session.resolve(app, out, summary)
 }
 
+/// 仅在已有轮次的写锁下改动模型消息，随轮次一次提交。没有摘要时只更新预算。
+fn automatic_reason(app: &mut AgentState, out: &mut dyn EventSink) -> Option<CompactionReason> {
+    if app.turn_cancel.is_cancelled() || !app.session.is_active() {
+        return None;
+    }
+    let (budget, before) =
+        app.engine
+            .meter
+            .prepare_auto(&mut app.messages, &app.backend, app.show_thinking);
+    let reason = budget.auto_reason();
+    if before.is_some() {
+        let usage = budget.usage;
+        report_usage(app, out, usage);
+    }
+    reason
+}
+
 pub(super) async fn maybe_compact_before_call(app: &mut AgentState, out: &mut dyn EventSink) {
-    if let Some(reason) = current_context_budget(app).auto_reason()
+    if let Some(reason) = automatic_reason(app, out)
         && let Err(error) = run_async(app, out, reason).await
     {
         // 未获益时继续使用原上下文，不能将这次尝试报告为整个任务失败。
@@ -347,7 +349,7 @@ impl PolledCompaction {
             app.pending_manual_compact = false;
             CompactionReason::Manual
         } else {
-            current_context_budget(app).auto_reason()?
+            automatic_reason(app, out)?
         };
         let session = match CompactionSession::begin(app, out, reason) {
             Ok(Some(session)) => session,

@@ -239,6 +239,20 @@ impl Message {
         !self.images.is_empty()
     }
 
+    /// 仅遍历请求中实际发送的文字段，正文里手写的图片标签仍计入文本。
+    pub(in crate::agent) fn text_parts(&self) -> impl Iterator<Item = &str> {
+        let mut start = 0;
+        self.images
+            .iter()
+            .map(|item| item.offset)
+            .chain(std::iter::once(self.content.len()))
+            .map(move |end| {
+                let text = &self.content[start..end];
+                start = end + IMAGE_LABEL.len();
+                text
+            })
+    }
+
     pub(crate) fn push_image(&mut self, image: ImageInput) {
         self.images.push(InlineImage {
             offset: self.content.len(),

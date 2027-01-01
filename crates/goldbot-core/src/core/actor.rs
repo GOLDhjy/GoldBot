@@ -26,6 +26,7 @@ use super::{
 use crate::{
     agent::{
         approval::{ApprovalScope, Choice, CommandApproval, Reviewer},
+        compaction::current_context_usage as compute_context_usage,
         events::EventSink,
         runtime::{AgentRuntime, Host, Interjection, TurnStart},
         state::AgentState,
@@ -108,16 +109,6 @@ pub(super) struct ActorConfig {
     pub pending_project_mcp: Option<ProjectMcpBundle>,
     pub startup_warnings: Vec<(NoticeKind, String)>,
     pub registry: Arc<Mutex<HashMap<String, ActorRef>>>,
-}
-
-fn compute_context_usage(state: &AgentState) -> ContextUsage {
-    let (used, size, left, should_compact) = crate::agent::compaction::current_context_usage(state);
-    ContextUsage {
-        used,
-        size,
-        left,
-        should_compact,
-    }
 }
 
 pub(super) fn spawn_session_actor(
@@ -977,18 +968,7 @@ fn forward_agent_event(control: &Arc<TurnControl>, event: AgentEvent) {
         }
         AgentEvent::ShellOutput { id, text } => control.emit(CoreEvent::ShellOutput { id, text }),
         AgentEvent::WorkerProgress(text) => control.emit(CoreEvent::WorkerProgress(text)),
-        AgentEvent::Usage {
-            used,
-            size,
-            left,
-            compact,
-        } => {
-            let usage = ContextUsage {
-                used,
-                size,
-                left,
-                should_compact: compact,
-            };
+        AgentEvent::Usage(usage) => {
             control.update_snapshot(|s| s.context_usage = Some(usage));
             control.emit(CoreEvent::ContextUsage(usage));
         }

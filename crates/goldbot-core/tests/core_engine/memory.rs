@@ -95,6 +95,12 @@ fn memory_tools_follow_actual_wire_and_preserve_source_history() {
         assert!(body.to_string().contains("已保存项目记忆"));
         MockModel::reply_text(stream, "已记录");
         completed(&mut opened.events).await;
+        let usage = handle.snapshot().context_usage.unwrap();
+        let sent = usage.last_request.unwrap();
+        // 记忆规则、工具和回执仅按当次授权计入请求，普通会话不预加专用定义。
+        assert!(sent.tool_definitions > usage.breakdown.tool_definitions);
+        assert!(sent.system > usage.breakdown.system);
+        assert!(sent.tool_results > 0);
         let original = store.entries().unwrap().remove(0);
         config
             .check_memory_source(original.source.as_ref().unwrap())
@@ -286,6 +292,11 @@ fn memory_search_receipt_is_withdrawn_before_next_transport_attempt() {
         );
         MockModel::reply_text(stream, "已停止");
         completed(&mut opened.events).await;
+        let usage = opened.handle.snapshot().context_usage.unwrap();
+        let sent = usage.last_request.unwrap();
+        assert_eq!(sent.tool_calls, 0);
+        assert_eq!(sent.tool_results, 0);
+        assert_eq!(sent.tool_definitions, usage.breakdown.tool_definitions);
         opened.handle.close().await.unwrap();
     });
 }
