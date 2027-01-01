@@ -180,6 +180,9 @@ pub(crate) enum SummarySource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    /// 仅在请求完成到引擎接收之间传递，随后取走，不进入历史或回放。
+    #[serde(skip)]
+    pub(super) estimate: Option<Box<super::context::RequestEstimate>>,
     #[serde(skip)]
     pub(crate) memory_target: bool,
     #[serde(skip)]
@@ -204,6 +207,7 @@ impl Message {
     fn new(role: Role, content: impl Into<String>) -> Self {
         Self {
             role,
+            estimate: None,
             compaction: None,
             content: content.into(),
             images: Vec::new(),
@@ -239,6 +243,7 @@ impl Message {
     pub(crate) fn session_snapshot(&self) -> Self {
         Self {
             role: self.role.clone(),
+            estimate: None,
             compaction: self.compaction,
             content: self.content.clone(),
             images: self.images.clone(),
@@ -330,14 +335,29 @@ impl Message {
         self.content = out.join("\n");
     }
 
+    pub(super) fn replays_to(&self, target: Option<&Provider>) -> bool {
+        self.role == Role::Assistant
+            && target.is_some()
+            && self.reasoning.provider.as_ref() == target
+    }
+
     pub(crate) fn reasoning_len(&self) -> usize {
+        // details 也可能是嵌套的摘要或不透明数据。按实际回传的字符串值计长，
+        // 不为估算再序列化一份私有内容，字段封装沿用协议粗估。
+        fn string_bytes(value: &Value) -> usize {
+            match value {
+                Value::String(s) => s.len(),
+                Value::Array(items) => items.iter().map(string_bytes).sum(),
+                Value::Object(fields) => fields.values().map(string_bytes).sum(),
+                _ => 0,
+            }
+        }
         self.reasoning.content.len()
             + self
                 .reasoning
                 .details
                 .iter()
-                .filter_map(|detail| detail["text"].as_str())
-                .map(str::len)
+                .map(string_bytes)
                 .sum::<usize>()
     }
 }
@@ -648,6 +668,10 @@ impl LlmBackend {
     }
 
     pub(crate) fn context_window_tokens(&self) -> u32 {
+        self.context_window().0
+    }
+
+    pub(super) fn context_window(&self) -> (u32, bool) {
         let spec = self.provider.spec();
         env_u32("GOLDBOT_CONTEXT_WINDOW_TOKENS")
             .or(self.profile.context_window_tokens)
@@ -658,7 +682,7 @@ impl LlmBackend {
             })
             .or_else(|| self.builtin()?.context_window_tokens)
             .or(spec.declared_context_window_tokens)
-            .unwrap_or(spec::FALLBACK_CONTEXT_WINDOW_TOKENS)
+            .map_or((spec::FALLBACK_CONTEXT_WINDOW_TOKENS, true), |n| (n, false))
     }
 
     fn builtin(&self) -> Option<&'static builtin::Model> {

@@ -11,18 +11,41 @@ use std::{
 };
 
 use goldbot_core::{
-    ActivityState, CompactionReason, CoreConfig, CoreEngine, CoreEvent, HistoryItem, HttpClient,
-    McpPolicy, OpenSessionRequest, OpenedSession, RuntimeHandle, SessionError, TurnStatus,
-    usage::Counts,
+    ActivityState, CompactionReason, ContextUsage, CoreConfig, CoreEngine, CoreEvent, HistoryItem,
+    HttpClient, McpPolicy, OpenSessionRequest, OpenedSession, RuntimeHandle, SessionError,
+    TurnStatus, usage::Counts,
 };
 use serde_json::{Value, json};
 
 const SUMMARY: &str = "已核对目录，接下来整理输出。";
 const PRIVATE: &str = "隐藏推理测试标记";
 
-fn serve(listener: TcpListener, reject_first_two: bool) -> Vec<Value> {
+#[derive(Clone, Copy)]
+enum Case {
+    Manual,
+    Switch,
+    Reads,
+}
+
+fn read_response(step: usize) -> Value {
+    let (reason, message) = if let Some(path) = ["same", "one", "two", "same"].get(step % 5) {
+        (
+            "tool_calls",
+            json!({"role":"assistant", "content":null, "tool_calls":[{
+                "id":format!("read-{}",step % 5), "type":"function",
+                "function":{"name":"read","arguments":json!({"path":path}).to_string()}
+            }]}),
+        )
+    } else {
+        ("stop", json!({"role":"assistant","content":"核对完毕"}))
+    };
+    json!({"choices":[{"finish_reason":reason,"message":message}], "usage":{"total_tokens":42}})
+}
+
+fn serve(listener: TcpListener, case: Case) -> Vec<Value> {
     let mut requests = Vec::new();
-    let mut summaries = if reject_first_two { 0 } else { 2 };
+    let mut summaries = if matches!(case, Case::Manual) { 0 } else { 2 };
+    let mut step = 0;
     for stream in listener.incoming() {
         let mut stream = stream.unwrap();
         stream
@@ -60,14 +83,17 @@ fn serve(listener: TcpListener, reject_first_two: bool) -> Vec<Value> {
                 10,
             )
         };
-        requests.push(body);
-        let response = json!({
+        let response = if matches!(case, Case::Reads) && body.get("tools").is_some() {
+            let response = read_response(step);
+            step += 1;
+            response
+        } else { json!({
             "choices": [{"finish_reason": "stop", "message": {
                 "role": "assistant", "content": text, "reasoning_content": PRIVATE
             }}],
             "usage": {"prompt_tokens": prompt, "completion_tokens": 4, "total_tokens": prompt + 4}
-        })
-        .to_string();
+        }) }.to_string();
+        requests.push(body);
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -80,13 +106,19 @@ fn serve(listener: TcpListener, reject_first_two: bool) -> Vec<Value> {
 }
 
 async fn turn(session: &mut OpenedSession, text: &str) {
+    turn_usages(session, text).await;
+}
+
+async fn turn_usages(session: &mut OpenedSession, text: &str) -> Vec<ContextUsage> {
+    let mut seen = Vec::new();
     session.handle.submit_text(text).await.unwrap();
     loop {
         match session.events.recv().await.unwrap() {
             CoreEvent::TurnFinished { status, .. } => {
                 assert_eq!(status, TurnStatus::Completed);
-                return;
+                return seen;
             }
+            CoreEvent::ContextUsage(usage) => seen.push(usage),
             CoreEvent::Failed { message, .. } => panic!("轮次失败：{message}"),
             CoreEvent::ApprovalRequested(_) | CoreEvent::QuestionRequested(_) => {
                 panic!("压缩测试不应需要交互")
@@ -258,7 +290,7 @@ async fn exercise_model_switches(engine: &CoreEngine, root: &Path) {
 async fn model_switch_and_restore_apply_output_limits_before_real_requests() {
     let requests = run_case(
         "model_switch_and_restore_apply_output_limits_before_real_requests",
-        false,
+        Case::Switch,
     )
     .await;
     let Some(requests) = requests else { return };
@@ -280,7 +312,7 @@ async fn model_switch_and_restore_apply_output_limits_before_real_requests() {
     assert!(requests[7]["messages"].to_string().contains(SUMMARY));
 }
 
-async fn run_case(name: &str, manual: bool) -> Option<Vec<Value>> {
+async fn run_case(name: &str, case: Case) -> Option<Vec<Value>> {
     if let Some(root) = env::var_os("GOLDBOT_TEST_COMPACTION_DIR") {
         assert_eq!(env::var("LLM_PROVIDER").unwrap(), "deepseek");
         assert!(
@@ -289,7 +321,7 @@ async fn run_case(name: &str, manual: bool) -> Option<Vec<Value>> {
                 .starts_with("http://127.0.0.1:")
         );
         let root = Path::new(&root);
-        if !manual {
+        if !matches!(case, Case::Manual) {
             fs::create_dir_all(root.join("data")).unwrap();
             fs::write(
                 root.join("data/models.toml"),
@@ -297,6 +329,9 @@ async fn run_case(name: &str, manual: bool) -> Option<Vec<Value>> {
                 ["deepseek/Team/Wide"]
                 context_window_tokens = 128000
                 max_output_tokens = 50000
+                ["deepseek/Team/Prune"]
+                context_window_tokens = 60000
+                max_output_tokens = 15000
                 ["deepseek/Team/Tight"]
                 context_window_tokens = 64000
                 max_output_tokens = 50000
@@ -321,10 +356,10 @@ async fn run_case(name: &str, manual: bool) -> Option<Vec<Value>> {
             .unwrap()
             .without_user_mcp();
         tokio::time::timeout(Duration::from_secs(30), async {
-            if manual {
-                exercise(&engine, root).await
-            } else {
-                exercise_model_switches(&engine, root).await
+            match case {
+                Case::Manual => exercise(&engine, root).await,
+                Case::Switch => exercise_model_switches(&engine, root).await,
+                Case::Reads => exercise_reads(&engine, root).await,
             }
         })
         .await
@@ -336,13 +371,13 @@ async fn run_case(name: &str, manual: bool) -> Option<Vec<Value>> {
     let temp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || serve(listener, manual));
+    let server = thread::spawn(move || serve(listener, case));
     let mut child = Command::new(env::current_exe().unwrap());
     child.env_clear();
     #[cfg(windows)]
     child.env("SystemRoot", env::var_os("SystemRoot").unwrap());
     let status = child
-        .args(["--exact", name])
+        .args(["--exact", name, "--nocapture"])
         .current_dir(temp.path())
         .env("HOME", temp.path())
         .env("GOLDBOT_TEST_COMPACTION_DIR", temp.path())
@@ -362,7 +397,7 @@ async fn run_case(name: &str, manual: bool) -> Option<Vec<Value>> {
 async fn manual_compaction_preserves_context_and_meters_each_response() {
     let Some(requests) = run_case(
         "manual_compaction_preserves_context_and_meters_each_response",
-        true,
+        Case::Manual,
     )
     .await
     else {
@@ -387,4 +422,106 @@ async fn manual_compaction_preserves_context_and_meters_each_response() {
                 .starts_with(&format!("答复 {}，", i + 3))
         );
     }
+}
+
+async fn exercise_reads(engine: &CoreEngine, root: &Path) {
+    let cwd = root.join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    for (name, body) in [
+        ("same", "x".repeat(52_500)),
+        ("one", "unique-one".into()),
+        ("two", "unique-two".into()),
+    ] {
+        fs::write(cwd.join(name), body).unwrap();
+    }
+    for (model, summarize) in [("Team/Prune", false), ("Team/Tight", true)] {
+        let mut request = OpenSessionRequest::interactive_local(&cwd);
+        request.policy.mcp = McpPolicy::Disabled;
+        let mut session = engine.create_session(request).await.unwrap();
+        session
+            .handle
+            .set_model(format!("deepseek/{model}"))
+            .await
+            .unwrap();
+        let seen = turn_usages(&mut session, "核对内容").await;
+        let pair = seen
+            .windows(2)
+            .find(|pair| {
+                pair[0].breakdown.tool_results > 50_000 && pair[1].breakdown.tool_results < 30_000
+            })
+            .expect("应先报告完整读取，再报告本地精简后的用量");
+        let (before, after) = (pair[0], pair[1]);
+        assert!(before.should_compact);
+        assert_eq!(after.should_compact, summarize);
+        assert_eq!(before.used, before.breakdown.total());
+        assert_eq!(after.used, after.breakdown.total());
+        assert_eq!(
+            after.breakdown,
+            goldbot_core::ContextBreakdown {
+                tool_results: after.breakdown.tool_results,
+                ..before.breakdown
+            }
+        );
+        let final_usage = session.handle.snapshot().context_usage.unwrap();
+        let sent = final_usage.last_request.unwrap();
+        if !summarize {
+            assert_eq!(sent, after.breakdown);
+        } else {
+            assert!(sent.summaries > 0);
+        }
+        eprintln!("{model} before={before:?} after={after:?} last_request={sent:?}");
+        assert_eq!(
+            session.handle.context_summary_preview().is_some(),
+            summarize
+        );
+        let history = serde_json::to_string(&session.handle.raw_history().await.unwrap()).unwrap();
+        assert!(!history.contains("已精简旧读取"));
+        assert_eq!(history.matches("1: xxxxx").count(), 2);
+        session.handle.close().await.unwrap();
+    }
+    let counts = engine.token_usage().await;
+    assert_eq!(
+        counts.days.values().map(|d| d.total.reported).sum::<u64>(),
+        11
+    );
+    assert_eq!(
+        counts.days.values().map(|d| d.total.tokens).sum::<u64>(),
+        10 * 42 + 104
+    );
+}
+
+#[tokio::test]
+async fn pruning_skips_or_retains_one_summary_for_the_same_reads() {
+    let Some(requests) = run_case(
+        "pruning_skips_or_retains_one_summary_for_the_same_reads",
+        Case::Reads,
+    )
+    .await
+    else {
+        return;
+    };
+    assert_eq!(requests.len(), 11);
+    assert!(requests[..5].iter().all(|r| r.get("tools").is_some()));
+    assert_eq!(
+        requests.iter().filter(|r| r.get("tools").is_none()).count(),
+        1
+    );
+    let old = &requests[4]["messages"];
+    assert!(old[3]["content"].as_str().unwrap().contains("已精简旧读取"));
+    assert!(
+        old[9]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&"x".repeat(52_500))
+    );
+    for i in [2, 4, 6, 8] {
+        assert_eq!(old[i]["tool_calls"][0]["id"], old[i + 1]["tool_call_id"]);
+    }
+    assert!(requests[9].get("tools").is_none());
+    assert!(requests[9]["messages"].to_string().contains("已精简旧读取"));
+    let kept = requests[10]["messages"].to_string();
+    for text in ["核对内容", SUMMARY, "unique-one", "unique-two"] {
+        assert!(kept.contains(text));
+    }
+    assert!(kept.contains(&"x".repeat(52_500)));
 }

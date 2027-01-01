@@ -1,7 +1,7 @@
 //! 会话主区外框 chrome（空项目引导、顶部工具栏、新对话欢迎区、快捷提示与底部状态栏）。
 //! 全部采用接收 `&Goldesk` 与快照引用的无状态渲染函数，避免向 `Goldesk` 扩散额外 `impl` 块。
 
-use goldbot_core::{ContextUsage, SessionSnapshot};
+use goldbot_core::{ContextBreakdown, ContextUsage, SessionSnapshot};
 use gpui_kit::{
     component::{Sizable, progress::ProgressCircle, tooltip::Tooltip},
     prelude::FluentBuilder,
@@ -216,12 +216,112 @@ pub(super) fn starter_hints(chat: &Chat, w: &Window, p: Palette, cx: &mut Contex
     hints
 }
 
+fn tokens(value: u32) -> String {
+    let mut text = value.to_string();
+    for i in (1..text.len()).rev().skip(2).step_by(3) {
+        text.insert(i, ',');
+    }
+    text
+}
+
 fn usage_label(usage: ContextUsage) -> String {
     let pct = usage.used as f32 * 100. / usage.size.max(1) as f32;
+    let window = if usage.fallback_window {
+        "默认窗口"
+    } else {
+        "窗口"
+    };
     format!(
-        "上下文估算 {pct:.0}%（{} / {} tokens）",
-        usage.used, usage.size
+        "上下文估算 {pct:.0}% · 已用 {} / {window} {}",
+        tokens(usage.used),
+        tokens(usage.size)
     )
+}
+
+fn budget_label(usage: ContextUsage) -> String {
+    let mut text = format!(
+        "预留 {} · 可用 {}",
+        tokens(usage.reserved),
+        tokens(usage.available)
+    );
+    if usage.input_limit < usage.size {
+        text.push_str(&format!(" · 输入上限 {}", tokens(usage.input_limit)));
+    }
+    text
+}
+
+fn component_rows(p: ContextBreakdown) -> [(&'static str, u32); 9] {
+    [
+        ("系统提示", p.system),
+        ("对话历史", p.conversation),
+        ("压缩摘要", p.summaries),
+        ("工具定义", p.tool_definitions),
+        ("工具调用", p.tool_calls),
+        ("工具结果", p.tool_results),
+        ("附件", p.attachments),
+        ("协议与回放", p.overhead),
+        ("合计", p.total()),
+    ]
+}
+
+fn context_details(usage: ContextUsage, p: Palette) -> impl IntoElement {
+    let column = |text: String| div().w(px(96.)).text_right().child(text);
+    let previous = usage.last_request.map(component_rows);
+    let rows =
+        component_rows(usage.breakdown)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, current))| {
+                let last = previous.map_or_else(|| "—".to_owned(), |rows| tokens(rows[i].1));
+                row()
+                    .when(label == "合计", |el| {
+                        el.mt_1()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(p.line)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .child(div().flex_1().child(label))
+                    .child(column(tokens(current)))
+                    .child(column(last).text_color(p.muted))
+            });
+    col()
+        .id("context-usage-details")
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(usage_label(usage)),
+        )
+        .child(div().mt_1().child(budget_label(usage)))
+        .when(!usage.output_known, |el| {
+            el.child(
+                div()
+                    .text_color(p.muted)
+                    .child("输出上限未知，按安全余量预留"),
+            )
+        })
+        .child(
+            row()
+                .mt_2()
+                .mb_1()
+                .text_color(p.muted)
+                .child(div().flex_1().child("Token 估算"))
+                .child(column("当前会话".into()))
+                .child(column("上次请求".into())),
+        )
+        .children(rows)
+        .child(
+            div()
+                .my_1()
+                .text_color(p.muted)
+                .child(if previous.is_some() {
+                    "上次请求含当次临时内容 · 非计费用量"
+                } else {
+                    "暂无上次请求记录 · 非计费用量"
+                }),
+        )
+        .test_support()
 }
 
 // 悬停时才读取当前会话的安全预览。切换会话或清空上下文后不沿用旧摘要。
@@ -232,11 +332,15 @@ fn context_tip(view: &WeakEntity<Goldesk>, cx: &App) -> Div {
     let Some(chat) = desk.read(cx).chat() else {
         return div();
     };
+    let p = Palette::get(cx);
     col()
+        .w(px(316.))
+        .text_size(px(12.))
+        .line_height(px(18.))
         .py_1()
         .gap_1()
         .when_some(chat.handle.snapshot().context_usage, |el, usage| {
-            el.child(usage_label(usage))
+            el.child(context_details(usage, p))
         })
         .when_some(chat.history.compaction_status(), |el, label| {
             el.child(div().text_size(px(12.)).child(label.to_owned()))
@@ -347,7 +451,11 @@ pub(super) fn status_bar(
                         } else {
                             p.muted
                         })
-                        .accessibility_label(usage_label(usage)),
+                        .accessibility_label(format!(
+                            "{} · {} Token",
+                            usage_label(usage),
+                            budget_label(usage)
+                        )),
                 )
                 .tooltip(move |w, cx| {
                     let view = view.clone();
@@ -359,4 +467,39 @@ pub(super) fn status_bar(
         );
     }
     status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContextBreakdown, ContextUsage, budget_label, component_rows, usage_label};
+
+    #[test]
+    fn ring_labels_distinguish_window_fallback_capacity_and_missing_requests() {
+        let usage = ContextUsage {
+            used: 15_000,
+            size: 128_000,
+            left: 85_000,
+            should_compact: false,
+            breakdown: ContextBreakdown {
+                system: 4_000,
+                conversation: 8_000,
+                attachments: 3_000,
+                ..Default::default()
+            },
+            last_request: None,
+            reserved: 8_192,
+            input_limit: 100_000,
+            available: 85_000,
+            fallback_window: true,
+            output_known: false,
+        };
+        assert!(usage_label(usage).contains("默认窗口 128,000"));
+        assert_eq!(
+            budget_label(usage),
+            "预留 8,192 · 可用 85,000 · 输入上限 100,000"
+        );
+        let parts = component_rows(usage.breakdown);
+        assert_eq!(parts[8], ("合计", usage.used));
+        assert_eq!(parts[..8].iter().map(|(_, n)| n).sum::<u32>(), usage.used);
+    }
 }

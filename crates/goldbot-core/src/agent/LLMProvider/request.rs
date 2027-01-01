@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{IMAGE_LABEL, LlmBackend, Message, ReasoningReplay, Role, ThinkingMode, ToolCall};
+use super::{LlmBackend, Message, ReasoningReplay, Role, ThinkingMode, ToolCall};
 
 #[derive(Serialize)]
 pub(crate) struct ThinkingParam {
@@ -74,24 +74,19 @@ impl<'a> From<&'a Message> for Content<'a> {
             return Self::Text(&message.content);
         }
         let mut parts = Vec::new();
-        let mut start = 0;
-        // 位置在请求入口和加载历史时校验。只发送图片数据，永远不取用客户端提供的 URI。
-        for item in &message.images {
-            if start < item.offset {
-                parts.push(Part::Text {
-                    text: &message.content[start..item.offset],
-                });
+        // 与估算共用文字边界，永远不取用客户端提供的 URI。
+        let mut text_parts = message.text_parts();
+        for (item, text) in message.images.iter().zip(&mut text_parts) {
+            if !text.is_empty() {
+                parts.push(Part::Text { text });
             }
             let url = format!("data:{};base64,{}", item.image.mime_type, item.image.data);
             parts.push(Part::ImageUrl {
                 image_url: DataUrl { url },
             });
-            start = item.offset + IMAGE_LABEL.len();
         }
-        if start < message.content.len() {
-            parts.push(Part::Text {
-                text: &message.content[start..],
-            });
+        if let Some(text) = text_parts.next().filter(|s| !s.is_empty()) {
+            parts.push(Part::Text { text });
         }
         Self::Parts(parts)
     }
@@ -142,7 +137,25 @@ pub(crate) struct ChatOptions<'a> {
     pub memory_guard: Option<(&'a crate::ProjectStore, uuid::Uuid)>,
 }
 
+impl GenerationParams {
+    fn replay_enabled(&self, with_tools: bool) -> bool {
+        with_tools && self.thinking.as_ref().is_none_or(|p| p.kind == "enabled")
+    }
+}
+
 impl LlmBackend {
+    pub(in crate::agent) fn budget_params(
+        &self,
+        show_thinking: bool,
+        with_tools: bool,
+    ) -> (Option<u32>, Option<&super::Provider>) {
+        let (params, output) = self.generation_params(show_thinking, 0);
+        (
+            output,
+            params.replay_enabled(with_tools).then_some(self.provider()),
+        )
+    }
+
     /// 预算和序列化共用同一套生成参数，包含最终的思考开关与强度。
     fn generation_params(
         &self,
@@ -172,8 +185,9 @@ impl LlmBackend {
         (params, output)
     }
 
+    #[cfg(test)]
     pub(in crate::agent) fn request_output_tokens(&self, show_thinking: bool) -> Option<u32> {
-        self.generation_params(show_thinking, 0).1
+        self.budget_params(show_thinking, false).0
     }
 
     fn apply_output_limit(&self, params: &mut GenerationParams, input_tokens: u32) -> Option<u32> {
@@ -228,13 +242,9 @@ impl<'a> ApiRequest<'a> {
     ) -> Self {
         let spec = backend.provider.spec();
         let (params, _) = backend.generation_params(options.show_thinking, options.input_tokens);
-        let replay =
-            !tools.is_empty() && params.thinking.as_ref().is_none_or(|p| p.kind == "enabled");
-        let same_origin = |message: &Message| {
-            replay
-                && message.role == Role::Assistant
-                && message.reasoning.provider == Some(backend.provider.clone())
-        };
+        let replay = params.replay_enabled(!tools.is_empty());
+        let same_origin =
+            |message: &Message| message.replays_to(replay.then_some(backend.provider()));
         // 思考模式下 DeepSeek 要求所有助手消息、MiMo 要求工具调用消息带此字段。
         // 旧快照不保存私有思考，切换后端时也不得借用其他模型的内容。
         let placeholder = |message: &Message| match spec.reasoning_replay {
@@ -479,11 +489,31 @@ mod tests {
             messages[i].reasoning.provider = Some(Provider::DeepSeek);
             messages[i].reasoning.content = "hidden".into();
         }
+        messages[0]
+            .reasoning
+            .details
+            .push(json!({"summary":["detail"], "nested":{"data":"1234"}}));
         let request = |backend: &LlmBackend, tools: &[Value], enabled| {
             serde_json::to_value(ApiRequest::new(backend, &messages, tools, options(enabled)))
                 .unwrap()
         };
+        let mut meter = crate::agent::context::TokenMeter::default();
+        meter.set_tools(&tools());
+        let overhead = |backend: &LlmBackend, enabled, with_tools| {
+            meter
+                .request_input(&messages, backend, enabled, with_tools)
+                .parts
+                .overhead
+        };
+        let base = overhead(&deepseek, false, true);
+        assert_eq!(overhead(&glm, true, true), base);
+        assert_eq!(overhead(&deepseek, true, false), base);
+        assert_eq!(overhead(&deepseek, true, true), base + 6);
         let body = request(&deepseek, &tools(), true);
+        assert_eq!(
+            body["messages"][0]["reasoning_details"][0]["summary"][0],
+            "detail"
+        );
         assert_eq!(body["messages"][0]["reasoning_content"], "hidden");
         assert_eq!(body["messages"][2]["reasoning_content"], "hidden");
         assert!(

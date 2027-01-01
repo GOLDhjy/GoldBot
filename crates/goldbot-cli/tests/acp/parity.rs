@@ -784,6 +784,143 @@ fn terminal_and_acp_compact_worker_batches_once_without_replaying_tools() {
 }
 
 #[test]
+fn terminal_and_acp_prune_before_summary_and_reopen_without_replaying_old_reads() {
+    let mut c = Client::configured(None, &[("GOLDBOT_CONTEXT_WINDOW_TOKENS", "60000")]);
+    let cwd = c.root.join("pruning");
+    fs::create_dir_all(&cwd).unwrap();
+    let line = format!("evidence-{}", "x".repeat(52_500));
+    fs::write(cwd.join("same"), &line).unwrap();
+    fs::write(cwd.join("one"), "unique-one").unwrap();
+    fs::write(cwd.join("two"), "unique-two").unwrap();
+    let calls =
+        ["same", "one", "two", "same"].map(|name| function_call("read", json!({"path":name})));
+    let drive = |c: &Client| {
+        for call in &calls {
+            let (stream, request) = c.accept();
+            assert!(tool_schema(&request, "read").is_some());
+            reply_batch(stream, std::slice::from_ref(call));
+        }
+        let (stream, request) = c.accept();
+        assert!(
+            request.get("tools").is_some(),
+            "精简已解除压力，不能请求摘要"
+        );
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 10);
+        assert_eq!(messages[1]["content"], "inspect");
+        assert!(
+            messages[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("已精简旧读取")
+        );
+        assert!(
+            messages[5]["content"]
+                .as_str()
+                .unwrap()
+                .contains("unique-one")
+        );
+        assert!(
+            messages[7]["content"]
+                .as_str()
+                .unwrap()
+                .contains("unique-two")
+        );
+        assert!(messages[9]["content"].as_str().unwrap().contains(&line));
+        Client::reply(stream, "done");
+        messages[1..].to_vec()
+    };
+    let terminal = c
+        .terminal(&cwd)
+        .env("GOLDBOT_CONTEXT_WINDOW_TOKENS", "60000")
+        .args(["-p", "inspect"])
+        .spawn()
+        .unwrap();
+    let expected = drive(&c);
+    terminal_done(terminal, "done");
+    let local_id = only_session(&mut c, &cwd);
+    let id = c.session("pruning");
+    c.prompt(3, &id, "inspect");
+    assert_eq!(drive(&c), expected);
+    for _ in &calls {
+        let started = c.update("tool_call");
+        c.status(&started, "in_progress");
+        c.status(&started, "completed");
+    }
+    c.finished(3, "done");
+    for session in [&local_id, &id] {
+        let saved = c.history(session);
+        assert_eq!(saved["history"][0]["status"], "completed");
+        assert_eq!(saved["history"].to_string().matches("evidence-").count(), 2);
+        assert!(!saved["history"].to_string().contains("已精简旧读取"));
+        assert_eq!(
+            saved["context"]["messages"][2]["content"],
+            expected[2]["content"]
+        );
+        let (_, replay) = c.reload(session, &cwd);
+        assert_eq!(json!(replay).to_string().matches("evidence-").count(), 2);
+        c.prompt(4, session, "continue");
+        let reopened = c.answer("resumed");
+        assert_eq!(&reopened.as_array().unwrap()[1..10], &expected);
+        c.finished(4, "resumed");
+    }
+    // 两端各四次 read 和一次答复，重开后各一次答复，零次摘要和重放。
+    c.check_usage(&[("deepseek/deepseek-flash", 12 * 42, 12, 0)]);
+}
+
+#[test]
+fn changed_reads_keep_both_versions_and_different_ranges_reach_the_summary_intact() {
+    let mut c = Client::new();
+    let common = "x".repeat(52_500);
+    for (name, different_range) in [("versions", false), ("ranges", true)] {
+        let cwd = c.root.join(name);
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(cwd.join("same"), format!("old-version\n{common}")).unwrap();
+        fs::write(cwd.join("one"), "unique-one").unwrap();
+        fs::write(cwd.join("two"), "unique-two").unwrap();
+        let terminal = c
+            .terminal(&cwd)
+            .env("GOLDBOT_CONTEXT_WINDOW_TOKENS", "60000")
+            .args(["-p", "inspect"])
+            .spawn()
+            .unwrap();
+        for path in ["same", "one", "two"] {
+            c.tool("read", json!({"path":path}));
+        }
+        let (stream, _) = c.accept();
+        fs::write(cwd.join("same"), format!("new-version\n{common}")).unwrap();
+        let args = if different_range {
+            json!({"path":"same","offset":2,"limit":1})
+        } else {
+            json!({"path":"same"})
+        };
+        Client::reply_tool(stream, "read", args);
+        let (stream, request) = c.accept();
+        let messages = &request["messages"];
+        if different_range {
+            assert!(request.get("tools").is_none());
+            let history = messages.to_string();
+            assert!(history.contains("old-version") && history.contains(&common));
+            assert!(!history.contains("已精简旧读取"));
+            Client::reply(stream, "summary");
+            let retained = c.answer("done").to_string();
+            assert!(retained.contains("summary") && retained.contains(&common));
+            assert!(!retained.contains("new-version"));
+        } else {
+            assert!(request.get("tools").is_some());
+            let old = messages[3]["content"].as_str().unwrap();
+            let new = messages[9]["content"].as_str().unwrap();
+            assert!(old.contains("old-version") && old.contains("[相同行 2–2]"));
+            assert!(!old.contains(&common));
+            assert!(new.contains("new-version") && new.contains(&common));
+            Client::reply(stream, "done");
+        }
+        terminal_done(terminal, "done");
+    }
+    c.check_usage(&[("deepseek/deepseek-flash", 11 * 42, 11, 0)]);
+}
+
+#[test]
 fn terminal_and_acp_share_the_same_read_and_final_answer() {
     let model = "Gateway/Flash-Next";
     let mut c = Client::configured(

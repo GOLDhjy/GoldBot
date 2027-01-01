@@ -238,7 +238,9 @@ impl ReactEngine {
                 None => return Err(error),
             },
         };
-        self.meter.observe_prompt(messages, usage.prompt_tokens);
+        if let Some(estimate) = response.estimate.take() {
+            self.meter.observe_prompt(*estimate, usage.prompt_tokens);
+        }
         self.meter.observe_completion(usage.completion_tokens);
         let registry = match &policy {
             Policy::Main { mcp, .. } => Some(*mcp),
@@ -499,12 +501,14 @@ impl ModelRequest<'_> {
             }) {
                 Message::filter_memory(messages.to_mut(), epoch);
             }
-            let input_tokens = meter.request_input(
+            let estimate = meter.request_input(
                 messages
                     .iter()
                     .chain(preface.as_ref())
                     .chain(instruction.as_ref())
                     .chain(self.step_instruction),
+                self.backend,
+                show_thinking,
                 !tools.is_empty(),
             );
             let result = self
@@ -516,7 +520,7 @@ impl ModelRequest<'_> {
                     ChatOptions {
                         memory_guard,
                         meter: self.meter.clone(),
-                        input_tokens,
+                        input_tokens: estimate.parts.total(),
                         manual_recovery: self.manual_recovery,
                         show_thinking,
                         retry_preface: preface.as_ref(),
@@ -536,6 +540,7 @@ impl ModelRequest<'_> {
                 )
                 .await
                 .map(|(mut response, usage)| {
+                    response.estimate = Some(Box::new(estimate));
                     response.memory_epoch = epoch;
                     response.memory_writable = writable;
                     (response, usage)

@@ -24,7 +24,7 @@ pub(crate) struct ClientRun {
     pub(super) answering: bool,
     pub(super) retry: Option<crate::ModelRetry>,
     pub(super) terminal: Option<crate::tools::terminal::Terminal>,
-    pub(super) usage: Option<(u32, u32, u32, bool)>,
+    pub(super) usage: Option<crate::ContextUsage>,
     pub(super) compaction: Option<String>,
     pub(super) pending: Option<LlmAction>,
     /// 已流式发给编辑器的正文前缀，最终只补齐未发送的尾部。

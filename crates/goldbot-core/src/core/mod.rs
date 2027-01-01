@@ -29,9 +29,9 @@ use std::{
 use anyhow::Result;
 
 pub use events::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextUsage, CoreEvent,
-    ExternalFileOp, McpConsentId, McpConsentRequest, McpStatusSummary, NoticeKind, NoticeLevel,
-    QuestionId, QuestionRequest, QueuedMessage, SessionSnapshot,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ContextBreakdown, ContextUsage,
+    CoreEvent, ExternalFileOp, McpConsentId, McpConsentRequest, McpStatusSummary, NoticeKind,
+    NoticeLevel, QuestionId, QuestionRequest, QueuedMessage, SessionSnapshot,
 };
 pub use handle::{EventReceiver, SessionHandle};
 pub use history::{

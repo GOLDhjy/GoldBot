@@ -374,12 +374,7 @@ pub enum AgentEvent {
     ThoughtSummary(String),
     Question(Question),
     Todo(Vec<TodoItem>),
-    Usage {
-        used: u32,
-        size: u32,
-        left: u32,
-        compact: bool,
-    },
+    Usage(crate::ContextUsage),
     ShellOutput {
         id: String,
         text: String,
