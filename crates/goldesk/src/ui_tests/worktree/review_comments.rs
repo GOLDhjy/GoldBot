@@ -1,5 +1,5 @@
 //! 使用真实临时仓库与 GPUI 事件，模型只监听本机回环地址。
-use gpui_kit::Focusable;
+use gpui_kit::{Focusable, Modifiers, MouseButton, VisualTestContext};
 
 use super::*;
 
@@ -70,6 +70,108 @@ fn tab_to(host: &Fixture, cx: &mut TestAppContext, id: impl Into<gpui_kit::Eleme
 }
 
 #[gpui_kit::test]
+fn review_staging_group_row_and_filtered_actions(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let root = prepare(&host, cx);
+    let path = root.join(FILE);
+    let working = fs::read(&path).unwrap();
+    open(&host, cx);
+    let i = change(&root, FILE, true);
+    host.window(cx, |w, cx| {
+        w.hover(("change", i), cx);
+        w.render_frame(cx);
+        assert!(w.find(("toggle-file", i)).visible());
+    });
+    click(&host, cx, ("toggle-file", i));
+    assert!(!goldbot_core::git::status(&root).unwrap().can_commit());
+    assert_eq!(fs::read(&path).unwrap(), working);
+    click(&host, cx, "review-filter");
+    host.window(cx, |w, cx| {
+        w.input(".md", cx);
+        w.render_frame(cx);
+    });
+    click(&host, cx, "stage-group");
+    let status = goldbot_core::git::status(&root).unwrap();
+    assert_eq!(status.changes.iter().filter(|c| c.staged).count(), 1);
+    assert!(
+        status
+            .changes
+            .iter()
+            .any(|c| c.path == "另一份.md" && c.staged)
+    );
+    click(&host, cx, "unstage-group");
+    assert!(!goldbot_core::git::status(&root).unwrap().can_commit());
+    assert_eq!(fs::read(&path).unwrap(), working);
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn review_staging_rechecks_files_and_refreshes_after_rejection(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let root = prepare(&host, cx);
+    open(&host, cx);
+    let index = git(&root, &["ls-files", "--stage"]);
+    fs::write(root.join("另一份.md"), "外部修改").unwrap();
+    click(&host, cx, "stage-group");
+    assert_eq!(git(&root, &["ls-files", "--stage"]), index);
+    click(&host, cx, "stage-group");
+    assert!(
+        goldbot_core::git::status(&root)
+            .unwrap()
+            .changes
+            .iter()
+            .all(|c| c.staged)
+    );
+    assert_eq!(git(&root, &["show", ":另一份.md"]), "外部修改");
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn review_staging_ctrl_shift_and_all(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    let root = prepare(&host, cx);
+    fs::write(root.join("third.txt"), "third").unwrap();
+    open(&host, cx);
+    let status = goldbot_core::git::status(&root).unwrap();
+    let rows = status
+        .changes
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.staged)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    let mut win = VisualTestContext::from_window(host.handle.into(), cx);
+    for (row, shift) in [(rows[0], false), (rows[2], true), (rows[1], false)] {
+        let point = win.update(|w, _| w.find(("change", row)).bounds().center());
+        let modifiers = Modifiers {
+            control: !shift,
+            shift,
+            ..Default::default()
+        };
+        win.simulate_mouse_down(point, MouseButton::Left, modifiers);
+        win.simulate_mouse_up(point, MouseButton::Left, modifiers);
+        win.update(|w, cx| w.render_frame(cx));
+    }
+    click(&host, cx, "stage-group");
+    let now = goldbot_core::git::status(&root).unwrap();
+    let unstaged = now.changes.iter().filter(|c| !c.staged).collect::<Vec<_>>();
+    assert_eq!(unstaged, [&status.changes[rows[1]]]);
+    click(&host, cx, "stage-group");
+    assert!(
+        goldbot_core::git::status(&root)
+            .unwrap()
+            .changes
+            .iter()
+            .all(|c| c.staged)
+    );
+    click(&host, cx, "unstage-group");
+    assert!(!goldbot_core::git::status(&root).unwrap().can_commit());
+    assert_eq!(fs::read(root.join("third.txt")).unwrap(), b"third");
+    host.close(cx);
+}
+
+#[gpui_kit::test]
 fn review_comments_reach_the_model_only_on_send(cx: &mut TestAppContext) {
     let model = TestModel::new(vec![json!({"role":"assistant","content":"已收到评论"})]);
     let host = Fixture::open(cx, Some(&model));
@@ -83,7 +185,15 @@ fn review_comments_reach_the_model_only_on_send(cx: &mut TestAppContext) {
     });
     open(&host, cx);
     click(&host, cx, ("change", change(&root, FILE, false)));
+    let status = goldbot_core::git::status(&root).unwrap();
+    let original = status
+        .preview(&status.changes[change(&root, FILE, false)])
+        .unwrap()
+        .diff;
     host.window(cx, |w, cx| {
+        w.click("copy-file", cx);
+        assert!(original.starts_with("diff --git ") && original.contains("@@ -10,4 +10,4 @@"));
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), original);
         let second = ("comment-hunk", 1usize);
         assert!(w.find(("comment-hunk", 0usize)).visible());
         w.hover(second, cx);

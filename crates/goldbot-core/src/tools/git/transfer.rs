@@ -97,7 +97,7 @@ fn save_updated_record(record: &Path, saved: &str, updated: &str) -> Result<()> 
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Version {
+pub(super) struct Version {
     digest: [u8; 32],
     executable: bool,
 }
@@ -105,7 +105,7 @@ struct Version {
 type Files = BTreeMap<String, Option<Version>>;
 
 // 路径可能来自 Git 输出或本地保存的记录。两端都不允许穿过链接、其他仓库或管理目录。
-fn file_path(project: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn file_path(project: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
         valid_relative(name)
             && !name.ends_with('/')
@@ -138,7 +138,7 @@ fn file_path(project: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn version(path: &Path) -> Result<Option<Version>> {
+pub(super) fn version(path: &Path) -> Result<Option<Version>> {
     let info = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

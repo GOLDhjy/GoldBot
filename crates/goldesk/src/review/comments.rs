@@ -5,6 +5,7 @@ use std::{cell::Cell, sync::Arc};
 use goldbot_core::git::{Change, DiffHunk, LineSpan, Preview};
 use gpui_kit::{component::tooltip::Tooltip, prelude::FluentBuilder, *};
 
+use super::patch::{self, PatchRow};
 use super::{COMPACT_WIDTH, Detail, Review, fenced};
 use crate::{Goldesk, splitter, style::*, summary::Tab};
 
@@ -140,15 +141,29 @@ impl Review {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let text = &diff.preview.diff;
-        if text.is_empty() {
-            return body.child(div().p_3().child("没有可显示的文本差异"));
+        if diff.hunks.is_empty() {
+            return body.child(
+                div()
+                    .p_3()
+                    .text_color(p.muted)
+                    .child(patch::empty_message(diff.preview.file.kind, text)),
+            );
         }
         let mut body = body
             .font_family(mono())
             .text_size(px(12.))
             .line_height(px(19.));
-        let mut hunks = diff.hunks.iter().enumerate().peekable();
-        for (i, line) in text.lines().enumerate() {
+        let digits = diff
+            .hunks
+            .iter()
+            .flat_map(|h| [h.old.end(), h.new.end()])
+            .flatten()
+            .max()
+            .unwrap_or(1)
+            .to_string()
+            .len()
+            .max(2);
+        for (i, line) in patch::rows(&diff.hunks, text).enumerate() {
             if i == diff.limit {
                 let focus = self.line_focus(i, w, cx);
                 body = body.child(
@@ -166,34 +181,47 @@ impl Review {
                 );
                 break;
             }
-            let color = match line.as_bytes().first() {
-                Some(b'+') => p.good,
-                Some(b'-') => p.bad,
-                Some(b'@') => p.accent,
-                _ => p.muted,
-            };
-            let text = if line.is_empty() {
-                " ".into()
-            } else {
-                line.chars().take(1200).collect::<String>()
-            };
-            let mut item = row()
-                .flex_shrink_0()
-                .px_3()
-                .when(color != p.muted, |el| el.bg(color.opacity(0.10)))
-                .text_color(color);
-            if let Some((index, _)) = hunks.next_if(|(_, h)| h.line == i)
-                && !self.busy
-                && self.confirm.is_none()
-            {
-                item = item
-                    .group("diff-hunk")
-                    .pl_1()
-                    .gap_1()
-                    .py(px(2.))
-                    .child(self.comment_button(diff, index, p, w, cx));
+            match line {
+                PatchRow::Divider(index) => {
+                    let mut divider = row()
+                        .group("diff-hunk")
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .px_1()
+                        .gap_1();
+                    if !self.busy && self.confirm.is_none() {
+                        divider = divider.child(self.comment_button(diff, index, i, p, w, cx));
+                    }
+                    body = body.child(divider.child(div().h(px(1.)).flex_1().bg(p.line)));
+                }
+                PatchRow::Code { old, new, text } => {
+                    let color = match text.as_bytes().first() {
+                        Some(b'+') => Some(p.good),
+                        Some(b'-') => Some(p.bad),
+                        _ => None,
+                    };
+                    let number = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
+                    let gutter = format!("{:>digits$} {:>digits$}", number(old), number(new));
+                    let code = if text.is_empty() { " " } else { text };
+                    body = body.child(
+                        row()
+                            .items_start()
+                            .flex_shrink_0()
+                            .px_2()
+                            .gap_2()
+                            .text_color(p.muted)
+                            .when_some(color, |el, c| el.bg(c.opacity(0.10)).text_color(c))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(gutter),
+                            )
+                            .child(div().flex_1().min_w_0().child(code.to_owned())),
+                    );
+                }
             }
-            body = body.child(item.child(div().min_w_0().flex_1().child(text)));
         }
         body
     }
@@ -215,11 +243,12 @@ impl Review {
         &self,
         diff: &Diff,
         index: usize,
+        line: usize,
         p: Palette,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let focus = self.line_focus(diff.hunks[index].line, w, cx);
+        let focus = self.line_focus(line, w, cx);
         let preview = diff.preview.clone();
         hit(("comment-hunk", index))
             .size(px(22.))

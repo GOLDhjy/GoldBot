@@ -1,5 +1,7 @@
 //! 审查区只响应本地用户的操作，变更范围是项目目录，不按会话过滤。
 mod comments;
+mod patch;
+mod staging;
 
 use std::{
     path::{Path, PathBuf},
@@ -39,6 +41,7 @@ enum Job {
     Select(Arc<Status>, Change),
     Read(String),
     Apply(Arc<Preview>, FileAction),
+    Toggle(Arc<Status>, Vec<usize>),
     Commit(Arc<Status>, String),
 }
 
@@ -46,12 +49,12 @@ enum Loaded {
     Changes(Arc<Status>),
     Files(Vec<String>),
     Detail(Detail),
-    Updated(&'static str),
+    Updated(String),
 }
 
 fn perform(cwd: &Path, job: Job) -> Result<Loaded, String> {
     match job {
-        Job::Changes => git::status(cwd)
+        Job::Changes => git::review_status(cwd)
             .map(|s| Loaded::Changes(Arc::new(s)))
             .map_err(|e| e.to_string()),
         Job::Select(status, file) => status
@@ -60,11 +63,22 @@ fn perform(cwd: &Path, job: Job) -> Result<Loaded, String> {
             .map_err(|e| e.to_string()),
         Job::Apply(preview, op) => preview
             .apply(op)
-            .map(|_| Loaded::Updated("已更新工作区"))
+            .map(|_| Loaded::Updated("已更新工作区".into()))
+            .map_err(|e| e.to_string()),
+        Job::Toggle(status, rows) => status
+            .toggle_staging(&rows)
+            .map(|_| {
+                let action = if status.changes[rows[0]].staged {
+                    "已取消暂存"
+                } else {
+                    "已暂存"
+                };
+                Loaded::Updated(format!("{action} {} 项", rows.len()))
+            })
             .map_err(|e| e.to_string()),
         Job::Commit(status, message) => status
             .commit(&message)
-            .map(|_| Loaded::Updated("已提交暂存区的变更"))
+            .map(|_| Loaded::Updated("已提交暂存区的变更".into()))
             .map_err(|e| e.to_string()),
         Job::Read(name) => git::preview_file(cwd, &name)
             .map(|s| Loaded::Detail(Detail::File(name, s)))
@@ -77,6 +91,7 @@ pub struct Review {
     cwd: PathBuf,
     files: Option<Vec<String>>,
     status: Option<Arc<Status>>,
+    selection: staging::Selection,
     detail: Option<Detail>,
     query: Entity<InputState>,
     message: Entity<InputState>,
@@ -106,7 +121,11 @@ impl Review {
     fn new(cwd: PathBuf, job: Job, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(w, cx).placeholder("按路径筛选"));
         let message = cx.new(|cx| InputState::new(w, cx).placeholder("提交说明"));
-        cx.subscribe(&query, |this, _, _: &InputEvent, cx| {
+        cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            this.selection = Default::default();
             this.limit = 200;
             cx.notify();
         })
@@ -115,6 +134,7 @@ impl Review {
             cwd,
             files: None,
             status: None,
+            selection: Default::default(),
             detail: None,
             query,
             message,
@@ -129,11 +149,10 @@ impl Review {
     }
 
     fn run(&mut self, job: Job, w: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.confirm.is_some() {
             return;
         }
         self.busy = true;
-        self.confirm = None;
         self.notice = None;
         let cwd = self.cwd.clone();
         let message = if let Job::Commit(_, m) = &job {
@@ -141,12 +160,16 @@ impl Review {
         } else {
             None
         };
+        let writing = matches!(job, Job::Toggle(..) | Job::Apply(..) | Job::Commit(..));
         if matches!(job, Job::Files | Job::Changes) {
+            if self.files.is_some() != matches!(job, Job::Files) {
+                self.query.update(cx, |s, cx| s.set_value("", w, cx));
+                self.limit = 200;
+            }
+            self.selection = Default::default();
             self.files = matches!(job, Job::Files).then(Vec::new);
             self.status = None;
             self.detail = None;
-            self.limit = 200;
-            self.query.update(cx, |s, cx| s.set_value("", w, cx));
         } else if matches!(job, Job::Select(..)) {
             // 新文件读取失败时不能留下上一份可操作的差异。
             self.detail = None;
@@ -170,7 +193,11 @@ impl Review {
                             panel.message.update(cx, |s, cx| s.set_value("", w, cx));
                         }
                         panel.run(Job::Changes, w, cx);
-                        panel.notice = Some(note.to_owned());
+                        panel.notice = Some(note);
+                    }
+                    Err(e) if writing => {
+                        panel.run(Job::Changes, w, cx);
+                        panel.notice = Some(e);
                     }
                     Err(e) => panel.notice = Some(e),
                 }
@@ -192,57 +219,27 @@ impl Review {
             .px_2();
         let mut count = 0;
         for staged in [false, true] {
-            let mut rows = vec![];
-            let mut size = 0;
-            for (i, c) in status
+            let matches = status
                 .changes
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| c.staged == staged && c.path.to_lowercase().contains(&query))
-            {
-                size += 1;
-                count += 1;
-                if count > self.limit {
-                    continue;
-                }
-                let st = status.clone();
-                let file = c.clone();
-                let color = match c.kind {
-                    'A' | '?' => p.good,
-                    'D' | 'U' => p.bad,
-                    _ => p.warn,
-                };
-                rows.push(
-                    control(("change", i), p)
-                        .w_full()
-                        .tab_index(0)
-                        .focus(move |el| el.bg(p.selected).text_color(p.accent))
-                        .child(div().w(px(14.)).text_color(color).child(c.kind.to_string()))
-                        .child(div().flex_1().truncate().child(c.path.clone()))
-                        .when(
-                            matches!(self.detail,Some(Detail::Diff(ref d)) if d.preview.file==*c),
-                            |el| el.bg(p.selected),
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.run(Job::Select(st.clone(), file.clone()), w, cx)
-                        }))
-                        .test_support(),
-                );
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            let shown = &matches[..matches.len().min(self.limit.saturating_sub(count))];
+            count += matches.len();
+            if shown.is_empty() {
+                continue;
             }
-            if size > 0 {
-                list = list
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .px_2()
-                            .py_1()
-                            .text_size(px(12.))
-                            .child(format!(
-                                "{}  {size}",
-                                if staged { "已暂存" } else { "工作区" }
-                            )),
-                    )
-                    .children(rows);
+            let eligible: Arc<[usize]> = shown
+                .iter()
+                .copied()
+                .filter(|&i| status.can_toggle(i))
+                .collect();
+            let partial = !query.is_empty() || eligible.len() < matches.len();
+            list = list.child(self.group_header(status, shown, &eligible, partial, p, cx));
+            for &i in shown {
+                list = list.child(self.change_row(status, i, eligible.clone(), p, cx));
             }
         }
         if count == 0 {
@@ -276,7 +273,7 @@ impl Review {
                     .child("当前工作树未关联分支。请先在「摘要 → … → 创建分支」中创建本地分支，再提交。")
                     .test_support(),
             );
-        } else if status.can_commit() {
+        } else if status.can_commit() && !self.busy && self.confirm.is_none() {
             let st = status.clone();
             area = area.child(
                 row()
@@ -363,9 +360,16 @@ impl Review {
             .border_t_1()
             .border_color(p.line)
             .child(div().min_w_0().flex_1().truncate().child(path.clone()))
-            .child(copy_button("copy-file", text.clone(), p));
+            .child(copy_button("copy-file", text.clone(), p).test_support());
         if let Detail::Diff(d) = d
-            && d.preview.file.kind != 'U'
+            && self.status.as_ref().is_some_and(|s| {
+                s.changes
+                    .iter()
+                    .position(|c| *c == d.preview.file)
+                    .is_some_and(|i| s.can_toggle(i))
+            })
+            && !self.busy
+            && self.confirm.is_none()
         {
             let d = &d.preview;
             let staged = d.file.staged;
@@ -506,9 +510,11 @@ impl Render for Review {
                     .pb_2()
                     .child(
                         div()
+                            .id("review-filter")
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.query).cleanable(true)),
+                            .child(Input::new(&self.query).cleanable(true))
+                            .test_support(),
                     )
                     .child(
                         button("refresh-review", "refresh-cw", "刷新", p)
@@ -517,7 +523,7 @@ impl Render for Review {
                     ),
             );
         if self.busy {
-            area = area.child(div().px_4().text_color(p.muted).child("正在读取项目…"));
+            area = area.child(div().px_4().text_color(p.muted).child("正在处理…"));
         }
         if let Some(note) = &self.notice {
             area = area.child(div().px_4().py_2().text_color(p.muted).child(note.clone()));

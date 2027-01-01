@@ -2,9 +2,11 @@
 //! 每次操作使用明确的目录与字面路径。展示的版本已变化时，拒绝执行。
 mod branches;
 mod diff;
+mod staging;
 mod transfer;
 pub use branches::PushTarget;
 pub use diff::{DiffHunk, LineSpan};
+pub use staging::review_status;
 pub use transfer::Handoff;
 
 use std::{
@@ -38,6 +40,10 @@ fn read_limited(mut stream: impl Read) -> std::io::Result<Vec<u8>> {
 }
 
 fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    run_with_input(root, args, Stdio::null())
+}
+
+fn run_with_input(root: &Path, args: &[&str], input: Stdio) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .args([
@@ -51,7 +57,7 @@ fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for key in [
@@ -146,6 +152,8 @@ pub struct Status {
     pub changes: Vec<Change>,
     index: Vec<u8>,
     head: Option<String>,
+    // 仅在打开变更列表时采集，普通状态查询无需读取工作区文件。
+    versions: BTreeMap<String, Option<transfer::Version>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +288,7 @@ pub fn status(cwd: &Path) -> Result<Status> {
         changes,
         index,
         head,
+        versions: BTreeMap::new(),
     })
 }
 
