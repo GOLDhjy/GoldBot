@@ -24,6 +24,7 @@ use crate::{
 
 enum Target {
     Conversation(Option<String>),
+    Resume(crate::restore::Target),
     Memory(goldbot_core::MemorySource),
     Reload(SessionHandle),
     Sync(SessionHandle),
@@ -223,8 +224,12 @@ impl Goldesk {
         }
         self.automations.visible = false;
         let previous = self.active.take();
+        if let Some(key) = &previous {
+            self.flush_page(key, cx);
+        }
         self.workspace.record_selection(&cwd, previous, &id, record);
         self.active = Some(id);
+        self.remember_selection();
         self.ui.clear_for_chat_switch();
         self.sync_activity(window, cx);
         cx.notify();
@@ -272,6 +277,17 @@ impl Goldesk {
             return;
         }
         self.load_chat(path, Target::Conversation(id), window, cx);
+    }
+
+    pub(crate) fn resume_chat(
+        &mut self,
+        target: crate::restore::Target,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.loading {
+            self.load_chat(target.cwd.clone(), Target::Resume(target), w, cx);
+        }
     }
 
     pub(crate) fn open_memory_source(
@@ -367,8 +383,14 @@ impl Goldesk {
         cx: &mut Context<Self>,
     ) {
         let automatic = matches!(target, Target::Sync(_));
+        let mut resume = None;
         let mut memory = None;
         let (id, replace, project) = match target {
+            Target::Resume(key) => {
+                let id = (!key.fresh).then(|| key.id.clone());
+                resume = Some(key);
+                (id, None, None)
+            }
             Target::Memory(source) => {
                 let id = source.session_id.clone();
                 memory = Some(source);
@@ -385,6 +407,7 @@ impl Goldesk {
             .map(|p| p.additional_directories.as_slice())
             .unwrap_or_else(|| self.workspace.prefs.additional_directories(&path));
         if id.is_none()
+            && resume.is_none()
             && let Some(key) = self
                 .chats
                 .iter()
@@ -420,7 +443,8 @@ impl Goldesk {
             .worktree_projects
             .get(&absolute)
             .cloned();
-        let fixed_root = home.is_some()
+        let fixed_root = resume.is_some()
+            || home.is_some()
             || project.is_some()
             || self
                 .workspace
@@ -440,6 +464,11 @@ impl Goldesk {
             })
             .map(|chat| chat.handle.clone())
             .collect::<Vec<_>>();
+        let reader = (!self.workspace.prefs.disable_restore
+            && replace.is_none()
+            && (id.is_some() || resume.is_some()))
+        .then(|| self.restore.reader());
+        let fallback = resume.as_ref().filter(|k| !k.fresh).map(|k| k.cwd.clone());
         cx.spawn_in(window, async move |this, cx| {
             // 工作树可能只剩空目录，甚至目录也已删除。先校验，再决定是否创建可执行的会话。
             if let Some(home) = home {
@@ -536,8 +565,20 @@ impl Goldesk {
                     }
                     Ok(turns) => turns,
                 };
-                let history = cx
-                    .background_spawn(async move { crate::timeline::Timeline::replay(turns) })
+                let key = resume.unwrap_or_else(|| crate::restore::Target {
+                    cwd: cwd.clone(),
+                    id: opened.handle.id().to_owned(),
+                    fresh: false,
+                });
+                let (history, page) = cx
+                    .background_spawn(async move {
+                        let history = crate::timeline::Timeline::replay(turns);
+                        let page = match reader {
+                            Some(reader) => Some(reader.load(key, &history).await),
+                            None => None,
+                        };
+                        (history, page)
+                    })
                     .await;
                 if let Some(source) = &memory
                     && history.memory_line(source).is_none()
@@ -552,7 +593,7 @@ impl Goldesk {
                     }
                     closed.push(old.id().to_owned());
                 }
-                Ok::<_, goldbot_core::SessionError>((opened, history))
+                Ok::<_, goldbot_core::SessionError>((opened, history, page))
             }
             .await;
             let _ = this.update_in(cx, |desk, window, cx| {
@@ -560,8 +601,12 @@ impl Goldesk {
                 for id in closed {
                     desk.forget_chat(&id, cx);
                 }
-                let (opened, history) = match loaded {
+                let (opened, history, page) = match loaded {
                     Ok(ready) => ready,
+                    Err(SessionError::NotFound) if fallback.is_some() => {
+                        desk.open(fallback.unwrap(), None, window, cx);
+                        return;
+                    }
                     Err(SessionError::Busy | SessionError::Stale | SessionError::NotFound)
                         if automatic =>
                     {
@@ -602,6 +647,9 @@ impl Goldesk {
                     }
                 };
                 let key = desk.mount_chat(opened, history, project, window, cx);
+                if let Some(page) = page {
+                    desk.restore_page(&key, page, window, cx);
+                }
                 if automatic {
                     // 后台更新不能切换对话、抢走输入焦点或改写导航历史。
                     if let Some(chat) = desk.chats.get_mut(&key) {
@@ -649,6 +697,13 @@ impl Goldesk {
                     .submit_on_enter(!desk.workspace.prefs.ctrl_enter)
                     .placeholder(crate::composer::DEFAULT_COMPOSER_PLACEHOLDER)
             });
+            // set_value 不触发 InputEvent::Change。观察编辑框才能覆盖受理、排队和命令清空。
+            // Rope 快照共享未变的片段，光标和焦点变化不会写盘。
+            let watched = key.clone();
+            cx.observe(&input, move |desk, _, cx| {
+                desk.page_changed(&watched, true, cx)
+            })
+            .detach();
             let input_key = key.clone();
             cx.subscribe_in(&input, window, move |desk, _, ev: &InputEvent, w, cx| {
                 if matches!(ev, InputEvent::Change)
@@ -735,6 +790,7 @@ impl Goldesk {
             placeholder: SharedString::from(crate::composer::DEFAULT_COMPOSER_PLACEHOLDER),
             recall: None,
             drafts: Default::default(),
+            slot: Default::default(),
             answer: None,
             undo_files: vec![],
             stale: false,
@@ -763,6 +819,7 @@ impl Goldesk {
             }
             next.files = old.files;
             next.drafts = old.drafts;
+            next.slot = old.slot;
             next.terminal = old.terminal;
             next.show_terminal = old.show_terminal;
             next.review = old.review;

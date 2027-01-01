@@ -720,6 +720,40 @@ impl Goldesk {
                 .child(hint("需要审批时，编辑及访问工作区外文件前会询问。Shell 和项目验证命令每次都须单独批准，可能以当前账户权限读写项目外文件。", p))
                 .child(hint("完全访问可按当前用户权限直接读写工作区内外文件、执行命令，仅用于可信任务。切换模式会清除外部目录授权，重开会话不保留完全访问。", p)));
         }
+        let restore = !self.workspace.prefs.disable_restore;
+        panel = panel.child(
+            card(p).child(
+                entry(
+                    "恢复工作现场",
+                    "仅本机保存上次对话、输入框文字和阅读位置。关闭会清除记录。",
+                    p,
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(
+                            control("clear-restore", p)
+                                .bg(p.rail)
+                                .child("清除记录")
+                                .on_click(cx.listener(|desk, _, _, cx| desk.clear_restore(cx)))
+                                .test_support(),
+                        )
+                        .child(
+                            hit("toggle-restore")
+                                .role(Role::Switch)
+                                .aria_label("恢复工作现场")
+                                .aria_toggled(if restore {
+                                    Toggled::True
+                                } else {
+                                    Toggled::False
+                                })
+                                .child(switch_track(restore, p))
+                                .on_click(cx.listener(|desk, _, _, cx| desk.toggle_restore(cx)))
+                                .test_support(),
+                        ),
+                ),
+            ),
+        );
         panel.child(
             card(p)
                 .child("共享数据目录")

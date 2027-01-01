@@ -335,7 +335,11 @@ impl Goldesk {
             };
             let _ = this.update_in(cx, |desk, w, cx| {
                 if let Some(chat) = desk.chats.get_mut(&id) {
+                    let accepted = result.is_ok();
                     chat.finish_submission(text, revision, result, w, cx);
+                    if accepted {
+                        desk.flush_page(&id, cx);
+                    }
                     desk.sync_followup_placeholder(&id, w, cx);
                     cx.notify();
                 }

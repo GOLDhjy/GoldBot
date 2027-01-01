@@ -17,6 +17,7 @@ mod overlay;
 mod preferences;
 mod projects;
 mod pty;
+mod restore;
 mod review;
 mod settings;
 mod sources;
@@ -65,6 +66,7 @@ struct Chat {
     placeholder: SharedString,
     recall: Option<composer::Recall>,
     drafts: composer::Drafts,
+    slot: restore::Slot,
     scroll: ListState,
     history: timeline::Timeline,
     find: Option<conversation::find::Find>,
@@ -150,6 +152,7 @@ struct Goldesk {
     engine: CoreEngine,
     mcp: McpPolicy,
     workspace: workspace::WorkspaceState,
+    restore: restore::Restore,
     _conversation_watch: Task<()>,
     git: git_coordinator::GitCoordinator,
     chats: HashMap<String, Chat>,
@@ -186,10 +189,12 @@ impl Goldesk {
         }
         let (save, finished) = Preferences::writer(engine.data_dir().to_owned());
         // 断开偏好队列后等待最后一次写入，关闭窗口时也要保留刚更改的置顶和主题。
-        cx.on_app_quit(move |desk, _| {
+        cx.on_app_quit(move |desk, cx| {
+            let pages = desk.flush_pages(cx);
             desk.workspace.close_saver();
             let finished = finished.clone();
             async move {
+                let _ = pages.recv().await;
                 let _ = finished.recv().await;
             }
         })
@@ -198,6 +203,7 @@ impl Goldesk {
         window.focus(&focus, cx);
         let mut desk = Self {
             _conversation_watch: Self::watch_conversations(engine.clone(), window, cx),
+            restore: restore::Restore::new(engine.data_dir()),
             engine,
             mcp,
             workspace: workspace::WorkspaceState::new(prefs, save),
@@ -212,12 +218,7 @@ impl Goldesk {
         desk.observe_activity(window, cx);
         desk.start_scheduler(cx);
         desk.refresh(cx);
-        if let Some(path) = launch
-            .project
-            .or_else(|| desk.workspace.prefs.projects.first().cloned())
-        {
-            desk.open(path, launch.session, window, cx);
-        }
+        desk.start_workspace(launch, window, cx);
         desk
     }
 
@@ -440,23 +441,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 主窗口关闭前等待工具回收和提交结束，避免依赖平台退出时的有限等待时间。
             let closing = Rc::new(Cell::new(false));
             let on_close = engine.clone();
+            let desk = cx.new(|cx| {
+                let desk = Goldesk::new(engine, launch, McpPolicy::Local, window, cx);
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let desk = update::start(desk, restarted, cx);
+                desk
+            });
+            let view = desk.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 if !closing.replace(true) {
                     let engine = on_close.clone();
+                    let pages = view.update(cx, |desk, cx| desk.flush_pages(cx));
                     cx.spawn(async move |cx| {
                         engine.shutdown().await;
+                        if let Ok(pages) = pages {
+                            let _ = pages.recv().await;
+                        }
                         cx.update(|cx| cx.quit());
                     })
                     .detach();
                 }
                 false
             });
-            cx.new(|cx| {
-                let desk = Goldesk::new(engine, launch, McpPolicy::Local, window, cx);
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                let desk = update::start(desk, restarted, cx);
-                desk
-            })
+            desk
         })
         .detach_and_log_err(cx);
         cx.activate(true);

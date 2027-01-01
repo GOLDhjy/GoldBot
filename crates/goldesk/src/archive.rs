@@ -96,6 +96,8 @@ impl Goldesk {
     fn forget_saved_chat(&mut self, id: &str, cx: &App) {
         self.forget_chat(id, cx);
         self.workspace.forget_session(id, true);
+        let id = id.to_owned();
+        self.restore.remove(move |key| key.id == id);
     }
 
     pub fn show_archived(&mut self, w: &mut Window, cx: &mut Context<Self>) {

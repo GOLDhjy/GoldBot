@@ -319,6 +319,11 @@ impl Goldesk {
                 if let Some(error) = error {
                     desk.ui.notice = Some(format!("未能移除项目，关闭会话失败。{error}"));
                 } else {
+                    let trees = desk.workspace.prefs.worktree_projects.clone();
+                    let removed = path.clone();
+                    desk.restore.remove(move |key| {
+                        key.cwd == removed || trees.get(&key.cwd) == Some(&removed)
+                    });
                     desk.workspace.prefs.remove_project(&path);
                     desk.workspace.collapsed.remove(&path);
                     desk.workspace.shown.remove(&path);
@@ -481,7 +486,7 @@ impl Goldesk {
             )
             .child(
                 div().text_color(p.muted).child(
-                    "将关闭本窗口中该项目的会话，保留项目文件和对话历史。可从项目栏的「已移除」中恢复，或重新打开文件夹。",
+                    "将关闭该项目的会话，清除本机草稿和阅读位置。项目文件与对话历史会保留，可从项目栏的「已移除」中恢复项目。",
                 ),
             );
         if removing {

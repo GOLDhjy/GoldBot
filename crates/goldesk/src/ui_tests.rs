@@ -48,6 +48,7 @@ mod project_and_tools;
 mod question;
 mod queue;
 mod recovery;
+mod restore;
 
 const MOVE_TO_END: &str = if cfg!(target_os = "macos") {
     "cmd-down"
@@ -94,6 +95,25 @@ impl Fixture {
         fs::create_dir_all(&project).unwrap();
         fs::create_dir(root.join("data")).unwrap();
         setup(&root);
+        Self::launch(
+            cx,
+            root,
+            model,
+            mcp,
+            Launch {
+                project: Some(project),
+                session: None,
+            },
+        )
+    }
+
+    fn launch(
+        cx: &mut TestAppContext,
+        root: std::path::PathBuf,
+        model: Option<&TestModel>,
+        mcp: goldbot_core::McpPolicy,
+        launch: Launch,
+    ) -> Self {
         let engine = CoreEngine::start(CoreConfig::with_data_dir(root.join("data")))
             .unwrap()
             .without_user_mcp();
@@ -107,10 +127,6 @@ impl Fixture {
         let handle = cx.open_window(
             size(px(1260.), px(820.)),
             |window, cx: &mut Context<Root>| {
-                let launch = Launch {
-                    project: Some(project),
-                    session: None,
-                };
                 let desk = cx.new(|cx| Goldesk::new(engine, launch, mcp, window, cx));
                 view = Some(desk.clone());
                 Root::new(desk, window, cx)

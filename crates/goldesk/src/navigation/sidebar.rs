@@ -363,6 +363,32 @@ pub(super) fn rail(desk: &Goldesk, p: Palette, cx: &mut Context<Goldesk>) -> Div
         let limit = desk.workspace.shown.get(path).copied().unwrap_or(8);
         let folded = desk.workspace.collapsed.contains(path) && query.is_empty();
         let mut more = 0;
+        if !folded {
+            for (i, draft) in desk
+                .restore
+                .drafts
+                .iter()
+                .filter(|d| desk.workspace.prefs.visible_project_root(&d.cwd) == Some(path))
+                .enumerate()
+            {
+                let title = format!("未发送草稿 {}", i + 1);
+                if matches(&draft.cwd, &title, &draft.id) {
+                    let draft = draft.clone();
+                    rows.push(
+                        control(SharedString::from(format!("draft-{}", draft.id)), p)
+                            .w_full()
+                            .h(px(34.))
+                            .pl(px(30.))
+                            .gap_1()
+                            .child(icon("pencil", 13.).text_color(p.muted))
+                            .child(title)
+                            .on_click(cx.listener(move |desk, _, w, cx| {
+                                desk.resume_chat(draft.clone(), w, cx)
+                            })),
+                    );
+                }
+            }
+        }
         for (id, c) in drafts.remove(path).into_iter().flatten() {
             if folded {
                 break;

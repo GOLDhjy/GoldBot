@@ -276,6 +276,7 @@ impl Goldesk {
             self.load_summary(id, cx);
         }
         if refresh {
+            self.committed_page(id, cx);
             self.refresh(cx);
         }
         self.dismiss_expired(cx);
@@ -283,6 +284,7 @@ impl Goldesk {
     }
 
     pub fn forget_chat(&mut self, id: &str, cx: &App) {
+        self.flush_page(id, cx);
         self.chats.remove(id);
         self.git.end_write(id);
         self.workspace.forget_session(id, false);
@@ -299,6 +301,7 @@ impl Goldesk {
                 .back
                 .retain(|key| Some(key) != self.active.as_ref());
             self.ui.suggestions = Default::default();
+            self.remember_selection();
         }
         self.dismiss_expired(cx);
     }
@@ -699,7 +702,11 @@ impl Goldesk {
             .min_h_0()
             .items_center()
             .child(items)
-            .child(scrollbar::render(scroll, p))
+            .child(scrollbar::render(
+                scroll,
+                p,
+                chat.observe_position(self.restore.generation, cx),
+            ))
     }
 
     pub fn body(&self, w: &Window, p: Palette, cx: &mut Context<Self>) -> Div {

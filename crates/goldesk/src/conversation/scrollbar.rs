@@ -8,9 +8,14 @@ use gpui_kit::{
 
 use crate::style::{Palette, button, col};
 
-pub(super) fn render(list: ListState, p: Palette) -> impl IntoElement {
+pub(super) fn render(
+    list: ListState,
+    p: Palette,
+    observe: impl Fn(&ListState, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     // GPUI 会在首帧和改宽时清除高度提示。等列表预绘完成，再读本帧的视口和行高。
     container_query(move |_, window, cx| {
+        observe(&list, window, cx);
         if list.max_offset_for_scrollbar().y <= px(0.) {
             return Empty.into_any_element();
         }
