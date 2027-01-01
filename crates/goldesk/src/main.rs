@@ -271,6 +271,7 @@ impl Goldesk {
     }
 
     pub fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.ui.terminal_drag = None;
         if let Some(chat) = self.active_chat_mut() {
             chat.toggle_terminal(w, cx);
             cx.notify();

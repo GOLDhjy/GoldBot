@@ -39,6 +39,8 @@ pub struct Preferences {
     pub disable_restore: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_height: Option<u32>,
     // 未设置时按仓库选择位置。自定义目录直接存放所有项目的新工作树。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_dir: Option<PathBuf>,

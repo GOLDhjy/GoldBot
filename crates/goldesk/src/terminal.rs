@@ -140,6 +140,11 @@ impl Terminal {
         !self.finished
     }
 
+    #[cfg(test)]
+    pub fn rows(&self) -> u16 {
+        self.size.0
+    }
+
     fn start(cwd: PathBuf, cx: &mut Context<Self>) -> Self {
         let shell = Shell::start(cwd);
         let events = shell.events.clone();
@@ -361,7 +366,8 @@ pub(crate) fn render_pane(
             252.
         };
     let cols = ((available - 52.) / 8.1).clamp(32., 330.) as u16;
-    let rows = ((f32::from(w.viewport_size().height) - 400.) / 24.).clamp(5., 12.) as u16;
+    let height = crate::splitter::terminal_height(&desk.workspace.prefs, w);
+    let rows = crate::splitter::terminal_rows(height);
     let terminal = term.read(cx);
     let resized = terminal.size != (rows, cols);
     let running = terminal.running();
@@ -376,65 +382,74 @@ pub(crate) fn render_pane(
         col()
             .w_full()
             .flex_shrink_0()
-            .h(px(18. * rows as f32 + 62.))
-            .border_t_1()
-            .border_color(p.line)
+            .child(crate::splitter::render_terminal_splitter(desk, cx))
             .child(
-                row()
-                    .px_3()
-                    .h(px(36.))
-                    .gap_2()
-                    .text_size(px(13.))
+                col()
+                    .id("terminal-pane")
+                    .test_support()
+                    .w_full()
+                    .flex_shrink_0()
+                    .h(height)
+                    .border_color(p.line)
                     .child(
                         row()
-                            .gap_1()
-                            .child(icon("square-terminal", 15.).text_color(p.muted))
-                            .child(div().font_weight(FontWeight::MEDIUM).child("终端")),
+                            .px_3()
+                            .h(px(36.))
+                            .gap_2()
+                            .text_size(px(13.))
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(icon("square-terminal", 15.).text_color(p.muted))
+                                    .child(div().font_weight(FontWeight::MEDIUM).child("终端")),
+                            )
+                            .child(
+                                row()
+                                    .gap_1()
+                                    .child(div().size(px(6.)).rounded_full().bg(if running {
+                                        p.good
+                                    } else {
+                                        p.muted
+                                    }))
+                                    .child(div().text_color(p.muted).child(if cfg!(windows) {
+                                        "PowerShell"
+                                    } else {
+                                        "Shell"
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(button("copy-terminal", "copy", "复制当前屏幕", p).on_click(
+                                move |_, _, cx| {
+                                    let text = term_copy
+                                        .read(cx)
+                                        .shell
+                                        .display
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .screen()
+                                        .contents();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                },
+                            ))
+                            .child(
+                                button("stop-terminal", "trash", "结束终端进程", p).on_click(
+                                    cx.listener(|this, _, w, cx| {
+                                        this.ui.terminal_drag = None;
+                                        if let Some(chat) = this.active_chat_mut() {
+                                            chat.stop_terminal(w, cx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button("hide-terminal", "chevron-down", "隐藏终端", p).on_click(
+                                    cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx)),
+                                ),
+                            ),
                     )
-                    .child(
-                        row()
-                            .gap_1()
-                            .child(div().size(px(6.)).rounded_full().bg(if running {
-                                p.good
-                            } else {
-                                p.muted
-                            }))
-                            .child(div().text_color(p.muted).child(if cfg!(windows) {
-                                "PowerShell"
-                            } else {
-                                "Shell"
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(button("copy-terminal", "copy", "复制当前屏幕", p).on_click(
-                        move |_, _, cx| {
-                            let text = term_copy
-                                .read(cx)
-                                .shell
-                                .display
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .screen()
-                                .contents();
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        },
-                    ))
-                    .child(
-                        button("stop-terminal", "trash", "结束终端进程", p).on_click(cx.listener(
-                            |this, _, w, cx| {
-                                if let Some(chat) = this.active_chat_mut() {
-                                    chat.stop_terminal(w, cx);
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button("hide-terminal", "chevron-down", "隐藏终端", p)
-                            .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
-                    ),
-            )
-            .child(col().px_3().pb_3().child(term.clone())),
+                    .child(col().px_3().pb_3().child(term.clone())),
+            ),
     )
 }
 

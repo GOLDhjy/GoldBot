@@ -41,3 +41,74 @@ fn review_divider_drags_with_bounds_and_remembers_the_width(cx: &mut TestAppCont
     }
     host.close(cx);
 }
+
+#[gpui_kit::test]
+fn terminal_divider_resizes_the_pane_and_remembers_its_height(cx: &mut TestAppContext) {
+    let host = Fixture::start(cx);
+    host.window(cx, |w, cx| {
+        host.view.update(cx, |desk, cx| desk.toggle_terminal(w, cx));
+        w.render_frame(cx);
+        assert_eq!(w.find("terminal-splitter").bounds().size.height, px(6.));
+        assert_eq!(w.find("terminal-pane").bounds().size.height, px(278.));
+
+        // 向上拖过最大高度：终端可占据窗口大部分，只保留标题栏、工具栏和输入区。
+        let start = w.find("terminal-splitter").bounds().center();
+        w.drag(start, point(start.x, start.y - px(400.)), cx);
+        assert_eq!(w.find("terminal-pane").bounds().size.height, px(572.));
+        assert_eq!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .terminal
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .rows(),
+            28
+        );
+        assert!(w.find("send").bounds().bottom() <= w.find("terminal-splitter").bounds().top());
+
+        // 向下拖过最小高度。
+        let start = w.find("terminal-splitter").bounds().center();
+        w.drag(start, point(start.x, start.y + px(600.)), cx);
+        assert_eq!(w.find("terminal-pane").bounds().size.height, px(152.));
+        let start = w.find("terminal-splitter").bounds().center();
+        w.drag(start, point(start.x, start.y - px(390.)), cx);
+        assert_eq!(w.find("terminal-pane").bounds().size.height, px(542.));
+        assert!(host.view.read(cx).ui.terminal_drag.is_none());
+        assert_eq!(
+            host.view.read(cx).workspace.prefs.terminal_height,
+            Some(542)
+        );
+    });
+    host.until(cx, |desk| {
+        Preferences::load(desk.engine.data_dir()).terminal_height == Some(542)
+    });
+
+    // 小窗口只限制显示尺寸，不覆盖用户保存的高度；放大窗口后恢复。
+    cx.simulate_window_resize(host.handle.into(), size(px(620.), px(500.)));
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("terminal-pane").bounds().size.height, px(252.));
+        assert_eq!(
+            host.view.read(cx).workspace.prefs.terminal_height,
+            Some(542)
+        );
+    });
+    cx.simulate_window_resize(host.handle.into(), size(px(1260.), px(820.)));
+    host.window(cx, |w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("terminal-pane").bounds().size.height, px(542.));
+        host.view.update(cx, |desk, cx| desk.toggle_terminal(w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("terminal-splitter").is_none());
+        host.view.update(cx, |desk, cx| desk.toggle_terminal(w, cx));
+        w.render_frame(cx);
+        assert_eq!(w.find("terminal-pane").bounds().size.height, px(542.));
+        host.view.update(cx, |desk, cx| {
+            desk.active_chat_mut().unwrap().stop_terminal(w, cx);
+        });
+    });
+    host.close(cx);
+}

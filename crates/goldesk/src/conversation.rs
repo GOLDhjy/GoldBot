@@ -731,12 +731,11 @@ impl Goldesk {
         } else {
             center.child(self.messages(chat, p, cx).test_support())
         };
-        let available = w.viewport_size().height
-            - if chat.show_terminal {
-                px(348.)
-            } else {
-                px(112.)
-            };
+        let available = if chat.show_terminal {
+            crate::splitter::terminal_composer_limit(&self.workspace.prefs, w)
+        } else {
+            w.viewport_size().height - px(112.)
+        };
         let available_width = crate::splitter::work_width(&self.workspace.prefs, w);
         let body_width = if chat.show_review && available_width >= px(890.) {
             available_width

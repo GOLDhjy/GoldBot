@@ -8,6 +8,7 @@ use crate::{composer, image_preview, overlay, settings, suggestions};
 pub(crate) struct UiState {
     pub focus: FocusHandle,
     pub review_drag: Option<Pixels>,
+    pub terminal_drag: Option<Pixels>,
     pub search: Entity<InputState>,
     pub searching: bool,
     pub activity: bool,
@@ -27,6 +28,7 @@ impl UiState {
         Self {
             focus,
             review_drag: None,
+            terminal_drag: None,
             search,
             searching: false,
             activity: false,
@@ -59,6 +61,7 @@ impl UiState {
 
     /// 切换活动会话时清理仅属于上一视图的瞬时提示、预览与菜单。
     pub(crate) fn clear_for_chat_switch(&mut self) {
+        self.terminal_drag = None;
         self.activity = false;
         self.image_preview = None;
         self.suggestions = Default::default();
