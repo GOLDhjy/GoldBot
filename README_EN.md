@@ -158,16 +158,16 @@ In the editor, find the same ID with `session/list` and open it with `session/lo
 
 ## ACP
 
-Run `cargo run -p goldbot-acp` to start the standalone agent. It waits for JSON-RPC requests on standard input. Editors can launch the built `goldbot-acp` executable (`goldbot-acp.exe` on Windows) with an empty argument list (`[]`). Existing configurations and the two-program release bundle can keep using `goldbot acp`. Both entry points use the same protocol implementation.
+Installed builds start the ACP process through the compatibility command `goldbot acp`: `%USERPROFILE%\.goldbot\bin\goldbot.exe` on Windows and `~/.local/bin/goldbot` on macOS / Linux, both added to PATH by the installer. It waits for JSON-RPC requests on standard input. Release bundles contain only `goldbot` and `goldesk`, not a standalone `goldbot-acp`; that executable is produced only when building from source (`cargo run -p goldbot-acp`, or run `target/release/goldbot-acp.exe` directly with an empty argument list `[]`). Both entry points use the same protocol implementation.
 
-The [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) examples below use the compatibility command. Merge the relevant example into your existing settings and replace `command` with the absolute path to the executable. GoldBot reads API keys from local environment variables or the `.env` file in its data directory.
+The [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) examples below use the default install locations. Merge the relevant example into your existing settings and replace `<user>` with your user name, or with your chosen directory if you customized the install location; run `where.exe goldbot` on Windows or `which goldbot` elsewhere to confirm the path. GoldBot reads API keys from local environment variables or the `.env` file in its data directory.
 
 **[Zed](https://zed.dev/docs/ai/external-agents#custom-agents)**  Add a custom agent under External Agents.
 
 ```json
 {
   "agent_servers": {
-    "GoldBot": { "type": "custom", "command": "E:/GoldBot/target/release/GoldBot.exe", "args": ["acp"] }
+    "GoldBot": { "type": "custom", "command": "C:/Users/<user>/.goldbot/bin/goldbot.exe", "args": ["acp"] }
   }
 }
 ```
@@ -178,10 +178,12 @@ The [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) examples belo
 {
   "default_mcp_settings": {},
   "agent_servers": {
-    "GoldBot": { "command": "E:/GoldBot/target/release/GoldBot.exe", "args": ["acp"] }
+    "GoldBot": { "command": "C:/Users/<user>/.goldbot/bin/goldbot.exe", "args": ["acp"] }
   }
 }
 ```
+
+On macOS / Linux, point `command` at `/Users/<user>/.local/bin/goldbot` or `/home/<user>/.local/bin/goldbot`. If you build from source, you can also point it at `target/release/goldbot-acp` (`goldbot-acp.exe` on Windows) with `args` set to `[]`.
 
 - Clients can set the model, thinking level and mode (`yolo`, `agent`, `plan`) per session. Use `session/load` to replay history. If the client has a cached transcript, use `session/resume` to skip replay.
 - Choose `plan` for read-only analysis. Choose `agent` to review file edits, shell commands, web searches, memory writes and MCP calls. Switching to `yolo` preserves remembered denials for the current session. Custom project checks still require separate approval.

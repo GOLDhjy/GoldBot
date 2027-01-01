@@ -158,16 +158,16 @@ goldbot --session SESSION_ID -p "继续上次的分析"
 
 ## ACP
 
-从源码运行 `cargo run -p goldbot-acp` 即可启动独立的 ACP 进程。它会等待标准输入中的 JSON-RPC 请求。编辑器可直接启动编译好的 `goldbot-acp`（Windows 为 `goldbot-acp.exe`），参数列表设为 `[]`。已有配置和双程序发行包继续使用 `goldbot acp`，两个入口共用同一套协议实现。
+安装版通过兼容入口 `goldbot acp` 启动 ACP 进程：Windows 位于 `%USERPROFILE%\.goldbot\bin\goldbot.exe`，macOS / Linux 位于 `~/.local/bin/goldbot`，安装时已加入 PATH。它会等待标准输入中的 JSON-RPC 请求。发行包只包含 `goldbot` 和 `goldesk`，不提供独立的 `goldbot-acp`；该程序仅在从源码构建时产生（`cargo run -p goldbot-acp`，或直接运行 `target/release/goldbot-acp.exe`，参数列表设为 `[]`）。两个入口共用同一套协议实现。
 
-下面的 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) 配置示例使用兼容入口。将对应配置合并到已有设置，把 `command` 换成可执行文件的绝对路径。GoldBot 从本机环境变量或数据目录的 `.env` 读取模型密钥。
+下面的 [ACP v1](https://agentclientprotocol.com/protocol/v1/overview) 配置示例使用安装版的默认路径。将对应配置合并到已有设置，把 `<用户名>` 换成实际用户名；自定义过安装目录时改为对应路径，可用 `where.exe goldbot`（Windows）或 `which goldbot` 确认。GoldBot 从本机环境变量或数据目录的 `.env` 读取模型密钥。
 
 **[Zed](https://zed.dev/docs/ai/external-agents#custom-agents)** 在 External Agents 中添加自定义 Agent。
 
 ```json
 {
   "agent_servers": {
-    "GoldBot": { "type": "custom", "command": "E:/GoldBot/target/release/GoldBot.exe", "args": ["acp"] }
+    "GoldBot": { "type": "custom", "command": "C:/Users/<用户名>/.goldbot/bin/goldbot.exe", "args": ["acp"] }
   }
 }
 ```
@@ -178,10 +178,12 @@ goldbot --session SESSION_ID -p "继续上次的分析"
 {
   "default_mcp_settings": {},
   "agent_servers": {
-    "GoldBot": { "command": "E:/GoldBot/target/release/GoldBot.exe", "args": ["acp"] }
+    "GoldBot": { "command": "C:/Users/<用户名>/.goldbot/bin/goldbot.exe", "args": ["acp"] }
   }
 }
 ```
+
+macOS / Linux 把 `command` 换成 `/Users/<用户名>/.local/bin/goldbot` 或 `/home/<用户名>/.local/bin/goldbot`。从源码构建时也可以直接指向 `target/release/goldbot-acp`（Windows 为 `goldbot-acp.exe`），`args` 设为 `[]`。
 
 - 客户端可按会话设置模型、思考等级和模式（`yolo`、`agent`、`plan`）。`session/load` 会回放历史，已有缓存时用 `session/resume` 直接续聊。
 - 只读分析选 `plan`。希望在修改文件、执行命令、联网搜索、写记忆或调用 MCP 前确认，选 `agent`。切换到 `yolo` 后，本会话记住的拒绝仍然有效，自定义项目验证仍需单独授权。
