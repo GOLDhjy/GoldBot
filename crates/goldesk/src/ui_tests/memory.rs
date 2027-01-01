@@ -235,7 +235,11 @@ fn memory_returns_to_exact_renamed_source_while_other_chat_runs(cx: &mut TestApp
         w.click("send", cx);
         host.view.read(cx).active.clone().unwrap()
     });
-    host.until(cx, |d| d.chat().unwrap().handle.snapshot().running);
+    // 受理后输入框才会清空，先等提交收尾再输入下一条草稿。
+    host.until(cx, |d| {
+        let chat = d.chat().unwrap();
+        chat.handle.snapshot().running && !chat.history.submitting
+    });
     let stream = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     host.window(cx, |w, cx| {
         assert!(w.try_find(("save-memory", 0usize)).is_none());
