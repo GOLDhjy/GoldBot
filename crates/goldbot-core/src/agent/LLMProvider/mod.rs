@@ -182,6 +182,10 @@ pub(crate) enum SummarySource {
 pub struct Message {
     #[serde(skip)]
     pub(crate) memory_target: bool,
+    #[serde(skip)]
+    pub(crate) memory_epoch: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub(crate) memory_writable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compaction: Option<SummarySource>,
     pub role: Role,
@@ -206,6 +210,8 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             memory_target: false,
+            memory_epoch: None,
+            memory_writable: false,
             reasoning: Reasoning::default(),
         }
     }
@@ -239,8 +245,89 @@ impl Message {
             tool_calls: self.tool_calls.clone(),
             tool_call_id: self.tool_call_id.clone(),
             memory_target: false,
+            memory_epoch: None,
+            memory_writable: false,
             reasoning: Reasoning::default(),
         }
+    }
+
+    /// 仅在同一次开启、当前任务中保留专用工具对。按批次匹配，允许不同批次复用调用 ID。
+    pub(crate) fn filter_memory(messages: &mut Vec<Self>, epoch: Option<uuid::Uuid>) {
+        let mut hidden = std::collections::HashSet::new();
+        let latest = messages.iter().rposition(|m| m.memory_target).unwrap_or(0);
+        let mut index = 0;
+        messages.retain_mut(|message| {
+            let current = index;
+            index += 1;
+            if message.role == Role::Tool {
+                return !message
+                    .tool_call_id
+                    .as_ref()
+                    .is_some_and(|id| hidden.remove(id));
+            }
+            hidden.clear();
+            if message.compaction.is_some()
+                && (message.content.contains("memory") || message.content.contains("## Memory"))
+            {
+                message.clean_legacy_summary();
+            }
+            if message.role != Role::Assistant {
+                return true;
+            }
+            let keep = epoch.is_some() && message.memory_epoch == epoch && current >= latest;
+            if !keep {
+                if message.memory_epoch.is_some() {
+                    message.reasoning = Reasoning::default();
+                }
+                message.tool_calls.retain(|call| {
+                    if crate::ToolName::is_memory(&call.function.name) {
+                        hidden.insert(call.id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            hidden.is_empty()
+                || !message.tool_calls.is_empty()
+                || !message.content.trim().is_empty()
+        });
+    }
+
+    /// 旧本地摘要以一行调用名称和随后按序的回执表示一批工具。只处理可识别的系统摘要。
+    fn clean_legacy_summary(&mut self) {
+        let mut pending = std::collections::VecDeque::new();
+        let mut out = Vec::new();
+        for line in self.content.lines() {
+            // 旧本地压缩会把用户消息压成一行，前缀可能在分隔符前就已截断。
+            if let Some(notes) = line.strip_prefix(
+                "- user: ## Memory On conflict, follow the latest user instruction. ### Project Memory - ",
+            ) {
+                pending.clear();
+                if let Some((_, input)) = notes.split_once(" --- ") {
+                    out.push(format!("- user: {input}"));
+                }
+                continue;
+            }
+            if let Some(names) = line.strip_prefix("- calls: ") {
+                pending = names.split(", ").map(crate::ToolName::is_memory).collect();
+                let visible: Vec<_> = names
+                    .split(", ")
+                    .filter(|name| !crate::ToolName::is_memory(name))
+                    .collect();
+                if !visible.is_empty() {
+                    out.push(format!("- calls: {}", visible.join(", ")));
+                }
+            } else if line.starts_with("- tool: ") && pending.pop_front() == Some(true) {
+                continue;
+            } else {
+                if !line.starts_with("- tool: ") {
+                    pending.clear();
+                }
+                out.push(line.to_owned());
+            }
+        }
+        self.content = out.join("\n");
     }
 
     pub(crate) fn reasoning_len(&self) -> usize {
@@ -628,11 +715,16 @@ impl LlmBackend {
                 for (name, value) in (spec.extra_headers)(spec) {
                     request = request.header(name, value);
                 }
+                let memory_guard = options.memory_guard;
                 let manual_recovery = options.manual_recovery;
                 let meter = options.meter.clone();
                 let body = ApiRequest::new(self, messages, tools, options).for_endpoint(&base_url);
                 let request = request.json(&body).build().map_err(error::transport)?;
                 // 请求体已完成模型别名归一化。预检及构建失败没有发出请求。
+                // 图片和工具序列化可能耗时，在交给 HTTP 客户端前最后复核一次。
+                if memory_guard.is_some_and(|(store, id)| store.epoch() != Some(id)) {
+                    return Err(anyhow::Error::new(super::engine::MemoryRevoked));
+                }
                 let mut attempt = meter.start(spec.id, body.model());
                 let resp = client.execute(request).await.map_err(error::transport)?;
                 if !resp.status().is_success() {

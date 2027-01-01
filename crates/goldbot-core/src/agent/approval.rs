@@ -80,7 +80,7 @@ pub enum ApprovalScope {
         summary: String,
     },
     Search(String),
-    Memory(String),
+    Memory(uuid::Uuid, crate::types::MemoryAction, String),
 }
 
 pub enum Choice {
@@ -247,6 +247,7 @@ impl AgentState {
         action: &mut LlmAction,
         worker: Option<&mut FileEdits>,
     ) -> Result<Review> {
+        dispatch::protect_storage(&self.workspace, self.session.manager.data_dir(), action)?;
         let settings = self.session.subscribe();
         let mode = settings.borrow().mode;
         if let Some(reason) = action_denial(mode, action) {
@@ -307,14 +308,23 @@ impl AgentState {
                 }
                 Some(ApprovalScope::Search(query.clone()))
             }
-            LlmAction::Memory { note } => {
-                self.session
-                    .check_memory_decision(note)
+            LlmAction::Memory { operation, epoch } => {
+                ensure!(worker.is_none(), "子代理不支持该工具");
+                let summary = self
+                    .memory_operation(*epoch, operation, false)
                     .map_err(anyhow::Error::msg)?;
-                if !approval.memory {
-                    auto_approve = AutoApproval::Policy;
+                if !operation.writes() {
+                    None
+                } else {
+                    if !approval.memory {
+                        auto_approve = AutoApproval::Policy;
+                    }
+                    Some(ApprovalScope::Memory(
+                        epoch.context("未提供该工具")?,
+                        operation.clone(),
+                        summary,
+                    ))
                 }
-                Some(ApprovalScope::Memory(note.clone()))
             }
             LlmAction::Mcp { tool, arguments } => {
                 let (spec, normalized) = self
@@ -383,6 +393,10 @@ impl AgentState {
             !matches!(choice, Choice::Yolo) || settings.mode == AssistMode::Yolo,
             "已退出 Yolo 模式，自动批准已取消"
         );
+        if let LlmAction::Memory { operation, epoch } = action {
+            self.memory_operation(*epoch, operation, false)
+                .map_err(anyhow::Error::msg)?;
+        }
         if matches!(action, LlmAction::Shell { .. }) {
             self.profile.policy().check_shell(settings.mode)?;
         }
@@ -744,7 +758,10 @@ fn describe(app: &AgentState, action: &LlmAction, review: Option<&Review>) -> Hi
             call("CreateMCP".into()).with_input(json!({ "summary": summary }))
         }
         LlmAction::Memory { .. } if review.is_none() => call("检查项目记忆".into()),
-        LlmAction::Memory { note } => call(format!("保存项目记忆：{note}")),
+        LlmAction::Memory { .. } => match review.and_then(|r| r.scope.as_ref()) {
+            Some(ApprovalScope::Memory(_, _, summary)) => call(summary.clone()),
+            _ => call("检索项目记忆".into()),
+        },
         LlmAction::SubAgent { graph } => {
             call(format!("并行执行（{} 个子任务）", graph.nodes.len()))
         }

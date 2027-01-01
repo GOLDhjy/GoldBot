@@ -115,19 +115,32 @@ impl AgentState {
         reply_to_tool(&mut self.messages, "[todo updated]");
     }
 
-    pub(crate) fn save_project_memory(&mut self, note: &str) -> (i32, &'static str) {
-        if let Err(reason) = self.session.check_memory_decision(note) {
-            reply_to_tool(&mut self.messages, reason);
-            return (-1, reason);
-        }
-        let saved = self.project.append_memory(note);
-        let (code, result) = match saved {
-            Ok(true) => (0, "已保存项目记忆"),
-            Ok(false) => (0, "已存在相同记忆，未新增或恢复"),
-            Err(_) => (-1, "无法保存项目记忆"),
-        };
-        reply_to_tool(&mut self.messages, result);
-        (code, result)
+    pub(super) fn memory_operation(
+        &self,
+        epoch: Option<uuid::Uuid>,
+        op: &crate::types::MemoryAction,
+        execute: bool,
+    ) -> std::result::Result<String, &'static str> {
+        llm_worker::run_blocking_compat(|| {
+            let epoch = epoch.ok_or("未提供该工具")?;
+            if self.project.epoch() != Some(epoch) || self.turn_cancel.is_cancelled() {
+                return Err("操作已取消，项目授权已变更");
+            }
+            let (text, source) = if op.writes() {
+                if self.current_mode() == crate::types::AssistMode::Plan {
+                    return Err("计划模式仅允许只读分析");
+                }
+                let (text, source) = self
+                    .session
+                    .memory_evidence()
+                    .map_err(|_| "无法核对用户决定")?;
+                (text, Some(source))
+            } else {
+                (String::new(), None)
+            };
+            self.project
+                .model_operation(epoch, op, &text, source, execute)
+        })
     }
 
     /// 先取得本轮租约，再替换临时状态。补答属于原任务，保留此前的文件版本和待验证改动。

@@ -248,6 +248,22 @@ pub(crate) fn apply_file_rules(tools: &mut Vec<Value>, policy: ExecutionPolicy, 
     }
 }
 
+pub(super) fn add_memory_tools(tools: &mut Vec<Value>, read_only: bool) {
+    tools.push(tool(
+        ToolName::MEMORY_SEARCH,
+        "Search active project decisions by topic. Returns only matching notes and stable ids.",
+        json!({"query":string()}),
+        &["query"],
+    ));
+    if !read_only {
+        tools.extend([
+            tool(ToolName::MEMORY_ADD,"Save one complete durable decision quoted from the latest user statement.", json!({"note":string()}), &["note"]),
+            tool(ToolName::MEMORY_UPDATE,"Replace the unique rule explicitly changed by the user. Use its id from search and the complete new decision.",json!({"id":string(),"note":string()}), &["id","note"]),
+            tool(ToolName::MEMORY_INVALIDATE,"Mark a specific rule explicitly retired by the user inactive. Use its id from search.",json!({"id":string()}), &["id"])
+        ]);
+    }
+}
+
 pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
     let mut tools = worker_tools(read_only);
     let positive = json!({"type":"integer","minimum":1});
@@ -257,14 +273,6 @@ pub(crate) fn tools(policy: ExecutionPolicy, read_only: bool) -> Vec<Value> {
         }),
         &["label", "status"],
     );
-    if !read_only {
-        tools.push(tool(
-            ToolName::MEMORY,
-            "Extract one complete durable decision verbatim from the latest direct user text. Never save secrets, logs or tool content.",
-            json!({"note":string()}),
-            &["note"],
-        ));
-    }
     tools.extend([
         tool(
             ToolName::PLAN,
@@ -810,9 +818,29 @@ fn parse_fields(name: &str, mut args: Arguments) -> Result<LlmAction> {
         ToolName::SKILL => LlmAction::Skill {
             name: args.text("name")?,
         },
-        ToolName::MEMORY => LlmAction::Memory {
-            note: args.text("note")?,
-        },
+        name if ToolName::is_memory(name) => {
+            use crate::types::MemoryAction;
+            let operation = match name {
+                ToolName::MEMORY_SEARCH => MemoryAction::Search {
+                    query: args.text("query")?,
+                },
+                ToolName::MEMORY_ADD => MemoryAction::Add {
+                    note: args.text("note")?,
+                },
+                ToolName::MEMORY_UPDATE => MemoryAction::Update {
+                    id: args.text("id")?,
+                    note: args.text("note")?,
+                },
+                ToolName::MEMORY_INVALIDATE => MemoryAction::Invalidate {
+                    id: args.text("id")?,
+                },
+                _ => anyhow::bail!("未提供该工具"),
+            };
+            LlmAction::Memory {
+                operation,
+                epoch: None,
+            }
+        }
         ToolName::PLAN => LlmAction::Plan {
             content: args.text("content")?,
         },
@@ -917,7 +945,10 @@ mod tests {
             "update":{"path":"file","edits":[{"oldText":"a","newText":"b"}]},
             "shell":{"command":"pwd"},
             "web_search":{"query":"abc"},
-            "memory":{"note":"记录"},
+            "memory_search":{"query":"记录"},
+            "memory_add":{"note":"记录"},
+            "memory_update":{"id":"item","note":"记录"},
+            "memory_invalidate":{"id":"item"},
             "plan":{"content":"第一步"},
             "question":{"text":"要执行吗？","options":["是","否"]},
             "todo":{"items":[{"label":"测试","status":"done"}]},
@@ -931,7 +962,8 @@ mod tests {
             "set_mode":{"mode":"agent"},
             "create_mcp":{"name":"fixture","command":["server"]}
         });
-        let declarations = tools(ExecutionPolicy::LOCAL, false);
+        let mut declarations = tools(ExecutionPolicy::LOCAL, false);
+        add_memory_tools(&mut declarations, false);
         let mut names = HashSet::new();
         for schema in &declarations {
             assert_eq!(schema["type"], "function");

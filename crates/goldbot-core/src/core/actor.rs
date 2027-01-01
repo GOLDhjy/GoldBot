@@ -39,7 +39,7 @@ use crate::{
 #[derive(Clone)]
 pub(super) struct ActorRef {
     cmd_tx: mpsc::WeakUnboundedSender<SessionCommand>,
-    control: Weak<TurnControl>,
+    pub(super) control: Weak<TurnControl>,
 }
 
 impl ActorRef {
@@ -176,7 +176,8 @@ pub(super) fn spawn_session_actor(
         summary_preview: Mutex::new(crate::agent::context::summary_preview(&state.messages)),
         events_tx,
         closed: AtomicBool::new(false),
-        use_memory: Arc::clone(&state.use_memory),
+        project: state.project.clone(),
+        registry: Arc::clone(&registry),
         non_interactive,
         run: Mutex::new(RunState {
             active: ActiveWork::Idle,

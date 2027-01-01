@@ -35,6 +35,7 @@ impl AgentState {
         action: &'a LlmAction,
         scope: DispatchScope,
     ) -> anyhow::Result<Tool<'a>> {
+        dispatch::protect_storage(&self.workspace, self.session.manager.data_dir(), action)?;
         if matches!(action, LlmAction::Shell { .. }) {
             self.profile.policy().check_shell(self.current_mode())?;
         }
@@ -230,13 +231,15 @@ pub fn process_llm_result(
     let response = app.messages.last_mut().expect("引擎已记录本步回复");
     // 动作已经解析。丢弃模型提出的敏感记忆参数，避免被历史快照和后续请求继续携带。
     for call in &mut response.tool_calls {
-        if call.function.name == crate::ToolName::MEMORY
+        if crate::ToolName::is_memory(&call.function.name)
             && let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
-            && value["note"]
-                .as_str()
-                .is_some_and(crate::MemorySource::sensitive)
+            && value.as_object().is_some_and(|args| {
+                args.values()
+                    .filter_map(|v| v.as_str())
+                    .any(crate::MemorySource::sensitive)
+            })
         {
-            call.function.arguments = r#"{"note":"[redacted]"}"#.into();
+            call.function.arguments = "{}".into();
         }
     }
     app.followup_suggestion = if response.tool_calls.is_empty() {
@@ -452,14 +455,18 @@ pub(super) fn execute_batch(
                 }
                 reply_to_tool(&mut app.messages, "[plan shown]");
             }
-            LlmAction::Memory { note } => {
-                let (code, result) = app.save_project_memory(&note);
+            LlmAction::Memory { operation, epoch } => {
+                let (code, result) = match app.memory_operation(epoch, &operation, true) {
+                    Ok(output) => (0, output),
+                    Err(reason) => (-1, reason.into()),
+                };
                 if !hosted {
                     app.record_history(
                         out,
-                        HistoryEvent::named_tool("memory", "保存项目记忆".into()),
+                        HistoryEvent::named_tool(operation.name(), "项目记忆".into()),
                     );
                 }
+                reply_to_tool(&mut app.messages, &result);
                 emit_tool_result_event(app, out, code, result);
             }
             action @ (LlmAction::SubAgent { .. } | LlmAction::Agent(_)) => {

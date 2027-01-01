@@ -4,7 +4,7 @@ use anyhow::Context;
 
 pub(crate) fn print_help() {
     println!(
-        "GoldBot {}\n\n  goldbot [--session ID] [-M] [-y]  启动终端\n  goldbot -p \"任务\"                   单次任务\n  goldbot gui [--session ID]         在当前项目打开 Goldesk\n  goldbot gui --version             检查桌面端版本\n  goldbot --list-sessions            列出会话\n  goldbot acp                        启动编辑器协议进程\n  goldbot update                     更新终端与桌面端",
+        "GoldBot {}\n\n  goldbot [--session ID] [-M] [-y]  启动终端\n  goldbot -p \"任务\"                   单次任务\n  goldbot gui [--session ID]         在当前项目打开 Goldesk\n  goldbot gui --version             检查桌面端版本\n  goldbot --list-sessions            列出会话\n  goldbot acp                        启动编辑器协议进程\n  goldbot update                     更新终端与桌面端\n\n  -M / --memory 保留兼容，遵循当前项目开关，不授予读写权限。请在 Goldesk 设置 → 项目记忆中开启。",
         env!("CARGO_PKG_VERSION")
     );
 }

@@ -386,30 +386,33 @@ pub(super) fn observe(messages: &mut Vec<Message>, header: &str, body: &str) {
     reply_to_tool(messages, format!("{header}\n{body}"));
 }
 
+#[derive(Debug)]
+pub(super) struct MemoryRevoked;
+impl std::fmt::Display for MemoryRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("项目授权已变更")
+    }
+}
+impl std::error::Error for MemoryRevoked {}
+
 /// 主代理只在出站请求副本前加记忆，包括传输重试。子代理没有此入口。
 pub(super) struct RequestMemory {
-    pub enabled: std::sync::Arc<AtomicBool>,
     pub store: crate::ProjectStore,
-    pub query: String,
+    pub session: crate::session::Session,
 }
 
 impl RequestMemory {
-    async fn inject(&self, messages: &mut [Message]) -> Option<(usize, usize)> {
-        if !self.enabled.load(Ordering::Acquire) {
-            return None;
-        }
-        let i = messages.iter().rposition(|m| m.memory_target)?;
+    async fn snapshot(&self) -> Option<(uuid::Uuid, Option<String>)> {
         let store = self.store.clone();
-        let query = self.query.clone();
-        let memory = tokio::task::spawn_blocking(move || store.build_memory_message(Some(&query)))
-            .await
-            .ok()??;
-        if !self.enabled.load(Ordering::Acquire) {
-            return None;
-        }
-        let prefix = format!("{memory}\n\n---\n\n");
-        messages[i].prepend(&prefix);
-        Some((i, prefix.len()))
+        let session = self.session.clone();
+        tokio::task::spawn_blocking(move || {
+            let epoch = store.epoch()?;
+            let content = store.build_memory_message(Some(&session.memory_query()));
+            (store.epoch() == Some(epoch)).then_some((epoch, content))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -450,25 +453,68 @@ impl ModelRequest<'_> {
                 (None, None)
             };
         loop {
-            let injected = match &self.memory {
-                Some(memory) => memory.inject(self.messages).await,
-                None => None,
-            };
-            let input_tokens = self.token_meter.request_input(
-                self.messages
+            // 不复用上次传输的身份、工具、提示或回执。记忆只在此次请求的副本上展开。
+            let mut messages = std::borrow::Cow::Borrowed(&*self.messages);
+            let mut tools = std::borrow::Cow::Borrowed(self.tools);
+            let mut memory_guard = None;
+            let mut epoch = None;
+            let mut writable = false;
+            let mut meter = self.token_meter;
+            if let Some(memory) = &self.memory {
+                let snapshot = memory.snapshot().await;
+                if let Some((id, content)) = snapshot {
+                    if !tools.is_empty() {
+                        epoch = Some(id);
+                        writable = memory.session.settings().mode != crate::types::AssistMode::Plan
+                            && tools
+                                .iter()
+                                .any(|t| t["function"]["name"] == crate::ToolName::WRITE);
+                        super::protocol::add_memory_tools(tools.to_mut(), !writable);
+                        meter.set_tools(&tools);
+                        if let Some(system) = messages.to_mut().first_mut() {
+                            system
+                                .content
+                                .push_str(super::react::prompt::MEMORY_SEARCH_RULES);
+                            if writable {
+                                system
+                                    .content
+                                    .push_str(super::react::prompt::MEMORY_WRITE_RULES);
+                            }
+                        }
+                    }
+                    if let Some(content) = content
+                        && let Some(target) =
+                            messages.to_mut().iter_mut().rev().find(|m| m.memory_target)
+                    {
+                        target.prepend(&format!("{content}\n\n---\n\n"));
+                    }
+                    memory_guard = Some((&memory.store, id));
+                }
+            }
+            if messages.iter().any(|m| {
+                m.memory_epoch.is_some()
+                    || m.tool_calls
+                        .iter()
+                        .any(|c| crate::ToolName::is_memory(&c.function.name))
+            }) {
+                Message::filter_memory(messages.to_mut(), epoch);
+            }
+            let input_tokens = meter.request_input(
+                messages
                     .iter()
                     .chain(preface.as_ref())
                     .chain(instruction.as_ref())
                     .chain(self.step_instruction),
-                !self.tools.is_empty(),
+                !tools.is_empty(),
             );
             let result = self
                 .backend
                 .chat_with(
                     self.client,
-                    self.messages,
-                    self.tools,
+                    &messages,
+                    &tools,
                     ChatOptions {
+                        memory_guard,
                         meter: self.meter.clone(),
                         input_tokens,
                         manual_recovery: self.manual_recovery,
@@ -488,11 +534,14 @@ impl ModelRequest<'_> {
                         thinking(part);
                     },
                 )
-                .await;
-            if let Some((index, bytes)) = injected {
-                self.messages[index].strip_prefix_bytes(bytes);
-            }
+                .await
+                .map(|(mut response, usage)| {
+                    response.memory_epoch = epoch;
+                    response.memory_writable = writable;
+                    (response, usage)
+                });
             match result {
+                Err(error) if error.is::<MemoryRevoked>() => continue,
                 Err(error)
                     if !self.resuming
                         && retries < LLM_MAX_RETRIES

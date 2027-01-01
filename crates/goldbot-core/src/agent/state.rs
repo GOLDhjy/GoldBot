@@ -1,12 +1,6 @@
 //! 每个活动会话独占一份执行状态。宿主负责输入控件、渲染和传输。
 
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::VecDeque, sync::Arc};
 
 use crate::{
     agent::{
@@ -32,7 +26,7 @@ use crate::{
 pub struct AgentState {
     /// 当前工作区会话。不同入口只持有各自的运行时和展示状态。
     pub(crate) session: Session,
-    pub(super) project: ProjectStore,
+    pub(crate) project: ProjectStore,
     pub(crate) profile: HostProfile,
     /// 外部客户端使用独立事件流和取消信号，不读写终端。
     pub(super) client_run: Option<ClientRun>,
@@ -108,8 +102,6 @@ pub struct AgentState {
     pub(super) system_prompt_append: String,
     pub(super) backend: LlmBackend,
     pub(crate) todo_items: Vec<crate::types::TodoItem>,
-    /// 是否在用户消息中注入项目记忆。
-    pub(crate) use_memory: Arc<AtomicBool>,
 
     /// 用户通过 COMMAND.md 自定义的命令列表（启动时加载一次）。
     pub(crate) user_commands: Vec<UserCommand>,
@@ -199,7 +191,6 @@ impl AgentState {
             system_prompt_append: String::new(),
             todo_items: Vec::new(),
             backend,
-            use_memory: Arc::default(),
             user_commands,
             previous_effort: None,
             total_usage: Default::default(),
@@ -225,7 +216,6 @@ impl AgentState {
         let mut next = Self::for_session(session, registry, self.profile)?;
         next.http_client = self.http_client.clone();
         next.explicit_yes = self.explicit_yes;
-        next.use_memory = Arc::clone(&self.use_memory);
         if same {
             next.additional_directories = std::mem::take(&mut self.additional_directories);
             next.system_prompt_append = std::mem::take(&mut self.system_prompt_append);
@@ -312,11 +302,7 @@ impl AgentState {
     }
 
     pub fn use_memory(&self) -> bool {
-        self.use_memory.load(Ordering::Acquire)
-    }
-
-    pub fn set_use_memory(&self, enabled: bool) {
-        self.use_memory.store(enabled, Ordering::Release);
+        self.project.enabled()
     }
 
     /// 配置本次打开的宿主附加目录和追加指令，并立即刷新系统提示词。

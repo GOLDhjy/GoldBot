@@ -7,6 +7,7 @@ use super::{Goldesk, Page, Settings};
 
 pub(super) enum Job {
     Load,
+    SetMemory(bool),
     AddNote(String, Option<MemorySource>),
     RemoveNote(MemoryEntry),
     Activate(MemoryEntry),
@@ -38,7 +39,7 @@ fn perform(
 ) -> Result<(List, Option<String>), String> {
     let loading = matches!(job, Job::Load);
     match job {
-        Job::Load => Ok(()),
+        Job::Load | Job::SetMemory(_) => Ok(()),
         Job::AddNote(text, source) => {
             if text.trim().is_empty() || text.chars().count() > 120 {
                 return Err("请填写 1 至 120 个字符".into());
@@ -97,9 +98,10 @@ fn perform(
 }
 
 pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Context<Goldesk>) {
-    let Some(cwd) = desk.chat().map(|c| c.handle.cwd().to_owned()) else {
+    let Some(handle) = desk.chat().map(|c| c.handle.clone()) else {
         return;
     };
+    let cwd = handle.cwd().to_owned();
     let Some(s) = &mut desk.ui.settings else {
         return;
     };
@@ -112,10 +114,22 @@ pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Con
     s.mcp.error = None;
     let page = s.page;
     let local_mcp = matches!(desk.mcp, goldbot_core::McpPolicy::Local);
-    let clear = page != Page::Memory || matches!(job, Job::AddNote(..) | Job::Replace(..));
+    let clear = page != Page::Memory
+        || matches!(job, Job::AddNote(..) | Job::Replace(..) | Job::SetMemory(_));
     let engine = desk.engine.clone();
     let origin = cwd.clone();
     let task = cx.background_spawn(async move {
+        if let Job::SetMemory(enabled) = job {
+            handle
+                .set_use_memory(enabled)
+                .await
+                .map_err(|_| "无法更新项目记忆开关".to_owned())?;
+        } else if matches!(job, Job::Load) && page == Page::Memory {
+            handle
+                .refresh_memory()
+                .await
+                .map_err(|_| "无法读取项目记忆开关".to_owned())?;
+        }
         let config = engine
             .project_configuration(&cwd)
             .map_err(|e| e.to_string())?;

@@ -105,7 +105,8 @@ pub(super) struct TurnControl {
     pub(super) summary_preview: Mutex<Option<String>>,
     pub(super) events_tx: mpsc::UnboundedSender<CoreEvent>,
     pub(super) closed: AtomicBool,
-    pub(super) use_memory: Arc<AtomicBool>,
+    pub(super) project: crate::ProjectStore,
+    pub(super) registry: Arc<Mutex<HashMap<String, super::actor::ActorRef>>>,
     pub(super) non_interactive: bool,
     pub(super) run: Mutex<RunState>,
     pub(super) pending_approvals: Mutex<HashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>>,
@@ -558,14 +559,46 @@ impl SessionHandle {
         self.control.set_title(title.into(), TitleGuard::Any).await
     }
 
+    /// 仅由明确的用户操作调用。同步本引擎中同项目的全部活动快照。
     pub async fn set_use_memory(&self, enabled: bool) -> session::Result<()> {
+        self.sync_memory(Some(enabled)).await
+    }
+
+    /// 刷新其他进程对同一项目的修改，不授权。
+    pub async fn refresh_memory(&self) -> session::Result<()> {
+        self.sync_memory(None).await
+    }
+
+    async fn sync_memory(&self, change: Option<bool>) -> session::Result<()> {
         if self.control.closed.load(Ordering::Acquire) {
             return Err(SessionError::NotFound);
         }
-        self.control.use_memory.store(enabled, Ordering::Release);
-        self.control.update_snapshot(|s| s.use_memory = enabled);
-        // 与运行中的请求共享开关。发送同步通知使旧的模型重试凭证失效。
-        let _ = self.cmd_tx.send(SessionCommand::SyncSettings);
+        let control = self.control.clone();
+        self.control
+            .runtime
+            .spawn_blocking(move || {
+                if let Some(enabled) = change {
+                    control
+                        .project
+                        .set_enabled(enabled)
+                        .map_err(|_| SessionError::Storage)?;
+                }
+                let peers = control.registry.lock().map_err(|_| SessionError::Storage)?;
+                let current = control.project.enabled();
+                for peer in peers
+                    .values()
+                    .filter_map(|p| p.control.upgrade())
+                    .filter(|p| p.cwd == control.cwd)
+                {
+                    peer.update_snapshot(|s| s.use_memory = current);
+                }
+                Ok::<_, SessionError>(())
+            })
+            .await
+            .map_err(super::map_join_error)??;
+        if change.is_some() {
+            let _ = self.cmd_tx.send(SessionCommand::SyncSettings);
+        }
         Ok(())
     }
 

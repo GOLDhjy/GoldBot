@@ -139,6 +139,7 @@ pub(crate) struct ChatOptions<'a> {
     pub step_instruction: Option<&'a Message>,
     pub non_streaming: bool,
     pub debug_log_dir: Option<&'a std::path::Path>,
+    pub memory_guard: Option<(&'a crate::ProjectStore, uuid::Uuid)>,
 }
 
 impl LlmBackend {
@@ -568,6 +569,7 @@ mod tests {
             &tools(),
             ChatOptions {
                 meter: Default::default(),
+                memory_guard: None,
                 input_tokens: 1_040_000,
                 manual_recovery: false,
                 show_thinking: true,

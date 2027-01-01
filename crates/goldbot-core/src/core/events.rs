@@ -111,7 +111,7 @@ impl ApprovalKind {
                 summary: summary.clone(),
             },
             ApprovalScope::Search(query) => Self::WebSearch(query.clone()),
-            ApprovalScope::Memory(note) => Self::SaveMemory(note.clone()),
+            ApprovalScope::Memory(_, _, note) => Self::SaveMemory(note.clone()),
         }
     }
 
@@ -127,7 +127,7 @@ impl ApprovalKind {
             Self::McpTool { .. } => "以相同参数调用此工具",
             Self::CreateMcp { .. } => "保存此 MCP 服务配置",
             Self::WebSearch(_) => "搜索相同内容",
-            Self::SaveMemory(_) => "保存相同记忆",
+            Self::SaveMemory(_) => "相同的记忆操作",
         }
     }
 }

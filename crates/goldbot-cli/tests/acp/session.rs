@@ -910,8 +910,11 @@ fn relative_data_directory_is_stable_and_project_memory_follows_the_session_work
             .spawn()
             .unwrap()
     };
+    goldbot_core::ProjectStore::new(&c.root.join("home"), &c.root.join("one"))
+        .set_enabled(true)
+        .unwrap();
     let first = launch("one", "Remember unique-project-one-note");
-    c.tool("memory", json!({"note":"unique-project-one-note"}));
+    c.tool("memory_add", json!({"note":"unique-project-one-note"}));
     // 终端退出时会清除调试日志，在模型仍等待响应时验证其实际路径。
     assert!(c.root.join("home/llm_context.log").is_file());
     c.answer("saved");

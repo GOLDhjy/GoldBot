@@ -75,6 +75,7 @@ fn old_memory_prefix_is_removed_only_from_automatic_context() {
     let sandbox = Sandbox::new();
     let session = sandbox.create();
     let store = crate::ProjectStore::new(&sandbox.base, &sandbox.cwd);
+    store.set_enabled(true).unwrap();
     store.append_memory("旧规则").unwrap();
     let prefix = store.build_memory_message(None).unwrap();
     let pasted = format!("{prefix}\n\n---\n\n手动粘贴");

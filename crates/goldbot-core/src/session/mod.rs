@@ -459,6 +459,7 @@ impl Session {
                 message.strip_prefix_bytes(bytes);
             }
         }
+        crate::agent::provider::Message::filter_memory(&mut context.messages, None);
         Ok(context)
     }
 
@@ -685,12 +686,25 @@ impl Session {
         Ok(f(user))
     }
 
-    pub(crate) fn check_memory_decision(
-        &self,
-        note: &str,
-    ) -> std::result::Result<(), &'static str> {
-        self.with_latest_user_text(|user| crate::memory::quality::validate(note, user))
-            .map_err(|_| "无法读取本轮决定")?
+    /// 只使用本轮最后一次实际用户输入，来源在会话提交后才能由界面定位。
+    pub(crate) fn memory_evidence(&self) -> Result<(String, crate::MemorySource)> {
+        let mut state = self.state()?;
+        let index = state.record.history.len();
+        let active = state.runtime.current()?;
+        let (ordinal, text) = active
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                HistoryEvent::User { text } => Some(text),
+                _ => None,
+            })
+            .enumerate()
+            .last()
+            .ok_or(SessionError::Invalid("没有用户决定"))?;
+        Ok((
+            text.clone(),
+            crate::MemorySource::new(self.id(), index, crate::MemoryMessage::User(ordinal), text),
+        ))
     }
 
     pub(crate) fn memory_query(&self) -> String {

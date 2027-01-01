@@ -65,12 +65,14 @@ fn windows_project_memory() {
     memory.set_pinned(&old[0], true).unwrap();
     let closing = engine.clone();
     let saved = shots.clone();
-    const STAGES: [&str; 5] = [
+    const STAGES: [&str; 7] = [
         "01-message",
         "02-save",
         "02b-confirm",
         "03-manage",
         "04-source",
+        "05-off",
+        "06-on",
     ];
     application().with_assets(assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -112,7 +114,26 @@ fn windows_project_memory() {
                                 .timer(Duration::from_millis(400))
                                 .await;
                         }
+                        if stage == "05-off" {
+                            this.update_in(cx, |desk, w, cx| {
+                                desk.show_settings(Page::Memory, w, cx)
+                            })
+                            .unwrap();
+                            cx.background_executor()
+                                .timer(Duration::from_millis(650))
+                                .await;
+                            cx.update(|w, cx| w.click("use-memory", cx)).unwrap();
+                            cx.background_executor()
+                                .timer(Duration::from_millis(650))
+                                .await;
+                        }
                         this.update_in(cx, |desk, _, _| {
+                            if matches!(stage, "05-off" | "06-on") {
+                                assert_eq!(
+                                    desk.chat().unwrap().handle.snapshot().use_memory,
+                                    stage == "06-on"
+                                );
+                            }
                             if stage == "04-source" {
                                 assert_eq!(desk.chat().unwrap().history.memory_highlight, Some(2));
                             }
@@ -128,6 +149,8 @@ fn windows_project_memory() {
                                 "02-save" => w.click(("memory-replace", 1usize), cx),
                                 "02b-confirm" => w.click("confirm-setting", cx),
                                 "03-manage" => w.click(("memory-source", 2usize), cx),
+                                "04-source" => (),
+                                "05-off" => w.click("use-memory", cx),
                                 _ => cx.quit(),
                             }
                         })

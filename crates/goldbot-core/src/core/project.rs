@@ -169,6 +169,7 @@ impl ProjectConfiguration {
 
     /// 仅检查本项目已提交的那条消息，归档、已删除或内容变更时不猜测候选项。
     pub fn check_memory_source(&self, source: &crate::MemorySource) -> Result<()> {
+        ensure!(self.memory().enabled(), "当前项目未开启记忆");
         let error = "来源消息不可用，可能已删除、归档或不属于此项目";
         let turns = crate::session::SessionManager::new(self.data.clone())
             .read_saved_history(&self.root, &source.session_id)
@@ -546,6 +547,7 @@ mod tests {
             data: temp.path().join("data"),
             inherit_user_mcp: false,
         };
+        config.memory().set_enabled(true).unwrap();
         let session = SessionManager::new(config.data.clone())
             .create(config.root.clone(), SessionSettings::defaults())
             .unwrap();
@@ -648,6 +650,7 @@ mod tests {
         assert!(!config.skills().unwrap()[0].enabled);
         assert!(config.write_skill("greet", Some(&old), source).is_err());
         let memory = config.memory();
+        memory.set_enabled(true).unwrap();
         assert!(memory.append_memory("中文说明").unwrap());
         assert!(!memory.append_memory("中文说明").unwrap());
         memory.remove_note(&memory.notes().unwrap()[0]).unwrap();

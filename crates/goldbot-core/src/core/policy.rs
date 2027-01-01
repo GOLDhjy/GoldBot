@@ -55,6 +55,7 @@ pub struct SessionPolicy {
     pub allow_mcp_setup: bool,
     pub approval: ApprovalPolicy,
     pub mcp: McpPolicy,
+    /// 兼容旧宿主，忽略旧的注入意愿，实际状态只取项目开关。
     pub use_memory_by_default: bool,
     pub explicit_yes: bool,
     /// `true` 表示无交互模式：遇到需人工审批的操作直接拒绝，提问回退为待文本回答。

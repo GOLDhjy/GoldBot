@@ -751,7 +751,6 @@ impl CoreEngine {
             };
 
         let profile = policy.to_host_profile();
-        let use_memory = policy.use_memory_by_default;
         let explicit_yes = policy.explicit_yes;
         let non_interactive = policy.non_interactive;
         let eager_persist = policy.eager_persist || opening_existing;
@@ -768,7 +767,6 @@ impl CoreEngine {
                 }
                 let mut state = AgentState::for_session(session, registry, profile)?;
                 state.set_http_client(http_for_state);
-                state.set_use_memory(use_memory);
                 state.set_explicit_yes(explicit_yes);
                 state.configure_host_grants(extra_dirs, system_prompt_append.unwrap_or_default());
                 Ok(state)

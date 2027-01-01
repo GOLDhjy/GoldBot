@@ -168,6 +168,18 @@ fn ranked<'a>(related: &[&'a str], query: &str) -> Vec<&'a str> {
 }
 
 pub(super) fn select<'a>(entries: &'a [MemoryEntry], query: &str) -> Vec<&'a str> {
+    select_with_pins(entries, query, true)
+}
+
+pub(super) fn search<'a>(entries: &'a [MemoryEntry], query: &str) -> Vec<&'a str> {
+    select_with_pins(entries, query, false)
+}
+
+fn select_with_pins<'a>(
+    entries: &'a [MemoryEntry],
+    query: &str,
+    include_pins: bool,
+) -> Vec<&'a str> {
     let mut pins = vec![];
     let mut related = vec![];
     let mut used = 0;
@@ -180,7 +192,7 @@ pub(super) fn select<'a>(entries: &'a [MemoryEntry], query: &str) -> Vec<&'a str
         {
             continue;
         }
-        if entry.pinned {
+        if include_pins && entry.pinned {
             if pins.len() < PIN_LIMIT && used + size <= PIN_CHARS {
                 used += size;
                 pins.push(entry.text.as_str());

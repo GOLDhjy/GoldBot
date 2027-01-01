@@ -289,7 +289,7 @@ mod tests {
         state.additional_directories =
             AdditionalDirectories::new(&cwd, &[base.join("extra")]).unwrap();
         state.system_prompt_append = "open-specific-instruction".into();
-        state.set_use_memory(true);
+        state.project.set_enabled(true).unwrap();
         let (_, discovery) = std::sync::mpsc::channel();
         state.mcp_discovery_rx = Some(discovery);
         state

@@ -171,6 +171,7 @@ impl WorkerConfig {
             !auto || settings.mode == AssistMode::Yolo,
             "已退出 Yolo 模式，自动批准已取消"
         );
+        dispatch::protect_storage(&self.workspace, self.retry_log.data_dir(), action)?;
         dispatch::prepare(
             &self.workspace,
             &self.additional_directories,
@@ -187,6 +188,7 @@ impl WorkerConfig {
         scope: DispatchScope,
     ) -> Result<(i32, String)> {
         let context = dispatch::ReadContext {
+            excluded: Some(dispatch::storage_root(self.retry_log.data_dir())),
             workspace: self.workspace.clone(),
             directories: self.additional_directories.clone(),
             settings: self.session_settings.clone(),

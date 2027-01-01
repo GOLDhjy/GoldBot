@@ -498,6 +498,7 @@ pub(super) fn execute_read(
 ) {
     app.task_event(out, call);
     let context = dispatch::ReadContext {
+        excluded: Some(dispatch::storage_root(app.session.manager.data_dir())),
         workspace: app.workspace.clone(),
         directories: app.additional_directories.clone(),
         scope,

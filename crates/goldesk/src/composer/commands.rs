@@ -19,7 +19,7 @@ pub fn presentation(action: Builtin) -> (&'static str, &'static str) {
         Builtin::Clear => ("eraser", "清空上下文"),
         Builtin::Undo => ("undo-2", "撤销编辑"),
         Builtin::Memory => ("book-open", "项目记忆"),
-        Builtin::NoMemory => ("sliders-horizontal", "切换记忆注入"),
+        Builtin::NoMemory => ("sliders-horizontal", "关闭项目记忆"),
         Builtin::Skills => ("blocks", "管理技能"),
         Builtin::Mcp => ("plug", "MCP"),
         Builtin::Status => ("gauge", "会话状态"),
@@ -64,7 +64,7 @@ pub fn command_rows(mut snapshot: SessionSnapshot, token: &str) -> Vec<(String, 
                 Builtin::Undo => "先预览本轮文件修改",
                 Builtin::Memory => "查看和编辑当前项目的记忆",
                 Builtin::NoMemory if snapshot.use_memory => "当前已开启，选择后关闭",
-                Builtin::NoMemory => "当前已关闭，选择后开启",
+                Builtin::NoMemory => "当前已关闭，开启请使用 /memory",
                 Builtin::Skills => "打开技能库，输入 $ 可直接选择技能",
                 Builtin::Mcp => "查看 MCP 服务器状态",
                 Builtin::Status => "查看项目、模型和执行模式",
@@ -79,22 +79,6 @@ pub fn command_rows(mut snapshot: SessionSnapshot, token: &str) -> Vec<(String, 
         .into_iter()
         .map(|cmd| (cmd.description.clone(), format!("{prefix}{} ", cmd.name)))
         .collect()
-}
-
-pub(super) fn toggle_memory(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
-    let Some(chat) = desk.chat() else { return };
-    let enable = !chat.handle.snapshot().use_memory;
-    desk.request(cx, move |h| async move {
-        h.set_use_memory(enable).await?;
-        Ok(Some(
-            if enable {
-                "已开启项目记忆注入"
-            } else {
-                "已关闭项目记忆注入"
-            }
-            .into(),
-        ))
-    });
 }
 
 pub(super) fn compact_context(desk: &mut Goldesk, cx: &mut Context<Goldesk>) {
@@ -153,7 +137,10 @@ pub(crate) fn run_builtin(
         Builtin::Clear => desk.toggle_menu(Menu::Clear, cx),
         Builtin::Undo => desk.preview_undo(cx),
         Builtin::Memory => desk.show_settings(Page::Memory, w, cx),
-        Builtin::NoMemory => toggle_memory(desk, cx),
+        Builtin::NoMemory => desk.request(cx, |h| async move {
+            h.set_use_memory(false).await?;
+            Ok(Some("已关闭当前项目的记忆".into()))
+        }),
         Builtin::Skills => desk.show_settings(Page::Skills, w, cx),
         Builtin::Mcp => desk.toggle_menu(Menu::Mcp, cx),
         Builtin::Help => desk.show_settings(Page::Keys, w, cx),
@@ -165,9 +152,9 @@ pub(crate) fn run_builtin(
                     snapshot.settings.backend.display_name(),
                     mode_info(snapshot.settings.mode).1,
                     if snapshot.use_memory {
-                        "已注入项目记忆"
+                        "项目记忆已开启"
                     } else {
-                        "未注入项目记忆"
+                        "项目记忆已关闭"
                     },
                     display_path(&snapshot.cwd).display()
                 ));

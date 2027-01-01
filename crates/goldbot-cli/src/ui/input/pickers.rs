@@ -339,6 +339,14 @@ pub(super) async fn dispatch_builtin_command(
             screen.emit(&["  /compact: 已加入压缩队列。".to_string()]);
         }
         BuiltinCommand::Memory => {
+            if !app
+                .engine
+                .project_configuration(&app.snapshot.cwd)
+                .is_ok_and(|cfg| cfg.memory().enabled())
+            {
+                screen.emit(&["  项目记忆已关闭，可在 Goldesk 设置中开启。".to_owned()]);
+                return;
+            }
             let memory = app
                 .engine
                 .project_configuration(&app.snapshot.cwd)
@@ -369,18 +377,12 @@ pub(super) async fn dispatch_builtin_command(
             screen.emit(&[label]);
         }
         BuiltinCommand::NoMemory => {
-            let enabled = !app.snapshot.use_memory;
-            if let Err(error) = app.handle.set_use_memory(enabled).await {
+            if let Err(error) = app.handle.set_use_memory(false).await {
                 app.report_session_error(screen, &error);
                 return;
             }
             app.sync_snapshot();
-            let state = if enabled {
-                "ON（记忆注入已启用）"
-            } else {
-                "OFF（记忆注入已禁用）"
-            };
-            screen.emit(&[format!("  Memory: {}", state)]);
+            screen.emit(&["  已关闭当前项目的记忆（所有入口）".to_owned()]);
         }
         BuiltinCommand::Skills => {
             if app.snapshot.skills.is_empty() {
@@ -429,7 +431,12 @@ pub(super) async fn dispatch_builtin_command(
             } else {
                 "OFF"
             };
-            let memory = if app.snapshot.use_memory { "ON" } else { "OFF" };
+            let _ = app.handle.refresh_memory().await;
+            let memory = if app.handle.snapshot().use_memory {
+                "ON"
+            } else {
+                "OFF"
+            };
             let images = if app.snapshot.supports_images {
                 "支持图片 (F4)"
             } else {

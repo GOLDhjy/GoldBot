@@ -40,6 +40,75 @@ impl DispatchScope {
     }
 }
 
+/// 数据目录可能就在工作区内。直接文件工具和明显指向受管目录的命令都不能代替项目设置。
+pub(super) fn protect_storage(workspace: &Path, data: &Path, action: &LlmAction) -> Result<()> {
+    let root = storage_root(data);
+    let denied = "不能通过通用工具访问受管数据";
+    match action {
+        LlmAction::ReadFile { path, .. }
+        | LlmAction::WriteFile { path, .. }
+        | LlmAction::UpdateFile { path, .. }
+        | LlmAction::SearchFiles { path, .. }
+        | LlmAction::GlobFiles { path, .. } => {
+            if let Some(target) = crate::tools::resolve_unrestricted(workspace, path) {
+                ensure!(!inside_storage(&target, &root), denied);
+            }
+        }
+        LlmAction::Shell { command } => {
+            let normalized = command.replace('\\', "/").to_lowercase();
+            let path = crate::paths::display_path(&root)
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase();
+            let relative = root
+                .strip_prefix(workspace)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().replace('\\', "/").to_lowercase());
+            // 拦截直接指定受管目录和文件的命令，不妨碍普通项目文档或源码。
+            ensure!(
+                !normalized.contains(&path)
+                    && !relative.is_some_and(|p| normalized.contains(&format!("{p}/")))
+                    && !normalized.contains(".goldbot/memory")
+                    && !normalized.contains("goldbot_memory_dir")
+                    && !normalized.split("memory/").skip(1).any(|tail| {
+                        tail.split_once('/').is_some_and(|(_, file)| {
+                            ["access", "memory.md", "memory.lock"]
+                                .iter()
+                                .any(|name| file.starts_with(name))
+                        })
+                    }),
+                denied
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(super) fn storage_root(data: &Path) -> PathBuf {
+    let root = data
+        .canonicalize()
+        .unwrap_or_else(|_| data.to_owned())
+        .join("memory");
+    root.canonicalize().unwrap_or(root)
+}
+
+fn inside_storage(target: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let t = crate::paths::display_path(target)
+            .to_string_lossy()
+            .to_lowercase();
+        let r = crate::paths::display_path(root)
+            .to_string_lossy()
+            .to_lowercase();
+        Path::new(&t).starts_with(r)
+    }
+    #[cfg(not(windows))]
+    target.starts_with(root)
+}
+
 /// 所有入口执行模型动作前的共同权限限制。客户端可以进一步限制工具和请求授权。
 pub(super) fn action_denial(mode: AssistMode, action: &LlmAction) -> Option<&'static str> {
     if let LlmAction::SetMode { mode: next } = action
@@ -52,6 +121,7 @@ pub(super) fn action_denial(mode: AssistMode, action: &LlmAction) -> Option<&'st
         return None;
     }
     match action {
+        LlmAction::Memory { operation, .. } if !operation.writes() => None,
         LlmAction::Shell { .. }
         | LlmAction::WriteFile { .. }
         | LlmAction::UpdateFile { .. }
@@ -295,6 +365,7 @@ pub(crate) enum ReadOutput {
 }
 
 pub(super) struct ReadContext {
+    pub excluded: Option<PathBuf>,
     pub workspace: PathBuf,
     pub directories: AdditionalDirectories,
     pub settings: watch::Receiver<SessionSettings>,
@@ -308,6 +379,7 @@ impl Read {
     /// 每次只处理一个工具。等待编辑器缓冲区期间允许取消，返回后重新核对路径。
     pub async fn run(self, context: ReadContext) -> Result<ReadOutput> {
         let ReadContext {
+            excluded,
             workspace,
             directories,
             settings,
@@ -321,6 +393,12 @@ impl Read {
                 target
             }
         };
+        ensure!(
+            !excluded
+                .as_ref()
+                .is_some_and(|root| inside_storage(target, root)),
+            "不能通过通用工具访问受管数据"
+        );
         if let DispatchScope::Approved(file) = &scope {
             file.check(&workspace, target)?;
             ensure!(!cancel.is_cancelled(), "读取已取消");
@@ -354,8 +432,11 @@ impl Read {
                 );
             }
             let walk = |target| {
-                FileWalk::new(target, Some(cancel.flag()))
-                    .map(|w| w.within(&workspace, &directories).on_scan(on_scan))
+                FileWalk::new(target, Some(cancel.flag())).map(|w| {
+                    w.within(&workspace, &directories)
+                        .exclude(excluded)
+                        .on_scan(on_scan)
+                })
             };
             let result = match self {
                 Self::File {
@@ -614,6 +695,58 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn managed_memory_is_protected_for_native_tools_and_direct_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        let data = cwd.join("data");
+        let managed = data.join("memory/test");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join("MEMORY.md"), "SENTINEL").unwrap();
+        for action in [
+            LlmAction::ReadFile {
+                path: "data/memory/test/MEMORY.md".into(),
+                offset: None,
+                limit: None,
+            },
+            LlmAction::WriteFile {
+                path: "data/memory/test/access".into(),
+                content: "enabled".into(),
+            },
+            LlmAction::SearchFiles {
+                path: "data/memory".into(),
+                pattern: "SENTINEL".into(),
+            },
+            LlmAction::Shell {
+                command: "echo enabled > data/memory/test/access".into(),
+            },
+            LlmAction::Shell {
+                command: format!("cat {}/test/access", data.join("memory").display()),
+            },
+        ] {
+            assert!(protect_storage(&cwd, &data, &action).is_err());
+        }
+        assert!(
+            protect_storage(
+                &cwd,
+                &data,
+                &LlmAction::Shell {
+                    command: "git diff -- docs/memory.md".into(),
+                }
+            )
+            .is_ok()
+        );
+        let walk = FileWalk::new(&cwd, None)
+            .unwrap()
+            .exclude(Some(storage_root(&data)));
+        assert_eq!(
+            crate::tools::search::search_files("SENTINEL", walk)
+                .unwrap()
+                .match_count,
+            0
+        );
+    }
+
     #[tokio::test]
     async fn cancelled_read_does_not_contact_the_editor() {
         let cancel = TurnCancel::default();
@@ -627,6 +760,7 @@ mod tests {
         };
         let error = read
             .run(ReadContext {
+                excluded: None,
                 workspace: PathBuf::new(),
                 directories: Default::default(),
                 settings: watch::channel(SessionSettings::defaults()).1,
@@ -678,6 +812,7 @@ mod tests {
         for read in reads {
             let error = read
                 .run(ReadContext {
+                    excluded: None,
                     workspace: cwd.clone(),
                     directories: dirs.clone(),
                     settings: current.clone(),

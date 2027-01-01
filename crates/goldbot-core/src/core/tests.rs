@@ -287,7 +287,7 @@ fn approval_kind_maps_every_scope_to_clear_label() {
             "以相同参数调用此工具",
         ),
         (ApprovalKind::WebSearch("rust".into()), "搜索相同内容"),
-        (ApprovalKind::SaveMemory("note".into()), "保存相同记忆"),
+        (ApprovalKind::SaveMemory("note".into()), "相同的记忆操作"),
     ];
     for (kind, expected) in cases {
         assert_eq!(kind.session_scope_label(), expected);

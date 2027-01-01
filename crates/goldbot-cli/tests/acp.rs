@@ -1087,20 +1087,22 @@ fn streamed_memory_requires_permission_and_only_the_next_answer_finishes() {
     let mut c = Client::new();
     let id = c.agent_session("notes");
     let memories = c.root.join("home/memory");
+    let store = goldbot_core::ProjectStore::new(&c.root.join("home"), &c.root.join("notes"));
+    store.set_enabled(true).unwrap();
     for (turn, choice) in [(3, "reject"), (4, "allow")] {
         c.prompt(turn, &id, "Remember user prefers Rust");
         let (mut stream, request) = c.accept();
+        assert!(tool_schema(&request, "memory_add").is_some());
+        assert!(tool_schema(&request, "memory").is_none());
         if turn == 4 {
-            assert_eq!(
-                request["messages"][2]["reasoning_content"],
-                "private-stream"
-            );
+            assert!(!request["messages"].to_string().contains("private-stream"));
+            assert!(!request["messages"].to_string().contains("memory_3"));
         }
         let call_id = format!("memory_{turn}");
         let first = json!({"choices":[{"delta":{
             "role":"assistant","reasoning_content":"private-stream",
             "tool_calls":[{"index":0,"id":call_id,"type":"function",
-                "function":{"name":"memory","arguments":"{\"note\":\"user prefers "}}]
+                "function":{"name":"memory_add","arguments":"{\"note\":\"user prefers "}}]
         }}]});
         let tail = json!({"choices":[{"delta":{"tool_calls":[
             {"index":0,"function":{"arguments":"Rust\"}"}}
@@ -1124,7 +1126,7 @@ fn streamed_memory_requires_permission_and_only_the_next_answer_finishes() {
         c.permission(&call, choice);
         if choice == "reject" {
             c.status(&call, "failed");
-            assert!(!memories.exists());
+            assert!(!Path::new(&store.memory_path_display()).exists());
         } else {
             c.status(&call, "in_progress");
             c.status(&call, "completed");

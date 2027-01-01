@@ -514,7 +514,9 @@ impl Goldesk {
                             ),
                     )
             });
-        let memory = if chat.is_some() && history.memory_lines.contains_key(&i) {
+        let memory = if history.memory_lines.contains_key(&i)
+            && chat.is_some_and(|c| c.handle.snapshot().use_memory)
+        {
             let id = id.to_owned();
             Some(
                 button(("save-memory", i), "brain", "保存为项目记忆", p)

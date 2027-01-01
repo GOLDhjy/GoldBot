@@ -66,9 +66,8 @@ pub(super) async fn spawn_llm_worker(
     let client = http_client.clone();
     let mut messages = app.messages.clone();
     let memory = engine::RequestMemory {
-        enabled: Arc::clone(&app.use_memory),
         store: app.project.clone(),
-        query: app.session.memory_query(),
+        session: app.session.clone(),
     };
     let tools = Arc::clone(&app.llm_tools);
     let show_thinking = app.show_thinking;

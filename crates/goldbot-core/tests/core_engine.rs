@@ -25,6 +25,9 @@ use goldbot_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "core_engine/memory.rs"]
+mod memory;
+
 #[path = "core_engine/worker_reports.rs"]
 mod worker_reports;
 
@@ -226,11 +229,45 @@ async fn next_event(events: &mut EventReceiver) -> CoreEvent {
 }
 
 #[test]
+fn project_memory_is_shared_only_by_the_actual_project() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    block_on_non_tokio(async {
+        let mut req = env.desktop_request(AssistMode::Yolo);
+        req.policy.use_memory_by_default = true;
+        let a = engine.create_session(req.clone()).await.unwrap();
+        let b = engine.create_session(req.clone()).await.unwrap();
+        assert!(!a.handle.snapshot().use_memory && !b.handle.snapshot().use_memory);
+        let second = env.cwd.join("other");
+        fs::create_dir(&second).unwrap();
+        req.cwd = second;
+        let other = engine.create_session(req).await.unwrap();
+        a.handle.set_use_memory(true).await.unwrap();
+        assert!(b.handle.snapshot().use_memory);
+        assert!(!other.handle.snapshot().use_memory);
+        assert!(
+            engine
+                .project_configuration(&env.cwd)
+                .unwrap()
+                .memory()
+                .enabled()
+        );
+        b.handle.set_use_memory(false).await.unwrap();
+        assert!(!a.handle.snapshot().use_memory);
+        for open in [a, b, other] {
+            open.handle.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn memory_switch_and_expiry_refresh_even_on_transport_retry() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
     let engine = env.engine();
     let memory = engine.project_configuration(&env.cwd).unwrap().memory();
+    memory.set_enabled(true).unwrap();
     memory.append_memory("仅常驻的请求检查").unwrap();
     memory
         .set_pinned(&memory.entries().unwrap()[0], true)
@@ -248,12 +285,12 @@ fn memory_switch_and_expiry_refresh_even_on_transport_retry() {
             if step == 2 {
                 MockModel::reply_text(stream, "完成");
             } else {
+                block_on_non_tokio(handle.set_use_memory(step == 1)).unwrap();
                 if step == 1 {
                     memory
                         .set_active(&memory.entries().unwrap()[0], false)
                         .unwrap();
                 }
-                block_on_non_tokio(handle.set_use_memory(step == 1)).unwrap();
                 write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             }
         }
@@ -272,6 +309,8 @@ fn memory_switch_and_expiry_refresh_even_on_transport_retry() {
     });
     for (step, body) in server.join().unwrap().iter().enumerate() {
         assert_eq!(body.to_string().contains("仅常驻的请求检查"), step == 0);
+        assert_eq!(body.to_string().contains("memory_add"), step != 1);
+        assert_eq!(body.to_string().contains("## Project memory"), step != 1);
     }
 }
 
@@ -296,7 +335,7 @@ fn project_memory_tool_checks_user_evidence_results_and_receipts() {
     let server = thread::spawn(move || {
         let mut receipts = vec![];
         for (_, note, _) in cases {
-            MockModel::reply_tool(model.accept().0, "memory", json!({"note":note}));
+            MockModel::reply_tool(model.accept().0, "memory_add", json!({"note":note}));
             let (stream, request) = model.accept();
             receipts.push(
                 request["messages"]
@@ -315,6 +354,7 @@ fn project_memory_tool_checks_user_evidence_results_and_receipts() {
             .create_session(env.desktop_request(AssistMode::Yolo))
             .await
             .unwrap();
+        opened.handle.set_use_memory(true).await.unwrap();
         for (question, _, _) in cases {
             opened.handle.submit_text(question).await.unwrap();
             loop {
@@ -387,8 +427,8 @@ fn project_memory_follows_live_changes_across_main_worker_and_reopened_hosts() {
         for step in 0..5 {
             if step == 1 {
                 let source = MemorySource::new(&id, 0, MemoryMessage::User(0), "规则来源");
-                assert!(config.save_memory_from(NOTE, source).unwrap());
                 opened.handle.set_use_memory(true).await.unwrap();
+                assert!(config.save_memory_from(NOTE, source).unwrap());
             }
             if step >= 3 {
                 opened.handle.close().await.unwrap();
@@ -403,7 +443,7 @@ fn project_memory_follows_live_changes_across_main_worker_and_reopened_hosts() {
                 };
                 req.policy.mcp = McpPolicy::Disabled;
                 opened = engine.open_session(id.clone(), req.clone()).await.unwrap();
-                opened.handle.set_use_memory(true).await.unwrap();
+                assert!(opened.handle.snapshot().use_memory);
             }
             opened
                 .handle
@@ -441,6 +481,7 @@ fn project_memory_follows_live_changes_across_main_worker_and_reopened_hosts() {
         );
         assert!(!body.contains("goldbot-memory:v1") && !body.contains(&id));
         assert!(!body.contains("MEMORY.md"));
+        assert_eq!(body.contains("memory_search"), !matches!(step, 0 | 2));
     }
     let saved =
         fs::read_to_string(env.data_dir.join("sessions").join(format!("{id}.json"))).unwrap();

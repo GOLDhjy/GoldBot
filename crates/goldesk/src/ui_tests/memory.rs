@@ -29,6 +29,16 @@ fn open_settings(host: &Fixture, cx: &mut TestAppContext) {
     ready(host, cx);
 }
 
+fn enable_memory(host: &Fixture, cx: &mut TestAppContext) {
+    open_settings(host, cx);
+    assert!(!store(host, cx).enabled());
+    host.window(cx, |w, _| assert!(w.try_find("add-memory").is_none()));
+    click(host, cx, "use-memory");
+    ready(host, cx);
+    assert!(store(host, cx).enabled());
+    click(host, cx, "back-settings");
+}
+
 fn click(host: &Fixture, cx: &mut TestAppContext, id: impl Into<gpui_kit::ElementId>) {
     host.window(cx, |w, cx| w.click(id, cx));
 }
@@ -39,6 +49,7 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
         json!({"role":"assistant","content":"目录由 models.dev 同步。" }),
     ]);
     let host = Fixture::open(cx, Some(&model));
+    enable_memory(&host, cx);
     let memory = store(&host, cx);
     host.window(cx, |w, cx| {
         w.input("请确认模型目录来源\n保留同步记录", cx);
@@ -114,6 +125,15 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
     assert!(!entries[0].active && entries[1].active);
     assert_eq!(entries[0].source, original.source);
     assert!(entries[1].source.is_none() && entries[1].text.contains("本地维护"));
+    click(&host, cx, "use-memory");
+    ready(&host, cx);
+    assert!(!memory.enabled());
+    host.window(cx, |w, _| {
+        assert!(w.try_find(("memory-active", 0usize)).is_none())
+    });
+    click(&host, cx, "use-memory");
+    ready(&host, cx);
+    assert_eq!(memory.entries().unwrap(), entries);
     click(&host, cx, ("delete-note", 1usize));
     click(&host, cx, "confirm-setting");
     ready(&host, cx);
@@ -141,6 +161,7 @@ fn missing_memory_source_never_opens_another_chat(cx: &mut TestAppContext) {
     use goldbot_core::{MemoryMessage, MemorySource};
     let model = TestModel::new(vec![json!({"role":"assistant","content":"保留规则"})]);
     let host = Fixture::open(cx, Some(&model));
+    enable_memory(&host, cx);
     host.window(cx, |w, cx| {
         w.input("确认长期约定", cx);
         w.click("send", cx);
@@ -187,6 +208,7 @@ fn memory_returns_to_exact_renamed_source_while_other_chat_runs(cx: &mut TestApp
         Some((3, tx)),
     );
     let host = Fixture::open(cx, Some(&model));
+    enable_memory(&host, cx);
     let original = cx.read(|cx| host.view.read(cx).chat().unwrap().handle.clone());
     for i in 1..=2 {
         host.window(cx, |w, cx| {

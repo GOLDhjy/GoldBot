@@ -304,9 +304,9 @@ fn menu_panel(desk: &Goldesk, menu: Menu, p: Palette, cx: &mut Context<Goldesk>)
                         .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
                 )
                 .child(
-                    choice(0, "注入项目记忆".into(), snapshot.use_memory).on_click(
-                        cx.listener(|this, _, _, cx| super::commands::toggle_memory(this, cx)),
-                    ),
+                    choice(0, "管理项目记忆".into(), snapshot.use_memory).on_click(cx.listener(
+                        |this, _, w, cx| this.show_settings(crate::settings::Page::Memory, w, cx),
+                    )),
                 )
                 .child(choice(1, "压缩上下文".into(), false).on_click(
                     cx.listener(|this, _, _, cx| super::commands::compact_context(this, cx)),

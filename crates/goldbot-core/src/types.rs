@@ -220,6 +220,21 @@ impl ToolName {
     pub const SHELL: &'static str = "shell";
     pub const WEB_SEARCH: &'static str = "web_search";
     pub const MEMORY: &'static str = "memory";
+    pub const MEMORY_SEARCH: &'static str = "memory_search";
+    pub const MEMORY_ADD: &'static str = "memory_add";
+    pub const MEMORY_UPDATE: &'static str = "memory_update";
+    pub const MEMORY_INVALIDATE: &'static str = "memory_invalidate";
+
+    pub(crate) fn is_memory(name: &str) -> bool {
+        matches!(
+            name,
+            Self::MEMORY
+                | Self::MEMORY_SEARCH
+                | Self::MEMORY_ADD
+                | Self::MEMORY_UPDATE
+                | Self::MEMORY_INVALIDATE
+        )
+    }
     pub const SKILL: &'static str = "skill";
     pub const CREATE_MCP: &'static str = "create_mcp";
     pub const SUB_AGENT: &'static str = "sub_agent";
@@ -260,8 +275,8 @@ impl ToolCategory {
             ToolName::SEARCH | ToolName::GLOB => Some(Self::Search),
             ToolName::SHELL => Some(Self::Execute),
             ToolName::WEB_SEARCH => Some(Self::Fetch),
-            ToolName::MEMORY
-            | ToolName::CREATE_MCP
+            name if ToolName::is_memory(name) => Some(Self::Other),
+            ToolName::CREATE_MCP
             | ToolName::SUB_AGENT
             | ToolName::SPAWN_AGENT
             | ToolName::SEND_MESSAGE
@@ -542,6 +557,28 @@ pub struct TextEdit {
     pub new_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MemoryAction {
+    Search { query: String },
+    Add { note: String },
+    Update { id: String, note: String },
+    Invalidate { id: String },
+}
+
+impl MemoryAction {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Search { .. } => ToolName::MEMORY_SEARCH,
+            Self::Add { .. } => ToolName::MEMORY_ADD,
+            Self::Update { .. } => ToolName::MEMORY_UPDATE,
+            Self::Invalidate { .. } => ToolName::MEMORY_INVALIDATE,
+        }
+    }
+    pub(crate) fn writes(&self) -> bool {
+        !matches!(self, Self::Search { .. })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LlmAction {
     Shell {
@@ -596,9 +633,10 @@ pub enum LlmAction {
         graph: crate::agent::dag::TaskGraph,
     },
     Agent(AgentAction),
-    /// 将一条长期记忆保存到当前项目。
+    /// 代号只取自产生调用的出站请求，不从模型参数读取。
     Memory {
-        note: String,
+        operation: MemoryAction,
+        epoch: Option<uuid::Uuid>,
     },
     Final {
         summary: String,
@@ -616,7 +654,7 @@ impl LlmAction {
             Self::GlobFiles { .. } => ToolName::GLOB,
             Self::Shell { .. } => ToolName::SHELL,
             Self::WebSearch { .. } => ToolName::WEB_SEARCH,
-            Self::Memory { .. } => ToolName::MEMORY,
+            Self::Memory { operation, .. } => operation.name(),
             Self::Skill { .. } => ToolName::SKILL,
             Self::Mcp { tool, .. } => tool,
             Self::CreateMcp { .. } => ToolName::CREATE_MCP,

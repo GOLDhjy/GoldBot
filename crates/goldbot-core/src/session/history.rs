@@ -754,11 +754,12 @@ impl SessionContext {
 
     pub fn capture(messages: &[Message], question: Option<Question>, task: &str) -> Self {
         // 系统提示、工具注册和权限由当前入口重新构建。仅保存可用于续聊的消息。
-        let messages = messages
+        let mut messages = messages
             .iter()
             .filter(|m| m.role != Role::System)
             .map(Message::session_snapshot)
             .collect();
+        Message::filter_memory(&mut messages, None);
         let task = if question.is_some() {
             task.to_owned()
         } else {

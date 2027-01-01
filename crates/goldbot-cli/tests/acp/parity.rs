@@ -544,16 +544,27 @@ fn project_memory_zero_hits_pins_and_disabled_hosts_use_the_same_store() {
     let id = c.session("retrieval");
     let cwd = c.root.join("retrieval").canonicalize().unwrap();
     let store = goldbot_core::ProjectStore::new(&c.root.join("home"), &cwd);
+    store.set_enabled(true).unwrap();
     store.append_memory("Goldesk 截图用中文界面").unwrap();
     store.append_memory("长期常驻约定").unwrap();
     store
         .set_pinned(&store.entries().unwrap()[1], true)
         .unwrap();
+    store.set_enabled(false).unwrap();
     c.prompt(3, &id, "Goldesk 截图");
-    let editor = c.answer("done");
+    let (stream, editor) = c.accept();
+    Client::reply(stream, "done");
     c.finished(3, "done");
     assert!(!editor.to_string().contains("中文界面"));
     assert!(!editor.to_string().contains("常驻约定"));
+    assert!(!editor.to_string().contains("memory_search"));
+    store.set_enabled(true).unwrap();
+    c.prompt(4, &id, "Goldesk 截图");
+    let (stream, request) = c.accept();
+    assert!(tool_schema(&request, "memory_search").is_some());
+    assert!(request.to_string().contains("中文界面"));
+    Client::reply(stream, "done");
+    c.finished(4, "done");
     for (i, query) in ["数据库备份", "Goldesk 截图", "Goldesk 截图", "Goldesk 截图"]
         .into_iter()
         .enumerate()
@@ -564,12 +575,24 @@ fn project_memory_zero_hits_pins_and_disabled_hosts_use_the_same_store() {
                 .unwrap();
         }
         let mut cli = c.terminal(&cwd);
-        if i != 3 {
+        if i == 3 {
+            store.set_enabled(false).unwrap();
             cli.arg("-M");
         }
         let process = cli.args(["-p", query]).spawn().unwrap();
-        let messages = c.answer("done").to_string();
+        let (stream, request) = c.accept();
+        Client::reply(stream, "done");
         terminal_done(process, "done");
+        for tool in [
+            "memory_search",
+            "memory_add",
+            "memory_update",
+            "memory_invalidate",
+        ] {
+            assert_eq!(tool_schema(&request, tool).is_some(), i < 3);
+        }
+        assert!(tool_schema(&request, "memory").is_none());
+        let messages = request["messages"].to_string();
         assert_eq!(messages.contains("中文界面"), i == 1 || i == 2);
         assert_eq!(messages.contains("常驻约定"), i < 2);
         assert!(!messages.contains("goldbot-memory:v1"));

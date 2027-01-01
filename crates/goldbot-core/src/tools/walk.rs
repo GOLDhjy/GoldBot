@@ -19,6 +19,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub(crate) struct FileWalk<'a> {
     root: PathBuf,
     rules_root: Option<PathBuf>,
+    excluded: Option<PathBuf>,
     cancel: Option<&'a AtomicBool>,
     started: Instant,
     timeout: Duration,
@@ -40,6 +41,7 @@ impl<'a> FileWalk<'a> {
         );
         Ok(Self {
             rules_root: None,
+            excluded: None,
             root,
             cancel,
             started: Instant::now(),
@@ -59,6 +61,11 @@ impl<'a> FileWalk<'a> {
             .last()
             .unwrap_or(&self.root);
         self.rules_root = Some(root.to_owned());
+        self
+    }
+
+    pub fn exclude(mut self, path: Option<PathBuf>) -> Self {
+        self.excluded = path;
         self
     }
 
@@ -141,12 +148,17 @@ impl<'a> FileWalk<'a> {
             let root = root.as_path();
             let rules_root = self.rules_root.as_deref().unwrap_or(root);
             let mut builder = WalkBuilder::new(root);
+            let excluded = self.excluded.clone();
             // 接管忽略文件的读取，防止遍历器自动打开父目录、全局或链接到外部的规则文件。
             builder
                 .standard_filters(false)
                 .hidden(true)
                 .follow_links(false)
-                .filter_entry(|entry| !entry.path_is_symlink() && !reparse_point(entry));
+                .filter_entry(move |entry| {
+                    !entry.path_is_symlink()
+                        && !reparse_point(entry)
+                        && !excluded.as_ref().is_some_and(|root| entry.path() == root)
+                });
             builder.build_parallel().run(|| {
                 let mut visit = make_visit();
                 let mut rules = Vec::new();

@@ -357,10 +357,20 @@ impl Compaction {
     }
 
     pub fn slice<'a>(&self, messages: &'a [Message]) -> Cow<'a, [Message]> {
-        if self.task_images.is_none() && self.current_task.is_none() {
-            Cow::Borrowed(&messages[self.prefix_end..self.split])
+        let slice = &messages[self.prefix_end..self.split];
+        if self.task_images.is_none()
+            && self.current_task.is_none()
+            && !slice.iter().any(|m| {
+                m.tool_calls
+                    .iter()
+                    .any(|c| crate::ToolName::is_memory(&c.function.name))
+            })
+        {
+            Cow::Borrowed(slice)
         } else {
-            Cow::Owned(self.older(messages).cloned().collect())
+            let mut older = self.older(messages).cloned().collect();
+            Message::filter_memory(&mut older, None);
+            Cow::Owned(older)
         }
     }
 
@@ -580,6 +590,55 @@ fn summarize_for_compaction_fallback(messages: &[Message]) -> String {
 mod tests {
     use super::*;
     use crate::agent::provider::ToolCall;
+
+    #[test]
+    fn memory_pairs_are_removed_before_local_and_model_compaction() {
+        let mut first = Message::assistant("普通进度");
+        first.tool_calls = vec![
+            ToolCall::new("1", "memory", r#"{"note":"PRIVATE"}"#),
+            ToolCall::new("2", "read", "{}"),
+        ];
+        let mut second = Message::assistant("");
+        second.tool_calls = vec![ToolCall::new("1", "memory_search", "{}")];
+        let mut last = Message::assistant("");
+        last.tool_calls = vec![ToolCall::new("1", "glob", "{}")];
+        let messages = vec![
+            first,
+            Message::tool("1", "PRIVATE"),
+            Message::tool("2", "file"),
+            second,
+            Message::tool("1", "PRIVATE"),
+            last,
+            Message::tool("1", "visible"),
+        ];
+        let plan = Compaction {
+            prefix_end: 0,
+            split: messages.len(),
+            task_images: None,
+            current_task: None,
+            fingerprint: 0,
+        };
+        let older = plan.slice(&messages);
+        assert_eq!(older.len(), 4);
+        let mut legacy = Message::user(
+            "[Context compacted]\n- calls: memory, read\n- tool: PRIVATE\n- tool: file\n- user: ## Memory On conflict, follow the latest user instruction. ### Project Memory - PRIVATE\n- user: ## Memory On conflict, follow the latest user instruction. ### Project Memory - PRIVATE --- chat",
+        );
+        legacy.compaction = Some(SummarySource::Local);
+        let mut legacy = vec![legacy];
+        Message::filter_memory(&mut legacy, None);
+        assert_eq!(
+            legacy[0].content,
+            "[Context compacted]\n- calls: read\n- tool: file\n- user: chat"
+        );
+        for body in [
+            summary_input(&older).content,
+            summarize_for_compaction_fallback(&older),
+        ] {
+            assert!(body.contains("file") && body.contains("visible") && body.contains("read"));
+            assert!(!body.contains("PRIVATE") && !body.contains("memory"));
+        }
+        assert_eq!(messages.len(), 7);
+    }
 
     #[test]
     fn compaction_keeps_tool_batches_intact_and_accounts_for_arguments() {

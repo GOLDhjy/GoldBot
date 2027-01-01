@@ -10,7 +10,7 @@ use crate::tools::mcp::{McpRegistry, McpToolSpec};
 use crate::types::LlmAction;
 
 mod followup;
-mod prompt;
+pub(super) mod prompt;
 
 pub(crate) use followup::{FollowUpFilter, strip_followup};
 pub use prompt::find_nearest_agents_md;
@@ -101,7 +101,22 @@ pub(super) fn parse_llm_response(
     let mut actions = Vec::with_capacity(response.tool_calls.len());
     for (i, call) in response.tool_calls.iter_mut().enumerate() {
         let function = &mut call.function;
-        let action = protocol::parse_call(i + 1, &function.name, &function.arguments)?;
+        if crate::ToolName::is_memory(&function.name) {
+            ensure!(
+                main.is_some()
+                    && response.memory_epoch.is_some()
+                    && function.name != crate::ToolName::MEMORY,
+                "未提供该工具"
+            );
+        }
+        let mut action = protocol::parse_call(i + 1, &function.name, &function.arguments)?;
+        if let LlmAction::Memory { epoch, operation } = &mut action {
+            ensure!(
+                !operation.writes() || response.memory_writable,
+                "当前请求不允许此操作"
+            );
+            *epoch = response.memory_epoch;
+        }
         if matches!(action, LlmAction::CreateMcp { .. }) {
             // 只在执行动作中保留配置，避免环境变量、命令行密钥进入历史和后续请求。
             function.arguments = "{}".into();
@@ -195,6 +210,8 @@ mod tests {
             assert_eq!(messages.last().unwrap().tool_call_id.as_deref(), Some(id));
         }
         let mut response = Message::assistant("");
+        response.memory_epoch = Some(uuid::Uuid::new_v4());
+        response.memory_writable = true;
         response.tool_calls = vec![
             ToolCall::new("t", "todo", r#"{"items":[]}"#),
             ToolCall::new("w", "write", r#"{"path":"a","content":"new"}"#),
@@ -276,11 +293,13 @@ mod tests {
                 LlmAction::Agent(AgentAction::Spawn { description: second, .. }),
             ] if first == "a" && second == "b"
         ));
+        response.memory_epoch = Some(uuid::Uuid::new_v4());
+        response.memory_writable = true;
         response.tool_calls = vec![
             ToolCall::new("t", "todo", r#"{"items":[]}"#),
             ToolCall::new("plan", "plan", r#"{"content":"检查代码和测试"}"#),
             ToolCall::new("s", "set_mode", r#"{"mode":"plan"}"#),
-            ToolCall::new("m", "memory", r#"{"note":"项目规则"}"#),
+            ToolCall::new("m", "memory_add", r#"{"note":"项目规则"}"#),
             spawn("a"),
         ];
         assert_eq!(parse_main(&mut response).unwrap().len(), 5);
@@ -317,6 +336,8 @@ mod tests {
     #[test]
     fn results_and_interruption_close_each_call_in_order() {
         let mut response = Message::assistant("进度");
+        response.memory_epoch = Some(uuid::Uuid::new_v4());
+        response.memory_writable = true;
         response.tool_calls = vec![
             ToolCall::new("t", "todo", r#"{"items":[]}"#),
             ToolCall::new("a", "plan", r#"{"content":"1. Read"}"#),

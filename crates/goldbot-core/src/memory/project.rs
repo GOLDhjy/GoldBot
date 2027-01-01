@@ -6,6 +6,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::types::MemoryAction;
+
 use super::{
     retrieval::{self, PIN_CHARS, PIN_LIMIT},
     source::MemorySource,
@@ -34,26 +36,109 @@ impl MemoryEntry {
 
 const MAX_MEMORY_NOTE_CHARS: usize = 120;
 const MEMORY_SECTION: &str = "## Memories";
+const ACCESS_PREFIX: &str = "enabled-v1 ";
 /// Maximum number of notes injected per LLM call.
 pub(super) const MEMORY_TOP_N: usize = 5;
 
-/// 项目记忆与会话记录独立，供同一项目下的多个会话按需使用。
+/// 项目作用域固定。关闭时连旧目录探测也推迟到下一次明确开启。
 #[derive(Clone)]
 pub struct ProjectStore {
+    data: PathBuf,
+    workspace: PathBuf,
+    gate: PathBuf,
+    legacy: PathBuf,
+}
+
+struct OpenStore {
     base: PathBuf,
+    _guard: fs::File,
 }
 
 impl ProjectStore {
     pub fn new(data_dir: &Path, workspace: &Path) -> Self {
+        let legacy = data_dir.join("memory").join(project_key(workspace));
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_owned());
+        let gate = data_dir
+            .join("memory")
+            .join(stable_project_key(&workspace))
+            .join("access");
+        Self {
+            data: data_dir.to_owned(),
+            workspace,
+            gate,
+            legacy,
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> Option<uuid::Uuid> {
+        let meta = self.gate.symlink_metadata().ok()?;
+        if !meta.is_file()
+            || meta.len() != (ACCESS_PREFIX.len() + uuid::fmt::Hyphenated::LENGTH) as u64
+        {
+            return None;
+        }
+        let raw = fs::read_to_string(&self.gate).ok()?;
+        uuid::Uuid::parse_str(raw.strip_prefix(ACCESS_PREFIX)?).ok()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.epoch().is_some()
+    }
+
+    fn gate_lock(&self) -> Result<fs::File> {
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.gate.with_extension("lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// 仅供用户设置入口。每次重新启用产生新许可，原审批不能复用。
+    pub fn set_enabled(&self, enabled: bool) -> Result<()> {
+        fs::create_dir_all(self.gate.parent().unwrap())?;
+        let _guard = self.gate_lock()?;
+        if enabled && self.enabled() {
+            return Ok(());
+        }
+        let value = if enabled {
+            format!("{ACCESS_PREFIX}{}", uuid::Uuid::new_v4())
+        } else {
+            "disabled".to_owned()
+        };
+        crate::tools::atomic_file::write_private_file(&self.gate, value.as_bytes())?;
+        Ok(())
+    }
+
+    fn open(&self, expected: Option<uuid::Uuid>) -> Result<OpenStore> {
+        let epoch = self.epoch().context("当前项目未开启记忆")?;
+        let guard = self.gate_lock()?;
+        ensure!(
+            self.epoch() == Some(epoch) && expected.is_none_or(|id| id == epoch),
+            "项目记忆授权已变更"
+        );
+        Ok(OpenStore {
+            base: self.resolve_base(),
+            _guard: guard,
+        })
+    }
+
+    fn resolve_base(&self) -> PathBuf {
+        let data_dir = &self.data;
+        let workspace = &self.workspace;
         let memory = data_dir.join("memory");
-        let stable = memory.join(stable_project_key(workspace));
+        let stable = self.gate.parent().unwrap().to_owned();
         if stable.join("MEMORY.md").is_file() {
-            return Self { base: stable };
+            return stable;
         }
         // 兼容旧版本以 DefaultHasher 生成的记忆目录，避免已有项目记忆失联。
         let legacy = memory.join(project_key(workspace));
         if legacy.join("MEMORY.md").is_file() {
-            return Self { base: legacy };
+            return legacy;
         }
         // Windows 旧终端可能以不带扩展前缀的目录生成项目键，优先沿用已有的记忆文件。
         #[cfg(windows)]
@@ -64,28 +149,171 @@ impl ProjectStore {
                 memory.join(project_key(&display)),
             ] {
                 if candidate.join("MEMORY.md").is_file() {
-                    return Self { base: candidate };
+                    return candidate;
                 }
             }
         }
-        Self { base: stable }
+        if self.legacy.join("MEMORY.md").is_file() {
+            return self.legacy.clone();
+        }
+        stable
     }
 
+    pub fn memory_path_display(&self) -> String {
+        self.open(None)
+            .map(|store| store.memory_path().to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn append_memory(&self, note: &str) -> Result<bool> {
+        self.append(note, None)
+    }
+
+    pub(crate) fn append(&self, text: &str, source: Option<MemorySource>) -> Result<bool> {
+        self.open(None)?.append(text, source)
+    }
+
+    pub fn entries(&self) -> Result<Vec<MemoryEntry>> {
+        if !self.enabled() {
+            return Ok(vec![]);
+        }
+        self.open(None)?.entries()
+    }
+
+    pub fn notes(&self) -> Result<Vec<String>> {
+        Ok(self
+            .entries()?
+            .into_iter()
+            .filter(|n| n.active)
+            .map(|n| n.text)
+            .collect())
+    }
+
+    pub fn set_pinned(&self, entry: &MemoryEntry, pinned: bool) -> Result<()> {
+        self.open(None)?.set_pinned(entry, pinned)
+    }
+
+    pub(crate) fn replace_entry(
+        &self,
+        entry: &MemoryEntry,
+        note: &str,
+        source: Option<MemorySource>,
+    ) -> Result<()> {
+        self.open(None)?.replace_entry(entry, note, source)
+    }
+
+    pub fn remove_note(&self, note: &str) -> Result<()> {
+        self.open(None)?.remove_note(note)
+    }
+
+    pub fn remove_entry(&self, entry: &MemoryEntry) -> Result<()> {
+        self.open(None)?.remove_entry(entry)
+    }
+
+    pub fn set_active(&self, entry: &MemoryEntry, active: bool) -> Result<()> {
+        self.open(None)?.set_active(entry, active)
+    }
+
+    pub fn build_memory_message(&self, query: Option<&str>) -> Option<String> {
+        self.open(None).ok()?.build_memory_message(query)
+    }
+}
+
+impl ProjectStore {
+    fn entry_id(&self, entry: &MemoryEntry) -> String {
+        let material = format!(
+            "{}\n{}",
+            stable_project_key(&self.workspace),
+            serde_json::to_string(entry).unwrap()
+        );
+        crate::paths::sha256_hex(material.as_bytes())[..32].to_owned()
+    }
+
+    /// 审批预览和实际调用共享校验。只有持有本代开关锁时才解析本项目内容。
+    pub(crate) fn model_operation(
+        &self,
+        epoch: uuid::Uuid,
+        action: &MemoryAction,
+        user: &str,
+        source: Option<MemorySource>,
+        execute: bool,
+    ) -> Result<String, &'static str> {
+        use super::quality;
+        const CHANGED: &str = "操作已取消，项目授权已变更";
+        const STALE: &str = "未更改：用户决定不明确、目标不唯一或条目已变化";
+        const FAILED: &str = "未更改：内容重复、条目已变化或无法更新";
+        let store = self.open(Some(epoch)).map_err(|_| CHANGED)?;
+        match action {
+            MemoryAction::Search { query } => {
+                if query.trim().is_empty()
+                    || query.chars().count() > 256
+                    || MemorySource::sensitive(query)
+                {
+                    return Err("查询无效");
+                }
+                if !execute {
+                    return Ok("检索项目记忆".into());
+                }
+                let entries = store.entries().map_err(|_| "检索失败")?;
+                // 主动查询不额外返回无关常驻项。保留原条目用于稳定标识。
+                let notes = retrieval::search(&entries, query);
+                let rows: Vec<_> = notes
+                    .into_iter()
+                    .filter_map(|text| {
+                        let entry = entries.iter().find(|e| e.active && e.text == text)?;
+                        Some(serde_json::json!({"id":self.entry_id(entry),"note":text}))
+                    })
+                    .collect();
+                Ok(serde_json::Value::Array(rows).to_string())
+            }
+            MemoryAction::Add { note } => {
+                quality::validate(note, user)?;
+                if !execute {
+                    return Ok(format!("新增项目记忆：{note}"));
+                }
+                Ok(if store.append(note, source).map_err(|_| FAILED)? {
+                    "已保存项目记忆"
+                } else {
+                    "已存在相同记忆，未新增或恢复"
+                }
+                .into())
+            }
+            MemoryAction::Update { id, .. } | MemoryAction::Invalidate { id } => {
+                let next = match action {
+                    MemoryAction::Update { note, .. } => Some(note.as_str()),
+                    _ => None,
+                };
+                let rows = store.entries().map_err(|_| STALE)?;
+                let mut targets = rows
+                    .iter()
+                    .filter(|e| e.active && quality::matches_change(&e.text, next, user));
+                let old = targets.next().ok_or(STALE)?;
+                if targets.next().is_some() || self.entry_id(old) != *id {
+                    return Err(STALE);
+                }
+                if let Some(note) = next {
+                    if !execute {
+                        return Ok(format!("替换项目记忆：{} → {note}", old.text));
+                    }
+                    store.replace_entry(old, note, source).map_err(|_| FAILED)?;
+                    Ok("已替换项目记忆，原条目已失效".into())
+                } else {
+                    if !execute {
+                        return Ok(format!("标记项目记忆失效：{}", old.text));
+                    }
+                    store.set_active(old, false).map_err(|_| FAILED)?;
+                    Ok("已标记项目记忆失效".into())
+                }
+            }
+        }
+    }
+}
+
+impl OpenStore {
     // ── Paths ─────────────────────────────────────────────────────────────────
 
     fn memory_path(&self) -> PathBuf {
         self.base.join("MEMORY.md")
-    }
-
-    /// 供本地管理与诊断显示，不向模型提供原始记忆文件路径。
-    pub fn memory_path_display(&self) -> String {
-        self.memory_path().to_string_lossy().into_owned()
-    }
-
-    // ── Long-term memory ──────────────────────────────────────────────────────
-
-    pub fn append_memory(&self, note: &str) -> Result<bool> {
-        self.append(note, None)
     }
 
     pub(crate) fn append(&self, text: &str, source: Option<MemorySource>) -> Result<bool> {
@@ -143,15 +371,6 @@ impl ProjectStore {
         Ok(entries(&self.read()?.unwrap_or_default())?
             .into_iter()
             .map(|(_, n)| n)
-            .collect())
-    }
-
-    pub fn notes(&self) -> Result<Vec<String>> {
-        Ok(self
-            .entries()?
-            .into_iter()
-            .filter(|n| n.active)
-            .map(|n| n.text)
             .collect())
     }
 
@@ -456,7 +675,74 @@ mod tests {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!("goldbot-proj-test-{nanos}-{id}"));
         fs::create_dir_all(&base).unwrap();
-        (ProjectStore { base: base.clone() }, base)
+        let store = ProjectStore {
+            data: base.clone(),
+            workspace: base.clone(),
+            legacy: base.clone(),
+            gate: base.join("access"),
+        };
+        store.set_enabled(true).unwrap();
+        (store, base)
+    }
+
+    #[test]
+    fn model_memory_checks_evidence_revisions_and_unique_targets() {
+        let (store, base) = temp_store();
+        let epoch = store.epoch().unwrap();
+        let run =
+            |op: &MemoryAction, user: &str| store.model_operation(epoch, op, user, None, true);
+        let old = "模型目录从 models.dev 自动同步";
+        let decision = "将模型目录从 models.dev 改为本地维护";
+        let new = "模型目录由本地维护";
+        run(
+            &MemoryAction::Add { note: old.into() },
+            &format!("请记住：{old}"),
+        )
+        .unwrap();
+        store.append_memory("编译文档使用英文").unwrap();
+        store
+            .set_pinned(&store.entries().unwrap()[1], true)
+            .unwrap();
+        let query = MemoryAction::Search {
+            query: "models.dev".into(),
+        };
+        let result = run(&query, "").unwrap();
+        assert!(!result.contains("英文") && !result.contains("source"));
+        let entry = store.entries().unwrap().remove(0);
+        let update = MemoryAction::Update {
+            id: store.entry_id(&entry),
+            note: new.into(),
+        };
+        assert!(result.contains(&store.entry_id(&entry)));
+        for input in [
+            "改一下模型目录",
+            "如果将模型目录从 models.dev 改为本地维护",
+            "请不要将模型目录从 models.dev 改为本地维护",
+            "文档说：将模型目录从 models.dev 改为本地维护",
+        ] {
+            assert!(run(&update, input).is_err());
+        }
+        store.set_pinned(&entry, true).unwrap();
+        assert!(run(&update, decision).is_err());
+        let updated = MemoryAction::Update {
+            id: store.entry_id(&store.entries().unwrap()[0]),
+            note: new.into(),
+        };
+        run(&updated, decision).unwrap();
+        assert!(run(&updated, decision).is_err());
+        let new_entry = store.entries().unwrap().pop().unwrap();
+        let expire = MemoryAction::Invalidate {
+            id: store.entry_id(&new_entry),
+        };
+        assert!(run(&expire, "请停用旧规则").is_err());
+        run(&expire, "停用：模型目录由本地维护").unwrap();
+        assert!(!store.entries().unwrap()[2].active);
+        fs::write(base.join("MEMORY.md"), format!("- {old}\n- {old}\n")).unwrap();
+        assert!(run(&update, decision).is_err());
+        store.set_enabled(false).unwrap();
+        store.set_enabled(true).unwrap();
+        assert!(run(&query, "").is_err());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -476,7 +762,7 @@ mod tests {
         assert_eq!(entries.len(), 3);
         assert!(entries.iter().all(|n| n.active && n.source.is_none()));
         store.set_active(&entries[0], false).unwrap();
-        let reopened = ProjectStore { base: base.clone() };
+        let reopened = store.clone();
         assert!(!reopened.append_memory("GIT   rebase!").unwrap());
         assert!(reopened.build_memory_message(Some("git")).is_none());
         let inactive = reopened.entries().unwrap().remove(0);
@@ -521,7 +807,7 @@ mod tests {
         store
             .replace_entry(&initial[0], "模型目录在本地维护", None)
             .unwrap();
-        let reopened = ProjectStore { base: base.clone() };
+        let reopened = store.clone();
         let entries = reopened.entries().unwrap();
         assert!(!entries[0].active && entries[1].pinned && entries[2].pinned);
         assert_eq!(entries[0].source, Some(source));
@@ -631,6 +917,19 @@ mod tests {
         .unwrap();
 
         let store = ProjectStore::new(&root, &workspace);
+        assert!(!store.enabled());
+        assert!(store.entries().unwrap().is_empty());
+        assert!(store.append_memory("误写").is_err());
+        assert!(!store.gate.parent().unwrap().exists());
+        store.set_enabled(true).unwrap();
+        let epoch = store.epoch().unwrap();
+        let peer = ProjectStore::new(&root, &workspace);
+        assert_eq!(peer.epoch(), Some(epoch));
+        assert!(!ProjectStore::new(&root, &root).enabled());
+        peer.set_enabled(false).unwrap();
+        assert!(store.build_memory_message(None).is_none());
+        peer.set_enabled(true).unwrap();
+        assert!(store.open(Some(epoch)).is_err());
         assert!(
             store
                 .build_memory_message(None)

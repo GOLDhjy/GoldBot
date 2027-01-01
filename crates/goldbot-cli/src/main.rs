@@ -417,8 +417,8 @@ async fn main() -> anyhow::Result<()> {
         Some(id) => engine.open_session(id.clone(), req).await?,
         None => engine.create_session(req).await?,
     };
-    if options.use_memory {
-        opened.handle.set_use_memory(true).await?;
+    if options.use_memory && !opened.handle.snapshot().use_memory {
+        eprintln!("当前项目记忆已关闭。-M 不会授权读写，请在 Goldesk 设置中明确开启。");
     }
     let mut app = App::from_opened(engine, opened, headless, options.yes);
     app.sync_snapshot();

@@ -130,26 +130,33 @@ pub(super) fn memory_form(
             "手动添加长期偏好或项目约定，默认按关联使用。".into(),
         ),
     };
-    let editor = card(p)
-        .child(
-            entry(
-                "在当前会话中使用记忆",
-                "开启后优先注入常驻记忆，关联记忆仅在匹配时使用。",
-                p,
-            )
-            .child(
-                control("use-memory", p)
-                    .bg(p.rail)
-                    .child(if active { "已开启" } else { "已关闭" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request(cx, move |h| async move {
-                            h.set_use_memory(!active).await?;
-                            Ok(None)
-                        });
-                    }))
-                    .test_support(),
-            ),
+    let editor = card(p).child(
+        entry(
+            "在当前项目中使用记忆",
+            "所有会话和入口共享。开启后自动引用相关记忆，主模型可检索、新增、更新和标记失效。",
+            p,
         )
+        .child(
+            control("use-memory", p)
+                .bg(p.rail)
+                .child(if active { "已开启" } else { "已关闭" })
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    run_job(this, Job::SetMemory(!active), w, cx);
+                }))
+                .test_support(),
+        ),
+    );
+    if !active {
+        return editor.child(super::hint(
+            "已停止读取和写入。原有记忆保留，重新开启后可管理。",
+            p,
+        ));
+    }
+    let editor = editor
+        .child(super::hint(
+            "写入遵循当前模式和审批规则。计划模式只允许检索。",
+            p,
+        ))
         .child(super::hint(explanation, p))
         .child(
             row()
