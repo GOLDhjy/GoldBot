@@ -76,6 +76,7 @@ impl Goldesk {
                 desk.workspace.loading = false;
                 match result {
                     Ok(()) => {
+                        desk.save_permissions(|p| p.forget(handle.cwd(), handle.id()), cx);
                         desk.forget_saved_chat(handle.id(), cx);
                         overlay::dismiss(desk, w, cx);
                         desk.open(handle.cwd().to_path_buf(), None, w, cx);

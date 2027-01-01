@@ -32,6 +32,9 @@ fn new_chats_do_not_reuse_drafts_with_external_access(cx: &mut TestAppContext) {
         let previous = host.window(cx, |w, cx| {
             w.click("mode", cx);
             w.click(("option", mode), cx);
+            if mode == 2 {
+                w.click("confirm-full", cx);
+            }
             host.view.read(cx).active.clone()
         });
         host.until(cx, |d| !d.chat().unwrap().changing);
@@ -47,6 +50,60 @@ fn new_chats_do_not_reuse_drafts_with_external_access(cx: &mut TestAppContext) {
         });
     }
     host.close(cx);
+}
+
+#[gpui_kit::test]
+fn confirmed_default_reads_outside_then_asks_after_downgrade(cx: &mut TestAppContext) {
+    let outside = std::env::temp_dir().join(format!("goldesk-access-{}", uuid::Uuid::new_v4()));
+    let [a, b] = skills(&outside);
+    let done = json!({"role":"assistant","content":"已处理"});
+    let model = TestModel::new(vec![
+        tool("read", json!({"path":a})),
+        done.clone(),
+        tool("read", json!({"path":b})),
+        done,
+    ]);
+    let host = Fixture::first_launch(
+        cx,
+        Some(&model),
+        goldbot_core::McpPolicy::Disabled,
+        |_| {},
+        true,
+    );
+    host.window(cx, |w, cx| {
+        w.input("读取第一份", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && !d.workspace.sessions.is_empty()
+    });
+    host.window(cx, |w, cx| {
+        w.click("mode", cx);
+        w.click(("option", 1usize), cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().changing);
+    host.window(cx, |w, cx| {
+        w.input("读取第二份", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().history.approvals.is_empty());
+    host.window(cx, |w, cx| {
+        assert!(matches!(
+            host.view.read(cx).chat().unwrap().history.approvals[0].kind,
+            ApprovalKind::ExternalFile {
+                operation: ExternalFileOp::Read,
+                ..
+            }
+        ));
+        // 外部文件审批的第一个选项是拒绝，最后一个是仅本次允许。
+        w.click(("decision", 0usize), cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().busy());
+    host.close(cx);
+    fs::remove_dir_all(outside).unwrap();
+    let requests = model.requests();
+    assert!(requests[1]["messages"].to_string().contains("# 项目规范"));
+    assert!(!requests[3]["messages"].to_string().contains("# 个人规范"));
 }
 
 #[gpui_kit::test]

@@ -77,6 +77,16 @@ impl Fixture {
         mcp: goldbot_core::McpPolicy,
         setup: impl FnOnce(&std::path::Path),
     ) -> Self {
+        Self::first_launch(cx, model, mcp, setup, false)
+    }
+
+    fn first_launch(
+        cx: &mut TestAppContext,
+        model: Option<&TestModel>,
+        mcp: goldbot_core::McpPolicy,
+        setup: impl FnOnce(&std::path::Path),
+        confirm: bool,
+    ) -> Self {
         // 并行测试可能在同一个系统时钟刻度启动，独占创建目录避免相互清理。
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = loop {
@@ -104,6 +114,7 @@ impl Fixture {
                 project: Some(project),
                 session: None,
             },
+            Some(confirm),
         )
     }
 
@@ -113,6 +124,7 @@ impl Fixture {
         model: Option<&TestModel>,
         mcp: goldbot_core::McpPolicy,
         launch: Launch,
+        decision: Option<bool>,
     ) -> Self {
         let engine = CoreEngine::start(CoreConfig::with_data_dir(root.join("data")))
             .unwrap()
@@ -137,6 +149,17 @@ impl Fixture {
             handle,
             root,
         };
+        host.until(cx, |d| {
+            d.permissions.prompt.is_some() || !d.workspace.loading
+        });
+        if let Some(yes) = decision {
+            assert!(cx.read(|cx| host.view.read(cx).chat().is_none()));
+            host.window(cx, |w, cx| {
+                w.click(if yes { "confirm-full" } else { "decline-full" }, cx)
+            });
+        } else {
+            assert!(cx.read(|cx| host.view.read(cx).permissions.prompt.is_none()));
+        }
         host.ready(cx);
         host
     }

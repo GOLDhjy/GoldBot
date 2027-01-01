@@ -718,8 +718,59 @@ impl Goldesk {
             panel = panel.child(card(p).child("当前会话权限").child(options)
                 .child(hint("计划模式可只读访问工作区内外文件，禁止写入和执行命令。", p))
                 .child(hint("需要审批时，编辑及访问工作区外文件前会询问。Shell 和项目验证命令每次都须单独批准，可能以当前账户权限读写项目外文件。", p))
-                .child(hint("完全访问可按当前用户权限直接读写工作区内外文件、执行命令，仅用于可信任务。切换模式会清除外部目录授权，重开会话不保留完全访问。", p)));
+                .child(hint("完全访问可按当前用户权限直接读写工作区内外文件、执行命令，仅用于可信任务。切换模式会清除外部目录授权。", p)));
         }
+        let mut defaults = row().gap_2().flex_wrap();
+        let remember = self.permissions.policy.remember;
+        for (i, value) in crate::composer::MODES.into_iter().enumerate() {
+            let (glyph, name, _) = crate::composer::mode_info(value);
+            defaults = defaults.child(
+                control(("default-mode", i), p)
+                    .child(icon(glyph, 15.))
+                    .child(name)
+                    .when(self.permissions.policy.default == value, |el| {
+                        el.bg(p.selected)
+                    })
+                    .on_click(cx.listener(move |desk, _, _, cx| desk.default_mode(value, cx)))
+                    .test_support(),
+            );
+        }
+        panel = panel.child(
+            card(p)
+                .child("本机默认权限")
+                .child(defaults)
+                .child(hint(
+                    if self.permissions.policy.pending() {
+                        "完全访问尚待确认。确认前保持需要审批。"
+                    } else {
+                        "用于新对话和没有单独选择权限的旧对话。更改默认值不影响已打开的会话。"
+                    },
+                    p,
+                ))
+                .child(
+                    entry(
+                        "记住每个会话的权限",
+                        "关闭会清除单独记住的完全访问。重开后沿用默认值，保留明确降权和计划模式。",
+                        p,
+                    )
+                    .child(
+                        hit("remember-modes")
+                            .role(Role::Switch)
+                            .aria_label("记住每个会话的权限")
+                            .aria_toggled(if remember {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            })
+                            .child(switch_track(remember, p))
+                            .on_click(cx.listener(|desk, _, _, cx| desk.toggle_mode_memory(cx)))
+                            .test_support(),
+                    ),
+                )
+                .when_some(self.permissions.error, |el, error| {
+                    el.child(hint(error, p).text_color(p.warn))
+                }),
+        );
         let restore = !self.workspace.prefs.disable_restore;
         panel = panel.child(
             card(p).child(

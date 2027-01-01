@@ -624,6 +624,7 @@ fn full_access_is_explicit_and_never_restored_from_an_old_preference(cx: &mut Te
         }
         assert!(w.try_find(("option", 3usize)).is_none());
         w.click(("option", 2usize), cx);
+        w.click("confirm-full", cx);
     });
     host.until(cx, |d| !d.chat().unwrap().changing);
     let explicit = send(cx, "手动选择完全访问", AssistMode::Yolo);
@@ -639,7 +640,12 @@ fn full_access_is_explicit_and_never_restored_from_an_old_preference(cx: &mut Te
         .join("session-modes")
         .join(format!("{explicit}.json"));
     assert!(!legacy_mode.exists());
-    reopen(cx, &explicit, AssistMode::Off);
+    reopen(cx, &explicit, AssistMode::Yolo);
+    host.window(cx, |w, cx| {
+        w.click("mode", cx);
+        w.click(("option", 1usize), cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().changing);
     // 模拟升级之前留下的同会话、同工作区自动批准记录，重开仍应回到需要审批。
     fs::create_dir_all(legacy_mode.parent().unwrap()).unwrap();
     fs::write(
@@ -665,7 +671,7 @@ fn full_access_is_explicit_and_never_restored_from_an_old_preference(cx: &mut Te
     reopen(cx, &explicit, AssistMode::Off);
     for (index, selected, expected) in [
         (1usize, AssistMode::Off, AssistMode::Off),
-        (2, AssistMode::Yolo, AssistMode::Off),
+        (2, AssistMode::Yolo, AssistMode::Yolo),
         (0, AssistMode::Plan, AssistMode::Plan),
     ] {
         host.window(cx, |w, cx| {

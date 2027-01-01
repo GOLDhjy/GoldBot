@@ -21,7 +21,7 @@ impl Fixture {
             .block_on(engine.shutdown());
         drop(self.view);
         cx.run_until_parked();
-        Self::launch(cx, self.root, None, McpPolicy::Disabled, launch)
+        Self::launch(cx, self.root, None, McpPolicy::Disabled, launch, None)
     }
 
     fn draft(&self, cx: &TestAppContext) -> String {
@@ -36,6 +36,182 @@ impl Fixture {
                 .to_string()
         })
     }
+}
+
+#[gpui_kit::test]
+fn permissions_follow_local_consent_and_explicit_downgrades_after_restart(cx: &mut TestAppContext) {
+    use goldbot_core::types::AssistMode::{Off, Plan, Yolo};
+    let model = TestModel::new(vec![json!({"role":"assistant","content":"已提交"})]);
+    let host = Fixture::first_launch(cx, Some(&model), McpPolicy::Disabled, |_| {}, true);
+    let check = |host: &Fixture, cx: &mut TestAppContext, expected| {
+        host.window(cx, |w, cx| {
+            let mode = host
+                .view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .handle
+                .snapshot()
+                .settings
+                .mode;
+            assert_eq!(mode, expected);
+            assert!(
+                w.find("mode")
+                    .label()
+                    .unwrap()
+                    .contains(crate::composer::mode_info(mode).1)
+            );
+        })
+    };
+    let select = |host: &Fixture, cx: &mut TestAppContext, index: usize| {
+        host.window(cx, |w, cx| {
+            w.click("mode", cx);
+            w.click(("option", index), cx);
+        });
+        host.until(cx, |d| !d.chat().unwrap().changing);
+    };
+    check(&host, cx, Yolo);
+    host.window(cx, |w, cx| {
+        w.input("默认权限", cx);
+        w.click("send", cx);
+    });
+    host.until(cx, |d| {
+        !d.chat().unwrap().busy() && d.workspace.sessions.len() == 1
+    });
+    let host = host.restart(cx, Launch::default());
+    check(&host, cx, Yolo);
+    // 共享历史只保存 agent。之后每次更改都不再发消息。
+    select(&host, cx, 1);
+    let host = host.restart(cx, Launch::default());
+    check(&host, cx, Off);
+    host.window(cx, |w, cx| w.click("new", cx));
+    host.ready(cx);
+    check(&host, cx, Yolo);
+    select(&host, cx, 0);
+    let host = host.restart(cx, Launch::default());
+    check(&host, cx, Plan);
+    host.close(cx);
+    assert_eq!(model.requests().len(), 1);
+}
+
+#[gpui_kit::test]
+fn declined_default_can_be_changed_and_session_grants_revoked(cx: &mut TestAppContext) {
+    use goldbot_core::types::AssistMode::{Off, Yolo};
+    let host = Fixture::start(cx).restart(cx, Launch::default());
+    let settings = |host: &Fixture, cx: &mut TestAppContext| {
+        host.window(cx, |w, cx| {
+            w.click("settings", cx);
+            w.scroll(
+                ("mode", 1usize),
+                ScrollDelta::Pixels(point(px(0.), px(-540.))),
+                cx,
+            );
+        });
+    };
+    settings(&host, cx);
+    host.window(cx, |w, cx| {
+        w.click(("default-mode", 2usize), cx);
+        w.click("confirm-full", cx);
+        assert_eq!(host.view.read(cx).permissions.policy.default, Yolo);
+        assert_eq!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .handle
+                .snapshot()
+                .settings
+                .mode,
+            Off
+        );
+        w.press("escape", cx);
+        w.click("new", cx);
+    });
+    host.ready(cx);
+    host.window(cx, |w, cx| {
+        assert_eq!(
+            host.view
+                .read(cx)
+                .chat()
+                .unwrap()
+                .handle
+                .snapshot()
+                .settings
+                .mode,
+            Yolo
+        );
+        w.click("mode", cx);
+        w.click(("option", 2usize), cx);
+    });
+    host.until(cx, |d| !d.chat().unwrap().changing);
+    settings(&host, cx);
+    host.window(cx, |w, cx| {
+        w.click(("default-mode", 1usize), cx);
+        w.press("escape", cx);
+    });
+    let host = host.restart(cx, Launch::default());
+    assert_eq!(
+        cx.read(|cx| host
+            .view
+            .read(cx)
+            .chat()
+            .unwrap()
+            .handle
+            .snapshot()
+            .settings
+            .mode),
+        Yolo
+    );
+    settings(&host, cx);
+    host.window(cx, |w, cx| {
+        w.click("remember-modes", cx);
+        w.click("remember-modes", cx);
+        w.press("escape", cx);
+    });
+    let host = host.restart(cx, Launch::default());
+    assert_eq!(
+        cx.read(|cx| host
+            .view
+            .read(cx)
+            .chat()
+            .unwrap()
+            .handle
+            .snapshot()
+            .settings
+            .mode),
+        Off
+    );
+    host.close(cx);
+}
+
+#[gpui_kit::test]
+fn permission_save_failures_block_grants_but_allow_downgrades(cx: &mut TestAppContext) {
+    use goldbot_core::types::AssistMode::Off;
+    let host = Fixture::first_launch(cx, None, McpPolicy::Disabled, |_| {}, true);
+    let path = host.root.join("data/goldesk-permissions.lock");
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    lock.lock().unwrap();
+    for index in [1usize, 2] {
+        host.window(cx, |w, cx| {
+            w.click("mode", cx);
+            w.click(("option", index), cx);
+            if index == 2 {
+                w.click("confirm-full", cx);
+            }
+        });
+        host.until(cx, |d| !d.chat().unwrap().changing);
+        cx.read(|cx| {
+            let desk = host.view.read(cx);
+            assert!(desk.permissions.error.is_some());
+            assert_eq!(desk.chat().unwrap().handle.snapshot().settings.mode, Off);
+        });
+    }
+    drop(lock);
+    host.close(cx);
 }
 
 #[gpui_kit::test]

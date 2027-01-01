@@ -5,7 +5,7 @@ use std::{
 };
 
 use goldbot_core::{
-    HistoryEvent, OpenSessionRequest, SessionError, TurnInput,
+    HistoryEvent, SessionError, TurnInput,
     git::{self, Worktrees},
     paths::display_path,
 };
@@ -748,9 +748,17 @@ impl Goldesk {
                 if proceed != Some(true) {
                     return Ok(None);
                 }
-                // 保留模型和计划模式。项目记忆按新工作树决定。Core 在新工作树重新建立权限，不沿用完全访问。
-                let mut req = OpenSessionRequest::desktop_interactive(&path)
-                    .with_initial_settings(snapshot.settings);
+                // 新工作树不用源会话的完全访问，也不放宽用户当前设定的限制。
+                let mut req = this
+                    .update(cx, |desk, _| {
+                        desk.permissions
+                            .request(engine.data_dir(), &path, None, &[])
+                    })
+                    .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?;
+                if snapshot.settings.mode != goldbot_core::types::AssistMode::Yolo {
+                    req.policy.reset_yolo_on_open = true;
+                }
+                req = req.with_initial_settings(snapshot.settings);
                 req.policy.mcp = mcp;
                 let opened = engine.create_session(req).await?;
                 if opened.handle.cwd() != path {

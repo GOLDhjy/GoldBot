@@ -284,6 +284,7 @@ fn disabling_local_changes_checks_out_only_the_current_commit(cx: &mut TestAppCo
     host.window(cx, |w, cx| {
         w.click("mode", cx);
         w.click(("option", 2usize), cx);
+        w.click("confirm-full", cx);
     });
     host.until(cx, |desk| !desk.chat().unwrap().changing);
     cx.read(|cx| {

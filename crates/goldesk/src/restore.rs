@@ -101,7 +101,7 @@ pub(crate) struct Slot {
 }
 
 impl Chat {
-    fn target(&self) -> Target {
+    pub(crate) fn target(&self) -> Target {
         self.slot.key.clone().unwrap_or_else(|| Target {
             cwd: self.handle.cwd().to_owned(),
             id: self.handle.id().to_owned(),

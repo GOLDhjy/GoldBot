@@ -302,7 +302,7 @@ pub(super) fn render_items(
                             Tooltip::new(match mode {
                                 AssistMode::Plan => "切换模式会清除外部目录授权。计划模式不执行 Shell 或项目验证命令。",
                                 AssistMode::Off => "Shell 和项目验证命令每次都须单独批准，可能以当前账户权限读写项目外文件。",
-                                AssistMode::Yolo => "常规操作无需审批。仅用于可信任务，重开后恢复需要审批。",
+                                AssistMode::Yolo => "可读写项目内外文件、执行命令。仅用于可信任务，可在通用设置管理权限记忆。",
                             })
                             .build(w, cx)
                         }),

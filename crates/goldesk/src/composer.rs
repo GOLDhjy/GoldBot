@@ -348,13 +348,6 @@ impl Goldesk {
         .detach();
     }
 
-    pub(crate) fn choose_mode(&mut self, mode: AssistMode, cx: &mut Context<Self>) {
-        self.request(cx, move |handle| async move {
-            handle.set_mode(mode).await?;
-            Ok(None)
-        });
-    }
-
     pub fn request<F, Fut>(&mut self, cx: &mut Context<Self>, work: F)
     where
         F: FnOnce(SessionHandle) -> Fut + 'static,
@@ -578,6 +571,8 @@ impl Goldesk {
                 self.menu_trigger(
                     Menu::Mode,
                     hit("mode")
+                        .role(Role::Button)
+                        .aria_label(mode_label)
                         .hover(move |el| el.bg(p.hover))
                         .gap(px(5.))
                         .rounded_full()

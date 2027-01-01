@@ -14,6 +14,7 @@ mod mermaid;
 mod navigation;
 mod notifications;
 mod overlay;
+mod permissions;
 mod preferences;
 mod projects;
 mod pty;
@@ -153,6 +154,7 @@ struct Goldesk {
     mcp: McpPolicy,
     workspace: workspace::WorkspaceState,
     restore: restore::Restore,
+    permissions: permissions::Access,
     _conversation_watch: Task<()>,
     git: git_coordinator::GitCoordinator,
     chats: HashMap<String, Chat>,
@@ -204,6 +206,7 @@ impl Goldesk {
         let mut desk = Self {
             _conversation_watch: Self::watch_conversations(engine.clone(), window, cx),
             restore: restore::Restore::new(engine.data_dir()),
+            permissions: permissions::Access::load(engine.data_dir()),
             engine,
             mcp,
             workspace: workspace::WorkspaceState::new(prefs, save),
@@ -329,6 +332,9 @@ impl Render for Goldesk {
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)),
             )
             .child(self.title_bar(p, cx));
+        if self.permissions.prompt.is_some() {
+            return root.bg(p.bg).child(self.permission_prompt(p, cx));
+        }
         if let Some(settings) = &self.ui.settings
             && !settings.is_plugins()
         {

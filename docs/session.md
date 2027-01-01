@@ -91,7 +91,7 @@ flowchart TD
 
 终端、单次任务和 ACP 新会话未指定模式时使用 `yolo`。重开时保留 `agent` 和 `plan`，将 `yolo` 恢复为 `agent`，清空审批记忆。模型不能自行退出只读的 `plan` 或开启 `yolo`。
 
-Goldesk 交互会话使用 `desktop_interactive` 策略预设，默认 `agent`。打开时即使旧偏好或工作树设置请求 `yolo` 也因 `reset_yolo_on_open` 回到 `agent`，保留 `plan`。完全访问只能由用户在当前打开的会话中设置，模型不能切换模式。详见[文件访问与审批](goldesk.md#文件访问与审批)。
+Goldesk 使用 `desktop_interactive` 预设。仅本机交互入口经用户确认后，才可根据独立的权限设置对当前请求启用完全访问。重开保留 `plan`，其余优先使用本机明确选择，再使用确认后的默认权限。共享历史不会恢复完全访问，模型不能切换模式。详见[文件访问与审批](goldesk.md#文件访问与审批)。
 
 `agent` 模式下的审批类别和文件边界由 `ExecutionPolicy` / `SessionPolicy` 显式声明：
 - **审批类别**　ACP 与 Goldesk 使用 `HOSTED_STRICT`。在 `agent` 模式下，文件编辑、联网搜索、项目记忆和 MCP 调用需审批。ACP 也审批 Shell。Goldesk 在 `plan` 下禁止命令，在 `agent` 下每条主、子任务 Shell 和每次项目验证都须用户独立批准本次调用。文件授权和同名命令历史许可均不适用。审批卡须说明当前账户可访问项目外文件。终端与 `-p` 使用 `LOCAL_SHELL_CONFIRM`，仅拦截需确认的 Shell 命令。

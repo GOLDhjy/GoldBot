@@ -5,7 +5,7 @@ mod sidebar;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use goldbot_core::{CoreEngine, OpenSessionRequest, SessionError, SessionHandle, workspace};
+use goldbot_core::{CoreEngine, SessionError, SessionHandle, workspace};
 use gpui_kit::{
     component::{
         TitleBar,
@@ -22,7 +22,7 @@ use crate::{
     style::*,
 };
 
-enum Target {
+pub(crate) enum Target {
     Conversation(Option<String>),
     Resume(crate::restore::Target),
     Memory(goldbot_core::MemorySource),
@@ -375,7 +375,7 @@ impl Goldesk {
         self.load_chat(handle.cwd().to_owned(), Target::Reload(handle), window, cx);
     }
 
-    fn load_chat(
+    pub(crate) fn load_chat(
         &mut self,
         path: PathBuf,
         target: Target,
@@ -383,6 +383,13 @@ impl Goldesk {
         cx: &mut Context<Self>,
     ) {
         let automatic = matches!(target, Target::Sync(_));
+        if !automatic && self.permissions.policy.pending() {
+            self.permissions.prompt =
+                Some(crate::permissions::Prompt::Open(path, Box::new(target)));
+            window.focus(&self.ui.focus, cx);
+            cx.notify();
+            return;
+        }
         let mut resume = None;
         let mut memory = None;
         let (id, replace, project) = match target {
@@ -408,10 +415,12 @@ impl Goldesk {
             .unwrap_or_else(|| self.workspace.prefs.additional_directories(&path));
         if id.is_none()
             && resume.is_none()
-            && let Some(key) = self
-                .chats
-                .iter()
-                .find_map(|(id, c)| c.is_blank_reusable(&path, sources, cx).then(|| id.clone()))
+            && self.permissions.policy.default == goldbot_core::types::AssistMode::Off
+            && let Some(key) = self.chats.iter().find_map(|(id, c)| {
+                (c.is_blank_reusable(&path, sources, cx)
+                    && !self.permissions.policy.has_choice(c.handle.cwd(), id))
+                .then(|| id.clone())
+            })
         {
             if project.is_some() {
                 self.remember_project(&path, project);
@@ -535,9 +544,15 @@ impl Goldesk {
                         })
                         .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?,
                 };
-                // 旧版记录仅代表自动批准工作区操作，不授予完全访问。
-                let mut req = OpenSessionRequest::desktop_interactive(&cwd)
-                    .with_additional_directories(sources.clone());
+                let key = id
+                    .as_deref()
+                    .or_else(|| resume.as_ref().map(|k| k.id.as_str()));
+                let mut req = this
+                    .update(cx, |desk, _| {
+                        desk.permissions
+                            .request(engine.data_dir(), &cwd, key, &sources)
+                    })
+                    .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?;
                 req.policy.mcp = mcp;
                 let opened = match (id, &replace) {
                     (Some(key), Some(previous)) => {
@@ -647,6 +662,9 @@ impl Goldesk {
                     }
                 };
                 let key = desk.mount_chat(opened, history, project, window, cx);
+                if let Some(problem) = desk.permissions.error {
+                    desk.ui.notice = Some(problem.into());
+                }
                 if let Some(page) = page {
                     desk.restore_page(&key, page, window, cx);
                 }
@@ -863,6 +881,14 @@ impl Goldesk {
     }
 
     pub fn key(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.permissions.prompt.is_some() {
+            if ev.keystroke.key == "escape" {
+                self.answer_permission(false, w, cx);
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.ui.image_preview.is_some() {
             if ev.keystroke.key == "escape" {
                 crate::image_preview::close(self, w, cx);
