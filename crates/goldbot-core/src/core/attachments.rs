@@ -203,6 +203,7 @@ pub fn validate_attachments<'a>(
 }
 
 /// 在既有附件事件基础上加载新增附件并完成全量配额校验，返回新加载的附件列表。
+#[cfg(test)]
 pub fn load_and_validate_attachments(
     existing: &[HistoryEvent],
     inputs: Vec<AttachmentInput>,

@@ -40,12 +40,36 @@ use crate::{
 #[derive(Clone)]
 pub(super) struct ActorRef {
     cmd_tx: mpsc::WeakUnboundedSender<SessionCommand>,
-    pub(super) control: Weak<TurnControl>,
+    control: Weak<TurnControl>,
 }
 
 impl ActorRef {
     pub(super) fn same_actor(&self, other: &Self) -> bool {
         self.control.ptr_eq(&other.control)
+    }
+
+    /// 同步同项目活动会话的项目记忆快照；显式切换开关时一并发送 `SyncSettings` 清理过期的重试凭据。
+    pub(super) fn sync_memory_snapshot(
+        &self,
+        cwd: &std::path::Path,
+        enabled: bool,
+        notify_actor: bool,
+    ) {
+        let Some(control) = self.control.upgrade() else {
+            return;
+        };
+        if control.cwd != cwd || control.closed.load(Ordering::Acquire) {
+            return;
+        }
+        control.update_snapshot(|s| {
+            s.use_memory = enabled;
+            if notify_actor {
+                s.model_retry = None;
+            }
+        });
+        if notify_actor && let Some(tx) = self.cmd_tx.upgrade() {
+            let _ = tx.send(SessionCommand::SyncSettings);
+        }
     }
 
     pub(super) fn is_alive(&self) -> bool {

@@ -36,9 +36,21 @@ pub(crate) struct ProjectStore {
     legacy: PathBuf,
 }
 
+// 并行启动子进程时，Unix fork 到 exec 之间可能仍有同一打开文件的副本。
+// 必须在临界区结束时主动解锁，不能仅依赖最后一份描述符关闭。
+struct FileLock(fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.unlock() {
+            eprintln!("GoldBot 未能释放项目记忆文件锁: {err}");
+        }
+    }
+}
+
 struct OpenStore {
     base: PathBuf,
-    _guard: fs::File,
+    _guard: FileLock,
 }
 
 impl ProjectStore {
@@ -74,7 +86,7 @@ impl ProjectStore {
         self.epoch().is_some()
     }
 
-    fn gate_lock(&self) -> Result<fs::File> {
+    fn gate_lock(&self) -> Result<FileLock> {
         let file = fs::File::options()
             .create(true)
             .truncate(false)
@@ -82,7 +94,7 @@ impl ProjectStore {
             .write(true)
             .open(self.gate.with_extension("lock"))?;
         file.lock()?;
-        Ok(file)
+        Ok(FileLock(file))
     }
 
     /// 仅供用户设置入口。每次重新启用产生新许可，原审批不能复用。
@@ -336,14 +348,14 @@ impl OpenStore {
     }
 
     // 同项目的多个窗口、进程和模型工具共用写锁，读取只会看到原子替换前后的整份文件。
-    fn write_lock(&self) -> Result<fs::File> {
+    fn write_lock(&self) -> Result<FileLock> {
         let lock = fs::File::options()
             .create(true)
             .truncate(false)
             .write(true)
             .open(self.base.join("MEMORY.lock"))?;
         lock.try_lock().context("项目记忆正在更新，请重试")?;
-        Ok(lock)
+        Ok(FileLock(lock))
     }
 
     fn read(&self) -> Result<Option<String>> {
@@ -916,5 +928,23 @@ mod tests {
                 .contains("历史笔记")
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn duplicated_descriptor_does_not_hold_memory_locks() {
+        let (store, base) = temp_store();
+        let open = store.open(None).unwrap();
+        let inherited_gate = open._guard.0.try_clone().unwrap();
+        let mem_lock = open.write_lock().unwrap();
+        let inherited_mem = mem_lock.0.try_clone().unwrap();
+        assert!(open.write_lock().is_err());
+        drop(mem_lock);
+        // 即使存在模拟 fork 继承的副本句柄，Drop 显式解锁后仍应立即允许后续加锁。
+        drop(open.write_lock().unwrap());
+        drop(open);
+        assert!(store.append_memory("显式解锁后可继续写入").unwrap());
+        drop(inherited_mem);
+        drop(inherited_gate);
+        let _ = fs::remove_dir_all(base);
     }
 }

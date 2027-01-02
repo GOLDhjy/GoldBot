@@ -235,7 +235,6 @@ fn project_memory_is_shared_only_by_the_actual_project() {
     let engine = env.engine();
     block_on_non_tokio(async {
         let mut req = env.desktop_request(AssistMode::Yolo);
-        req.policy.use_memory_by_default = true;
         let a = engine.create_session(req.clone()).await.unwrap();
         let b = engine.create_session(req.clone()).await.unwrap();
         assert!(!a.handle.snapshot().use_memory && !b.handle.snapshot().use_memory);
@@ -258,6 +257,45 @@ fn project_memory_is_shared_only_by_the_actual_project() {
             open.handle.close().await.unwrap();
         }
     });
+}
+
+#[test]
+fn peer_memory_toggle_syncs_snapshot_and_clears_stale_model_retry() {
+    let model = MockModel::start();
+    let env = EnvFixture::new(&model.base_url);
+    let engine = env.engine();
+    let server = thread::spawn(move || {
+        // 读取请求后直接断开连接以触发网络错误，产生可恢复的 ModelRetry 凭据。
+        let (stream, _) = model.accept();
+        drop(stream);
+    });
+    block_on_non_tokio(async {
+        let req = env.desktop_request(AssistMode::Yolo);
+        let a = engine.create_session(req.clone()).await.unwrap();
+        let mut b = engine.create_session(req).await.unwrap();
+        b.handle
+            .submit_turn_with_recovery(
+                TurnInput::new(vec![HistoryEvent::user("触发限流以产生重试凭据")]).unwrap(),
+            )
+            .await
+            .unwrap();
+        loop {
+            if let CoreEvent::TurnFinished { status, .. } = next_event(&mut b.events).await {
+                assert_eq!(status, TurnStatus::Failed);
+                break;
+            }
+        }
+        let stale_token = b.handle.model_retry().expect("失败轮次应生成重试凭据");
+        // 同项目另一个句柄切换记忆开关后，peer 句柄应同步更新快照并立即清理过期重试凭据。
+        a.handle.set_use_memory(true).await.unwrap();
+        assert!(b.handle.snapshot().use_memory);
+        assert!(b.handle.model_retry().is_none());
+        let err = b.handle.retry_model(stale_token).await;
+        assert!(err.is_err(), "peer 切换项目记忆后旧重试凭据应已失效");
+        a.handle.close().await.unwrap();
+        b.handle.close().await.unwrap();
+    });
+    server.join().unwrap();
 }
 
 #[test]

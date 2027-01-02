@@ -14,7 +14,7 @@ pub mod usage;
 
 pub use crate::agent::provider::{
     FailureSeverity, IMAGE_LABEL, ImageError, ImageInput, ImageLimits, LlmBackend, LlmError,
-    TransportKind, Usage, model_display_name,
+    TransportKind, Usage,
 };
 pub use crate::agent::sub_agent::AgentView;
 pub use crate::cancel::TurnCancel;
@@ -30,11 +30,9 @@ pub use crate::core::{
     ServerTransport, SessionFileHostFactory, SessionFilter, SessionHandle, SessionPage,
     SessionPolicy, SessionSnapshot, SessionTerminalFactory, SettingsOverride, TerminalFactory,
     ToolCallRecord, ToolOrigin, ToolOutputPart, ToolStatus, ToolUpdateRecord, TurnHistory,
-    automation, load_and_validate_attachments, load_attachment, validate_attachments,
+    automation, load_attachment, validate_attachments,
 };
-pub use crate::credentials::{
-    create_template as ensure_dot_env_template, ensure_default_dot_env, normalize_api_key_value,
-};
+pub use crate::credentials::{ensure_default_dot_env, normalize_api_key_value};
 pub use crate::memory::source::{MemoryEntry, MemoryMessage, MemorySource};
 pub use crate::session::{
     ActivityState, ConversationWatcher, EmbeddedText, HistoryEvent, Result as SessionResult,
@@ -46,9 +44,9 @@ pub use crate::tools::atomic_file::write_private_file;
 pub use crate::tools::file_edits::{BufferRead, FileHost, TextFileReader};
 pub use crate::tools::mcp::{LocalServerSpec, RemoteServerSpec, ServerSpec};
 pub use crate::tools::workspace_index::{
-    WORKSPACE_FILE_LIMIT, WORKSPACE_MAX_MATCHES, WorkspaceSearchHandle, WorkspaceSearchOptions,
-    WorkspaceSearchReceiver, WorkspaceSearchResults, format_file_mention, list_workspace_files,
-    start_workspace_search, start_workspace_search_with_options,
+    WORKSPACE_FILE_LIMIT, WorkspaceSearchHandle, WorkspaceSearchOptions, WorkspaceSearchReceiver,
+    WorkspaceSearchResults, list_workspace_files, start_workspace_search,
+    start_workspace_search_with_options,
 };
 pub use crate::tools::{command, git, terminal};
 pub use crate::types::{

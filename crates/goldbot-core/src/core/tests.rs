@@ -602,14 +602,17 @@ async fn mcp_discovery_failure_emits_structured_notice_kind() {
 #[test]
 fn model_display_names_are_consistent() {
     assert_eq!(
-        crate::model_display_name("DeepSeek", "deepseek-flash"),
+        crate::agent::provider::model_display_name("DeepSeek", "deepseek-flash"),
         "DeepSeek-V4.1-Flash"
     );
     assert_eq!(
-        crate::model_display_name("DeepSeek", "deepseek-v4-pro"),
+        crate::agent::provider::model_display_name("DeepSeek", "deepseek-v4-pro"),
         "DeepSeek-V4-Pro"
     );
-    assert_eq!(crate::model_display_name("GLM", "glm-5.4"), "glm-5.4");
+    assert_eq!(
+        crate::agent::provider::model_display_name("GLM", "glm-5.4"),
+        "glm-5.4"
+    );
     let backend = LlmBackend::from_label("DeepSeek", "deepseek-flash").unwrap();
     assert_eq!(backend.display_name(), "DeepSeek-V4.1-Flash");
     let catalog = ModelCatalog::current();

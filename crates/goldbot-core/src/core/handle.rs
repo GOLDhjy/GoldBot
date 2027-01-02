@@ -249,10 +249,6 @@ impl SessionHandle {
         self.control.snapshot.borrow().clone()
     }
 
-    pub fn subscribe_snapshot(&self) -> watch::Receiver<SessionSnapshot> {
-        self.control.snapshot.subscribe()
-    }
-
     /// 区分同一会话 ID 重新打开前后的两组句柄。
     pub fn same_handle(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.control, &other.control)
@@ -585,20 +581,14 @@ impl SessionHandle {
                 }
                 let peers = control.registry.lock().map_err(|_| SessionError::Storage)?;
                 let current = control.project.enabled();
-                for peer in peers
-                    .values()
-                    .filter_map(|p| p.control.upgrade())
-                    .filter(|p| p.cwd == control.cwd)
-                {
-                    peer.update_snapshot(|s| s.use_memory = current);
+                let notify = change.is_some();
+                for peer in peers.values() {
+                    peer.sync_memory_snapshot(&control.cwd, current, notify);
                 }
                 Ok::<_, SessionError>(())
             })
             .await
             .map_err(super::map_join_error)??;
-        if change.is_some() {
-            let _ = self.cmd_tx.send(SessionCommand::SyncSettings);
-        }
         Ok(())
     }
 

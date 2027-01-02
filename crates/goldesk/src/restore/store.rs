@@ -61,6 +61,18 @@ pub(super) struct Store {
     seen: Index,
 }
 
+// 并行启动子进程时，Unix fork 到 exec 之间可能仍有同一打开文件的副本。
+// 必须在临界区结束时主动解锁，不能仅依赖最后一份描述符关闭。
+struct WriteLock(File);
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        if let Err(err) = self.0.unlock() {
+            eprintln!("Goldesk 未能释放工作现场写锁: {err}");
+        }
+    }
+}
+
 impl Store {
     fn open(dir: PathBuf) -> Self {
         let seen = read_index(&dir).unwrap_or_default();
@@ -84,7 +96,7 @@ impl Store {
         (record.target == *key).then_some(record.page)
     }
 
-    fn lock(&self) -> io::Result<File> {
+    fn lock(&self) -> io::Result<WriteLock> {
         fs::create_dir_all(&self.dir)?;
         let lock = File::options()
             .create(true)
@@ -93,7 +105,7 @@ impl Store {
             .truncate(false)
             .open(self.dir.join("write.lock"))?;
         lock.lock()?;
-        Ok(lock)
+        Ok(WriteLock(lock))
     }
 
     // 只更新本窗口确实读过的版本，不能把别的窗口较新的记录当成本窗口的基线。
@@ -297,6 +309,29 @@ mod tests {
         assert!(stale.save(b.clone(), b, page("late")).is_err());
         assert!(stale.select(Some(a)).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicated_descriptor_does_not_hold_restore_lock() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let store = Store::open(dir.clone());
+        let guard = store.lock().unwrap();
+        let inherited = guard.0.try_clone().unwrap();
+        let probe = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.join("write.lock"))
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        // Drop 显式解锁后，即使仍存在复制句柄，写锁也应立即释放。
+        probe.try_lock().unwrap();
+        probe.unlock().unwrap();
+        drop(inherited);
         fs::remove_dir_all(dir).unwrap();
     }
 }
