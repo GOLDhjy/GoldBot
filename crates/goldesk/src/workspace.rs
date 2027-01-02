@@ -7,19 +7,24 @@ use std::{
     sync::mpsc::Sender,
 };
 
-use goldbot_core::SessionInfo;
+use goldbot_core::{McpPolicy, SessionInfo};
 
-use crate::preferences::{Preferences, Project};
+use crate::{
+    navigation::sync::ConversationSync,
+    preferences::{Preferences, Project},
+};
 
 /// 工作区与会话列表状态控制器。
 pub(crate) struct WorkspaceState {
     pub prefs: Preferences,
+    pub mcp: McpPolicy,
     save: Option<Sender<Preferences>>,
+    preferences_saved: Option<async_channel::Receiver<()>>,
+    pub sync: ConversationSync,
     pub sessions: Vec<SessionInfo>,
     pub refreshing: bool,
     pub refresh_again: bool,
     pub loading: bool,
-    pub pending_sync: HashSet<String>,
     pub collapsed: HashSet<PathBuf>,
     pub shown: HashMap<PathBuf, usize>,
     pub back: Vec<String>,
@@ -27,15 +32,22 @@ pub(crate) struct WorkspaceState {
 }
 
 impl WorkspaceState {
-    pub(crate) fn new(prefs: Preferences, save: Sender<Preferences>) -> Self {
+    pub(crate) fn new(
+        prefs: Preferences,
+        mcp: McpPolicy,
+        save: Sender<Preferences>,
+        preferences_saved: Option<async_channel::Receiver<()>>,
+    ) -> Self {
         Self {
             prefs,
+            mcp,
             save: Some(save),
+            preferences_saved,
+            sync: ConversationSync::default(),
             sessions: Vec::new(),
             refreshing: false,
             refresh_again: false,
             loading: false,
-            pending_sync: HashSet::new(),
             collapsed: HashSet::new(),
             shown: HashMap::new(),
             back: Vec::new(),
@@ -43,9 +55,10 @@ impl WorkspaceState {
         }
     }
 
-    /// 退出窗口时关闭偏好写入通道，触发后台线程落盘最后一次变更。
-    pub(crate) fn close_saver(&mut self) {
+    /// 退出窗口时关闭偏好写入通道并返回落盘完成信号。
+    pub(crate) fn finish_saving(&mut self) -> Option<async_channel::Receiver<()>> {
         self.save.take();
+        self.preferences_saved.take()
     }
 
     /// 异步发送最新偏好快照给串行写入线程。
@@ -239,7 +252,7 @@ mod tests {
     #[test]
     fn refresh_coalesces_concurrent_requests() {
         let (tx, _rx) = channel();
-        let mut ws = WorkspaceState::new(Preferences::default(), tx);
+        let mut ws = WorkspaceState::new(Preferences::default(), McpPolicy::Disabled, tx, None);
         assert!(ws.begin_refresh());
         assert!(!ws.begin_refresh());
         assert!(ws.refresh_again);
@@ -256,7 +269,7 @@ mod tests {
         let (tx, rx) = channel();
         let mut prefs = Preferences::default();
         prefs.pinned.insert("s2".into());
-        let mut ws = WorkspaceState::new(prefs, tx);
+        let mut ws = WorkspaceState::new(prefs, McpPolicy::Disabled, tx, None);
         let base = Path::new("/data");
         let p1 = Path::new("/work/p1");
         let p2 = Path::new("/work/p2");
@@ -280,7 +293,7 @@ mod tests {
     #[test]
     fn navigation_history_and_forget_session_stay_consistent() {
         let (tx, _rx) = channel();
-        let mut ws = WorkspaceState::new(Preferences::default(), tx);
+        let mut ws = WorkspaceState::new(Preferences::default(), McpPolicy::Disabled, tx, None);
         let root = PathBuf::from("/work/repo");
         ws.collapsed.insert(root.clone());
 

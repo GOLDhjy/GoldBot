@@ -706,7 +706,7 @@ impl Goldesk {
         let directory = self.workspace.prefs.worktree_dir.clone();
         let project = plan.source.main_project();
         let snapshot = self.chats[&id].handle.snapshot();
-        let mcp = self.mcp.clone();
+        let mcp = self.workspace.mcp.clone();
         let pending_permissions = self.permissions.pending_save();
         let created_existing = plan.created_path().map(Path::to_path_buf);
         let task = cx.background_spawn(async move {

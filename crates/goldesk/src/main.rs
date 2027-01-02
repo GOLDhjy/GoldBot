@@ -151,12 +151,9 @@ impl Chat {
 
 struct Goldesk {
     engine: CoreEngine,
-    mcp: McpPolicy,
     workspace: workspace::WorkspaceState,
-    preferences_saved: Option<async_channel::Receiver<()>>,
     restore: restore::Restore,
     permissions: permissions::Access,
-    _conversation_watch: Task<()>,
     git: git_coordinator::GitCoordinator,
     chats: HashMap<String, Chat>,
     active: Option<String>,
@@ -202,14 +199,15 @@ impl Goldesk {
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let mut workspace = workspace::WorkspaceState::new(prefs, mcp, save, Some(finished));
+        workspace
+            .sync
+            .attach_watcher(navigation::sync::start_watch(engine.clone(), window, cx));
         let mut desk = Self {
-            _conversation_watch: Self::watch_conversations(engine.clone(), window, cx),
             restore: restore::Restore::new(engine.data_dir()),
             permissions: permissions::Access::load(engine.data_dir()),
             engine,
-            mcp,
-            workspace: workspace::WorkspaceState::new(prefs, save),
-            preferences_saved: Some(finished),
+            workspace,
             git: git_coordinator::GitCoordinator::default(),
             chats: HashMap::new(),
             active: None,
@@ -252,8 +250,7 @@ impl Goldesk {
     ) -> impl Future<Output = Result<(), async_channel::RecvError>> + use<> {
         let pages = self.flush_pages(cx);
         let permissions = self.permissions.pending_save();
-        self.workspace.close_saver();
-        let finished = self.preferences_saved.take();
+        let finished = self.workspace.finish_saving();
         async move {
             let saved = pages.recv().await;
             if let Some(permissions) = permissions {

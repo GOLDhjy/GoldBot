@@ -190,7 +190,7 @@ impl Goldesk {
                     desk.workspace.collapsed.remove(&project);
                     desk.ui.notice = Some(if let Some(chat) = desk.chats.get_mut(&id) {
                         chat.stale = true;
-                        desk.workspace.pending_sync.insert(id.clone());
+                        desk.workspace.sync.mark_pending(id.clone());
                         "会话已恢复，草稿已保留。".into()
                     } else if desk.workspace.prefs.removed_projects.contains(&project) {
                         "会话已恢复。请从「已移除」恢复所属项目后查看。".into()

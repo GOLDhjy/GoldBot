@@ -113,7 +113,7 @@ pub(super) fn run_job(desk: &mut Goldesk, job: Job, w: &mut Window, cx: &mut Con
     s.notice = None;
     s.mcp.error = None;
     let page = s.page;
-    let local_mcp = matches!(desk.mcp, goldbot_core::McpPolicy::Local);
+    let local_mcp = matches!(desk.workspace.mcp, goldbot_core::McpPolicy::Local);
     let clear = page != Page::Memory
         || matches!(job, Job::AddNote(..) | Job::Replace(..) | Job::SetMemory(_));
     let engine = desk.engine.clone();
