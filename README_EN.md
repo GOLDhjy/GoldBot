@@ -73,7 +73,7 @@ The release binaries appear together in `target/release`. The Windows names end 
 2. Add at least one model provider’s API key, save the file and restart GoldBot. For DeepSeek, uncomment `DEEPSEEK_API_KEY` and enter your key. See the [configuration template](.env.example) for GLM, Kimi, MiMo and MiniMax.
 3. Press `Shift+Tab` to switch to `plan` and ask “Read the README, identify the entry point and explain how to run the tests.” Switch to `agent` when you’re ready to edit files.
 
-> **Goldesk starts new conversations in approval mode.** Reads, listings, searches and edits outside the workspace require permission. Each shell command and project check requires separate one-time approval. Commands can access files outside the project under your OS account. Plan mode can read files inside and outside the workspace and cannot run commands. Choose Full access explicitly for trusted tasks only. It allows direct file operations and routine shell commands until you reopen the session or change modes. Project checks still need separate approval.
+> **Goldesk preselects Full access and asks for confirmation on first use.** Full access lets Goldesk read and write files inside and outside the workspace and run commands under your OS account, and is intended for trusted tasks only. If declined, it defaults to approval mode and will not prompt automatically again. You can change the default permission and per-session permission memory in Settings → General (设置 → 通用). See [desktop permissions](docs/goldesk.md#文件访问与审批).
 >
 > The TUI, single-task runs and ACP retain their existing file boundaries and default to Yolo. Command safety checks and file version checks still apply.
 
@@ -137,7 +137,7 @@ Names may contain letters, digits, `-` and `_` only and must not collide with a 
 | Start, reopen or delete a session | `/new`, `/Session`, `/delete-session` |
 | Pin, archive or restore a session | Hover over a saved conversation in the Goldesk sidebar to pin or archive it. Open 已归档 at the bottom of the sidebar to restore it |
 | Compact or clear model context while keeping history | `/compact`, `/clear` |
-| View project memory or toggle its inclusion in prompts | `/memory`, `/nomemory`. Start with `-M` to include memory |
+| View or disable project memory | `/memory` to view, `/nomemory` to disable for the whole project. Legacy `-M` does not enable access |
 
 **Queue a follow-up**  Press Enter during a task to queue a message in the current terminal. After the task finishes and saves successfully, GoldBot handles follow-ups in order. If the turn needs an answer, is cancelled, fails, cannot be saved or reaches the 128-request limit, the terminal lists unsent messages for you to resubmit. After interrupting a task, wait for running tools to exit before continuing.
 
@@ -154,7 +154,7 @@ goldbot --session SESSION_ID -p "Continue the previous analysis"
 
 In the editor, find the same ID with `session/list` and open it with `session/load`. Each session runs one turn at a time. Reopening restores the model, thinking level and any unanswered question. Agent and Plan keep their modes. Yolo reopens in Agent mode. Remembered approvals, denials and undo history do not carry over. If you switch providers, subsequent requests send the current context to the new provider.
 
-**Data and privacy**  Set `GOLDBOT_MEMORY_DIR` to override the default data directory, `~/.goldbot/`. Project notes live in `memory/<project-key>/MEMORY.md`. Plaintext JSON files in `sessions/` can contain original images, unsaved editor text, tool arguments and file diffs. This history may remain after you compact the context or archive a session.
+**Data and privacy**  Set `GOLDBOT_MEMORY_DIR` to override the default data directory, `~/.goldbot/`. Project notes live in `memory/<project-key>/MEMORY.md`. Goldesk supports [saving notes from messages, jumping back to their source, replacing and invalidating entries](docs/goldesk.md#保存核对与更新项目记忆). Project memory is off by default; once enabled for a project in Goldesk Settings → Project Memory, the main model can use `memory_search`, `memory_add`, `memory_update` and `memory_invalidate` according to session mode, and all entry points retrieve entries via [pinned budgets and local relevance search](docs/session.md#项目记忆的范围和存储). Plaintext JSON files in `sessions/` can contain original images, unsaved editor text, tool arguments and file diffs. This history may remain after you compact the context or archive a session.
 
 ## ACP
 
@@ -191,6 +191,7 @@ On macOS / Linux, point `command` at `/Users/<user>/.local/bin/goldbot` or `/hom
 - If the client advertises `terminal`, approved commands and checks run in the editor’s terminal. Otherwise they run locally. Cancellation attempts to stop execution, but changes already made may remain. If the outcome of a client write or command is unclear, GoldBot will not retry it locally.
 - **Subagents follow the session mode.** In both the terminal and ACP, `plan` limits subagents to reading files, searching, finding paths and loading skills. In `agent` and `yolo`, they can also edit files, run shell commands and search the web. ACP asks the client for permission in `agent` mode. The parent and its subagents share remembered decisions for the session. The TUI prompts for commands that need confirmation under local rules. Non-interactive runs skip those commands.
 - Each agent tracks its own file versions. Assign different files to parallel workers when possible. If another agent or the user changes a file, the agent must read it again before editing. Clients that support `subagents` can show tool calls, result summaries and context usage for each child session.
+- Within the same open session, related follow-ups can resume the original dynamic subagent, continuing with its messages, tool results or compaction summary. DAG task-graph nodes are released once the graph finishes. The Goldesk sidebar lets you inspect and copy each member's latest reply, while [continuation scope and retention limits](docs/session.md#模式与审批) are managed uniformly by the core.
 
 ### Attachments and models
 
@@ -204,7 +205,7 @@ The default vision models are `deepseek/deepseek-flash`, `glm/glm-5.4`, `kimi/ki
 
 - The model can mix available tools in one response, such as `read`, `search` and two `shell` calls. GoldBot handles each call in order, checking permissions and recording the result before starting the next call.
 - GoldBot reads files before overwriting them and rechecks the version before writing. If a conflict occurs, inspect the file and read it again. In the terminal, `/undo` reverts only the current task’s built-in `write` and `update` edits. Use it before starting the next task. Shell and MCP changes are outside its scope.
-- **Model-led checks.** For implementations and fixes, the prompt asks the model to choose relevant tests, inspect their output before answering, rerun affected checks after fixes and report results and gaps. You can request specific checks or ask the model to skip tests. Core adds no checks or repair loop based on project type, including Rust.
+- **Model-led checks.** In executable modes, both the parent agent and subagents share a single prompt instruction: “After making code changes, run necessary tests based on what actually changed.” Ordinary Q&A requires no test note. You can request specific checks or ask the model to skip tests. Core adds no checks or repair loop based on project type, including Rust.
 - **Project verification.** To keep a fixed set of checks, list them in a nonempty `commands` array in `.goldbot/verify.toml` at the workspace root. Only when this file is absent does Core read a dedicated `goldbot-verify` fence in the root `AGENTS.md`. Core runs the commands in order before delivering the main answer if the task changed files. Set `max_repairs` to 0–5 to limit repair attempts after a failure (default 2). Set `enabled = false` to disable these rules.
 - Enable project verification only in trusted workspaces. Project commands need separate approval even with `-y` or permission for the same shell command. Plan mode never runs commands. In `-p` mode, failed or incomplete project verification returns a nonzero exit code.
 

@@ -165,7 +165,7 @@ Goldesk 和 TUI 空闲时输入 `/compact` 并按 Enter，可以在低于自动�
 
 在原工作区运行 `goldbot gui --session ID`，或从桌面侧栏选中会话。左侧列表由 `CoreEngine::list_conversations` 提供。选中会话后，桌面端使用 `OpenSessionRequest::desktop_interactive` 打开工作区，从 `SessionHandle::history()` 获取历史，并持续消费本会话的 `CoreEvent`。切换会话保留后台的事件接收任务和草稿。
 
-当终端或编辑器已经提交了新版本，请在会话菜单选择「重新加载」。窗口会保留未发送的文字和附件，重新建立句柄和授权。旧的撤销栈不会转移。用菜单中的「复制续聊命令」可将已提交会话交回终端。
+当终端或编辑器在同一数据目录提交新版本后，Goldesk 通过 `CoreEngine::watch_conversations()` 自动同步更新（存在运行中任务、审批或弹窗时延后加载）；若存储位置不支持系统文件变更通知，可在会话菜单手动选择「重新加载」作为兜底。重新加载会保留未发送的文字和附件，重新建立句柄和授权，旧的撤销栈不会转移。用菜单中的「复制续聊命令」可将已提交会话交回终端。
 
 ## 新入口与后续系统
 
@@ -176,7 +176,7 @@ Goldesk 和 TUI 空闲时输入 `/compact` 并按 Enter，可以在低于自动�
 TUI（`crates/goldbot-cli`）、桌面端（`crates/goldesk`）与 ACP 适配器（`crates/goldbot-acp`）均通过 `goldbot-core` 的公开异步门面 `CoreEngine` / `SessionHandle` 接入（内部 `agent` / `session` / `memory` / `tools` 模块均为 `pub(crate)`）：
 
 1. 创建 `CoreEngine`（非 Tokio 宿主用 `CoreEngine::start`，已有 Tokio 运行时用 `CoreEngine::with_runtime`）。按入口构造 `OpenSessionRequest` 与 `SessionPolicy`（如 `desktop_interactive`、`interactive_local`、`terminal_local`、`headless`、`unattended_readonly`、`acp_hosted`），需要自定义编辑器缓冲区或终端桥接时附加 `HostBridges`，按需附带附加目录与追加指令，再调用 `create_session` 或 `open_session` 取得 `OpenedSession`（`SessionHandle`、`EventReceiver` 与初始 `SessionSnapshot`）。
-2. 用 `SessionHandle::history()`（或 TUI 使用的 `raw_history()`）构造初始视图。提交输入前用 `TurnInput::new` 校验按顺序排列的内容块（含图片时在阻塞线程解码），再调用 `SessionHandle::submit_turn` / `submit_text`；运行中同轮插话调用 `interject_input` / `interject`，终端排队追问调用 `enqueue_followup`。
+2. 用强类型 `SessionHandle::history()` 构造初始视图（TUI 与 Goldesk 均已使用该接口，当前仅 `goldbot-acp` 使用 `raw_history()`）。提交输入前用 `TurnInput::new` 校验按顺序排列的内容块（含图片时在阻塞线程解码），再调用 `SessionHandle::submit_turn` / `submit_text`；运行中同轮插话调用 `interject_input` / `interject`，终端排队追问调用 `enqueue_followup`。
 3. 持续消费 `EventReceiver::recv` / `try_recv` 推送的 `CoreEvent` 更新界面状态；收到 `ApprovalRequested`、`QuestionRequested` 或 `McpConsentRequested` 时，分别通过 `respond_approval`、`respond_question` 与 `respond_mcp_consent` 无阻塞回传结果。工具 ID、预览、审批记忆、回执配对与中断收尾均由核心内部的 `SessionActor` 和 `AgentRuntime` 负责。
 4. 会话配置与维护统一经 `SessionHandle` 调用：`set_mode`、`set_model`、`set_thought_level`、`toggle_thinking`、`clear_context`、`compact`、`undo`、`archive`、`delete`、`close`；应用退出前调用 `CoreEngine::shutdown().await` 并行回收并落盘。独立压缩取得写锁并提交，取消或丢弃摘要请求会释放写锁，原对话仍可继续；轮内压缩沿用当前轮次。
 

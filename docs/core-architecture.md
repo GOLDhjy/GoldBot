@@ -79,9 +79,9 @@ GoldBot/
 
 - 进程级可 `Clone` 句柄，内部持有 Tokio Runtime Handle、HTTP 连接池、活动会话表与 `SessionManager`；支持 `CoreEngine::start`（自建后台 Tokio 运行时，默认自动从 `<data_dir>/.env` 线程安全加载配置与密钥，供 GPUI 等非 Tokio 执行器调用）和 `CoreEngine::with_runtime`（复用已有运行时，TUI 与 ACP 正在使用）。
 - 已提供方法：
-  - 桌面会话列表由 `list_conversations()` 提供。调用 `archive_session(id)` 归档空闲会话，成功后关闭对应句柄。通过 `list_archived_sessions()` 查看归档，调用 `restore_session(id)` 恢复到共享列表。
-  - 目录与查询：`data_dir()`、`catalog()`（含每个模型的 `required_key_name` 与 `deprecated` / `is_deprecated()`，TUI 与 Goldesk 选择器对已废弃模型只标注不隐藏）、`list_sessions(filter, page)`、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`delete_session(id)`（已打开的同进程会话会自动路由，避免活动标签页变 `Stale`）
-  - 凭据管理：`update_api_key(key_name, key_value)`（原子写入 `.env` 并写入进程内凭据表，自动通知活动会话刷新内置 MCP 凭据）
+  - 桌面会话发现、监听与归档：`list_conversations()`、`watch_conversations()`（返回 `ConversationWatcher` 订阅共享会话目录的系统变更通知）、`archive_session(id)`（归档空闲会话并关闭本进程对应句柄）、`list_archived_sessions()`、`restore_session(id)`。
+  - 目录、查询与维护：`data_dir()`、`runtime()`、`token_usage()`、`without_user_mcp()`、`with_disabled_mcp_servers(names)`、`catalog()`（含每个模型的 `required_key_name` 与 `deprecated` / `is_deprecated()`，TUI 与 Goldesk 选择器对已废弃模型只标注不隐藏）、`list_sessions(filter, page)`、`read_saved_history(cwd, id)`（只读回放已保存历史，不要求工作区仍存在且不建句柄）、`inspect_session(cwd, id)`、`inspect_session_settings(cwd, id)`、`rename_session(id, title)`、`rename_session_if_unchanged(id, expected_title, title)`（标题并发冲突返回 `SessionError::Stale`）、`delete_session(id)`（已打开的同进程会话会自动路由，避免活动标签页变 `Stale`）。
+  - 凭据与配置：`update_api_key(key_name, key_value)`（原子写入 `.env` 并写入进程内凭据表，自动通知活动会话刷新内置 MCP 凭据）、`provider_settings()`、`save_provider(...)`、`project_configuration(cwd)`。
   - 会话生命周期：`create_session(OpenSessionRequest)`、`open_session(id, OpenSessionRequest)`（同进程重复打开同一会话 ID 返回 `SessionError::Busy`）、两阶段接口 `prepare_open_session` + `activate_prepared`，以及应用退出前的 `shutdown().await`（并行取消并等待全部活动标签页落盘释放 `.lock`）。
 
 ### 4.2 策略与桥接：`SessionPolicy` 与 `HostBridges`（`crates/goldbot-core/src/core/policy.rs`）
@@ -89,6 +89,7 @@ GoldBot/
 - **`SessionPolicy`** 预设：
   - `SessionPolicy::interactive_local()`：`GitRoot` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::Local`（项目内未信任 MCP 触发 `McpConsentRequested`）。
   - `SessionPolicy::desktop_interactive()` 在严格交互基线上启用四项正交策略。包括 `file_boundary = FileBoundaryPolicy::ModeManagedExternal`（按模式管理工作区外文件并由主循环签发 `FilePermit` 绑定真实路径、操作与设置版本）、`plan_blocks_shell_and_undo = true`（计划模式禁用命令与 `/undo`）、`one_time_command_approval = true`（需要审批时仅接受具体命令的单次许可并绑定工作目录、用途与设置版本，拒文件后本轮禁 Shell）与 `reset_yolo_on_open = true`（新建与重开均过滤旧 Yolo）。仅 Goldesk 本机交互入口根据已确认的默认权限或当前项目下的会话选择设置打开请求，允许完全访问时才关闭本次请求的重置标志，保留计划模式。通用交互、ACP、终端与自动化不读取桌面授权。
+  - `SessionPolicy::unattended_readonly()`：`WorkspaceOnly` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::Disabled` + `non_interactive: true` + `allow_worker_model_override: false` + `suggest_followup: false`（供桌面端定时自动化等无人值守只读任务使用）。
   - `SessionPolicy::terminal_local(explicit_yes)`：`GitRoot` + `restrict_files: false` + `ApprovalPolicy::LOCAL_SHELL_CONFIRM` + `McpPolicy::Local`。
   - `SessionPolicy::acp_hosted(servers)`：`WorkspaceOnly` + `restrict_files: true` + `ApprovalPolicy::HOSTED_STRICT` + `McpPolicy::HostProvided(servers)` + `eager_persist: true`（`crates/goldbot-acp/src/` 唯一策略来源）。
   - `SessionPolicy::headless(explicit_yes)`：`GitRoot` + `restrict_files: false` + `ApprovalPolicy::LOCAL_SHELL_CONFIRM` + `non_interactive: true`。
@@ -96,23 +97,24 @@ GoldBot/
 
 ### 4.3 非阻塞控制句柄：`SessionHandle`（`crates/goldbot-core/src/core/handle.rs`）
 
-- 只读与历史：`id()`、`cwd()`、`snapshot()`、`subscribe_snapshot()`、`history()`、`raw_history()`
-- 轮次控制包括 `submit_turn(TurnInput)`、`submit_text(text)`、`interject_input(TurnInput)`、`interject(text)`、`enqueue_followup(text)`、`send_queued_now(&QueuedMessage)` 和 `cancel_turn()`。从当前快照的 `queued_followups` 选择条目，立即发送复用本轮插话通道。请求入通道后由 Core 确认受理或退回，换轮后旧操作失效。只展示文本的宿主仍可使用 `queued_messages` 和 `QueueChanged`。
+- 只读、探测与历史：`id()`、`cwd()`、`snapshot()`、`subscribe_snapshot()`、`same_handle(&other)`、`has_external_changes()`、`context_summary_preview()`、`model_retry()`、`history()`、`raw_history()`
+- 轮次控制与恢复包括 `submit_turn(TurnInput)`、`submit_turn_with_recovery(TurnInput)`、`submit_text(text)`、`retry_model(ModelRetry)`、`interject_input(TurnInput)`、`interject(text)`、`enqueue_followup(text)`、`send_queued_now(&QueuedMessage)` 和 `cancel_turn()`。从当前快照的 `queued_followups` 选择条目，立即发送复用本轮插话通道。请求入通道后由 Core 确认受理或退回，换轮后旧操作失效。只展示文本的宿主仍可使用 `queued_messages` 和 `QueueChanged`。
 - `interject_input` 在当前轮次接收有序的文字和附件，纯文本也可以使用 `interject`。接收后按顺序推送 `HistoryAppended`。等待期间宿主应继续消费事件和处理审批。轮次先结束时返回错误，未接收的内容不会转入下一轮。
 - 交互回包：`respond_approval(ApprovalId, ApprovalDecision)`、`respond_question(QuestionId, QuestionReply)`、`respond_mcp_consent(McpConsentId, approved, remember)`
-- 会话配置与维护：`set_mode`、`set_model`、`set_thought_level`、`set_option`、`set_title`、`set_use_memory`（用户明确切换当前项目的持久开关）、`refresh_memory`（同步外部变更）、`compact()`、`clear_context()`、`undo_preview()`、`undo()`、`archive()`、`delete()`、`close()`
+- 会话配置与维护：`set_mode`、`set_model`、`select_catalog_model(model_id, thought_level)`、`set_thought_level`、`toggle_thinking`、`set_option`、`set_title`、`set_use_memory`（用户明确切换当前项目的持久开关）、`refresh_memory`（同步外部变更）、`compact()`、`compact_for_recovery()`、`clear_context()`、`undo_preview()`、`undo()`、`archive()`、`delete()`、`close()`
 - 生命周期保障：最后一个 `SessionHandle` 释放或 `EventReceiver` 关闭时，Actor 自动取消活动轮次、提交中断状态并释放 `.lock`。
 
-### 4.4 强类型事件流：`CoreEvent` 与 `HistoryItem`（`core/events.rs`, `core/history.rs`）
+### 4.4 强类型事件流：`CoreEvent`、`ContextUsage` 与 `HistoryItem`（`core/events.rs`, `core/history.rs`）
 
 - **`CoreEvent`**：
   - 生命周期由 `TurnStarted { input: Vec<HistoryItem> }`（手动提交与排队追问自动出队）、`TurnFinished { status, duration_ms, final_reply }` 和 `Failed { message, llm_error }` 表示。成功完成的任务把整轮用时同步写入 `TurnHistory.duration_ms`，旧历史缺少该值时返回 `None`。
   - 仅成功提交的完成事件可携带 `final_reply`，内容是本轮最终模型答复的完整原文，剔除工具前言和核心附加的验证报告。它只供实时展示，不能据此重复追加聊天消息或恢复通知。
-  - 实时流式：`ThoughtSummary`、`ShellOutput`、`WorkerProgress`（助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共享同一模型）
+  - 实时流式：`ModelStarted`、`ModelProgress`、`Status`、`ThoughtSummary`、`ShellOutput`、`WorkerProgress`（助手流式正文块统一经由 `HistoryAppended(HistoryItem::AssistantText { text })` 推送，与回放共享同一模型）
   - 可回放领域事件：`HistoryAppended(HistoryItem)`
   - 交互请求：`ApprovalRequested`、`ApprovalCancelled`、`QuestionRequested`、`QuestionCancelled`、`McpConsentRequested`
-  - 状态同步：`ContextUsage`、`SettingsChanged`、`TitleChanged`（含首轮自动标题）、`QueueChanged`、`QueuedMessagesReturned`、`McpStatusChanged`、`TodosChanged`、`Notice`
-- **`HistoryItem`**：强类型枚举（`UserText` / `UserImage` / `UserResource` / `UserEmbeddedResource` / `AssistantText` / `ToolCall(ToolCallRecord)` / `ToolUpdate(ToolUpdateRecord)` / `Todo` / `Compaction` / `Worker` / `WorkerDetail`），当前由 `FORMAT_VERSION = 1` 的 `HistoryEvent` 无损转换（反序列化兼容旧历史中的 `plan` 记录）；`ImageInput` 提供 `from_bytes` / `from_rgba` / `mime_type` / `decode_bytes`，`EmbeddedText` 提供 `new` / `uri` / `text` / `mime_type`。
+  - 状态同步：`ContextUsage(ContextUsage)`、`SettingsChanged`、`TitleChanged`（含首轮自动标题）、`AgentsChanged`、`FollowUpSuggestion`、`QueueChanged`、`QueuedMessagesReturned`、`McpStatusChanged`、`TodosChanged`、`Notice`
+- **`ContextUsage` 与 `ContextBreakdown`**：`ContextUsage` 提供 `used`、`size`、`left`（兼容未扣预留字段）、`should_compact`、`breakdown: ContextBreakdown`、`last_request: Option<ContextBreakdown>`、`reserved`、`input_limit`、`available`、`fallback_window`、`output_known`；`ContextBreakdown` 将输入估算互斥拆分为 `system`、`conversation`、`summaries`、`tool_definitions`、`tool_calls`、`tool_results`、`attachments`、`overhead` 并提供 `total()`。
+- **`HistoryItem`**：强类型枚举（`UserText` / `UserImage` / `UserResource` / `UserEmbeddedResource` / `AssistantText` / `ToolCall(ToolCallRecord)` / `ToolUpdate(ToolUpdateRecord)` / `Todo` / `Compaction` / `Worker` / `WorkerDetail` / `ContextCleared`），当前由 `FORMAT_VERSION = 1` 的 `HistoryEvent` 无损转换（反序列化兼容旧历史中的 `plan` 记录）；`ImageInput` 提供 `from_bytes` / `from_rgba` / `mime_type` / `decode_bytes`，`EmbeddedText` 提供 `new` / `uri` / `text` / `mime_type`。
 
 ### 4.5 GPUI (`goldesk`) 接入约定
 
