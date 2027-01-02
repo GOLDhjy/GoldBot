@@ -1,10 +1,7 @@
 //! 中文按停用词断句并取重叠双字词。英文及代码保留完整标识，同时索引分隔符和驼峰词段。
 use std::collections::{BTreeMap, HashSet};
 
-use super::{
-    project::{MEMORY_TOP_N, MemoryEntry, canonicalize},
-    source::MemorySource,
-};
+use super::source::{MEMORY_TOP_N, MemoryEntry, MemorySource, canonicalize};
 
 pub(super) const PIN_LIMIT: usize = 2;
 pub(super) const PIN_CHARS: usize = 242;

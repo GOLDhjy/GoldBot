@@ -11,13 +11,12 @@ fn ready(host: &Fixture, cx: &mut TestAppContext) {
     });
 }
 
-fn store(host: &Fixture, cx: &TestAppContext) -> goldbot_core::ProjectStore {
+fn store(host: &Fixture, cx: &TestAppContext) -> goldbot_core::ProjectConfiguration {
     cx.read(|cx| {
         let desk = host.view.read(cx);
         desk.engine
             .project_configuration(desk.chat().unwrap().handle.cwd())
             .unwrap()
-            .memory()
     })
 }
 
@@ -31,11 +30,11 @@ fn open_settings(host: &Fixture, cx: &mut TestAppContext) {
 
 fn enable_memory(host: &Fixture, cx: &mut TestAppContext) {
     open_settings(host, cx);
-    assert!(!store(host, cx).enabled());
+    assert!(!store(host, cx).memory_enabled());
     host.window(cx, |w, _| assert!(w.try_find("add-memory").is_none()));
     click(host, cx, "use-memory");
     ready(host, cx);
-    assert!(store(host, cx).enabled());
+    assert!(store(host, cx).memory_enabled());
     click(host, cx, "back-settings");
 }
 
@@ -95,7 +94,7 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
         "保留同步记录"
     );
     click(&host, cx, "cancel-memory");
-    assert!(memory.entries().unwrap().is_empty());
+    assert!(memory.memory_entries().unwrap().is_empty());
     click(&host, cx, "back-settings");
     click(&host, cx, ("save-memory", 1usize));
     ready(&host, cx);
@@ -106,7 +105,7 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
         "模型目录通过 models.dev 同步",
     );
     ready(&host, cx);
-    let original = memory.entries().unwrap().remove(0);
+    let original = memory.memory_entries().unwrap().remove(0);
     assert_eq!(original.text, "模型目录通过 models.dev 同步。");
     assert_eq!(
         original.source.as_ref().unwrap().message,
@@ -120,19 +119,25 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
     ] {
         click(&host, cx, (action, 0usize));
         ready(&host, cx);
-        let entry = memory.entries().unwrap().remove(0);
+        let entry = memory.memory_entries().unwrap().remove(0);
         assert_eq!(entry.source, original.source);
         assert_eq!((entry.active, entry.pinned), (active, pinned));
     }
-    assert_eq!(memory.entries().unwrap(), std::slice::from_ref(&original));
+    assert_eq!(
+        memory.memory_entries().unwrap(),
+        std::slice::from_ref(&original)
+    );
     click(&host, cx, ("memory-replace", 0usize));
     edit_memory(&host, cx, &original.text, "模型目录由本地维护");
     click(&host, cx, "cancel-setting");
-    assert_eq!(memory.entries().unwrap(), std::slice::from_ref(&original));
+    assert_eq!(
+        memory.memory_entries().unwrap(),
+        std::slice::from_ref(&original)
+    );
     click(&host, cx, "add-memory");
     click(&host, cx, "confirm-setting");
     ready(&host, cx);
-    let entries = memory.entries().unwrap();
+    let entries = memory.memory_entries().unwrap();
     assert_eq!(entries.len(), 2);
     assert!(!entries[0].active && entries[1].active);
     assert_eq!(entries[0].source, original.source);
@@ -140,17 +145,17 @@ fn memory_selection_cancel_edit_status_and_checked_replacement(cx: &mut TestAppC
     assert_eq!(entries[1].text, "模型目录由本地维护。");
     click(&host, cx, "use-memory");
     ready(&host, cx);
-    assert!(!memory.enabled());
+    assert!(!memory.memory_enabled());
     host.window(cx, |w, _| {
         assert!(w.try_find(("memory-active", 0usize)).is_none())
     });
     click(&host, cx, "use-memory");
     ready(&host, cx);
-    assert_eq!(memory.entries().unwrap(), entries);
+    assert_eq!(memory.memory_entries().unwrap(), entries);
     click(&host, cx, ("delete-note", 1usize));
     click(&host, cx, "confirm-setting");
     ready(&host, cx);
-    assert_eq!(memory.entries().unwrap().len(), 1);
+    assert_eq!(memory.memory_entries().unwrap().len(), 1);
     click(&host, cx, "back-settings");
     cx.read(|cx| {
         assert_eq!(

@@ -1082,13 +1082,35 @@ fn streamed_text_before_a_call_is_progress_and_is_delivered_once() {
     c.finished(3, "查找结束");
 }
 
+fn set_project_memory_enabled(
+    data_dir: &Path,
+    cwd: &Path,
+    enabled: bool,
+) -> goldbot_core::ProjectConfiguration {
+    let engine = goldbot_core::CoreEngine::start(goldbot_core::CoreConfig::with_data_dir(data_dir))
+        .unwrap()
+        .without_user_mcp();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut req = goldbot_core::OpenSessionRequest::interactive_local(cwd);
+        req.policy.mcp = goldbot_core::McpPolicy::Disabled;
+        let opened = engine.create_session(req).await.unwrap();
+        opened.handle.set_use_memory(enabled).await.unwrap();
+        opened.handle.close().await.unwrap();
+        engine.shutdown().await;
+    });
+    engine.project_configuration(cwd).unwrap()
+}
+
 #[test]
 fn streamed_memory_requires_permission_and_only_the_next_answer_finishes() {
     let mut c = Client::new();
     let id = c.agent_session("notes");
     let memories = c.root.join("home/memory");
-    let store = goldbot_core::ProjectStore::new(&c.root.join("home"), &c.root.join("notes"));
-    store.set_enabled(true).unwrap();
+    let store = set_project_memory_enabled(&c.root.join("home"), &c.root.join("notes"), true);
     for (turn, choice) in [(3, "reject"), (4, "allow")] {
         c.prompt(turn, &id, "Remember user prefers Rust");
         let (mut stream, request) = c.accept();

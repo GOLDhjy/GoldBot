@@ -339,26 +339,25 @@ pub(super) async fn dispatch_builtin_command(
             screen.emit(&["  /compact: 已加入压缩队列。".to_string()]);
         }
         BuiltinCommand::Memory => {
-            if !app
-                .engine
-                .project_configuration(&app.snapshot.cwd)
-                .is_ok_and(|cfg| cfg.memory().enabled())
-            {
-                screen.emit(&["  项目记忆已关闭，可在 Goldesk 设置中开启。".to_owned()]);
-                return;
-            }
-            let memory = app
-                .engine
-                .project_configuration(&app.snapshot.cwd)
-                .ok()
-                .and_then(|cfg| cfg.memory_message());
-            match memory {
-                Some(mem) => {
+            let engine = app.engine.clone();
+            let cwd = app.snapshot.cwd.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let cfg = engine.project_configuration(&cwd).ok()?;
+                Some((cfg.memory_enabled(), cfg.memory_message()))
+            })
+            .await
+            .ok()
+            .flatten();
+            match result {
+                Some((true, Some(mem))) => {
                     let lines: Vec<String> = mem.lines().map(|l| format!("  {l}")).collect();
                     screen.emit(&lines);
                 }
-                None => {
+                Some((true, None)) => {
                     screen.emit(&["  （暂无项目记忆内容）".to_string()]);
+                }
+                _ => {
+                    screen.emit(&["  项目记忆已关闭，可在 Goldesk 设置中开启。".to_owned()]);
                 }
             }
         }

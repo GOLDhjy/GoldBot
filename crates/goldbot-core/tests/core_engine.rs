@@ -250,8 +250,7 @@ fn project_memory_is_shared_only_by_the_actual_project() {
             engine
                 .project_configuration(&env.cwd)
                 .unwrap()
-                .memory()
-                .enabled()
+                .memory_enabled()
         );
         b.handle.set_use_memory(false).await.unwrap();
         assert!(!a.handle.snapshot().use_memory);
@@ -266,16 +265,16 @@ fn memory_switch_and_expiry_refresh_even_on_transport_retry() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
     let engine = env.engine();
-    let memory = engine.project_configuration(&env.cwd).unwrap().memory();
-    memory.set_enabled(true).unwrap();
-    memory.append_memory("仅常驻的请求检查").unwrap();
-    memory
-        .set_pinned(&memory.entries().unwrap()[0], true)
-        .unwrap();
+    let config = engine.project_configuration(&env.cwd).unwrap();
     let mut request = env.desktop_request(AssistMode::Yolo);
     request.policy = SessionPolicy::terminal_local(false);
     request.policy.mcp = McpPolicy::Disabled;
     let mut opened = block_on_non_tokio(engine.create_session(request)).unwrap();
+    block_on_non_tokio(opened.handle.set_use_memory(true)).unwrap();
+    config.append_memory("仅常驻的请求检查").unwrap();
+    config
+        .set_memory_pinned(&config.memory_entries().unwrap()[0], true)
+        .unwrap();
     let handle = opened.handle.clone();
     let server = thread::spawn(move || {
         let mut requests = Vec::new();
@@ -287,8 +286,8 @@ fn memory_switch_and_expiry_refresh_even_on_transport_retry() {
             } else {
                 block_on_non_tokio(handle.set_use_memory(step == 1)).unwrap();
                 if step == 1 {
-                    memory
-                        .set_active(&memory.entries().unwrap()[0], false)
+                    config
+                        .set_memory_active(&config.memory_entries().unwrap()[0], false)
                         .unwrap();
                 }
                 write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
@@ -384,8 +383,8 @@ fn project_memory_tool_checks_user_evidence_results_and_receipts() {
             "{receipt}"
         );
     }
-    let store = engine.project_configuration(&env.cwd).unwrap().memory();
-    assert_eq!(store.notes().unwrap(), vec!["默认使用中文回答。"]);
+    let config = engine.project_configuration(&env.cwd).unwrap();
+    assert_eq!(config.memory_notes().unwrap(), vec!["默认使用中文回答。"]);
 }
 
 #[test]
@@ -396,7 +395,7 @@ fn project_memory_follows_live_changes_across_main_worker_and_reopened_hosts() {
     let env = EnvFixture::new(&model.base_url);
     let engine = env.engine();
     let config = engine.project_configuration(&env.cwd).unwrap();
-    let store = config.memory();
+    let bg_config = config.clone();
     let server = thread::spawn(move || {
         let mut requests = vec![];
         for step in 0..7 {
@@ -404,8 +403,8 @@ fn project_memory_follows_live_changes_across_main_worker_and_reopened_hosts() {
             requests.push(request);
             if step == 1 {
                 // 模型本次已收到记忆，下一步请求之前从另一个管理入口停用。
-                store
-                    .set_active(&store.entries().unwrap()[0], false)
+                bg_config
+                    .set_memory_active(&bg_config.memory_entries().unwrap()[0], false)
                     .unwrap();
                 MockModel::reply_tool(
                     stream,
@@ -435,9 +434,8 @@ fn project_memory_follows_live_changes_across_main_worker_and_reopened_hosts() {
                 req.policy = if step == 3 {
                     SessionPolicy::acp_hosted(Default::default())
                 } else {
-                    let memory = config.memory();
-                    memory
-                        .set_active(&memory.entries().unwrap()[0], true)
+                    config
+                        .set_memory_active(&config.memory_entries().unwrap()[0], true)
                         .unwrap();
                     SessionPolicy::terminal_local(false)
                 };

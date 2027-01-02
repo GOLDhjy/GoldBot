@@ -148,6 +148,41 @@ impl ServerFile {
     }
 }
 
+fn source_matches_turn(source: &crate::MemorySource, turn: &crate::Turn) -> bool {
+    match source.message {
+        crate::MemoryMessage::User(index) => turn
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                crate::HistoryEvent::User { text } => Some(text),
+                _ => None,
+            })
+            .nth(index)
+            .is_some_and(|text| source.matches(text)),
+        crate::MemoryMessage::Final if turn.status == crate::TurnStatus::Completed => {
+            // 流式正文可能分块。独立压缩事件可在答复之后追加。
+            let mut events = turn
+                .events
+                .iter()
+                .rev()
+                .skip_while(|event| matches!(event, crate::HistoryEvent::Compaction { .. }));
+            let mut chunks = vec![];
+            for event in &mut events {
+                match event {
+                    crate::HistoryEvent::Assistant { text } => chunks.push(text.as_str()),
+                    crate::HistoryEvent::Todo { .. }
+                    | crate::HistoryEvent::ToolUpdate { .. }
+                    | crate::HistoryEvent::WorkerDetail { .. } => continue,
+                    _ => break,
+                }
+            }
+            chunks.reverse();
+            source.matches(&chunks.concat())
+        }
+        _ => false,
+    }
+}
+
 impl ProjectConfiguration {
     /// 只读的外部配置清单，与项目配置、当前会话状态及本机启动偏好分别展示。
     pub fn codex_servers(&self) -> Vec<mcp::CodexServerInfo> {
@@ -163,8 +198,40 @@ impl ProjectConfiguration {
         }
     }
 
-    pub fn memory(&self) -> ProjectStore {
+    pub(crate) fn memory(&self) -> ProjectStore {
         ProjectStore::new(&self.data, &self.root)
+    }
+
+    pub fn memory_enabled(&self) -> bool {
+        self.memory().enabled()
+    }
+
+    pub fn memory_entries(&self) -> Result<Vec<crate::MemoryEntry>> {
+        self.memory().entries()
+    }
+
+    pub fn memory_notes(&self) -> Result<Vec<String>> {
+        self.memory().notes()
+    }
+
+    pub fn memory_path_display(&self) -> String {
+        self.memory().memory_path_display()
+    }
+
+    pub fn append_memory(&self, note: &str) -> Result<bool> {
+        self.memory().append_memory(note)
+    }
+
+    pub fn remove_memory(&self, entry: &crate::MemoryEntry) -> Result<()> {
+        self.memory().remove_entry(entry)
+    }
+
+    pub fn set_memory_active(&self, entry: &crate::MemoryEntry, active: bool) -> Result<()> {
+        self.memory().set_active(entry, active)
+    }
+
+    pub fn set_memory_pinned(&self, entry: &crate::MemoryEntry, pinned: bool) -> Result<()> {
+        self.memory().set_pinned(entry, pinned)
     }
 
     /// 仅检查本项目已提交的那条消息，归档、已删除或内容变更时不猜测候选项。
@@ -177,7 +244,7 @@ impl ProjectConfiguration {
         ensure!(
             turns
                 .get(source.turn)
-                .is_some_and(|turn| source.matches_turn(turn)),
+                .is_some_and(|turn| source_matches_turn(source, turn)),
             error
         );
         Ok(())

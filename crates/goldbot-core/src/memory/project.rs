@@ -4,24 +4,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
 
 use crate::types::MemoryAction;
 
 use super::{
     retrieval::{self, PIN_CHARS, PIN_LIMIT},
-    source::MemorySource,
+    source::{MEMORY_TOP_N, MemoryEntry, MemorySource, canonicalize},
 };
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryEntry {
-    pub text: String,
-    pub active: bool,
-    #[serde(default)]
-    pub pinned: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<MemorySource>,
-}
 
 const RECORD: &str = "<!-- goldbot-memory:v1 ";
 impl MemoryEntry {
@@ -37,12 +26,10 @@ impl MemoryEntry {
 const MAX_MEMORY_NOTE_CHARS: usize = 120;
 const MEMORY_SECTION: &str = "## Memories";
 const ACCESS_PREFIX: &str = "enabled-v1 ";
-/// Maximum number of notes injected per LLM call.
-pub(super) const MEMORY_TOP_N: usize = 5;
 
 /// 项目作用域固定。关闭时连旧目录探测也推迟到下一次明确开启。
 #[derive(Clone)]
-pub struct ProjectStore {
+pub(crate) struct ProjectStore {
     data: PathBuf,
     workspace: PathBuf,
     gate: PathBuf,
@@ -202,7 +189,8 @@ impl ProjectStore {
         self.open(None)?.replace_entry(entry, note, source)
     }
 
-    pub fn remove_note(&self, note: &str) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn remove_note(&self, note: &str) -> Result<()> {
         self.open(None)?.remove_note(note)
     }
 
@@ -406,7 +394,8 @@ impl OpenStore {
         self.update(&entry.text, Some(entry), Some(previous), Some(next))
     }
 
-    pub fn remove_note(&self, note: &str) -> Result<()> {
+    #[cfg(test)]
+    fn remove_note(&self, note: &str) -> Result<()> {
         self.update(note, None, None, None)
     }
 
@@ -632,16 +621,6 @@ fn normalize_note(text: &str) -> String {
         s.push_str(end);
     }
     s
-}
-
-pub(super) fn canonicalize(text: &str) -> String {
-    text.replace('`', "")
-        .trim()
-        .trim_end_matches(['。', '.', '!', '?', ';', '；', '！', '？'])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {

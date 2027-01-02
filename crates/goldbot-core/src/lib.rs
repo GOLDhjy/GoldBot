@@ -35,10 +35,7 @@ pub use crate::core::{
 pub use crate::credentials::{
     create_template as ensure_dot_env_template, ensure_default_dot_env, normalize_api_key_value,
 };
-pub use crate::memory::{
-    project::{MemoryEntry, ProjectStore},
-    source::{MemoryMessage, MemorySource},
-};
+pub use crate::memory::source::{MemoryEntry, MemoryMessage, MemorySource};
 pub use crate::session::{
     ActivityState, ConversationWatcher, EmbeddedText, HistoryEvent, Result as SessionResult,
     SessionError, SessionInfo, Turn, TurnInput, TurnStatus, WorkerEvent, WorkerFailure,

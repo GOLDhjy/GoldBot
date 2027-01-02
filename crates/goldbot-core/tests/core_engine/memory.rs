@@ -64,7 +64,6 @@ fn memory_tools_follow_actual_wire_and_preserve_source_history() {
     let env = EnvFixture::new(&model.base_url);
     let engine = env.engine();
     let config = engine.project_configuration(&env.cwd).unwrap();
-    let store = config.memory();
     block_on_non_tokio(async {
         let req = env.desktop_request(AssistMode::Yolo);
         let mut opened = engine.create_session(req.clone()).await.unwrap();
@@ -101,11 +100,11 @@ fn memory_tools_follow_actual_wire_and_preserve_source_history() {
         assert!(sent.tool_definitions > usage.breakdown.tool_definitions);
         assert!(sent.system > usage.breakdown.system);
         assert!(sent.tool_results > 0);
-        let original = store.entries().unwrap().remove(0);
+        let original = config.memory_entries().unwrap().remove(0);
         config
             .check_memory_source(original.source.as_ref().unwrap())
             .unwrap();
-        store.append_memory("STORED_ONLY 无关约定").unwrap();
+        config.append_memory("STORED_ONLY 无关约定").unwrap();
         for (i, (input, query, op)) in [
             (
                 "将模型目录从 models.dev 改为本地维护",
@@ -146,15 +145,15 @@ fn memory_tools_follow_actual_wire_and_preserve_source_history() {
             MockModel::reply_text(stream, "已处理");
             completed(&mut opened.events).await;
         }
-        let entries = store.entries().unwrap();
+        let entries = config.memory_entries().unwrap();
         assert_eq!(entries.len(), 3);
         assert!(!entries[0].active && !entries[2].active);
         assert_eq!(entries[0].source, original.source);
         config
             .check_memory_source(entries[2].source.as_ref().unwrap())
             .unwrap();
-        store.set_active(&entries[2], true).unwrap();
-        let path = store.memory_path_display();
+        config.set_memory_active(&entries[2], true).unwrap();
+        let path = config.memory_path_display();
         let raw = fs::read_to_string(&path).unwrap();
         evidence("saved.md", &raw);
         handle.set_use_memory(false).await.unwrap();
@@ -183,7 +182,7 @@ fn memory_approval_cannot_survive_disable_or_borrow_old_consent() {
     let model = MockModel::start();
     let env = EnvFixture::new(&model.base_url);
     let engine = env.engine();
-    let store = engine.project_configuration(&env.cwd).unwrap().memory();
+    let config = engine.project_configuration(&env.cwd).unwrap();
     block_on_non_tokio(async {
         let mut opened = engine
             .create_session(env.desktop_request(AssistMode::Off))
@@ -231,7 +230,10 @@ fn memory_approval_cannot_survive_disable_or_borrow_old_consent() {
             if step == 0 {
                 handle.set_use_memory(true).await.unwrap();
             }
-            assert_eq!(store.entries().unwrap().len(), usize::from(step >= 3));
+            assert_eq!(
+                config.memory_entries().unwrap().len(),
+                usize::from(step >= 3)
+            );
         }
         handle.set_use_memory(false).await.unwrap();
         handle.set_use_memory(true).await.unwrap();
@@ -249,7 +251,7 @@ fn memory_approval_cannot_survive_disable_or_borrow_old_consent() {
         check_request(&body, true, false);
         MockModel::reply_text(stream, "只读");
         completed(&mut opened.events).await;
-        assert_eq!(store.entries().unwrap().len(), 1);
+        assert_eq!(config.memory_entries().unwrap().len(), 1);
         handle.close().await.unwrap();
     });
 }
@@ -265,8 +267,8 @@ fn memory_search_receipt_is_withdrawn_before_next_transport_attempt() {
         req.policy.mcp = McpPolicy::Disabled;
         let mut opened = engine.create_session(req).await.unwrap();
         opened.handle.set_use_memory(true).await.unwrap();
-        let store = engine.project_configuration(&env.cwd).unwrap().memory();
-        store.append_memory("STORED_ONLY 服务部署约定").unwrap();
+        let config = engine.project_configuration(&env.cwd).unwrap();
+        config.append_memory("STORED_ONLY 服务部署约定").unwrap();
         opened.handle.submit_text("检查服务部署约定").await.unwrap();
         let (stream, body) = model.accept();
         check_request(&body, true, true);

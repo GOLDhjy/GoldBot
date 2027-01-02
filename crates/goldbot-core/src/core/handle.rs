@@ -105,7 +105,7 @@ pub(super) struct TurnControl {
     pub(super) summary_preview: Mutex<Option<String>>,
     pub(super) events_tx: mpsc::UnboundedSender<CoreEvent>,
     pub(super) closed: AtomicBool,
-    pub(super) project: crate::ProjectStore,
+    pub(super) project: crate::memory::project::ProjectStore,
     pub(super) registry: Arc<Mutex<HashMap<String, super::actor::ActorRef>>>,
     pub(super) non_interactive: bool,
     pub(super) run: Mutex<RunState>,

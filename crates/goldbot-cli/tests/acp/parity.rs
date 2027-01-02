@@ -543,14 +543,14 @@ fn project_memory_zero_hits_pins_and_disabled_hosts_use_the_same_store() {
     let mut c = Client::new();
     let id = c.session("retrieval");
     let cwd = c.root.join("retrieval").canonicalize().unwrap();
-    let store = goldbot_core::ProjectStore::new(&c.root.join("home"), &cwd);
-    store.set_enabled(true).unwrap();
-    store.append_memory("Goldesk 截图用中文界面").unwrap();
-    store.append_memory("长期常驻约定").unwrap();
-    store
-        .set_pinned(&store.entries().unwrap()[1], true)
+    let home = c.root.join("home");
+    let config = crate::set_project_memory_enabled(&home, &cwd, true);
+    config.append_memory("Goldesk 截图用中文界面").unwrap();
+    config.append_memory("长期常驻约定").unwrap();
+    config
+        .set_memory_pinned(&config.memory_entries().unwrap()[1], true)
         .unwrap();
-    store.set_enabled(false).unwrap();
+    crate::set_project_memory_enabled(&home, &cwd, false);
     c.prompt(3, &id, "Goldesk 截图");
     let (stream, editor) = c.accept();
     Client::reply(stream, "done");
@@ -558,7 +558,7 @@ fn project_memory_zero_hits_pins_and_disabled_hosts_use_the_same_store() {
     assert!(!editor.to_string().contains("中文界面"));
     assert!(!editor.to_string().contains("常驻约定"));
     assert!(!editor.to_string().contains("memory_search"));
-    store.set_enabled(true).unwrap();
+    crate::set_project_memory_enabled(&home, &cwd, true);
     c.prompt(4, &id, "Goldesk 截图");
     let (stream, request) = c.accept();
     assert!(tool_schema(&request, "memory_search").is_some());
@@ -570,13 +570,13 @@ fn project_memory_zero_hits_pins_and_disabled_hosts_use_the_same_store() {
         .enumerate()
     {
         if i == 2 {
-            store
-                .set_active(&store.entries().unwrap()[1], false)
+            config
+                .set_memory_active(&config.memory_entries().unwrap()[1], false)
                 .unwrap();
         }
         let mut cli = c.terminal(&cwd);
         if i == 3 {
-            store.set_enabled(false).unwrap();
+            crate::set_project_memory_enabled(&home, &cwd, false);
             cli.arg("-M");
         }
         let process = cli.args(["-p", query]).spawn().unwrap();

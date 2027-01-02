@@ -54,15 +54,15 @@ fn windows_project_memory() {
         }
         Timeline::replay(session.handle.history().await.unwrap())
     });
-    let memory = engine.project_configuration(&project).unwrap().memory();
-    memory
+    let config = engine.project_configuration(&project).unwrap();
+    config
         .append_memory("Goldesk 交互验收请附中文界面的 Windows 截图")
         .unwrap();
-    memory
+    config
         .append_memory("模型目录从 models.dev 自动同步")
         .unwrap();
-    let old = memory.entries().unwrap();
-    memory.set_pinned(&old[0], true).unwrap();
+    let old = config.memory_entries().unwrap();
+    config.set_memory_pinned(&old[0], true).unwrap();
     let closing = engine.clone();
     let saved = shots.clone();
     const STAGES: [&str; 7] = [
@@ -165,7 +165,7 @@ fn windows_project_memory() {
     });
     runtime.block_on(closing.shutdown());
     assert_eq!(model.requests().len(), 2);
-    let entries = memory.entries().unwrap();
+    let entries = config.memory_entries().unwrap();
     assert_eq!(entries.len(), 3);
     assert!(!entries[1].active && entries[2].active && entries[2].source.is_some());
     fs::remove_dir_all(root).unwrap();

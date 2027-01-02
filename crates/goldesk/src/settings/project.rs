@@ -49,16 +49,16 @@ fn perform(
             }
             let saved = match source {
                 Some(source) => config.save_memory_from(&text, source),
-                None => config.memory().append_memory(&text),
+                None => config.append_memory(&text),
             };
             if !saved.map_err(|e| e.to_string())? {
                 return Err("内容为空或记忆已存在，未更改原来源或状态".into());
             }
             Ok(())
         }
-        Job::RemoveNote(note) => config.memory().remove_entry(&note),
-        Job::Activate(note) => config.memory().set_active(&note, !note.active),
-        Job::Pin(note) => config.memory().set_pinned(&note, !note.pinned),
+        Job::RemoveNote(note) => config.remove_memory(&note),
+        Job::Activate(note) => config.set_memory_active(&note, !note.active),
+        Job::Pin(note) => config.set_memory_pinned(&note, !note.pinned),
         Job::Replace(old, text, source) => config.replace_memory(&old, &text, source),
         Job::Locate(source) => {
             config
@@ -83,7 +83,7 @@ fn perform(
             },
             skills: config.skills().map_err(|e| e.to_string()),
         },
-        _ => List::Memory(config.memory().entries().map_err(|e| e.to_string())?),
+        _ => List::Memory(config.memory_entries().map_err(|e| e.to_string())?),
     };
     let notice = (!loading).then(|| {
         if page == Page::Memory {

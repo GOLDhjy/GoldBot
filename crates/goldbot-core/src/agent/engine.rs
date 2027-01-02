@@ -403,7 +403,7 @@ impl std::error::Error for MemoryRevoked {}
 
 /// 主代理只在出站请求副本前加记忆，包括传输重试。子代理没有此入口。
 pub(super) struct RequestMemory {
-    pub store: crate::ProjectStore,
+    pub store: crate::memory::project::ProjectStore,
     pub session: crate::session::Session,
     /// 由调用方根据执行策略与是否纯文字恢复显式传入，避免解析序列化后的工具 JSON。
     pub allow_write: bool,

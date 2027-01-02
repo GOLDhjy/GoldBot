@@ -1,10 +1,33 @@
-//! 项目记忆只记录可校验的消息位置。轮次和用户消息序号从零开始，独立于展示标题和工具行。
+//! 项目记忆条目、消息位置与纯数据规范化工具（不依赖 session 或持久化实现）。
 use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::{HistoryEvent, Turn, TurnStatus, paths::sha256_hex};
+use crate::paths::sha256_hex;
+
+/// 每次模型请求最多注入的项目记忆条数。
+pub(super) const MEMORY_TOP_N: usize = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub text: String,
+    pub active: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<MemorySource>,
+}
+
+pub(super) fn canonicalize(text: &str) -> String {
+    text.replace('`', "")
+        .trim()
+        .trim_end_matches(['。', '.', '!', '?', ';', '；', '！', '？'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,41 +57,6 @@ impl MemorySource {
 
     pub fn matches(&self, text: &str) -> bool {
         !text.trim().is_empty() && self.digest == sha256_hex(text.as_bytes())
-    }
-
-    pub(crate) fn matches_turn(&self, turn: &Turn) -> bool {
-        match self.message {
-            MemoryMessage::User(index) => turn
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    HistoryEvent::User { text } => Some(text),
-                    _ => None,
-                })
-                .nth(index)
-                .is_some_and(|text| self.matches(text)),
-            MemoryMessage::Final if turn.status == TurnStatus::Completed => {
-                // 流式正文可能分块。独立压缩事件可在答复之后追加。
-                let mut events = turn
-                    .events
-                    .iter()
-                    .rev()
-                    .skip_while(|event| matches!(event, HistoryEvent::Compaction { .. }));
-                let mut chunks = vec![];
-                for event in &mut events {
-                    match event {
-                        HistoryEvent::Assistant { text } => chunks.push(text.as_str()),
-                        HistoryEvent::Todo { .. }
-                        | HistoryEvent::ToolUpdate { .. }
-                        | HistoryEvent::WorkerDetail { .. } => continue,
-                        _ => break,
-                    }
-                }
-                chunks.reverse();
-                self.matches(&chunks.concat())
-            }
-            _ => false,
-        }
     }
 
     /// 常见密钥不可预填或写入；正文仍由用户主动审阅。
