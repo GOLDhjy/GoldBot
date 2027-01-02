@@ -759,7 +759,7 @@ impl SessionContext {
             .filter(|m| m.role != Role::System)
             .map(Message::session_snapshot)
             .collect();
-        Message::filter_memory(&mut messages, None);
+        crate::agent::context::filter_memory(&mut messages, None);
         let task = if question.is_some() {
             task.to_owned()
         } else {

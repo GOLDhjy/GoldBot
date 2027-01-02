@@ -214,12 +214,16 @@ impl ReactEngine {
     pub(super) fn advance(
         &mut self,
         messages: &mut Vec<Message>,
-        result: Result<(Message, Usage)>,
+        result: Result<ModelReply>,
         policy: Policy<'_>,
     ) -> Result<Step> {
         self.steps += 1;
-        let (mut response, usage) = match result {
-            Ok(pair) => pair,
+        let ModelReply {
+            message: mut response,
+            usage,
+            estimate,
+        } = match result {
+            Ok(reply) => reply,
             Err(error) if error.downcast_ref::<ArgumentError>().is_some() => {
                 return Ok(self.retry_validation(policy, error, None));
             }
@@ -238,7 +242,7 @@ impl ReactEngine {
                 None => return Err(error),
             },
         };
-        if let Some(estimate) = response.estimate.take() {
+        if let Some(estimate) = estimate {
             self.meter.observe_prompt(*estimate, usage.prompt_tokens);
         }
         self.meter.observe_completion(usage.completion_tokens);
@@ -401,6 +405,25 @@ impl std::error::Error for MemoryRevoked {}
 pub(super) struct RequestMemory {
     pub store: crate::ProjectStore,
     pub session: crate::session::Session,
+    /// 由调用方根据执行策略与是否纯文字恢复显式传入，避免解析序列化后的工具 JSON。
+    pub allow_write: bool,
+}
+
+/// 单次模型请求完成后的回复、用量回执与出站输入估算。
+pub(crate) struct ModelReply {
+    pub message: Message,
+    pub usage: Usage,
+    pub(super) estimate: Option<Box<super::context::RequestEstimate>>,
+}
+
+impl From<(Message, Usage)> for ModelReply {
+    fn from((message, usage): (Message, Usage)) -> Self {
+        Self {
+            message,
+            usage,
+            estimate: None,
+        }
+    }
 }
 
 impl RequestMemory {
@@ -443,7 +466,7 @@ impl ModelRequest<'_> {
         mut text: impl FnMut(&str),
         mut thinking: impl FnMut(ThinkingDelta<'_>),
         mut retrying: impl FnMut(),
-    ) -> Result<(Message, Usage)> {
+    ) -> Result<ModelReply> {
         let mut retries = 0;
         let streamed = AtomicBool::new(false);
         // 仅在允许调用工具时发送工具纠错提示，避免与最后一步的总结要求冲突。
@@ -467,10 +490,8 @@ impl ModelRequest<'_> {
                 if let Some((id, content)) = snapshot {
                     if !tools.is_empty() {
                         epoch = Some(id);
-                        writable = memory.session.settings().mode != crate::types::AssistMode::Plan
-                            && tools
-                                .iter()
-                                .any(|t| t["function"]["name"] == crate::ToolName::WRITE);
+                        writable = memory.allow_write
+                            && memory.session.settings().mode != crate::types::AssistMode::Plan;
                         super::protocol::add_memory_tools(tools.to_mut(), !writable);
                         meter.set_tools(&tools);
                         if let Some(system) = messages.to_mut().first_mut() {
@@ -499,7 +520,7 @@ impl ModelRequest<'_> {
                         .iter()
                         .any(|c| crate::ToolName::is_memory(&c.function.name))
             }) {
-                Message::filter_memory(messages.to_mut(), epoch);
+                super::context::filter_memory(messages.to_mut(), epoch);
             }
             let estimate = meter.request_input(
                 messages
@@ -511,6 +532,14 @@ impl ModelRequest<'_> {
                 show_thinking,
                 !tools.is_empty(),
             );
+            let check_memory = || -> Result<()> {
+                if memory_guard.is_some_and(|(store, id)| store.epoch() != Some(id)) {
+                    return Err(anyhow::Error::new(MemoryRevoked));
+                }
+                Ok(())
+            };
+            let before_send: Option<&(dyn Fn() -> Result<()> + Send + Sync)> =
+                memory_guard.is_some().then_some(&check_memory);
             let result = self
                 .backend
                 .chat_with(
@@ -518,7 +547,7 @@ impl ModelRequest<'_> {
                     &messages,
                     &tools,
                     ChatOptions {
-                        memory_guard,
+                        before_send,
                         meter: self.meter.clone(),
                         input_tokens: estimate.parts.total(),
                         manual_recovery: self.manual_recovery,
@@ -540,10 +569,13 @@ impl ModelRequest<'_> {
                 )
                 .await
                 .map(|(mut response, usage)| {
-                    response.estimate = Some(Box::new(estimate));
                     response.memory_epoch = epoch;
                     response.memory_writable = writable;
-                    (response, usage)
+                    ModelReply {
+                        message: response,
+                        usage,
+                        estimate: Some(Box::new(estimate)),
+                    }
                 });
             match result {
                 Err(error) if error.is::<MemoryRevoked>() => continue,
@@ -601,7 +633,7 @@ mod tests {
         for response in [Message::assistant("  "), call] {
             let mut engine = ReactEngine::default();
             let mut messages = vec![Message::user("请总结")];
-            let result = Ok((response, Usage::default()));
+            let result = Ok((response, Usage::default()).into());
             let step = engine
                 .advance(&mut messages, result, Policy::Summary)
                 .unwrap();
@@ -633,7 +665,11 @@ mod tests {
                 suggest_followup: false,
             };
             let step = engine
-                .advance(&mut messages, Ok((response, Usage::default())), policy)
+                .advance(
+                    &mut messages,
+                    Ok((response, Usage::default()).into()),
+                    policy,
+                )
                 .unwrap();
             assert!(matches!(step, Step::Actions { actions, .. } if actions.len() == count));
             assert_eq!(messages[1].tool_calls.len(), count);
@@ -673,7 +709,11 @@ mod tests {
                 accept_final: &mut || true,
             };
             let step = engine
-                .advance(&mut messages, Ok((response, Usage::default())), policy)
+                .advance(
+                    &mut messages,
+                    Ok((response, Usage::default()).into()),
+                    policy,
+                )
                 .unwrap();
             if accepted {
                 assert!(matches!(
@@ -702,7 +742,7 @@ mod tests {
         let step = ReactEngine::default()
             .advance(
                 &mut messages,
-                Ok((Message::assistant("过早完成"), Usage::default())),
+                Ok((Message::assistant("过早完成"), Usage::default()).into()),
                 Policy::Worker {
                     accept_final: &mut || false,
                 },
@@ -733,7 +773,7 @@ mod tests {
                     }
                 };
                 engine
-                    .advance(&mut messages, Ok((reply, Usage::default())), policy)
+                    .advance(&mut messages, Ok((reply, Usage::default()).into()), policy)
                     .unwrap()
             };
             assert!(matches!(
@@ -768,7 +808,11 @@ mod tests {
             suggest_followup: false,
         };
         let step = engine
-            .advance(&mut messages, Ok((response, Usage::default())), policy)
+            .advance(
+                &mut messages,
+                Ok((response, Usage::default()).into()),
+                policy,
+            )
             .unwrap();
         assert!(matches!(step, Step::Failed(reason) if reason.contains("MCP 工具未注册")));
         assert!(engine.retry.is_none());
@@ -945,7 +989,7 @@ mod tests {
         let step = engine
             .advance(
                 &mut messages,
-                Ok((Message::assistant(raw), Usage::default())),
+                Ok((Message::assistant(raw), Usage::default()).into()),
                 policy,
             )
             .unwrap();
@@ -971,7 +1015,7 @@ mod tests {
         let step = engine
             .advance(
                 &mut messages,
-                Ok((tool_msg, Usage::default())),
+                Ok((tool_msg, Usage::default()).into()),
                 Policy::Main {
                     sent: "先查文件。",
                     mcp: &mcp,
@@ -1005,7 +1049,7 @@ mod tests {
         let step = engine
             .advance(
                 &mut messages,
-                Ok((bad, Usage::default())),
+                Ok((bad, Usage::default()).into()),
                 Policy::Main {
                     sent: "先改配置，再刷新锁文件。",
                     mcp: &mcp,
@@ -1042,7 +1086,7 @@ mod tests {
         let step = engine
             .advance(
                 &mut messages,
-                Ok((recovered, Usage::default())),
+                Ok((recovered, Usage::default()).into()),
                 Policy::Main {
                     sent: "",
                     mcp: &mcp,
@@ -1099,7 +1143,7 @@ mod tests {
         let step = engine
             .advance(
                 &mut messages,
-                Ok((Message::assistant("无需改动。"), Usage::default())),
+                Ok((Message::assistant("无需改动。"), Usage::default()).into()),
                 Policy::Main {
                     sent: "",
                     mcp: &mcp,
@@ -1148,7 +1192,7 @@ mod tests {
         let step = engine
             .advance(
                 &mut messages,
-                Ok((mismatched, Usage::default())),
+                Ok((mismatched, Usage::default()).into()),
                 Policy::Main {
                     sent: "已流出的前缀",
                     mcp: &mcp,

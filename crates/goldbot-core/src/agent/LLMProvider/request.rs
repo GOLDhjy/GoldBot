@@ -134,7 +134,8 @@ pub(crate) struct ChatOptions<'a> {
     pub step_instruction: Option<&'a Message>,
     pub non_streaming: bool,
     pub debug_log_dir: Option<&'a std::path::Path>,
-    pub memory_guard: Option<(&'a crate::ProjectStore, uuid::Uuid)>,
+    /// 发送 HTTP 请求前的领域无关预检钩子（由上层按需注入授权或状态校验）。
+    pub before_send: Option<&'a (dyn Fn() -> anyhow::Result<()> + Send + Sync)>,
 }
 
 impl GenerationParams {
@@ -599,7 +600,7 @@ mod tests {
             &tools(),
             ChatOptions {
                 meter: Default::default(),
-                memory_guard: None,
+                before_send: None,
                 input_tokens: 1_040_000,
                 manual_recovery: false,
                 show_thinking: true,

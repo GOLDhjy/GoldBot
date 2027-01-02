@@ -843,7 +843,7 @@ mod tests {
         process_llm_result(
             &mut app,
             &mut events,
-            Ok((Message::assistant("本轮完成"), Default::default())),
+            Ok((Message::assistant("本轮完成"), Default::default()).into()),
         );
         assert!(
             matches!(events.back(), Some(AgentEvent::Final { summary }) if summary == "本轮完成")
@@ -872,7 +872,11 @@ mod tests {
                 ToolCall::new("cmd", "shell", r#"{"command":"echo test > report.txt"}"#),
                 ToolCall::new("tail", "plan", r#"{"content":"后续步骤"}"#),
             ];
-            process_llm_result(&mut app, &mut events, Ok((response, Default::default())));
+            process_llm_result(
+                &mut app,
+                &mut events,
+                Ok((response, Default::default()).into()),
+            );
             runtime.poll(&mut app, &mut events);
             assert!(app.pending_confirm.is_some() && !app.batch.is_empty());
             assert!(app.messages.last().unwrap().tool_call_id.is_none());
@@ -918,7 +922,7 @@ mod tests {
             "question",
             r#"{"text":"继续吗？","options":["是","否"]}"#,
         ));
-        process_llm_result(&mut app, &mut events, Ok((call, Default::default())));
+        process_llm_result(&mut app, &mut events, Ok((call, Default::default()).into()));
         assert!(app.pending_question.is_some() && app.message_queue.is_empty());
         assert!(events.iter().any(|event| matches!(event,
             AgentEvent::Notice(text) if text.contains("未发送的追问"))));
@@ -961,7 +965,7 @@ mod tests {
         process_llm_result(
             &mut app,
             &mut events,
-            Ok((Message::assistant("未保存的答案"), Default::default())),
+            Ok((Message::assistant("未保存的答案"), Default::default()).into()),
         );
         assert!(!app.running && !app.needs_agent_executor && app.final_summary.is_none());
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Final { .. })));
@@ -1026,7 +1030,7 @@ mod tests {
         process_llm_result(
             &mut app,
             &mut events,
-            Ok((Message::assistant("草稿"), Default::default())),
+            Ok((Message::assistant("草稿"), Default::default()).into()),
         );
         assert_eq!(app.pending_confirm.take().as_deref(), Some("cargo check"));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -1179,7 +1183,8 @@ mod tests {
             .try_send(LlmWorkerEvent::Done(Ok((
                 Message::assistant("答复"),
                 Default::default(),
-            ))))
+            )
+                .into())))
             .unwrap();
         let status = runtime
             .run(
@@ -1230,8 +1235,10 @@ mod tests {
             .tool_calls
             .push(ToolCall::new("old", "todo", r#"{"items":[]}"#));
         let old = runtime.tx.clone();
-        old.try_send(LlmWorkerEvent::Done(Ok((message, Default::default()))))
-            .unwrap();
+        old.try_send(LlmWorkerEvent::Done(Ok(
+            (message, Default::default()).into()
+        )))
+        .unwrap();
         app.interrupt_llm_loop_requested = true;
         runtime.poll(&mut app, &mut events);
         assert!(old.is_closed());
@@ -1255,7 +1262,8 @@ mod tests {
         runtime.buffered_llm = Some(LlmWorkerEvent::Done(Ok((
             Message::assistant("旧答复"),
             Default::default(),
-        ))));
+        )
+            .into())));
         let mut host = RecordingHost::default();
         let mut events = VecDeque::new();
         for (text, expected) in [("第一次补充", true), ("最后一次请求不能替换", false)]

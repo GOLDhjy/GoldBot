@@ -527,7 +527,7 @@ impl Compaction {
                     }
                 })
                 .collect();
-            Message::filter_memory(&mut older, None);
+            filter_memory(&mut older, None);
             Cow::Owned(older)
         }
     }
@@ -752,6 +752,83 @@ fn summarize_for_compaction_fallback(messages: &[Message]) -> String {
     items.join("\n")
 }
 
+/// 仅在同一次开启、当前任务中保留专用记忆工具对。按批次匹配，允许不同批次复用调用 ID。
+pub(crate) fn filter_memory(messages: &mut Vec<Message>, epoch: Option<uuid::Uuid>) {
+    let mut hidden = std::collections::HashSet::new();
+    let latest = messages.iter().rposition(|m| m.memory_target).unwrap_or(0);
+    let mut index = 0;
+    messages.retain_mut(|message| {
+        let current = index;
+        index += 1;
+        if message.role == Role::Tool {
+            return !message
+                .tool_call_id
+                .as_ref()
+                .is_some_and(|id| hidden.remove(id));
+        }
+        hidden.clear();
+        if message.compaction.is_some()
+            && (message.content.contains("memory") || message.content.contains("## Memory"))
+        {
+            clean_legacy_summary(message);
+        }
+        if message.role != Role::Assistant {
+            return true;
+        }
+        let keep = epoch.is_some() && message.memory_epoch == epoch && current >= latest;
+        if !keep {
+            if message.memory_epoch.is_some() {
+                message.clear_reasoning();
+            }
+            message.tool_calls.retain(|call| {
+                if crate::ToolName::is_memory(&call.function.name) {
+                    hidden.insert(call.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        hidden.is_empty() || !message.tool_calls.is_empty() || !message.content.trim().is_empty()
+    });
+}
+
+/// 旧本地摘要以一行调用名称和随后按序的回执表示一批工具。只处理可识别的系统摘要。
+fn clean_legacy_summary(message: &mut Message) {
+    let mut pending = std::collections::VecDeque::new();
+    let mut out = Vec::new();
+    for line in message.content.lines() {
+        // 旧本地压缩会把用户消息压成一行，前缀可能在分隔符前就已截断。
+        if let Some(notes) = line.strip_prefix(
+            "- user: ## Memory On conflict, follow the latest user instruction. ### Project Memory - ",
+        ) {
+            pending.clear();
+            if let Some((_, input)) = notes.split_once(" --- ") {
+                out.push(format!("- user: {input}"));
+            }
+            continue;
+        }
+        if let Some(names) = line.strip_prefix("- calls: ") {
+            pending = names.split(", ").map(crate::ToolName::is_memory).collect();
+            let visible: Vec<_> = names
+                .split(", ")
+                .filter(|name| !crate::ToolName::is_memory(name))
+                .collect();
+            if !visible.is_empty() {
+                out.push(format!("- calls: {}", visible.join(", ")));
+            }
+        } else if line.starts_with("- tool: ") && pending.pop_front() == Some(true) {
+            continue;
+        } else {
+            if !line.starts_with("- tool: ") {
+                pending.clear();
+            }
+            out.push(line.to_owned());
+        }
+    }
+    message.content = out.join("\n");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -792,7 +869,7 @@ mod tests {
         );
         legacy.compaction = Some(SummarySource::Local);
         let mut legacy = vec![legacy];
-        Message::filter_memory(&mut legacy, None);
+        filter_memory(&mut legacy, None);
         assert_eq!(
             legacy[0].content,
             "[Context compacted]\n- calls: read\n- tool: file\n- user: chat"

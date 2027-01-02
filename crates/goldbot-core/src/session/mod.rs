@@ -459,7 +459,7 @@ impl Session {
                 message.strip_prefix_bytes(bytes);
             }
         }
-        crate::agent::provider::Message::filter_memory(&mut context.messages, None);
+        crate::agent::context::filter_memory(&mut context.messages, None);
         Ok(context)
     }
 

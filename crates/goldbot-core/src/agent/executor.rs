@@ -7,7 +7,7 @@ use super::{
     dispatch::{self, DispatchScope, Observation, Tool},
     engine::{Policy, Step},
     events::EventSink,
-    provider::{Message, Usage},
+    provider::Message,
     react::reply_to_tool,
     state::AgentState,
     tool_runner::{
@@ -137,10 +137,10 @@ fn stop_invalid_response(app: &mut AgentState, out: &mut dyn EventSink, reason: 
 pub fn process_llm_result(
     app: &mut AgentState,
     out: &mut dyn EventSink,
-    result: anyhow::Result<(Message, Usage)>,
+    result: anyhow::Result<super::engine::ModelReply>,
 ) {
-    if let Ok((_, usage)) = &result {
-        app.total_usage.accumulate(usage);
+    if let Ok(reply) = &result {
+        app.total_usage.accumulate(&reply.usage);
     }
     let recovery = app.client_run.as_mut().and_then(|run| run.retry.take());
     let text_only = recovery.is_some_and(crate::ModelRetry::text_only);
@@ -749,7 +749,11 @@ mod tests {
             ));
         }
         let start = app.messages.len();
-        super::process_llm_result(&mut app, &mut events, Ok((response, Default::default())));
+        super::process_llm_result(
+            &mut app,
+            &mut events,
+            Ok((response, Default::default()).into()),
+        );
         let replies = &app.messages[start + 1..];
         assert_eq!(replies.len(), 11);
         assert_eq!(replies[0].tool_call_id.as_deref(), Some("p"));
@@ -799,7 +803,11 @@ mod tests {
                 ),
                 ToolCall::new("last", "write", r#"{"path":"a","content":"last"}"#),
             ];
-            super::process_llm_result(&mut app, &mut events, Ok((reply, Default::default())));
+            super::process_llm_result(
+                &mut app,
+                &mut events,
+                Ok((reply, Default::default()).into()),
+            );
             assert!(!app.batch.is_empty());
             assert_eq!(
                 app.messages.last().unwrap().tool_call_id.as_deref(),
@@ -843,7 +851,7 @@ mod tests {
                 app.needs_agent_executor = false;
                 let mut response = Message::assistant("");
                 response.tool_calls.push(ToolCall::new("edit", name, args));
-                super::process_llm_result(app, events, Ok((response, Default::default())));
+                super::process_llm_result(app, events, Ok((response, Default::default()).into()));
             };
         let read = ("read", r#"{"path":"sample.txt"}"#);
         let write = ("write", r#"{"path":"sample.txt","content":"partial"#);
@@ -961,7 +969,7 @@ mod tests {
             super::process_llm_result(
                 app,
                 events,
-                Ok((Message::assistant("draft"), Default::default())),
+                Ok((Message::assistant("draft"), Default::default()).into()),
             );
         };
         respond(&mut app, &mut events);

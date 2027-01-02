@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use super::{
     compaction::{maybe_compact_before_call, report_context_budget},
-    engine::{self, ModelRequest},
+    engine::{self, ModelReply, ModelRequest},
     events::EventSink,
-    provider::{Message, ThinkingDelta, Usage},
+    provider::{Message, ThinkingDelta},
     state::AgentState,
     tool_runner::{cancel_web_search, poll_subagents, record_interrupted_command},
 };
@@ -16,7 +16,7 @@ pub(crate) enum LlmWorkerEvent {
     Delta(String),
     ThinkingDelta(String),
     ThoughtSummary(String),
-    Done(anyhow::Result<(Message, Usage)>),
+    Done(anyhow::Result<ModelReply>),
 }
 
 pub fn refresh_llm_status(app: &mut AgentState, out: &mut dyn EventSink) {
@@ -65,13 +65,14 @@ pub(super) async fn spawn_llm_worker(
     let tx_delta = tx.clone();
     let client = http_client.clone();
     let mut messages = app.messages.clone();
-    let memory = engine::RequestMemory {
-        store: app.project.clone(),
-        session: app.session.clone(),
-    };
     let tools = Arc::clone(&app.llm_tools);
     let show_thinking = app.show_thinking;
     let text_only = recovery.is_some_and(crate::ModelRetry::text_only);
+    let memory = engine::RequestMemory {
+        store: app.project.clone(),
+        session: app.session.clone(),
+        allow_write: !text_only && app.current_mode() != crate::types::AssistMode::Plan,
+    };
     let suggest_followup = app.profile.policy().suggest_followup && !text_only;
     let preview = !app.profile.is_hosted();
     // 有待报成员时纯文字只作阶段答复，不会成为待验证的最终草稿。
