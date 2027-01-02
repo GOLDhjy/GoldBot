@@ -707,6 +707,7 @@ impl Goldesk {
         let project = plan.source.main_project();
         let snapshot = self.chats[&id].handle.snapshot();
         let mcp = self.mcp.clone();
+        let pending_permissions = self.permissions.pending_save();
         let created_existing = plan.created_path().map(Path::to_path_buf);
         let task = cx.background_spawn(async move {
             let input = TurnInput::new(events)?;
@@ -749,10 +750,19 @@ impl Goldesk {
                     return Ok(None);
                 }
                 // 新工作树不用源会话的完全访问，也不放宽用户当前设定的限制。
+                let base = engine.data_dir().to_owned();
+                let loaded_policy = cx
+                    .background_spawn(async move {
+                        if let Some(pending) = pending_permissions {
+                            let _ = pending.recv().await;
+                        }
+                        crate::permissions::load_policy(&base)
+                    })
+                    .await;
                 let mut req = this
                     .update(cx, |desk, _| {
                         desk.permissions
-                            .request(engine.data_dir(), &path, None, &[])
+                            .request_with(loaded_policy, &path, None, &[])
                     })
                     .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?;
                 if snapshot.settings.mode != goldbot_core::types::AssistMode::Yolo {

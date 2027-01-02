@@ -245,16 +245,20 @@ impl Goldesk {
         self.ui.showing_plugins()
     }
 
-    // 在视图仍然可读时提交防抖中的草稿，并断开偏好队列，等待两条队列完成。
+    // 在视图仍然可读时提交防抖中的草稿，并断开偏好队列，等待所有落盘任务完成。
     fn finish_saving(
         &mut self,
         cx: &App,
     ) -> impl Future<Output = Result<(), async_channel::RecvError>> + use<> {
         let pages = self.flush_pages(cx);
+        let permissions = self.permissions.pending_save();
         self.workspace.close_saver();
         let finished = self.preferences_saved.take();
         async move {
             let saved = pages.recv().await;
+            if let Some(permissions) = permissions {
+                let _ = permissions.recv().await;
+            }
             if let Some(finished) = finished {
                 finished.recv().await?;
             }

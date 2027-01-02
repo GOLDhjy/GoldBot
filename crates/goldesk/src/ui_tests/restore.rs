@@ -125,6 +125,9 @@ fn declined_default_can_be_changed_and_session_grants_revoked(cx: &mut TestAppCo
     host.window(cx, |w, cx| {
         w.click(("default-mode", 2usize), cx);
         w.click("confirm-full", cx);
+    });
+    host.until(cx, |d| !d.permissions.saving());
+    host.window(cx, |w, cx| {
         assert_eq!(host.view.read(cx).permissions.policy.default, Yolo);
         assert_eq!(
             host.view

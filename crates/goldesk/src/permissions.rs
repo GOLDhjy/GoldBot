@@ -1,7 +1,10 @@
 //! 本机桌面权限。首次使用先询问，获得明确选择后才创建会话。
 mod store;
 
-use std::path::{Path, PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use goldbot_core::{OpenSessionRequest, SessionError, types::AssistMode};
 use gpui_kit::*;
@@ -11,7 +14,29 @@ use crate::{Goldesk, navigation::Target, style::*};
 
 const READ_FAILED: &str =
     "无法读取本机权限，已禁用自动完全访问。请检查数据目录中的 goldesk-permissions.json。";
+const LOCK_BUSY: &str = "本机权限正在更新，已临时停用自动完全访问，请稍后重试。";
 const SAVE_FAILED: &str = "权限未保存。请检查数据目录后重试，重启仍可能使用先前的设置。";
+const SAVE_LOCK_BUSY: &str = "本机权限正在更新，本次更改未保存，请稍后重试。";
+
+pub(crate) fn load_policy(base: &Path) -> io::Result<Policy> {
+    Policy::load(base)
+}
+
+fn read_error(err: &io::Error) -> &'static str {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        LOCK_BUSY
+    } else {
+        READ_FAILED
+    }
+}
+
+fn save_error(err: &io::Error) -> &'static str {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        SAVE_LOCK_BUSY
+    } else {
+        SAVE_FAILED
+    }
+}
 
 pub(crate) enum Prompt {
     Open(PathBuf, Box<Target>),
@@ -23,6 +48,9 @@ pub(crate) struct Access {
     pub policy: Policy,
     pub prompt: Option<Prompt>,
     pub error: Option<&'static str>,
+    // 串行化本窗口内的权限异步写盘，避免连续操作互相抢锁或与打开会话读盘竞争。
+    pending_save: Option<async_channel::Receiver<()>>,
+    save_seq: u64,
 }
 
 impl Access {
@@ -31,12 +59,22 @@ impl Access {
             policy: Policy::default(),
             prompt: None,
             error: None,
+            pending_save: None,
+            save_seq: 0,
         };
         match Policy::load(base) {
             Ok(policy) => access.policy = policy,
-            Err(_) => access.fail(READ_FAILED),
+            Err(err) => access.fail(read_error(&err)),
         }
         access
+    }
+
+    pub fn pending_save(&self) -> Option<async_channel::Receiver<()>> {
+        self.pending_save.clone()
+    }
+
+    pub fn saving(&self) -> bool {
+        self.pending_save.is_some()
     }
 
     fn fail(&mut self, error: &'static str) {
@@ -45,40 +83,82 @@ impl Access {
         self.error = Some(error);
     }
 
-    pub fn request(
+    /// 接收后台线程读取的权限结果并构造会话打开请求。每次均允许从先前错误恢复。
+    pub fn request_with(
         &mut self,
-        base: &Path,
+        loaded: io::Result<Policy>,
         cwd: &Path,
         id: Option<&str>,
         dirs: &[PathBuf],
     ) -> OpenSessionRequest {
-        if self.error.is_none() {
-            match Policy::load(base) {
-                Ok(policy) => self.policy = policy,
-                Err(_) => self.fail(READ_FAILED),
+        match loaded {
+            Ok(policy) => {
+                self.policy = policy;
+                self.error = None;
             }
+            Err(err) => self.fail(read_error(&err)),
         }
         self.policy.request(cwd, id, dirs)
     }
 }
 
 impl Goldesk {
-    pub(crate) fn save_permissions(
+    fn queue_permission_save(
         &mut self,
-        edit: impl FnOnce(&mut Policy),
+        edit: impl FnOnce(&mut Policy) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> (u64, Task<io::Result<Policy>>) {
+        let (tx, rx) = async_channel::bounded::<()>(1);
+        let prev = self.permissions.pending_save.replace(rx);
+        self.permissions.save_seq += 1;
+        let seq = self.permissions.save_seq;
+        let base = self.engine.data_dir().to_owned();
+        let task = cx.background_spawn(async move {
+            let _done = tx;
+            if let Some(prev) = prev {
+                let _ = prev.recv().await;
+            }
+            Policy::update(&base, edit)
+        });
+        (seq, task)
+    }
+
+    fn apply_permission_save(
+        &mut self,
+        seq: u64,
+        saved: io::Result<Policy>,
         cx: &mut Context<Self>,
     ) {
-        match Policy::update(self.engine.data_dir(), edit) {
+        match saved {
             Ok(policy) => {
                 self.permissions.policy = policy;
                 self.permissions.error = None;
             }
-            Err(_) => {
-                self.permissions.fail(SAVE_FAILED);
-                self.ui.notice = Some(SAVE_FAILED.into());
+            Err(err) => {
+                let message = save_error(&err);
+                self.permissions.fail(message);
+                self.ui.notice = Some(message.into());
             }
         }
+        if self.permissions.save_seq == seq {
+            self.permissions.pending_save = None;
+        }
         cx.notify();
+    }
+
+    pub(crate) fn save_permissions(
+        &mut self,
+        edit: impl FnOnce(&mut Policy) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (seq, task) = self.queue_permission_save(edit, cx);
+        cx.spawn(async move |this, cx| {
+            let saved = task.await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.apply_permission_save(seq, saved, cx);
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn default_mode(&mut self, mode: AssistMode, cx: &mut Context<Self>) {
@@ -86,13 +166,12 @@ impl Goldesk {
             self.permissions.prompt = Some(Prompt::Default);
             cx.notify();
         } else {
-            self.save_permissions(|p| p.set_default(mode), cx);
+            self.save_permissions(move |p| p.set_default(mode), cx);
         }
     }
 
     pub(crate) fn toggle_mode_memory(&mut self, cx: &mut Context<Self>) {
-        let next = !self.permissions.policy.remember;
-        self.save_permissions(|p| p.set_remember(next), cx);
+        self.save_permissions(|p| p.set_remember(!p.remember), cx);
     }
 
     pub(crate) fn answer_permission(&mut self, yes: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -106,12 +185,21 @@ impl Goldesk {
         };
         match prompt {
             Prompt::Open(path, target) => {
-                self.save_permissions(|p| p.set_default(mode), cx);
-                self.load_chat(path, *target, w, cx);
+                self.workspace.loading = true;
+                let (seq, task) = self.queue_permission_save(move |p| p.set_default(mode), cx);
+                cx.spawn_in(w, async move |this, cx| {
+                    let saved = task.await;
+                    let _ = this.update_in(cx, |desk, w, cx| {
+                        desk.apply_permission_save(seq, saved, cx);
+                        desk.workspace.loading = false;
+                        desk.load_chat(path, *target, w, cx);
+                    });
+                })
+                .detach();
             }
             Prompt::Default => {
                 if yes || self.permissions.policy.pending() {
-                    self.save_permissions(|p| p.set_default(mode), cx);
+                    self.save_permissions(move |p| p.set_default(mode), cx);
                 }
             }
             Prompt::Session(id) => {
@@ -211,11 +299,15 @@ impl Goldesk {
         let id = handle.id().to_owned();
         let dirs = handle.snapshot().additional_directories;
         let base = self.engine.data_dir().to_owned();
+        let prev = self.permissions.pending_save();
         self.chats.get_mut(&id).unwrap().changing = true;
         cx.spawn(async move |this, cx| {
             let current = id.clone();
             let saved = cx
                 .background_spawn(async move {
+                    if let Some(prev) = prev {
+                        let _ = prev.recv().await;
+                    }
                     Policy::stage(&base, |p| {
                         p.select(&target.cwd, &current, &dirs, mode, confirm);
                         // 恢复未发送草稿时，首轮提交前仍沿用旧草稿标识。
@@ -225,10 +317,11 @@ impl Goldesk {
                     })
                 })
                 .await;
-            let result = if mode == AssistMode::Yolo && saved.is_err() {
-                Err(SessionError::Operation(SAVE_FAILED.into()))
-            } else {
-                handle.set_mode(mode).await.map(|_| ())
+            let result = match &saved {
+                Err(err) if mode == AssistMode::Yolo => {
+                    Err(SessionError::Operation(save_error(err).into()))
+                }
+                _ => handle.set_mode(mode).await.map(|_| ()),
             };
             let saved = match saved {
                 Ok(change) if result.is_err() && mode == AssistMode::Yolo => {
@@ -242,9 +335,10 @@ impl Goldesk {
                         desk.permissions.policy = p;
                         desk.permissions.error = None;
                     }
-                    Err(_) => {
-                        desk.permissions.fail(SAVE_FAILED);
-                        desk.ui.notice = Some(SAVE_FAILED.into());
+                    Err(err) => {
+                        let message = save_error(&err);
+                        desk.permissions.fail(message);
+                        desk.ui.notice = Some(message.into());
                     }
                 }
                 if let Some(chat) = desk.chats.get_mut(&id) {
@@ -258,5 +352,62 @@ impl Goldesk {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, io};
+
+    use goldbot_core::types::AssistMode::{Off, Plan, Yolo};
+
+    use super::{Access, LOCK_BUSY, Policy, READ_FAILED};
+
+    #[test]
+    fn transient_would_block_recovers_on_subsequent_load() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let cwd = base.join("project");
+        Policy::update(&base, |p| {
+            p.set_default(Yolo);
+            p.select(&cwd, "session-1", &[], Yolo, false);
+        })
+        .unwrap();
+
+        let mut access = Access::load(&base);
+        assert!(access.error.is_none());
+        assert_eq!(access.policy.default, Yolo);
+
+        // 模拟另一窗口短暂持有本机权限锁导致的 WouldBlock。
+        let staged = Policy::stage(&base, |p| p.set_default(Plan)).unwrap();
+        let locked = Policy::load(&base);
+        assert_eq!(
+            locked.as_ref().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let req = access.request_with(locked, &cwd, Some("session-1"), &[]);
+        assert_eq!(access.error, Some(LOCK_BUSY));
+        assert_eq!(access.policy.default, Off);
+        assert!(req.policy.reset_yolo_on_open);
+
+        // 锁释放后再次打开会话应立即恢复正常读取并清空错误，不再永久短路。
+        staged.rollback().unwrap();
+        let req = access.request_with(Policy::load(&base), &cwd, Some("session-1"), &[]);
+        assert!(access.error.is_none());
+        assert_eq!(access.policy.default, Yolo);
+        assert!(!req.policy.reset_yolo_on_open);
+
+        // 损坏文件应返回与瞬态锁忙不同的错误提示，修复后同样可恢复。
+        fs::write(base.join("goldesk-permissions.json"), "{broken").unwrap();
+        let req = access.request_with(Policy::load(&base), &cwd, Some("session-1"), &[]);
+        assert_eq!(access.error, Some(READ_FAILED));
+        assert!(req.policy.reset_yolo_on_open);
+
+        fs::remove_file(base.join("goldesk-permissions.json")).unwrap();
+        Policy::update(&base, |p| p.set_default(Yolo)).unwrap();
+        let req = access.request_with(Policy::load(&base), &cwd, Some("session-1"), &[]);
+        assert!(access.error.is_none());
+        assert!(!req.policy.reset_yolo_on_open);
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

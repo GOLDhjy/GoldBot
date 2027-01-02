@@ -415,6 +415,7 @@ impl Goldesk {
             .unwrap_or_else(|| self.workspace.prefs.additional_directories(&path));
         if id.is_none()
             && resume.is_none()
+            && !self.permissions.saving()
             && self.permissions.policy.default == goldbot_core::types::AssistMode::Off
             && let Some(key) = self.chats.iter().find_map(|(id, c)| {
                 (c.is_blank_reusable(&path, sources, cx)
@@ -478,6 +479,7 @@ impl Goldesk {
             && (id.is_some() || resume.is_some()))
         .then(|| self.restore.reader());
         let fallback = resume.as_ref().filter(|k| !k.fresh).map(|k| k.cwd.clone());
+        let pending_permissions = self.permissions.pending_save();
         cx.spawn_in(window, async move |this, cx| {
             // 工作树可能只剩空目录，甚至目录也已删除。先校验，再决定是否创建可执行的会话。
             if let Some(home) = home {
@@ -547,10 +549,19 @@ impl Goldesk {
                 let key = id
                     .as_deref()
                     .or_else(|| resume.as_ref().map(|k| k.id.as_str()));
+                let base = engine.data_dir().to_owned();
+                let loaded_policy = cx
+                    .background_spawn(async move {
+                        if let Some(pending) = pending_permissions {
+                            let _ = pending.recv().await;
+                        }
+                        crate::permissions::load_policy(&base)
+                    })
+                    .await;
                 let mut req = this
                     .update(cx, |desk, _| {
                         desk.permissions
-                            .request(engine.data_dir(), &cwd, key, &sources)
+                            .request_with(loaded_policy, &cwd, key, &sources)
                     })
                     .map_err(|_| SessionError::Invalid("桌面窗口已关闭"))?;
                 req.policy.mcp = mcp;
